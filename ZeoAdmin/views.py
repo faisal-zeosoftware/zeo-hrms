@@ -865,6 +865,7 @@ class SetupGuideView(Base):
         from . import setup_guide as SG
         if not self.admin:
             return Response({'steps': [], 'can_use': False})
+        SG.set_user(request.user)   # v1.80.4 (#213)
         out = SG.overview(full=request.query_params.get('full') == '1')
         out['can_use'] = True
         return Response(out)
@@ -883,7 +884,7 @@ class SetupGuideStepView(Base):
         from . import setup_guide as SG
         self.need_admin()
         try:
-            return Response(SG.step(key))
+            return Response(SG.step(key, request.user))
         except SG.GuideError as e:
             return Response({'detail': str(e), 'problems': e.problems}, status=e.status)
 
@@ -905,6 +906,7 @@ class SetupGuideHomeView(Base):
         if not self.admin:   # v1.62.1 employees see the "still being set up" notice (setup-gate/), never the checklist
             return Response({'items': [], 'live': False, 'admin': False})
         g = M.SetupGuide.get()
+        SG.set_user(request.user)   # v1.80.4 (#213)
         ov = SG.overview()
         from django.apps import apps as _apps
         new_company = not _apps.get_model('EmpManagement', 'emp_master').objects.exists()
@@ -930,6 +932,8 @@ class SetupGateView(Base):
         v = request.data.get('allow')
         if not isinstance(v, bool):
             v = str(v).lower() in ('1', 'true', 'yes', 'on')
+        if v:   # v1.102.0 (user request 27 Nov): no HR entries before the setup is finished – an early allow is no longer given
+            return Response({'detail': tr_('Entries open when the setup wizard is finished – allowing them earlier is no longer possible.')}, status=400)
         GATE.set_allow(v, request.user)
         out = GATE.info(admin=True)
         out['message_saved'] = tr_('Transactions are allowed before the setup is finished.') if v else \
@@ -1269,3 +1273,125 @@ class CustomDomainView(Base):
             return Response(CD.check())
         except ValueError as e:
             return Response({'detail': str(e)}, status=400)
+
+
+# ------------------------------------------------------------------ v1.105.7 archive first, delete later
+def _archive_date(v):
+    import datetime as _dt
+    try:
+        return _dt.date.fromisoformat(str(v)[:10]) if v else None
+    except ValueError:
+        return None
+
+
+class ArchiveView(Base):
+    """GET the kinds (with the latest cut-off each lock allows), the settings and the archives; PUT the settings;
+    POST {action: preview | archive, kind, cut_off, note}. Company administrators (or the right "Can clean logs and history")."""
+    def _need(self):
+        if not (self.admin or 'clean_history' in self.c.codes):
+            raise PermissionError(tr_('Company administrators only (or the right "Can clean logs and history").'))
+
+    def get(self, request):
+        from . import archive as AR
+        self._need()
+        return Response(AR.overview())
+
+    def put(self, request):
+        from . import archive as AR
+        self._need()
+        if not self.admin:
+            return bad(tr_('Only a company administrator changes the locks.'), 403)
+        try:
+            AR.save_settings(request.data, request.user)
+        except (AR.Refused, TypeError, ValueError) as e:
+            return bad(str(e) if isinstance(e, AR.Refused) else tr_('Give whole numbers.'))
+        return Response(AR.overview())
+
+    def post(self, request):
+        from . import archive as AR
+        self._need()
+        kind, cut = request.data.get('kind'), _archive_date(request.data.get('cut_off'))
+        act = request.data.get('action') or 'preview'
+        try:
+            if act == 'preview':
+                return Response({'preview': AR.preview(kind, cut)})
+            if act == 'archive':
+                b = AR.archive(kind, cut, request.user, str(request.data.get('note') or ''))
+                return Response({'batch': AR.batch_json(b), 'message': tr_('{0}: {1} records archived – download the file and keep it safe.', b.number, b.roots)})
+        except AR.Refused as e:
+            return bad(str(e))
+        return bad(tr_('Unknown action.'))
+
+
+class ArchiveBatchView(Base):
+    """GET one archive with its records (?model=&q=&page=); POST its action: restore | approve | delete (with the company name) | compact"""
+    def _b(self, pk):
+        b = M.ArchiveBatch.objects.filter(pk=pk).first()
+        if b is None:
+            raise PermissionError(tr_('No such archive.'))
+        return b
+
+    def get(self, request, pk):
+        from . import archive as AR
+        if not (self.admin or 'clean_history' in self.c.codes):
+            return bad(tr_('Company administrators only (or the right "Can clean logs and history").'), 403)
+        b = self._b(pk)
+        try:
+            page = max(int(request.query_params.get('page') or 1), 1)
+        except ValueError:
+            page = 1
+        return Response({'batch': AR.batch_json(b), 'items': AR.items_json(b, request.query_params.get('model') or None,
+                                                                         (request.query_params.get('q') or '').strip(), page)})
+
+    def post(self, request, pk, action):
+        from UserManagement.models import company
+        from . import archive as AR
+        self.need_admin()
+        b = self._b(pk)
+        try:
+            if action == 'restore':
+                AR.restore(b, request.user)
+                return Response({'batch': AR.batch_json(b), 'message': tr_('{0} restored: everything is back in the live screens.', b.number)})
+            if action == 'approve':
+                AR.approve(b, request.user)
+                return Response({'batch': AR.batch_json(b), 'message': tr_('Delete of {0} approved.', b.number)})
+            if action == 'delete':
+                name = getattr(company.objects.filter(schema_name=connection.schema_name).first(), 'name', '')
+                if ' '.join(str(request.data.get('confirm') or '').split()).lower() != ' '.join(name.split()).lower():
+                    return bad(tr_('Type the company name ({0}) to confirm.', name))
+                AR.delete(b, request.user)
+                return Response({'batch': AR.batch_json(b), 'message': tr_('{0} deleted for good – the downloaded file is the only copy.', b.number)})
+            if action == 'compact':
+                freed = AR.compact([b])
+                b.refresh_from_db()
+                return Response({'batch': AR.batch_json(b), 'freed': freed, 'message': tr_('Tables compacted: {0} MB given back.', round(freed / 1048576, 1))})
+        except AR.Refused as e:
+            return bad(str(e))
+        return bad(tr_('Unknown action.'))
+
+
+class ArchiveFileView(Base):
+    def get(self, request, pk):
+        import os
+        from django.http import FileResponse
+        from . import archive as AR
+        self.need_admin()
+        b = M.ArchiveBatch.objects.filter(pk=pk).first()
+        if b is None or not b.file_path or not os.path.isfile(b.file_path):
+            return bad(tr_('The archive file is not on the server (moved or deleted).'), 404)
+        AR.mark_downloaded(b, request.user)
+        return FileResponse(open(b.file_path, 'rb'), as_attachment=True, filename=os.path.basename(b.file_path))
+
+
+class ArchiveLoadView(Base):
+    def post(self, request):
+        from . import archive as AR
+        self.need_admin()
+        f = request.FILES.get('file')
+        if f is None:
+            return bad(tr_('Choose the archive file (.zip).'))
+        try:
+            b = AR.load(f, request.user)
+        except AR.Refused as e:
+            return bad(str(e))
+        return Response({'batch': AR.batch_json(b), 'message': tr_('{0} loaded: {1} rows to view.', b.number, b.rows)})

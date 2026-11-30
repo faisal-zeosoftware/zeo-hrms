@@ -251,6 +251,15 @@ def run_json(r, full=True):
            'records_read': r.records_read, 'records_changed': r.records_changed, 'error': r.error, 'line': r.error_line, 'version': r.version}
     if full:
         out.update({'output': r.output, 'changes': r.changes})
+    if r.error:   # v1.84.1 (#218): the message in the reader's language; the run log keeps the English one
+        try:
+            from Translations.i18n import current_lang
+            from .errors_ar import translate
+            t = translate(r.error, current_lang())
+            if t != r.error:
+                out['error'], out['error_en'] = t, r.error
+        except Exception:   # noqa: BLE001
+            pass
     return out
 
 

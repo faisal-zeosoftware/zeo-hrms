@@ -120,6 +120,8 @@ def _display(field, raw, instance=None):
             return f'#{raw}'
     if field.choices:
         return str(dict(field.flatchoices).get(raw, raw))
+    if isinstance(raw, list) and raw and isinstance(raw[0], dict):   # v1.83.0: a table field (checklist, results) – its size, not its JSON
+        return f'{len(raw)} rows'
     return _plain(raw)
 
 

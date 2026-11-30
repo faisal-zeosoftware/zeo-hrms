@@ -236,7 +236,7 @@ def setup_check(c, lang=None):
     if hr_on:
         try:
             LT = M('calendars', 'leave_type')
-            extra(LT.objects.exists(), 'No leave types – load the country defaults (Leave › Leave types).', MS + 'leave-options/leave-master', 'block')
+            extra(LT.objects.exists(), 'No leave types – load the country defaults (Leave › Leave types).', MS + 'leave-options/leave-setup', 'block')
         except LookupError:
             pass
         try:

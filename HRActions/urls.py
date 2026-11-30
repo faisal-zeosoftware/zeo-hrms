@@ -8,6 +8,7 @@ from . import company62     # v1.62.0 people
 urlpatterns = [
     path('api/transfers/', views.TransfersView.as_view()),
     path('api/transfers/preview/', views.TransferPreviewView.as_view()),
+    path('api/change-lock/<int:emp_id>/', views.ChangeLockView.as_view()),   # v1.80.0 (#210)
     path('api/transfers/<int:pk>/<str:action>/', views.TransferActionView.as_view()),
     path('api/warnings/', views.WarningsView.as_view()),                                   # v1.45.0
     path('api/warnings/<int:pk>/<str:action>/', views.WarningActionView.as_view()),

@@ -45,6 +45,16 @@ def _template_employees(sender, instance, action, pk_set, **kwargs):
     """v1.73.7: employees added to a salary template get its default amounts in their empty (0) amounts"""
     if action != 'post_add' or not pk_set:
         return
+    if kwargs.get('reverse'):   # v1.79.9 (#208): from the employee's side – each template added gets its defaults for this employee
+        try:
+            from django.apps import apps as _a
+            from .templates import fill as _fill
+            for st in _a.get_model('PayrollManagement', 'SalaryStructure').objects.filter(pk__in=pk_set):
+                _fill(st, [instance.pk])
+        except Exception:   # noqa: BLE001
+            import logging
+            logging.getLogger(__name__).exception('template defaults')
+        return
     try:
         from .templates import fill
         fill(instance, list(pk_set))
@@ -66,6 +76,8 @@ def connect():
     try:   # after PayrollManagement's own receiver (it makes the lines at 0) – registered later, so it runs later
         m2m_changed.connect(_template_employees, sender=apps.get_model('PayrollManagement', 'SalaryStructure').employees.through,
                             dispatch_uid='pe_template_defaults')
+        from .templates import guard as _v1799_guard   # v1.79.9 (#208): one salary template per employee
+        m2m_changed.connect(_v1799_guard, sender=apps.get_model('PayrollManagement', 'SalaryStructure').employees.through, dispatch_uid='v1799_one_template')
     except LookupError:
         pass
     try:

@@ -492,8 +492,13 @@ def setup(app, MANAGE, VIEW, can_work, PAGE, auto_assign, first_contact, norm_ph
                 form=('code', 'name', 'kind', 'rate', 'inclusive', 'is_default', 'is_active'), manage=MANAGE, view=SETUP_VIEW, search=('code', 'name'), filters=('kind', 'is_active'),
                 title='name', deletable=True, files=False, help='VAT / GST rates of the country pack. Verify with the tax authority before use.'))
     app.reg(Reg('payment_term', PaymentTerm, 'Payment term', 'Payment terms', 'Masters', cols=('code', 'name', 'kind', 'days', 'instalments', 'is_default', 'is_active'),
-                form=('code', 'name', 'kind', 'days', 'instalments', 'is_default', 'is_active'), manage=MANAGE, view=SETUP_VIEW, search=('code', 'name'), filters=('kind', 'is_active'),
-                title='name', deletable=True, files=False))
+                form=('code', 'name', 'kind', 'days', 'instalments', 'use', 'discount_pct', 'discount_days', 'text', 'text_ar', 'is_default', 'is_active'), manage=MANAGE,
+                view=SETUP_VIEW, search=('code', 'name'), filters=('kind', 'is_active'), title='name', deletable=True, files=False,
+                children=(('Instalments', 'term_line', 'term'),)))
+    from ZeoMasters.models import PaymentTermLine as _PTL   # v1.89.0 (#198) split terms
+    app.reg(Reg('term_line', _PTL, 'Instalment', 'Instalments', 'Masters', cols=('sequence', 'percent', 'basis', 'days', 'label'),
+                form=('term', 'sequence', 'percent', 'basis', 'days', 'label'), manage=MANAGE, view=SETUP_VIEW, search=('label',), filters=(), title='label',
+                child_of='payment_term', deletable=True, files=False))
     app.reg(Reg('price_book', PriceBook, 'Price book', 'Price books', 'Masters', cols=('code', 'name', 'currency', 'kind', 'percent', 'valid_from', 'valid_to', 'is_default', 'is_active'),
                 form=('code', 'name', 'currency', 'kind', 'percent', 'valid_from', 'valid_to', 'is_default', 'is_active'), manage=MANAGE, view=SETUP_VIEW, search=('code', 'name'),
                 filters=('kind', 'is_active'), title='name', deletable=True, files=False, children=(('Prices', 'price_item', 'price_book'),),

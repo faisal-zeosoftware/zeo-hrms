@@ -315,6 +315,43 @@ def save_notification_settings(request):
     return Response({"status": "success"})
 
  #Dept BulkUpload       
+def _checked_import(resource, dataset):
+    """v1.105.2 – the department / designation / category uploads: every line tested first, each bad line answered with what to fix
+    (the line of the Excel file, the first data row being line 2); nothing saved while a line is wrong. Before, the first bad line
+    stopped the upload with a database message ("1: null value in column …") and an empty Active column was refused."""
+    heads = list(dataset.headers or [])
+    for h in heads:   # an empty Active means active (the screen's default)
+        if str(h or '').strip().lower() in ('active', 'is active'):
+            i = heads.index(h)
+            col = ['TRUE' if str(v or '').strip() == '' else v for v in dataset.get_col(i)]
+            del dataset[h]
+            dataset.insert_col(i, col, header=h)
+    check = resource.import_data(dataset, dry_run=True, raise_errors=False)
+    errs = []
+    for n, row_errs in check.row_errors():
+        for e in row_errs:
+            msg = str(getattr(e, 'error', e)).split('\nDETAIL')[0].strip()
+            import re as _re
+            m = _re.search(r'value too long for type character varying\((\d+)\)', msg)
+            if m:
+                msg = f'A value is too long – at most {m.group(1)} characters.'
+            elif 'violates not-null constraint' in msg:
+                col = _re.search(r'column "([^"]+)"', msg)
+                msg = f'{(col.group(1) if col else "A column").replace("_", " ")} is required.'
+            errs.append({'row': int(n) + 1, 'error': msg[:300]})
+    for inv in getattr(check, 'invalid_rows', []) or []:
+        for f, ms in (getattr(inv, 'field_specific_errors', {}) or {}).items():
+            for m in ms:
+                errs.append({'row': int(getattr(inv, 'number', 0)) + 1, 'error': f'{f}: {m}'})
+        for m in (getattr(inv, 'non_field_specific_errors', []) or []):
+            errs.append({'row': int(getattr(inv, 'number', 0)) + 1, 'error': str(m)})
+    if errs:
+        return Response({'error': 'Nothing was saved – fix these lines of the file and upload it again.', 'errors': errs,
+                         'total': len(dataset)}, status=400)
+    result = resource.import_data(dataset, dry_run=False, raise_errors=True)
+    return Response({"message": f"{result.total_rows} records uploaded successfully.", 'created': result.total_rows})
+
+
 class DeptBulkUploadViewSet(viewsets.ModelViewSet):
     queryset = dept_master.objects.all()
     serializer_class = DeptUploadSerializer
@@ -343,9 +380,7 @@ class DeptBulkUploadViewSet(viewsets.ModelViewSet):
 
             # Import via resource
             resource = DepartmentResource()
-            result = resource.import_data(dataset, dry_run=False, raise_errors=True)
-
-            return Response({"message": f"{result.total_rows} records uploaded successfully."})
+            return _checked_import(resource, dataset)   # v1.105.2
 
         except Exception as e:
             return Response({"error": str(e)}, status=400)
@@ -501,9 +536,7 @@ class DesignationBulkUploadViewSet(viewsets.ModelViewSet):
 
             # Import via resource
             resource = DesignationResource()
-            result = resource.import_data(dataset, dry_run=False, raise_errors=True)
-
-            return Response({"message": f"{result.total_rows} records uploaded successfully."})
+            return _checked_import(resource, dataset)   # v1.105.2
 
         except Exception as e:
             return Response({"error": str(e)}, status=400)
@@ -578,9 +611,7 @@ class CategoryBulkUploadViewSet(viewsets.ModelViewSet):
 
             # Import via resource
             resource = CategoryResource()
-            result = resource.import_data(dataset, dry_run=False, raise_errors=True)
-
-            return Response({"message": f"{result.total_rows} records uploaded successfully."})
+            return _checked_import(resource, dataset)   # v1.105.2
 
         except Exception as e:
             return Response({"error": str(e)}, status=400)
@@ -679,6 +710,14 @@ APPROVER_MODELS = (('calendars', 'LeaveApproval'), ('PayrollManagement', 'Paysli
                    ('EmpManagement', 'Approval'))
 
 
+# v1.86.1 (BUG-010): the level (set-up) table of each kind of approval
+LEVEL_MODELS = {('calendars', 'LeaveApproval'): 'calendars.LeaveApprovalLevels', ('calendars', 'LateinEarlyoutApproval'): 'calendars.LateinEarlyoutApprovalLevel',
+                ('EmpManagement', 'DocumentApproval'): 'EmpManagement.DocumentApprovalLevel', ('EmpManagement', 'Approval'): 'EmpManagement.ApprovalLevel',
+                ('PayrollManagement', 'LoanApproval'): 'PayrollManagement.LoanApprovalLevels', ('OrganisationManager', 'AssetApproval'): 'OrganisationManager.AssetApprovalLevel',
+                ('EmpManagement', 'ResignationApproval'): 'EmpManagement.ResignationApprovalLevel', ('PayrollManagement', 'AdvanceSalaryApproval'): 'PayrollManagement.AdvanceCommonWorkflow',
+                ('PayrollManagement', 'AirticketApproval'): 'PayrollManagement.AirticketWorkflow', ('PayrollManagement', 'PayslipApproval'): 'PayrollManagement.PayslipCommonWorkflow'}
+
+
 def approver_codes(user):
     from django.apps import apps as _apps
     out = []
@@ -696,6 +735,45 @@ def approver_codes(user):
         E = _apps.get_model('EmpManagement', 'emp_master')
         if E.objects.filter(emp_reporting_manager=user, is_active=True).exists():
             out.append('role_line_manager')
+            # v1.86.1 (BUG-010, BUG-011): a reporting manager approves the requests of the team in the standard chains (leave, late
+            # in / early out, documents, general requests …) – the approval screens show from the start, not only after the first
+            # request reached them (an ESS reporting manager could not find Late in / early out or Document approvals)
+            for app, name in APPROVER_MODELS:
+                c = f'approver_{name.lower()}'
+                if c not in out and name != 'PayslipApproval':   # payroll is approved by payroll / finance, not the line manager
+                    out.append(c)
+    except Exception:
+        pass
+    try:   # v1.86.1 (BUG-010): a named approver of a level, or a level for a role the user has (e.g. "Payroll Manager"), sees the
+        # approval screen before the first request reaches them
+        from tenant_users.permissions.models import UserTenantPermissions as _UTP
+        p = _UTP.objects.filter(profile_id=user.pk).first()
+        roles = {str(n).strip().lower() for n in (p.groups.values_list('name', flat=True) if p else [])}
+        for (app, name), lv in LEVEL_MODELS.items():
+            c = f'approver_{name.lower()}'
+            if c in out:
+                continue
+            try:
+                L = _apps.get_model(*lv.split('.'))
+            except LookupError:
+                continue
+            fields = {f.name for f in L._meta.concrete_fields}
+            hit = L.objects.filter(approver=user).exists()
+            if not hit and roles and 'role' in fields:
+                hit = any(str(r or '').strip().lower() in roles for r in L.objects.exclude(role='').exclude(role__isnull=True).values_list('role', flat=True).distinct()[:200])
+            if hit:
+                out.append(c)
+    except Exception:
+        pass
+    try:   # v1.86.1: a stand-in (delegate) approves for someone else – the same screens
+        for app, name in APPROVER_MODELS:
+            c = f'approver_{name.lower()}'
+            if c in out:
+                continue
+            m = _apps.get_model(app, name)
+            fields = {f.name for f in m._meta.get_fields()}
+            if 'deligate_to' in fields and m.objects.filter(deligate_to=user).exists():
+                out.append(c)
     except Exception:
         pass
     return out
@@ -837,8 +915,8 @@ class permissionviewset(viewsets.ModelViewSet):
         from django.db.models import Prefetch
         from django.contrib.auth.models import Permission
         rows = (UserTenantPermissions.objects.filter(profile_id=request.user.id).select_related('profile')
-                .prefetch_related(Prefetch('groups__permissions', queryset=Permission.objects.only('id', 'codename')),
-                                  Prefetch('user_permissions', queryset=Permission.objects.only('id', 'codename'))))
+                .prefetch_related(Prefetch('groups__permissions', queryset=Permission.objects.select_related('content_type').only('id', 'codename', 'content_type__app_label')),
+                                  Prefetch('user_permissions', queryset=Permission.objects.select_related('content_type').only('id', 'codename', 'content_type__app_label'))))
         out = []
         from ZeoApps.groupscope import label as _glabel
         for r in rows:
@@ -846,8 +924,9 @@ class permissionviewset(viewsets.ModelViewSet):
             groups = []
             for g in r.groups.all():
                 groups.append({'id': g.pk, 'name': _glabel(g), 'permissions': []})   # v1.62.0 isolation: the company's name of it
-                codes.update(p.codename for p in g.permissions.all())
-            codes.update(p.codename for p in r.user_permissions.all())
+                codes.update(_menu_codes(g.permissions.select_related('content_type')))   # v1.105.1 a kit app's tick never stands for another app's screen of that name (rights team 1.105.2)
+                codes.update(_kit_open_codes(g.permissions.filter(codename__startswith='view_').select_related('content_type')))   # v1.105.1 the app screens opened by a ticked "view" (menu); v1.105.4 one query
+            codes.update(_menu_codes(r.user_permissions.select_related('content_type')))
             # one de-duplicated list of codenames (the groups repeat the same ones; 45 groups were 5,000 entries)
             out.append({'id': r.pk, 'user': r.profile.username, 'is_superuser': r.is_superuser, 'is_staff': r.is_staff,
                         'profile': r.profile_id, 'groups': groups, 'user_permissions': [], 'codes': sorted(codes)})
@@ -2606,3 +2685,57 @@ class StandardMastersView(APIView):
             except Exception:
                 pass
         return Response(result, status=status.HTTP_200_OK)
+
+
+_KIT_IDX = {}
+_OTHER_CRUD = None
+
+
+def _menu_codes(perms):
+    """v1.105.1 the codenames for the menu (?me=1). The menu matches a codename alone, so a View / Add / Change / Delete tick of an
+    app kit screen whose name another app also has (Maintenance "asset" and HR "asset", Sales and HR "announcement" …) is left out:
+    it would show the other app's screen. The app kit screens are opened by their 'open:' codes (below) instead."""
+    global _OTHER_CRUD
+    try:
+        from zeo.appkit.engine import REGISTRY
+        if _OTHER_CRUD is None:
+            from django.apps import apps as _apps
+            _OTHER_CRUD = {f'{v}_{m._meta.model_name}' for m in _apps.get_models() if m._meta.app_label not in REGISTRY
+                           for v in ('view', 'add', 'change', 'delete')}
+    except Exception:   # noqa: BLE001
+        return {p.codename for p in perms}
+    out = set()
+    for p in perms:
+        lab = getattr(getattr(p, 'content_type', None), 'app_label', '')
+        if lab in REGISTRY and p.codename in _OTHER_CRUD:
+            continue
+        out.add(p.codename)
+    return out
+
+
+def _kit_open_codes(perms):
+    """v1.105.1 'open:<app page>/<screen>' for every app screen whose record type the group may view (Settings › Permission groups:
+    the View tick of e.g. "Sales › Quotation / order") – the menu shows those screens and the app's home, as it does for the app roles"""
+    out = set()
+    try:
+        from zeo.appkit.engine import REGISTRY
+        # v1.105.4 the screens of each app by their model, once (was a loop over every register for every right, and a query per right)
+        n = sum(len(a.regs) for a in REGISTRY.values())
+        idx = _KIT_IDX.get(n)   # rebuilt when more apps have registered their screens
+        if idx is None:
+            idx = {}
+            for label, app in REGISTRY.items():
+                for k, r in app.regs.items():
+                    idx.setdefault((label, r.model._meta.model_name), []).append((app.slug, k))
+            _KIT_IDX.clear()
+            _KIT_IDX[n] = idx
+        for p in perms:
+            if not p.codename.startswith('view_'):
+                continue
+            for slug, k in idx.get((getattr(p.content_type, 'app_label', ''), p.codename[5:]), ()):
+                out.add(f'open:{slug}/{k}')
+                out.add(f'open:{slug}')
+    except Exception:   # noqa: BLE001
+        pass
+    return out
+

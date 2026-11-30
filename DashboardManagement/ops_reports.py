@@ -160,7 +160,14 @@ def r_sessions(run):
         return [], [], {}
     today = _zt_today()
     rows = []
-    for x in S.objects.select_related('course').order_by('start_date'):
+    qs = S.objects.select_related('course').order_by('start_date')
+    if getattr(run, 'branches', None):   # v1.105.1 the sessions of the user's branches (and those of every branch)
+        from AccessControl.access import branch_path
+        from django.db.models import Q
+        p, m2m = branch_path(S)
+        if p and p != 'id':
+            qs = qs.filter(Q(**{f'{p}__in': run.branches}) | Q(**{f'{p}__isnull': True})).distinct()
+    for x in qs:
         rows.append({'session': x.code, 'course': x.course.title if x.course_id else '', 'start': x.start_date, 'end': x.end_date,
                      'venue': x.venue or '', 'seats': x.seats, 'status': x.get_status_display(), 'upcoming': 'Yes' if x.start_date >= today else 'No', **src(x)})
     return [('session', 'Session', 'text'), ('course', 'Course', 'text'), ('start', 'Starts', 'date'), ('end', 'Ends', 'date'), ('venue', 'Venue', 'text'),

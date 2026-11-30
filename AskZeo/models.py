@@ -8,6 +8,8 @@ Tables
 * Change           every change made via Ask ZEO: preview → confirm → applied → undone, with the values before and after
 * AskUsage         one row per answer: user, feature, mode (built-in / AI), AI calls, tokens and estimated cost (1.72.0)
 * CompanyDoc / DocPart   company documents (policy, handbook, SOP) cut into sections for the free local search (1.72.0, A3)
+* AgentPermission  v1.81.0 (#220) what the AI agent may do for a user or a role (Settings › Ask ZEO › Agent)
+* AgentLog         v1.81.0 (#220) every prompt to the agent, every tool it called, the draft made, who confirmed, rejected or approved it
 """
 from django.conf import settings
 from django.db import models
@@ -16,7 +18,8 @@ USER = settings.AUTH_USER_MODEL
 
 SOURCES = (('data', 'Company data'), ('document', 'Company document'), ('general', 'General knowledge'), ('help', 'ZEO help'),
            ('check', 'ZEO check'))
-CHANGE_STATES = (('preview', 'Preview'), ('applied', 'Applied'), ('undone', 'Undone'), ('failed', 'Failed'), ('cancelled', 'Cancelled'))
+CHANGE_STATES = (('preview', 'Preview'), ('applied', 'Applied'), ('undone', 'Undone'), ('failed', 'Failed'), ('cancelled', 'Cancelled'),
+                 ('approval', 'Waiting for approval'))   # v1.81.0 (#220) money above the user's limit
 
 
 class AskSettings(models.Model):
@@ -170,3 +173,79 @@ class DocPart(models.Model):
 
     class Meta:
         ordering = ['doc', 'order']
+
+
+class CompanyWord(models.Model):
+    """v1.80.3 (#214) – a word of the company for Ask ZEO (offline): a synonym ("hra" means "housing"), a spelling the company uses
+    ("accomodation" → "accommodation") or a formula word ("site allowance" → SITE). Applied before the question is read."""
+    KINDS = [('synonym', 'Means'), ('spelling', 'Spelling'), ('formula', 'Formula word')]
+    phrase = models.CharField(max_length=80)
+    means = models.CharField(max_length=120)
+    kind = models.CharField(max_length=10, choices=KINDS, default='synonym')
+    active = models.BooleanField(default=True)
+    created_by_id = models.IntegerField(null=True, blank=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ['phrase']
+        constraints = [models.UniqueConstraint(fields=['phrase', 'kind'], name='askzeo_companyword_phrase_kind')]
+
+    def __str__(self):
+        return f'{self.phrase} → {self.means}'
+
+
+# ------------------------------------------------------------------ v1.81.0 (#220) the AI agent
+AGENT_RIGHTS = (('use_agent', 'Use the agent'), ('create_drafts', 'Create drafts'), ('confirm', 'Confirm / move forward'), ('money', 'Money'),
+                ('send', 'Send'), ('download', 'Download and print'), ('uploads', 'From uploads'))
+DEFAULT_MONEY_LIMIT = 5000   # AED – the owner's default (scope #220, open question 1)
+
+
+class AgentPermission(models.Model):
+    """What the agent may do for one user or for everyone in one role. The agent never does more than the user could do by hand on
+    the screen: these switches only narrow the user's own rights. A user's own row wins over a role's row; company administrators
+    without a row of their own get the agent with every switch and the default limit (scope #220, open question 2)."""
+    user = models.ForeignKey(USER, null=True, blank=True, on_delete=models.CASCADE, related_name='+')
+    group = models.ForeignKey('auth.Group', null=True, blank=True, on_delete=models.CASCADE, related_name='+', verbose_name='role')
+    use_agent = models.BooleanField(default=True)
+    create_drafts = models.BooleanField(default=True)
+    confirm = models.BooleanField(default=False)
+    money = models.BooleanField(default=False)
+    money_limit = models.DecimalField(max_digits=14, decimal_places=2, null=True, blank=True, default=DEFAULT_MONEY_LIMIT,
+                                      help_text='Payments, receipts and journal entries up to this amount (AED); above it they go to approval. Empty = no limit.')
+    send = models.BooleanField(default=False)
+    download = models.BooleanField(default=True)
+    uploads = models.BooleanField(default=True)
+    updated_at = models.DateTimeField(auto_now=True)
+    updated_by = models.ForeignKey(USER, null=True, blank=True, on_delete=models.SET_NULL, related_name='+')
+
+    class Meta:
+        ordering = ['group__name', 'user__username', 'id']
+        constraints = [models.UniqueConstraint(fields=['user'], condition=models.Q(user__isnull=False), name='askzeo_agentperm_user'),
+                       models.UniqueConstraint(fields=['group'], condition=models.Q(group__isnull=False), name='askzeo_agentperm_group')]
+
+    def __str__(self):
+        return f'Agent: {self.user or self.group}'
+
+
+AGENT_LOG_KINDS = (('prompt', 'Prompt'), ('tool', 'Tool called'), ('draft', 'Draft made'), ('refused', 'Refused'), ('asked', 'Asked the user'),
+                   ('confirmed', 'Confirmed'), ('approval', 'Sent to approval'), ('approved', 'Approved'), ('rejected', 'Rejected'), ('undone', 'Undone'),
+                   ('failed', 'Failed'), ('sent', 'Sent'), ('answer', 'Answered'))
+
+
+class AgentLog(models.Model):
+    at = models.DateTimeField(auto_now_add=True, db_index=True)
+    user = models.ForeignKey(USER, null=True, on_delete=models.SET_NULL, related_name='+')
+    kind = models.CharField(max_length=10, choices=AGENT_LOG_KINDS, db_index=True)
+    screen = models.CharField(max_length=200, blank=True, default='', help_text='The screen the prompt was typed on')
+    record = models.CharField(max_length=80, blank=True, default='', help_text='The record open on that screen')
+    tool = models.CharField(max_length=60, blank=True, default='')
+    text = models.TextField(blank=True, default='')
+    data = models.JSONField(default=dict, blank=True)
+    change = models.ForeignKey(Change, null=True, blank=True, on_delete=models.SET_NULL, related_name='agent_log')
+    conversation = models.ForeignKey(Conversation, null=True, blank=True, on_delete=models.SET_NULL, related_name='+')
+
+    class Meta:
+        ordering = ['-at', '-id']
+
+    def __str__(self):
+        return f'{self.get_kind_display()}: {self.text[:60]}'

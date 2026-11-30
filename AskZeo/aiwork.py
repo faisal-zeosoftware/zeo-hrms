@@ -480,7 +480,7 @@ def policy_setup(request, c, conv, question, uploads, lang):
             ops.append({'op': 'update', 'model': 'LeavePolicy.LeavePolicyLine', 'id': line.pk, 'values': vals,
                         'label': f"{getattr(pol, 'name', pol.pk)} – {types[tid]}"})
     for a in (p.get('allowances') or [])[:10]:
-        info.append(tr('Allowance in the policy: {0}{1} – set it on Salary components / Salary structures.', a.get('name'),
+        info.append(tr('Allowance in the policy: {0}{1} – set it on Salary components / Salary templates.', a.get('name'),
                        f" ({a['percent_of_basic']}% of basic)" if a.get('percent_of_basic') else '', lang=lang))
     ot = p.get('overtime') or {}
     if ot.get('normal_percent') or ot.get('rest_day_percent'):

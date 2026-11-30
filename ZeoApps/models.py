@@ -47,3 +47,19 @@ class CompanyOption(models.Model):
 
     class Meta:
         default_permissions = ()
+
+
+class StandardText(models.Model):
+    """v1.86.0 (#222) a text block kept for documents: terms, scope, exclusions, delivery conditions …"""
+    title = models.CharField(max_length=120)
+    body = models.TextField()
+    is_active = models.BooleanField(default=True)
+    created_by = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, blank=True, on_delete=models.SET_NULL, related_name='+')
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ['title']
+        default_permissions = ()
+
+    def __str__(self):
+        return self.title

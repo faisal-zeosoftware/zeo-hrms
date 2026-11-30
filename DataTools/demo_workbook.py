@@ -178,7 +178,8 @@ def build(template_path):
     tsheet('Categories', [{'Category code': c, 'Category': n, 'Description': n, 'Branches (codes, comma separated)': allb, 'Active': 'Yes'}
                           for c, n in CATS])
     # a salary component belongs to one branch: one row per branch
-    tsheet('Salary components', [{'Code': 'COMM', 'Name': 'Sales commission', 'Component type': 'Addition', 'Payroll category': 'Other Allowance',
+    tsheet('Salary components', [{'Code': 'COMM', 'Name': 'Sales commission', 'Component type': 'Addition', 'Payroll category': 'commission',   # v1.84.1: the key of Payroll › Payroll categories (the label was refused since 1.73.7)
+                                 
                                   'Component value type': 'Variable', 'Deduct leave': 'No', 'Show in payslip': 'Yes',
                                   'Branches (codes, comma separated)': b} for b in BR])
     tsheet('Document types', [])
@@ -232,6 +233,12 @@ def build(template_path):
            [{'@note': f'{FINANCE} {by[FINANCE][1]} {by[FINANCE][2]} (Finance manager) approves each payroll – company administrator; HR prepares it '
                       '(segregation of duties)', '@body': _j({'user': _q('UserManagement.CustomUser', username=FINANCE), 'admin': 'true'})}],
            'Settings › Users › Administrators: the finance manager approves the payroll', 'Settings › Users')
+
+    # v1.84.1: a new company starts with no approval set-up (1.75.1) – the line managers approve the demo leave, so the approval hierarchy is on
+    nsheet('Approval hierarchy', 'action', '', 'setup', A,
+           [{'@method': 'PATCH', '@endpoint': '/zeo-apps/api/features/hrms/', '@body': _j({'approvals': True}),
+             '@note': 'HR settings › HR features: Approval hierarchy on – the reporting manager approves leave and requests'}],
+           'HR settings › HR features: the line managers approve', 'HR settings › HR features')
 
     # ------------------------------------------------------------------ monthly: accrual, leave, commission, payroll, WPS
     acc, lv_req, lv_app, inputs, pay = [], [], [], [], []

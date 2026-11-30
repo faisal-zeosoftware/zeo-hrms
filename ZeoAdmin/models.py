@@ -428,3 +428,73 @@ class SecurityRight(models.Model):
                        ('approve_bank_change', 'Can approve bank-detail changes'),
                        ('give_access', 'Can give employees access (logins)'),
                        ('clean_history', 'Can clean logs and history')]
+
+
+# ------------------------------------------------------------------ v1.105.7 archive first, delete later (business records, documents, logs)
+class ArchiveSettings(models.Model):
+    """One row per company: the locks and waits of Settings › Archive and delete."""
+    lock_years = models.PositiveSmallIntegerField('keep financial records for (years)', default=7,
+                                                  help_text='UAE: corporate tax 7 years, VAT 5, real estate 15 – nothing newer is archived')
+    audit_days = models.PositiveIntegerField('keep change history and attendance punches for (days)', default=365)
+    wait_days = models.PositiveSmallIntegerField('days between archiving and deleting', default=30)
+    compact_nightly = models.BooleanField('compact the tables at night after a delete', default=True)
+    updated_by = models.ForeignKey(USER, on_delete=models.SET_NULL, null=True, blank=True, related_name='+')
+    updated_at = models.DateTimeField(auto_now=True)
+
+    @classmethod
+    def get(cls):
+        return cls.objects.order_by('id').first() or cls.objects.create()
+
+
+class ArchiveBatch(models.Model):
+    """One archiving: the records moved out of the live tables into the archive (and a ZIP file: Excel + data + files); restored
+    whole, or deleted for good after the wait, the download and a second administrator's approval. Never removed itself."""
+    STATUS = [('archived', 'Archived'), ('restored', 'Restored'), ('approved', 'Delete approved'), ('deleted', 'Deleted'), ('loaded', 'Loaded from a file')]
+    number = models.CharField(max_length=30, db_index=True)
+    kind = models.CharField(max_length=40)
+    label = models.CharField(max_length=150, blank=True)
+    cut_off = models.DateField(null=True, blank=True)
+    status = models.CharField(max_length=10, choices=STATUS, default='archived')
+    counts = models.JSONField(default=dict, blank=True, help_text='{model label: rows}')
+    roots = models.PositiveIntegerField('records', default=0)
+    rows = models.PositiveIntegerField(default=0)
+    files = models.PositiveIntegerField(default=0)
+    amount = models.DecimalField(max_digits=18, decimal_places=2, default=0)
+    skipped = models.JSONField(default=list, blank=True, help_text='[{record, reason}] left out')
+    field_updates = models.JSONField(default=list, blank=True, help_text='[[model label, field, pk, value]] links put back on restore')
+    tables = models.JSONField(default=list, blank=True, help_text='the tables rows left (for the compacting)')
+    file_path = models.CharField(max_length=300, blank=True)
+    file_size = models.BigIntegerField(default=0)
+    sha256 = models.CharField(max_length=64, blank=True)
+    downloaded_at = models.DateTimeField(null=True, blank=True)
+    downloaded_by = models.ForeignKey(USER, on_delete=models.SET_NULL, null=True, blank=True, related_name='+')
+    archived_by = models.ForeignKey(USER, on_delete=models.SET_NULL, null=True, blank=True, related_name='+')
+    archived_at = models.DateTimeField(auto_now_add=True)
+    restored_by = models.ForeignKey(USER, on_delete=models.SET_NULL, null=True, blank=True, related_name='+')
+    restored_at = models.DateTimeField(null=True, blank=True)
+    approved_by = models.ForeignKey(USER, on_delete=models.SET_NULL, null=True, blank=True, related_name='+')
+    approved_at = models.DateTimeField(null=True, blank=True)
+    deleted_by = models.ForeignKey(USER, on_delete=models.SET_NULL, null=True, blank=True, related_name='+')
+    deleted_at = models.DateTimeField(null=True, blank=True)
+    size_before = models.BigIntegerField(default=0)
+    size_after = models.BigIntegerField(null=True, blank=True)
+    compacted_at = models.DateTimeField(null=True, blank=True)
+    note = models.CharField(max_length=300, blank=True)
+
+    class Meta:
+        ordering = ['-archived_at', '-id']
+
+
+class ArchiveItem(models.Model):
+    """A row taken out of a live table, as it was (field: value)."""
+    batch = models.ForeignKey(ArchiveBatch, on_delete=models.CASCADE, related_name='items')
+    model = models.CharField(max_length=120, db_index=True)
+    pk_value = models.CharField(max_length=64)
+    root = models.BooleanField(default=False, help_text='a record chosen (the others came with it: its lines, links, files)')
+    title = models.CharField(max_length=255, blank=True)
+    date = models.DateField(null=True, blank=True)
+    data = models.JSONField(default=dict)
+
+    class Meta:
+        ordering = ['batch', 'model', 'id']
+        indexes = [models.Index(fields=['batch', 'model'])]

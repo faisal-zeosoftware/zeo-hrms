@@ -47,6 +47,8 @@ DOC_TYPES = [
 # v1.67.6 (setup) item 6: the documents of the other apps (Projects, CRM, Property, Maintenance, Asset Management, HSE, People)
 from . import appdocs as _AD   # noqa: E402
 DOC_TYPES += [d[:6] for d in _AD.APP_DOCS]
+from . import trade as _TR   # noqa: E402  v1.103.0 Sales, Purchase and Accounting documents
+DOC_TYPES += [d[:6] for d in _TR.TRADE_DOCS]
 BY_KEY = {d[0]: d for d in DOC_TYPES}
 # HR letter types of Self service → print document type
 LETTER_DOC = {'salary_certificate': 'salary_certificate', 'salary_transfer': 'salary_transfer', 'bank_account': 'salary_transfer',
@@ -604,6 +606,8 @@ def queryset(doc_type, c):
     """Records of the document type the user may print (c: AccessControl ctx). Employees: their own (released payslips only)."""
     if doc_type in _AD.BY_KEY:   # v1.67.6 (setup) item 6
         return _AD.queryset(doc_type, c)
+    if doc_type in _TR.BY_KEY:   # v1.103.0
+        return _TR.queryset(doc_type, c)
     label, ef, is_id = SOURCES[doc_type]
     try:
         qs = M(label).objects.all()
@@ -633,6 +637,8 @@ def queryset(doc_type, c):
 def label_of(doc_type, o):
     if doc_type in _AD.BY_KEY:   # v1.67.6 (setup) item 6
         return _AD.label_of(doc_type, o)
+    if doc_type in _TR.BY_KEY:   # v1.103.0
+        return _TR.label_of(doc_type, o)
     try:
         if doc_type == 'payslip':
             return f'{o.employee.emp_code} {o.employee.emp_first_name} {o.employee.emp_last_name or ""} – {period(o.payroll_run.year, o.payroll_run.month, "en")}'
@@ -662,6 +668,8 @@ def records(doc_type, c, q='', limit=40):
 
 
 def _search(doc_type, qs, q):
+    if doc_type in _TR.BY_KEY:   # v1.103.0
+        return _TR.search(doc_type, qs, q)
     if doc_type in _AD.BY_KEY:   # v1.67.6 (setup) item 6: by number
         return qs.filter(**{_AD.BY_KEY[doc_type][8].get('number', 'number') + '__icontains': q})
     label, ef, is_id = SOURCES[doc_type]
@@ -676,6 +684,8 @@ def build(doc_type, obj, lang, request=None):
     """Context of a record."""
     if doc_type in _AD.BY_KEY:   # v1.67.6 (setup) item 6
         return _AD.record_ctx(doc_type, obj, lang)
+    if doc_type in _TR.BY_KEY:   # v1.103.0
+        return _TR.ctx(doc_type, obj, lang)
     if doc_type == 'payslip':
         return payslip_ctx(obj, lang)
     if doc_type == 'final_settlement':
@@ -687,7 +697,7 @@ def build(doc_type, obj, lang, request=None):
 
 
 def employee_of(doc_type, obj):
-    if isinstance(obj, dict) or doc_type in _AD.BY_KEY:
+    if isinstance(obj, dict) or doc_type in _AD.BY_KEY or doc_type in _TR.BY_KEY:
         return None
     label, ef, is_id = SOURCES[doc_type]
     return getattr(obj, ef, None) if is_id else getattr(obj, ef + '_id', None)

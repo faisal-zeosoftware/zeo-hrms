@@ -257,6 +257,16 @@ def _other_items(st):
         for key, label, side, default, group in PROJECTS_ACCOUNTS:
             items.append({'kind': 'projects', 'key': key, 'label': label, 'group': group, 'side': side,
                           'default_debit': default if side == 'debit' else '', 'default_credit': default if side == 'credit' else ''})
+    try:   # v1.89.0 (#192) Sales / Purchase documents not made in ZEO Accounting
+        from .trade_billing import TRADE_ACCOUNTS
+        from ZeoSales.models import SalesSettings
+        from ZeoPurchase.models import PurchaseSettings
+        if SalesSettings.get().invoices_in != 'ledger' or PurchaseSettings.get().bills_in != 'ledger':
+            for key, label, side, default, group in TRADE_ACCOUNTS:
+                items.append({'kind': 'trade', 'key': key, 'label': label, 'group': group, 'side': side,
+                              'default_debit': default if side == 'debit' else '', 'default_credit': default if side == 'credit' else ''})
+    except Exception:   # noqa: BLE001
+        pass
     if S.property_app() is not None:   # v1.40.0 Property app accounts
         for key, label, side, default, group in S.PROPERTY_ACCOUNTS:
             items.append({'kind': 'property', 'key': key, 'label': label, 'group': group, 'side': side,
@@ -274,6 +284,13 @@ class AccountsView(Base):
 
     def put(self, request):
         keep = []
+        chart = S.ledger_chart()   # v1.105.2 with ZEO Ledger as the books: every account code must be in its chart of accounts
+        if chart:
+            bad = sorted({str(r.get(f) or '').strip() for r in request.data.get('rows', []) for f in ('debit_account', 'credit_account')
+                          if str(r.get(f) or '').strip() and '{' not in str(r.get(f)) and str(r.get(f)).strip() not in chart})
+            if bad:
+                raise S.Refused('These accounts are not in the chart of accounts: ' + ', '.join(bad) + '. Add them in Accounting › Chart of accounts '
+                                'or choose accounts that are there.')
         for r in request.data.get('rows', []):
             if not (r.get('debit_account') or r.get('credit_account')):
                 continue

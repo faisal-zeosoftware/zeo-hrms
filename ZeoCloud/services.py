@@ -20,7 +20,8 @@ from .models import (APP_KEYS, AccessNotice, Account, AccountCompany, AccountEve
 
 log = logging.getLogger(__name__)
 APP_TITLES = {'hrms': 'HR', 'payroll': 'Payroll', 'projects': 'Projects', 'crm': 'CRM', 'property': 'Property',
-              'maintenance': 'Maintenance', 'assets': 'Asset Management', 'people': 'People', 'hse': 'HSE', 'inventory': 'Inventory', 'accounting': 'Accounting', 'sales': 'Sales', 'purchase': 'Purchase', 'manufacturing': 'Manufacturing'}
+              'maintenance': 'Maintenance', 'assets': 'Asset Management', 'people': 'People', 'hse': 'HSE', 'inventory': 'Inventory', 'accounting': 'Accounting', 'sales': 'Sales', 'purchase': 'Purchase', 'manufacturing': 'Manufacturing',
+              'garage': 'Garage', 'pos': 'POS', 'jobcosting': 'Job Costing', 'documents': 'Documents'}
 
 
 def cloud_on():
@@ -85,6 +86,8 @@ def status_of(acc, on=None):
         out.update(read_only=True, blocked=True)
     elif acc.state == 'suspended':
         out.update(read_only=True)
+    elif acc.state == 'pending':   # v1.105.6: waiting for the console's approval – no company yet
+        out.update(read_only=True)
     elif acc.state == 'trial':
         end = acc.trial_ends
         if end and d > end:
@@ -108,6 +111,8 @@ def banner_of(acc, owner=False):
     """The line shown at the top of ZEO for the account (or None)."""
     st = status_of(acc)
     s, n = st['status'], st['days_left']
+    if s == 'pending':   # v1.105.6
+        return {'kind': 'trial', 'text': tr('Your sign-up is waiting for approval. You will get an e-mail as soon as your company is ready.')}
     if s == 'trial' and n is not None:
         return {'kind': 'trial', 'text': tr('Free trial – {0} days left.', n) if n != 1 else tr('Free trial – 1 day left.')}
     if s == 'active' and n is not None and n <= 30:
@@ -226,8 +231,12 @@ def companies_using(acc, app, exclude_schema=None):
 
 def can_activate(acc, app, schema):
     """(ok, message) – an app may be switched on in a company if the account has a free licence place for it."""
-    if app == 'hrms':
+    if app in ('hrms', 'documents'):   # v1.105.6: Documents is free like HR
         return True, ''
+    if acc.state in ('trial', 'pending') and not app_active_in(schema, app):   # v1.105.6: a trial has the apps chosen at the start only
+        from . import approvals as _ap
+        if app not in _ap.trial_apps(acc):
+            return False, tr(_ap.TRIAL_APPS, APP_TITLES.get(app, app))
     lic = licence(acc, app)
     if lic['state'] == 'none':
         return False, tr('{0} is not in your plan. Ask the account owner to request it.', APP_TITLES.get(app, app))
@@ -251,13 +260,32 @@ def apps_for(acc, schema=None):
 
 
 # ------------------------------------------------------------------ checks used by signals / views
+def _trial_one(acc=None):
+    """v1.105.7: one company (database) per trial? The account's own choice (console › Customer: Allowed / One company only), else
+    console › Settings › "A trial account has one company (database) only" (off by default: several are allowed)"""
+    own = getattr(acc, 'trial_companies', '') or ''
+    if own:
+        return own == 'one'
+    try:
+        from .models import CloudSettings
+        return bool(CloudSettings.get().trial_one_company)
+    except Exception:   # noqa: BLE001 – before the migration
+        return False
+
+
 class LimitError(Exception):
     pass
 
 
-def check_company_add(acc):
-    """(ok, extra, message) for one more company in the account."""
+def check_company_add(acc, admin=False):
+    """(ok, extra, message) for one more company in the account. v1.105.6: a trial account has one company (the console – admin – may
+    still add one)."""
     st = status_of(acc)
+    if not admin and acc.state == 'pending':
+        return False, False, tr('Your sign-up is waiting for approval. You will get an e-mail as soon as your company is ready.')
+    if not admin and acc.state in ('trial', 'pending') and _trial_one(acc) and company_links(acc):   # v1.105.7 only when switched on
+        from .approvals import TRIAL_ONE
+        return False, False, tr(TRIAL_ONE)
     if st['read_only']:
         return False, False, tr('The subscription is read-only – no new companies can be created.')
     lim = limits(acc)
@@ -274,6 +302,9 @@ def check_database_add(acc):
     """v1.26.0: (ok, message) for one more own database. No limit: Premium only, each extra database has its own
     subscription (14-day trial, then paid per year)."""
     st = status_of(acc)
+    if acc.state in ('trial', 'pending') and _trial_one(acc):   # v1.105.6; v1.105.7 only when switched on in the console
+        from .approvals import TRIAL_DB
+        return False, tr(TRIAL_DB)
     if st['read_only']:
         return False, tr('The subscription is read-only – no new databases can be created.')
     if acc.plan.hosting != 'own':

@@ -14,11 +14,15 @@ from django.conf import settings
 
 TEMPLATE_SCHEMAS = {'public', 'zeo_template'}
 
+ALL = {'dashboard', 'reports', 'inbox', 'copy', 'transfer', 'roles',
+       # v1.106.0 multi-company ERP
+       'finance', 'documents', 'masters', 'ic', 'netting', 'assets', 'approve', 'rules', 'users'}
 RIGHTS = {
-    'owner':   {'dashboard', 'reports', 'inbox', 'copy', 'transfer', 'roles'},
-    'admin':   {'dashboard', 'reports', 'inbox', 'copy', 'transfer', 'roles'},
+    'owner':   ALL,
+    'admin':   ALL,
     'hr_head': {'dashboard', 'reports', 'inbox', 'copy', 'transfer'},
-    'viewer':  {'dashboard', 'reports'},
+    'finance': {'dashboard', 'reports', 'inbox', 'finance', 'documents', 'masters', 'ic', 'netting', 'assets', 'approve'},
+    'viewer':  {'dashboard', 'reports', 'finance', 'documents'},
 }
 
 
@@ -137,3 +141,17 @@ def as_json(g):
     return {k: v for k, v in g.items() if k != 'companies'} | {
         'companies': [{'id': c.id, 'name': c.name, 'schema_name': c.schema_name} for c in g['companies']],
         'rights': sorted(RIGHTS.get(g['role'], set()))}
+
+
+def key_of_schema(schema):
+    """v1.106.0: the key of the group a company belongs to ('' when it is in no group with group features)"""
+    if cloud_on():
+        try:
+            from ZeoCloud.models import AccountCompany
+            l = AccountCompany.objects.select_related('account__plan').filter(company__schema_name=schema).first()
+            if l is not None and l.account.plan_id and l.account.plan.group_features:
+                return f'acc{l.account_id}'
+        except Exception:   # noqa: BLE001
+            return ''
+        return ''
+    return 'server' if server_group_allowed() else ''

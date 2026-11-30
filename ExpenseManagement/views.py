@@ -215,6 +215,8 @@ class PolicySerializer(serializers.ModelSerializer):
     def validate_approval_roles(self, v):
         ok = set(S.ROLE_LABELS)
         bad = [r for r in (v or []) if r not in ok]
+        if 'none' in (v or []) and len(v) > 1:   # v1.88.0 (#203)
+            raise serializers.ValidationError(tr('"No approval" cannot be combined with approval roles.'))
         if bad:
             raise serializers.ValidationError(tr('Unknown role(s): {0}. Use {1}.', ", ".join(bad), ", ".join(sorted(ok))))
         return v

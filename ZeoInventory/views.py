@@ -134,6 +134,16 @@ class LabelsView(Base):
                     for _ in range(min(n, 500)):
                         cards.append({'code': code, 'title': ln.product.name, 'line': f'{doc.number} {ln.uom.code if ln.uom_id else ""}',
                                       'qr': f'ZEO:{"SN" if ln.serial else "LOT" if ln.lot else "ITEM"}:{code}'})
+        elif kind == 'container':   # v1.105.3 the pallet / container label: its LPN or SSCC and what it holds
+            from .models import Container
+            from . import wms as W
+            for c in Container.objects.filter(pk__in=ids).select_related('warehouse', 'bin'):
+                cont = W.contents(c)
+                what = f'{len(cont)} item(s)' if len(cont) != 1 else f'{P.objects.get(pk=cont[0]["product_id"]).name} × {cont[0]["q"].normalize():f}'
+                sscc = len(c.number) == 18 and c.number.isdigit()
+                cards.append({'code': ('00' + c.number) if sscc else c.number, 'title': f'{c.get_kind_display()} {c.number}',
+                              'line': f'{c.warehouse.code if c.warehouse_id else ""} {c.bin.code if c.bin_id else ""} – {what}'.strip(),
+                              'qr': f'(00){c.number}' if sscc else f'ZEO:LPN:{c.number}'})
         if not cards:
             raise AppError('Nothing to print – choose the records.')
         size = q.get('size') if q.get('size') in SIZES else 'medium'
@@ -290,3 +300,76 @@ class OpeningImportView(Base):
             StockDocLine.objects.create(doc=d, product=p, uom=p.uom, qty=q, unit_cost=c, lot=row['lot'], serial=row['serial'], expiry=exp, bin=b)
         out.update({'committed': True, 'doc': d.pk, 'number': d.number})
         return Response(out)
+
+
+
+# ------------------------------------------------------------------ v1.96.0 (#243) the phone's scanning pages (work offline, sync when online)
+def _store(app, request):
+    from .app import STORE
+    return app.any(request, *STORE)
+
+
+class ScanDocsView(Base):
+    """GET – the draft receipts, deliveries (picking), counts and transfers to scan into; POST {kind, warehouse} – a new draft"""
+    @guard
+    def get(self, request):
+        if not _store(self.app, request):
+            raise AppError('Only a storekeeper scans into stock documents.', status=403)
+        from .models import Warehouse
+        return Response({'docs': S.scan_docs(request.user), 'kinds': [{'value': k, 'label': v} for k, v in __import__('ZeoInventory.models', fromlist=['DOC_KINDS']).DOC_KINDS
+                                                                   if k in S.SCAN_KINDS],
+                         'warehouses': [{'id': w.pk, 'code': w.code, 'name': w.name} for w in Warehouse.objects.filter(is_active=True)]})
+
+    @guard
+    def post(self, request):
+        if not _store(self.app, request):
+            raise AppError('Only a storekeeper scans into stock documents.', status=403)
+        from django.utils import timezone
+        from .models import StockDoc, Warehouse
+        kind = str(request.data.get('kind') or '')
+        if kind not in S.SCAN_KINDS:
+            raise AppError('Choose what is being scanned (receipt, picking, count, transfer).', 'kind')
+        wh = Warehouse.objects.filter(pk=int(request.data.get('warehouse') or 0), is_active=True).first()
+        if wh is None:
+            raise AppError('Choose the warehouse.', 'warehouse')
+        d = StockDoc(kind=kind, warehouse=wh, date=timezone.localdate(), status='draft', created_by=request.user) if hasattr(StockDoc, 'created_by') \
+            else StockDoc(kind=kind, warehouse=wh, date=timezone.localdate(), status='draft')
+        if kind == 'transfer':
+            to = Warehouse.objects.filter(pk=int(request.data.get('to_warehouse') or 0), is_active=True).exclude(pk=wh.pk).first()
+            if to is None:
+                raise AppError('Choose the warehouse it goes to.', 'to_warehouse')
+            d.to_warehouse = to
+        from .app import PREFIX
+        d.number = self.app.next_number(f'doc_{kind}', PREFIX.get(kind, 'STK'))
+        d.save()
+        self.app.event('doc', d.pk, 'Made on the phone for scanning', request.user)
+        return Response({'id': d.pk, 'number': d.number, 'kind': kind, 'warehouse_id': wh.pk})
+
+
+class ScanCatalogueView(Base):
+    """GET ?warehouse=ID – the codes a phone keeps to recognise items and bins offline"""
+    @guard
+    def get(self, request):
+        if not _store(self.app, request):
+            raise AppError('Only a storekeeper scans into stock documents.', status=403)
+        from .models import Warehouse
+        q = request.query_params
+        wh = Warehouse.objects.filter(pk=int(q['warehouse'])).first() if str(q.get('warehouse', '')).isdigit() else None
+        return Response(S.scan_catalogue(wh))
+
+
+class ScanSyncView(Base):
+    """POST {doc, scans: [{uid, code, qty, bin, at}]} – the scans made on the phone (offline too); each counted once"""
+    @guard
+    def post(self, request):
+        if not _store(self.app, request):
+            raise AppError('Only a storekeeper scans into stock documents.', status=403)
+        from .models import StockDoc
+        d = StockDoc.objects.filter(pk=int(request.data.get('doc') or 0)).first()
+        if d is None:
+            raise AppError('The document is not there any more.', 'doc', status=404)
+        if d.status != 'draft':
+            raise AppError(f'{d.number} is posted – the scans cannot be added.', 'doc', status=409)
+        res = S.scan_sync(d, request.data.get('scans') or [], request.user)
+        return Response({'results': res, 'lines': d.lines.count(), 'ok': sum(1 for x in res if x['result'] == 'ok'),
+                         'errors': sum(1 for x in res if x['result'] == 'error')})

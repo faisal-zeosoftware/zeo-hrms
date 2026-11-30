@@ -16,6 +16,8 @@ HINT = {'sales_quote': 'a customer enquiry / request for quotation sent TO us �
         'sales_order': "a customer's purchase order sent TO us – the partner is the CUSTOMER; reference = the customer's PO number",
         'purchase_quote': "a supplier's quotation / offer sent TO us – the partner is the SUPPLIER; reference = the supplier's quote number",
         'purchase_request': 'an internal purchase request or a list of items we need – the partner (if any) is a SUPPLIER',
+        'supplier_bill': "a supplier's TAX INVOICE / bill or a receipt sent TO us – the partner is the SUPPLIER; reference = the supplier's "
+                         "invoice number; each line with qty, price without VAT and the VAT (v1.81.0, the AI agent)",
         'price_list': "a supplier's PRICE LIST sent TO us – the partner is the SUPPLIER; there may be no quantities: put the minimum / "
                       "'from' quantity of a price break in min_qty and leave qty empty; valid_from / valid_until are the list's validity"}
 
@@ -345,7 +347,8 @@ def builtin_extract(kind, text, rows=None):
     if m:
         out['partner']['phone'] = re.sub(r'[^\d+]', '', m.group(1))
     ref_words = {'sales_order': r'(?:P\.?O\.?|purchase order|LPO|order)', 'purchase_quote': r'(?:quotation|quote|offer|ref)',
-                 'sales_quote': r'(?:RFQ|enquiry|inquiry|ref)', 'purchase_request': r'(?:request|PR|ref)'}.get(kind, r'ref')
+                 'sales_quote': r'(?:RFQ|enquiry|inquiry|ref)', 'purchase_request': r'(?:request|PR|ref)',
+                 'supplier_bill': r'(?:tax invoice|invoice|bill|receipt)'}.get(kind, r'ref')   # v1.81.0
     m = re.search(rf'(?i)\b{ref_words}\s*(?:no\.?|number|#|ref\.?)?\s*[:\-#]\s*((?=[\w/\-.]*\d)[A-Z0-9][\w/\-.]{{1,40}})', t) or \
         re.search(r'(?i)\b(?:ref(?:erence)?|po|lpo|quotation|quote|enquiry|rfq)\s*(?:no\.?|number|#)?\s*[:\-#]\s*((?=[\w/\-.]*\d)[A-Z0-9][\w/\-.]{1,40})', t)
     if m:

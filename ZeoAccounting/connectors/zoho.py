@@ -200,6 +200,7 @@ class Zoho:
     DOC_PATH = {'invoice': ('/invoices', 'invoices', 'invoice', 'invoice_id', 'invoice_number'),
                 'credit_note': ('/creditnotes', 'creditnotes', 'creditnote', 'creditnote_id', 'creditnote_number'),
                 'bill': ('/bills', 'bills', 'bill', 'bill_id', 'bill_number'),
+                'debit_note': ('/vendorcredits', 'vendor_credits', 'vendor_credit', 'vendor_credit_id', 'vendor_credit_number'),   # v1.93.0
                 'payment': ('/customerpayments', 'customerpayments', 'payment', 'payment_id', 'payment_number')}
 
     def _split(self, batch):
@@ -244,13 +245,15 @@ class Zoho:
         path, _key, one, idk, numk = self.DOC_PATH[kind]
         acc = {a['code']: a['id'] for a in self.accounts()}
         party, vat, other = self._split(batch)
-        sale = kind != 'bill'
-        contact = self._party(party, 'vendor bill' if kind == 'bill' else 'invoice')
+        sale = kind not in ('bill', 'debit_note')   # v1.93.0 a debit note = a vendor credit
+        contact = self._party(party, 'vendor bill' if not sale else 'invoice')
         missing = sorted({l.account for l, _r in party + vat + other if l.account not in acc})
         if missing:
             raise ConnectorError(f'Accounts not in Zoho Books: {", ".join(missing)} – create them or fix the mapping.')
         if kind == 'credit_note':
             net = lambda l: float(l.debit - l.credit)
+        elif kind == 'debit_note':
+            net = lambda l: float(l.credit - l.debit)
         elif sale:
             net = lambda l: float(l.credit - l.debit)
         else:
@@ -272,11 +275,13 @@ class Zoho:
             if lt:
                 it['tax_id'] = lt
             items.append(it)
-        ref = f'ZEO {batch.number} {doc.get("invoice_no") if kind == "bill" else batch.reference}'[:100]
+        ref = f'ZEO {batch.number} {doc.get("invoice_no") if not sale else batch.reference}'[:100]
         date = doc.get('date') or batch.date.isoformat()
         body = {'date': date, 'reference_number': ref, 'line_items': items, 'notes': (doc.get('description') or '')[:500]}
         if kind == 'bill':
             body.update(vendor_id=contact, bill_number=(doc.get('invoice_no') or batch.reference)[:100], due_date=doc.get('due') or date)
+        elif kind == 'debit_note':
+            body.update(vendor_id=contact, vendor_credit_number=(doc.get('invoice_no') or batch.reference)[:100])
         else:
             body['customer_id'] = contact
             if kind == 'invoice':
@@ -288,8 +293,8 @@ class Zoho:
             raise ConnectorError(f'Zoho Books did not return the new {kind.replace("_", " ")}.')
         if doc.get('total') and rec.get('total') is not None and abs(abs(float(rec['total'])) - abs(float(doc['total']))) > 0.05:
             raise ConnectorError(f'Zoho Books calculated {rec["total"]} but ZEO has {doc["total"]} – check the tax in Zoho Books (it was left as a draft).')
-        if self.st.post_as == 'posted':
-            st = {'invoice': 'sent', 'credit_note': 'open', 'bill': 'open'}[kind]
+        if self.st.post_as == 'posted' or batch.source in ('sal_invoice', 'pur_bill'):   # v1.93.0 a Sales / Purchase document is issued
+            st = {'invoice': 'sent', 'credit_note': 'open', 'bill': 'open', 'debit_note': 'open'}[kind]
             try:
                 self.req('POST', f'{path}/{did}/status/{st}')
             except ConnectorError:

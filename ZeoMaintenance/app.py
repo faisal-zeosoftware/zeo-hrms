@@ -29,7 +29,14 @@ app = App(
             '"Report a fault" on an asset opens a work order on it.')),
     page=PAGE,
 )
-app.settings_fields = ('approval_limit', 'markup_percent', 'currency', 'verify_by_requester')
+app.settings_fields = ('approval_limit', 'markup_percent', 'currency', 'verify_by_requester', 'inv_warehouse')
+app.links = tuple(app.links) + (('ZeoInventory', 'Inventory', 'A material cost line with an item that keeps stock is issued from the Inventory '
+                                                             'store chosen in Settings at its stock cost; "Return to the store" puts unused material back.'),)
+try:   # v1.101.2 the materials store in Inventory
+    from ZeoInventory.models import Warehouse as _Wh
+    app.option('inv-warehouses', lambda: _Wh.objects.filter(is_active=True), lambda x: str(x), ('code', 'name'), _Wh)
+except Exception:   # noqa: BLE001
+    pass
 
 MGR = ('mnt_manager',)
 COORD = ('mnt_manager', 'mnt_coordinator')
@@ -325,9 +332,50 @@ def wo_extra(o, request):
             'tenant': call(app, 'ZeoProperty', 'tenant_of_unit', o.property_unit_id) if o.property_unit_id else None}
 
 
+def inv_store():
+    """v1.101.2: the Inventory warehouse materials come from – None when Inventory is off, not linked or no store is chosen"""
+    wid = app.settings().inv_warehouse_id
+    return wid if wid and linked(app, 'ZeoInventory') else None
+
+
+def from_inventory(o):
+    return o.kind == 'material' and bool(o.item_id and getattr(o.item, 'track_stock', False) and inv_store())
+
+
+def inv_hook(name, **kw):
+    from django.db import transaction
+    from zeo.appkit.engine import REGISTRY
+    fn = REGISTRY['ZeoInventory'].hooks[name]
+    try:
+        with transaction.atomic():
+            return fn(**kw)
+    except AppError:
+        raise
+    except Exception as e:   # noqa: BLE001 – Inventory's own message on the screen
+        if hasattr(e, 'message'):
+            raise AppError(e.message, getattr(e, 'field', None))
+        raise
+
+
 def cost_saver(o, request, creating, old):
-    o.amount = money((o.qty or 0) * (o.rate or 0))
-    o.save()
+    if not creating and old is not None and old.inv_doc:   # v1.101.2 issued from Inventory: only the description and invoice no. change
+        if (o.item_id, Decimal(o.qty or 0), Decimal(o.rate or 0), o.kind) != (old.item_id, Decimal(old.qty or 0), Decimal(old.rate or 0), old.kind):
+            raise AppError(f'This material was issued from Inventory ({old.inv_doc}) – use "Return to the store" for what was not used, '
+                           'and add a new line for more.', 'qty')
+    if creating and from_inventory(o):
+        if Decimal(o.qty or 0) <= 0:
+            raise AppError('The quantity must be more than zero.', 'qty')
+        wo = o.work_order
+        doc = inv_hook('post_doc', kind='consumption', warehouse_id=inv_store(), lines=[{'product_id': o.item_id, 'qty': Decimal(o.qty)}],
+                       reference=f'{wo.number} {o.description}'[:60], origin_app='maintenance', origin_ref=wo.number or '', user=request.user)
+        o.inv_doc = doc['number']
+        o.rate = (Decimal(str(doc['value'])) / Decimal(o.qty)).quantize(Decimal('0.0001'), ROUND_HALF_UP)
+        o.amount = money(Decimal(str(doc['value'])))
+        o.save()
+        app.event('work_order', wo.pk, f'Material issued from Inventory {doc["number"]}: {o.qty} × {o.description}', request.user)
+    else:
+        o.amount = money((Decimal(o.qty or 0) - Decimal(o.returned or 0)) * (o.rate or 0))
+        o.save()
     wo = o.work_order
     wo.cost = total_cost(wo)
     wo.save(update_fields=['cost'])
@@ -463,8 +511,32 @@ R(Reg('quote', Quote, 'Quote', 'Quotes', 'Work', cols=('number', 'work_order', '
       form=('work_order', 'vendor', 'amount', 'days', 'note'), number=('quote', 'QT'), manage=COORD, view=VIEW, child_of='work_order',
       search=('number', 'vendor__name', 'work_order__number'), filters=('status', 'vendor'), subtitle='vendor', saver=quote_saver,
       edit_when=lambda o: o.status == 'received'))
-R(Reg('cost', CostLine, 'Cost line', 'Cost lines', 'Work', cols=('work_order', 'kind', 'description', 'qty', 'rate', 'amount', 'vendor_invoice'),
-      form=('work_order', 'kind', 'description', 'qty', 'rate', 'vendor_invoice'), manage=COORD, view=VIEW + ('mnt_technician',), create=('mnt_technician',),
+def a_cost_return(o, request, f):
+    """v1.101.2 unused material back to the Inventory store at the cost it was issued at"""
+    q = Decimal(str(f.n('qty') or 0))
+    left = Decimal(o.qty) - Decimal(o.returned)
+    if q <= 0:
+        raise AppError('The quantity must be more than zero.', 'qty')
+    if q > left:
+        raise AppError(f'Only {left} can go back – {q} is more.', 'qty')
+    wo = o.work_order
+    doc = inv_hook('post_doc', kind='return_in', warehouse_id=o.inv_store_id if hasattr(o, 'inv_store_id') else inv_store(),
+                   lines=[{'product_id': o.item_id, 'qty': q, 'unit_cost': Decimal(o.rate)}],
+                   reference=f'{wo.number} {o.description}'[:60], origin_app='maintenance', origin_ref=wo.number or '', user=request.user)
+    o.returned = Decimal(o.returned) + q
+    o.amount = money((Decimal(o.qty) - o.returned) * Decimal(o.rate))
+    o.save(update_fields=['returned', 'amount'])
+    wo.cost = total_cost(wo)
+    wo.save(update_fields=['cost'])
+    app.event('work_order', wo.pk, f'Material returned to Inventory {doc["number"]}: {q} × {o.description}', request.user)
+    return o
+
+
+R(Reg('cost', CostLine, 'Cost line', 'Cost lines', 'Work', cols=('work_order', 'kind', 'description', 'item', 'qty', 'returned', 'rate', 'amount', 'inv_doc', 'vendor_invoice'),
+      form=('work_order', 'kind', 'item', 'description', 'qty', 'rate', 'vendor_invoice'), readonly=('inv_doc', 'returned'),
+      actions=[Act('return_store', 'Return to the store', a_cost_return,
+                   lambda o, r: bool(o.inv_doc) and Decimal(o.qty) > Decimal(o.returned) and o.work_order.status not in ('closed', 'cancelled') and app.any(r, *COORD),
+                   fields=(('qty', 'Quantity', 'decimal', True),))], manage=COORD, view=VIEW + ('mnt_technician',), create=('mnt_technician',),
       child_of='work_order', search=('description',), filters=('kind',), title='description', subtitle='work_order', saver=cost_saver, files=False,
       edit_when=lambda o: o.work_order.status not in ('closed', 'cancelled')))
 R(Reg('inspection', Inspection, 'Inspection', 'Inspections', 'Work',
@@ -697,3 +769,25 @@ _attach_partners(app)
 # v1.67.4 (masters) item master: item picker on work order cost lines (picking an item fills the description and the rate)
 from ZeoMasters.item_exts import attach as _attach_items  # noqa: E402
 _attach_items(app)
+
+
+# ------------------------------------------------------------------ v1.101.2 Settings › Features: a simple start (keep this block last)
+from zeo.appkit.features import Feature as _F, regs_used as _used   # noqa: E402
+
+app.features = [
+    _F('quotes', 'Vendor quotes', 'Work', 'Quotes of outside vendors for a work order, approved before the work.', regs=('quote',), in_use=_used(app, 'quote')),
+    _F('inspections', 'Inspections and checklists', 'Work', 'Inspections with checklists; a failed point makes a work order.', regs=('inspection', 'checklist'),
+       in_use=_used(app, 'inspection')),
+]
+app.presets = {'all': ('Everything', tuple(f.key for f in app.features))}
+
+# ------------------------------------------------------------------ v1.105.3 guided workflows (the status moved only by typing it in the form)
+from zeo.appkit.flows import step as _st, steps as _steps   # noqa: E402
+_steps(app, 'asset', [
+    _st('faulty', 'Faulty', 'faulty', ('working',), style='danger'),
+    _st('repaired', 'Working again', 'working', ('faulty',), style='primary'),
+    _st('retire', 'Retire', 'retired', ('working', 'faulty'), style='danger', confirm='Retire this asset? It gets no new work orders.'),
+])
+_steps(app, 'quote', [
+    _st('reject', 'Reject', 'rejected', ('received',), style='danger', fields=(('note', 'Reason', 'textarea', False),)),
+], lock=False)

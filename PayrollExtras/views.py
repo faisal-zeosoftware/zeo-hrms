@@ -733,7 +733,7 @@ class CategoryOneView(CategoriesView):
             raise S.Refused(tr('A system category is not deleted – make it inactive instead.'), status=409)
         n = M('PayrollManagement', 'SalaryComponent').objects.filter(payroll_category=c.key).count()
         if n:
-            raise S.Refused(tr('{0} salary items use this category – move them to another category first.', n), status=409)
+            raise S.Refused(tr('{0} salary components use this category – move them to another category first.', n), status=409)
         c.delete()
         return Response(status=204)
 
@@ -766,7 +766,9 @@ class TemplateDefaultsView(Base):
     def get(self, request, pk):
         from .models import TemplateDefault
         return Response({'defaults': [{'component': d.component_id, 'amount': float(d.amount) if d.amount is not None else None,
-                                       'percent': float(d.percent) if d.percent is not None else None, 'of_category': d.of_category}
+                                       'percent': float(d.percent) if d.percent is not None else None, 'of_category': d.of_category,
+                                       'kind': 'balance' if d.of_category == 'balance' else ('percent_total' if d.of_category == 'total' and d.percent is not None
+                                                                                         else ('percent' if d.percent is not None else 'amount'))}
                                       for d in TemplateDefault.objects.filter(structure_id=pk)]})
 
     def put(self, request, pk):
@@ -785,6 +787,12 @@ class TemplateDefaultsView(Base):
             if cid not in comps:
                 continue
             amt, pct = d.get('amount'), d.get('percent')
+            kind = d.get('kind') or ''   # v1.79.9 (#207): amount | percent (of a category) | percent_total | balance
+            if kind == 'balance' or d.get('of_category') == 'balance':
+                rows.append(TemplateDefault(structure_id=st.pk, component_id=cid, amount=None, percent=None, of_category='balance'))
+                continue
+            if kind == 'percent_total':
+                d = dict(d, of_category='total')
             try:
                 amt = Decimal(str(amt)) if amt not in (None, '') else None
                 pct = Decimal(str(pct)) if pct not in (None, '') else None
@@ -798,6 +806,20 @@ class TemplateDefaultsView(Base):
                 continue
             rows.append(TemplateDefault(structure_id=st.pk, component_id=cid, amount=None if pct is not None else amt, percent=pct,
                                         of_category=str(d.get('of_category') or 'basic')[:50]))
+        # v1.79.9 (#207): one balance line, an addition; the % of the total salary at most 100
+        bal = [r for r in rows if r.of_category == 'balance']
+        adds = set(st.components.filter(component_type='addition').values_list('pk', flat=True))
+        if len(bal) > 1:
+            for r in bal[1:]:
+                probs[str(r.component_id)] = tr('Only one item can take the balance of the total.')
+        for r in bal:
+            if r.component_id not in adds:
+                probs[str(r.component_id)] = tr('The balance must be an addition (an allowance), not a deduction.')
+        tot = sum((r.percent for r in rows if r.of_category == 'total' and r.percent is not None), Decimal('0'))
+        if tot > 100:
+            for r in rows:
+                if r.of_category == 'total':
+                    probs[str(r.component_id)] = tr('The % of the total salary add up to {0} % – at most 100 %.', tot)
         if probs:
             raise S.Refused(tr('Check the marked fields.'), problems=probs)
         TemplateDefault.objects.filter(structure_id=st.pk).delete()
@@ -860,7 +882,23 @@ class EmployeeSalarySetupView(Base):
                     items.append({'id': c.pk, 'name': c.name, 'code': c.code, 'type': c.component_type, 'category': c.payroll_category,
                                   'formula': bool((c.formula or '').strip()) and c.component_value_type == 'variable',
                                   'amount': float(d.amount) if d and d.amount is not None else None,
-                                  'percent': float(d.percent) if d and d.percent is not None else None})
+                                  'percent': float(d.percent) if d and d.percent is not None else None,
+                                  'of_category': d.of_category if d else None,
+                                  'kind': (None if d is None else 'balance' if d.of_category == 'balance' else
+                                           'percent_total' if d.of_category == 'total' and d.percent is not None else
+                                           'percent' if d.percent is not None else 'amount')})
+                tot = request.query_params.get('total')   # v1.79.9 (#207): ?total=3000 – the split of a total salary
+                if tot not in (None, ''):
+                    from decimal import Decimal, InvalidOperation
+                    from .templates import split
+                    try:
+                        amounts, probs = split(st, Decimal(str(tot)))
+                    except InvalidOperation:
+                        amounts, probs = {}, [('Enter the total salary as a number.',)]
+                    for it in items:
+                        if it['id'] in amounts:
+                            it['split'] = float(amounts[it['id']])
+                    return Response({'templates': out, 'items': items, 'total': tot, 'problems': [tr(*p_) for p_ in probs]})
         return Response({'templates': out, 'items': items})
 
     def post(self, request):
@@ -873,6 +911,12 @@ class EmployeeSalarySetupView(Base):
         st = SS.objects.filter(pk=b.get('template')).first() if str(b.get('template') or '').isdigit() else None
         if st is None:
             raise S.Refused(tr('Choose the salary template.'), problems={'template': tr('Required.')})
+        from .templates import holders, _emp_name   # v1.79.9 (#208): one salary template per employee – a change only when asked
+        _held = holders([e.pk], except_structure=st.pk).get(e.pk)
+        if _held and str(b.get('change') or '').lower() not in ('1', 'true', 'yes'):
+            m_ = tr('{0} already has the salary template {1} – an employee has one salary template. Use Change template (or Employee transfer) to move them.',
+                    _emp_name(e), ', '.join(_held))
+            raise S.Refused(m_, problems={'template': m_})
         comps = set(st.components.values_list('pk', flat=True))
         amounts, probs = {}, {}
         for k, v in (b.get('amounts') or {}).items():
@@ -891,11 +935,206 @@ class EmployeeSalarySetupView(Base):
             amounts[cid] = amt.quantize(Decimal('0.01'))
         if probs:
             raise S.Refused(tr('Check the marked fields.'), problems=probs)
+        if b.get('total') not in (None, ''):   # v1.79.9 (#207): a total salary split by the template's rules
+            from .templates import split
+            try:
+                total = Decimal(str(b.get('total')))
+            except (InvalidOperation, TypeError, ValueError):
+                raise S.Refused(tr('Enter the total salary as a number.'), problems={'total': tr('A number.')})
+            if total <= 0:
+                raise S.Refused(tr('Enter the total salary as a number.'), problems={'total': tr('More than 0.')})
+            amounts, sprobs = split(st, total, amounts)
+            if sprobs:
+                m_ = ' '.join(tr(*p_) for p_ in sprobs)
+                raise S.Refused(m_, problems={'total': m_})
         for cid, amt in amounts.items():   # the amounts entered first, so the % defaults are worked out on the Basic entered
             ESS.objects.update_or_create(employee=e, component_id=cid, defaults={'amount': amt, 'is_active': True})
-        st.employees.add(e)   # the template's other items (0) – then its defaults fill the empty ones
+        from .templates import moving
+        with moving():
+            st.employees.add(e)   # the template's other items (0) – then its defaults fill the empty ones
         fill(st, [e.pk])
         rows = ESS.objects.filter(employee=e, is_active=True).select_related('component')
         gross = sum((Decimal(str(r.amount or 0)) for r in rows if r.component.component_type == 'addition'), Decimal('0'))
         return Response({'employee': e.pk, 'template': st.name, 'gross': float(gross),
                          'lines': [{'item': r.component.name, 'amount': float(r.amount or 0)} for r in rows]}, status=201)
+
+
+class TemplateDoublesView(Base):
+    """v1.79.9 (#208) – GET employees on two or more salary templates; POST {employee, keep: template id} keeps one."""
+
+    def get(self, request):
+        from .templates import doubles
+        if not (self.c.admin or {'view_salarycomponent', 'view_employeesalarystructure'} & self.c.codes):
+            raise exceptions.PermissionDenied(tr('You do not have the payroll rights for this.'))
+        SS = M('PayrollManagement', 'SalaryStructure')
+        out = []
+        for e, names in doubles():
+            if self.c.branches is not None and e.emp_branch_id_id not in self.c.branches:
+                continue
+            out.append({'employee': e.pk, 'code': e.emp_code, 'name': f'{e.emp_first_name or ""} {e.emp_last_name or ""}'.strip(),
+                        'templates': [{'id': s.pk, 'name': s.name} for s in SS.objects.filter(employees=e)]})
+        return Response({'employees': out, 'count': len(out)})
+
+    def post(self, request):
+        from .templates import keep_one
+        if not (self.c.admin or {'change_employeesalarystructure', 'change_salarycomponent'} & self.c.codes):
+            raise exceptions.PermissionDenied(tr('You do not have the payroll rights for this.'))
+        e, k = request.data.get('employee'), request.data.get('keep')
+        if not (str(e or '').isdigit() and str(k or '').isdigit()):
+            raise S.Refused(tr('Choose the employee and the template to keep.'))
+        try:
+            removed = keep_one(int(e), int(k))
+        except M('PayrollManagement', 'SalaryStructure').DoesNotExist:
+            raise S.Refused(tr('The employee is not on this template.'), status=404)
+        return Response({'removed_from': removed, 'detail': tr('Kept – the employee is now on one salary template.')})
+
+
+class TemplateManageView(Base):
+    """v1.79.9 (#208) – Salary templates in the new look:
+    GET  api/templates/                         every template: items, employees, defaults (kinds)
+    POST api/templates/                         {name, components: [ids], description} – a new template
+    PUT  api/templates/<pk>/                    {name, components, description, is_active}
+    POST api/templates/<pk>/employees/          {employees: [ids], change: bool} – the template's employees (one template each;
+                                                with change, employees on another template are moved)
+    POST api/templates/<pk>/copy/               {name} – a copy with its items and defaults (no employees)
+    DELETE api/templates/<pk>/                  only a template without employees"""
+    READ = {'view_salarycomponent', 'view_salarystructure', 'view_employeesalarystructure', 'change_salarycomponent'}
+    WRITE = {'change_salarycomponent', 'add_salarycomponent', 'change_salarystructure', 'add_salarystructure'}
+
+    def _need(self, write):
+        if not (self.c.admin or (self.WRITE if write else self.READ | self.WRITE) & self.c.codes):
+            raise exceptions.PermissionDenied(tr('You do not have the payroll rights for this.'))
+
+    def _row(self, st):
+        from .models import TemplateDefault
+        ds = {d.component_id: d for d in TemplateDefault.objects.filter(structure_id=st.pk)}
+        def kind(d):
+            return None if d is None else 'balance' if d.of_category == 'balance' else 'percent_total' if d.of_category == 'total' and d.percent is not None \
+                else 'percent' if d.percent is not None else 'amount'
+        emps = list(st.employees.all().values('id', 'emp_code', 'emp_first_name', 'emp_last_name'))
+        return {'id': st.pk, 'name': st.name, 'description': st.description or '', 'is_active': st.is_active,
+                'components': [{'id': c.pk, 'name': c.name, 'code': c.code, 'type': c.component_type, 'category': c.payroll_category,
+                                'kind': kind(ds.get(c.pk)), 'amount': float(ds[c.pk].amount) if c.pk in ds and ds[c.pk].amount is not None else None,
+                                'percent': float(ds[c.pk].percent) if c.pk in ds and ds[c.pk].percent is not None else None,
+                                'of_category': ds[c.pk].of_category if c.pk in ds else None}
+                               for c in st.components.order_by('component_type', 'name')],
+                'employees': [{'id': e['id'], 'code': e['emp_code'], 'name': f"{e['emp_first_name'] or ''} {e['emp_last_name'] or ''}".strip()} for e in emps]}
+
+    def get(self, request, pk=None):
+        self._need(False)
+        SS = M('PayrollManagement', 'SalaryStructure')
+        if pk:
+            st = SS.objects.filter(pk=pk).first()
+            if st is None:
+                raise S.Refused(tr('Not found.'), status=404)
+            return Response(self._row(st))
+        return Response([self._row(st) for st in SS.objects.order_by('name')])
+
+    def _save(self, st, b):
+        SS, SC = M('PayrollManagement', 'SalaryStructure'), M('PayrollManagement', 'SalaryComponent')
+        name = str(b.get('name') or '').strip()
+        if not name:
+            raise S.Refused(tr('Enter the name of the salary template.'), problems={'name': tr('Required.')})
+        if SS.objects.filter(name__iexact=name).exclude(pk=getattr(st, 'pk', None)).exists():
+            raise S.Refused(tr('A salary template with this name already exists.'), problems={'name': tr('Already used.')})
+        st.name, st.description = name[:100], str(b.get('description') or '')
+        if 'is_active' in b:
+            st.is_active = bool(b.get('is_active'))
+        st.save()
+        if b.get('components') is not None:
+            ids = [int(x) for x in b.get('components') if str(x).isdigit()]
+            st.components.set(SC.objects.filter(pk__in=ids))
+        return st
+
+    def post(self, request, pk=None, action=None):
+        self._need(True)
+        SS = M('PayrollManagement', 'SalaryStructure')
+        b = request.data
+        if pk is None:
+            st = self._save(SS(), b)
+            return Response(self._row(st), status=201)
+        st = SS.objects.filter(pk=pk).first()
+        if st is None:
+            raise S.Refused(tr('Not found.'), status=404)
+        if action == 'copy':
+            from .models import TemplateDefault
+            name = str(b.get('name') or '').strip() or tr('{0} (copy)', st.name)
+            if SS.objects.filter(name__iexact=name).exists():
+                raise S.Refused(tr('A salary template with this name already exists.'), problems={'name': tr('Already used.')})
+            cp = SS.objects.create(name=name[:100], description=st.description, is_active=True)
+            cp.components.set(st.components.all())
+            TemplateDefault.objects.bulk_create([TemplateDefault(structure_id=cp.pk, component_id=d.component_id, amount=d.amount, percent=d.percent,
+                                                                 of_category=d.of_category) for d in TemplateDefault.objects.filter(structure_id=st.pk)])
+            return Response(self._row(cp), status=201)
+        if action == 'employees':
+            from .templates import moving, fill
+            ids = {int(x) for x in (b.get('employees') or []) if str(x).isdigit()}
+            if self.c.branches is not None:
+                E = M('EmpManagement', 'emp_master')
+                bad = E.objects.filter(pk__in=ids).exclude(emp_branch_id__in=self.c.branches).count()
+                if bad:
+                    raise S.Refused(tr('This employee is not in your branches.'), status=403)
+            current = set(st.employees.values_list('pk', flat=True))
+            gone, new = current - ids, ids - current
+            if gone:
+                st.employees.remove(*gone)
+            if new:
+                if str(b.get('change') or '').lower() in ('1', 'true', 'yes'):
+                    with moving():
+                        st.employees.add(*new)
+                else:
+                    st.employees.add(*new)   # refused for an employee with another template (one template each)
+                fill(st, list(new))
+            return Response(self._row(st))
+        raise S.Refused(tr('Not found.'), status=404)
+
+    def put(self, request, pk=None):
+        self._need(True)
+        st = M('PayrollManagement', 'SalaryStructure').objects.filter(pk=pk).first()
+        if st is None:
+            raise S.Refused(tr('Not found.'), status=404)
+        # v1.80.4 (#210): items added to / taken off a template with employees – the day it starts and the current vs new salary first
+        from . import template_change as TC
+        from django.db import transaction
+        b = request.data
+        p = None
+        if b.get('components') is not None:
+            ids = [int(x) for x in b.get('components') if str(x).isdigit()]
+            try:
+                p = TC.check(st, ids, b.get('change'))
+            except TC.PreviewNeeded as e:
+                return Response(TC.response(e.preview), status=400)
+            except TC.BadDay as e:
+                return Response({'detail': str(e), 'problems': {'apply_from': str(e)}}, status=400)
+        with transaction.atomic():
+            st = self._save(st, b)
+            if p:
+                TC.apply(st, p)
+        return Response(self._row(st))
+
+    def delete(self, request, pk=None):
+        self._need(True)
+        st = M('PayrollManagement', 'SalaryStructure').objects.filter(pk=pk).first()
+        if st is None:
+            raise S.Refused(tr('Not found.'), status=404)
+        if st.employees.exists():
+            raise S.Refused(tr('The template has employees – move them to another template first.'))
+        from .models import TemplateDefault
+        TemplateDefault.objects.filter(structure_id=st.pk).delete()
+        st.delete()
+        return Response(status=204)
+
+
+class StarterView(Base):
+    """v1.80.1 (#205) Load defaults: GET the checklist; POST it back edited → {added, kept} (payroll manage rights)"""
+
+    def get(self, request):
+        from .starter import checklist
+        return Response(checklist())
+
+    def post(self, request):
+        from .starter import load, Refused
+        try:
+            return Response(load(request.data or {}, request.user))
+        except Refused as e:
+            return Response({'detail': str(e), 'errors': e.problems}, status=400)

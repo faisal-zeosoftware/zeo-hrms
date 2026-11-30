@@ -56,6 +56,7 @@ def give_back(payslip):
     note = dict(used, given_back=True, encashments=enc)
     note['expenses'] = out.pop('expense_ids', None) or []   # v1.67.15 (C10)
     out['expenses'] = len(note['expenses'])
+    note['commissions'] = out.get('commissions') or 0   # v1.89.0 (#199) commission statements payable again
     try:   # v1.67.15 (C10): deductions carried over – the carry-over this payslip made waits, the ones it took wait again
         from PayrollManagement.payroll_guards import carry_give_back as _v16715_carry_back
         note['carries'] = _v16715_carry_back(payslip)
@@ -205,6 +206,12 @@ def retake(payslip):
     if n.get('expenses'):   # v1.67.15 (C10): the expense reports are paid by this payslip again
         from ExpenseManagement.services import retake_payslip as _v16715_exp_retake
         out['expenses'] = _v16715_exp_retake(payslip, n['expenses'])
+    if n.get('commissions'):   # v1.89.0 (#199): the commission statements are paid by this payslip again
+        try:
+            from ZeoSales.commission import mark_paid_by_payslip as _v1890_comm_retake
+            out['commissions'] = _v1890_comm_retake(payslip)
+        except (ImportError, LookupError):
+            pass
     if n.get('carries'):   # v1.67.15 (C10)
         from PayrollManagement.payroll_guards import carry_retake as _v16715_carry_retake
         out['carries'] = _v16715_carry_retake(payslip, n['carries'])

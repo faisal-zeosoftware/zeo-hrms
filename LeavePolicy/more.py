@@ -30,9 +30,11 @@ from Translations.i18n import tr
 log = logging.getLogger(__name__)
 
 RULES = ('past_days', 'future_days', 'max_consecutive', 'min_gap_days', 'times', 'per', 'no_combine', 'marital', 'designations',
-         'except_departments', 'except_designations', 'except_locations', 'balance_cap', 'exceed', 'rh_dates', 'anniversary')
+         'except_departments', 'except_designations', 'except_locations', 'balance_cap', 'exceed', 'rh_dates', 'anniversary',
+         'document_above_days', 'negative_limit')   # v1.87.0 (#201) moved here from the leave type rule (one home)
 LABELS = {'past_days': 'Can be asked up to (days after it started)', 'future_days': 'Can be asked at most (days ahead)', 'max_consecutive': 'Days in a row at most',
-          'min_gap_days': 'Days between two requests at least', 'times': 'Requests at most', 'balance_cap': 'Balance cap (days)'}
+          'min_gap_days': 'Days between two requests at least', 'times': 'Requests at most', 'balance_cap': 'Balance cap (days)',
+          'document_above_days': 'Document only above (days)', 'negative_limit': 'At most below zero (days)'}
 MARRIED = {'M'}
 SINGLE = {'S', 'divorced', 'widow', 'D', 'W'}
 
@@ -68,7 +70,7 @@ def clean(data):
     if not isinstance(data, dict):
         return {}
     out = {}
-    for k in ('past_days', 'future_days', 'max_consecutive', 'min_gap_days', 'times', 'balance_cap'):
+    for k in ('past_days', 'future_days', 'max_consecutive', 'min_gap_days', 'times', 'balance_cap', 'document_above_days', 'negative_limit'):
         n = _num(data.get(k))
         if n is not None:
             if n < 0:

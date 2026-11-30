@@ -1,4 +1,5 @@
 """Kit API views. Each view is made per app with View.as_view(app=the_app)."""
+import re
 from io import BytesIO
 
 from django.db import models as M, transaction
@@ -311,7 +312,9 @@ class DashboardView(Base):
             request._zeo_dash_branch = int(b) if allowed is None or int(b) in allowed else -1
         from .engine import dash_period
         frm, to = dash_period(request)
-        out = self.app.dashboard(request) if self.app.dashboard else {}
+        from .engine import branch_ids, install_branch_scope, scoped   # v1.105.1 the dashboard keeps to the user's branches
+        install_branch_scope(self.app.label)
+        out = scoped(self.app.dashboard, branch_ids)(request) if self.app.dashboard else {}
         out['period'] = {'from': frm, 'to': to}
         return Response(jsonable(out))
 
@@ -319,7 +322,9 @@ class DashboardView(Base):
 class MyWorkView(Base):
     @guard
     def get(self, request):
-        return Response(jsonable(self.app.my_work(request) if self.app.my_work else []))
+        from .engine import branch_ids, install_branch_scope, scoped   # v1.105.1
+        install_branch_scope(self.app.label)
+        return Response(jsonable(scoped(self.app.my_work, branch_ids)(request) if self.app.my_work else []))
 
 
 # ------------------------------------------------------------------ registers
@@ -332,14 +337,30 @@ def get_reg(app, kind, request):
 
 
 def reg_meta(r, request):
+    m = _reg_meta_plain(r, request)
+    try:   # v1.105.2 Settings › Field access: hidden fields left out, read-only ones not on the form
+        from .engine import fa_sets
+        fh, fr = fa_sets(r, request)
+        if fh or fr:
+            m['cols'] = [x for x in m['cols'] if x['name'] not in fh]
+            m['filters'] = [x for x in m['filters'] if x['name'] not in fh]
+            m['form'] = [dict(x, readonly=True) if x['name'] in fr else x for x in m['form'] if x['name'] not in fh]
+            m['field_access'] = {'hidden': sorted(fh), 'read_only': sorted(fr)}
+    except Exception:   # noqa: BLE001
+        pass
+    return m
+
+
+def _reg_meta_plain(r, request):
     return {'kind': r.kind, 'label': r.label, 'plural': r.plural, 'group': r.group, 'help': r.help, 'child_of': r.child_of,
             'cols': [fmeta(r, c) for c in r.cols if not r.link_off(c)], 'form': [fmeta(r, c) for c in r.form if not r.link_off(c)],
             'filters': [fmeta(r, c) for c in r.filters if not r.link_off(c)], 'can_create': r.can_create(request) and r.create != 'none',
             'manages': r.manages(request), 'files': r.files, 'review': r.review,
             # v1.45.0 mass actions and Duplicate: the workflow actions (run on many rows), deletable, can duplicate
-            'actions': [{'name': a.name, 'label': a.label, 'style': a.style, 'confirm': a.confirm,
-                         'fields': [{'name': n, 'label': l, 'type': t, 'required': bool(q)} for n, l, t, q in a.fields]} for a in r.actions],
-            'deletable': bool(getattr(r, 'deletable', False)) and r.manages(request),
+            'actions': [{'name': a.name, 'label': a.label, 'style': a.style, 'confirm': a.confirm, 'many': bool(getattr(a, 'many', False)),   # v1.82.0
+                         'fields': [{'name': n, 'label': l, 'type': t, 'required': bool(q)} for n, l, t, q in a.fields if t != 'qtylines']}
+                        for a in r.actions if a.offered(request)],
+            'deletable': r.can_delete(request),
             'can_duplicate': r.can_create(request) and r.create != 'none' and not r.child_of,
             'print_doc': _print_doc(r, request)}   # v1.67.7 (admin): the Print row action (company design)
 
@@ -381,12 +402,18 @@ class RegistersView(Base):
 def filtered(r, request):
     q = request.query_params
     qs = r.scope(request)
+    from .engine import fa_sets as _fas
+    _fh = _fas(r, request)[0]   # v1.105.2 Settings › Field access: no search or filter on a hidden field (it would tell its value)
     if q.get('q'):
         cond = Q()
         for s_ in r.search:
+            if s_.split('__')[0] in _fh:
+                continue
             cond |= Q(**{s_ + '__icontains': q['q']})
         qs = qs.filter(cond)
     for flt in r.filters:
+        if flt in _fh:
+            continue
         if q.get(flt) not in (None, ''):
             fld = field_of(r.model, flt)
             v = q[flt]
@@ -483,10 +510,16 @@ class RegisterDetailView(Base):
         obj = r.scope(request).filter(pk=pk).first()
         if obj is None:
             raise Http404
-        need(r.manages(request) and getattr(r, 'deletable', False), 'This record cannot be deleted – cancel or archive it instead.')
+        need(r.can_delete(request), 'This record cannot be deleted – cancel or archive it instead.' if not getattr(r, 'deletable', False) else 'You cannot delete these records.')
         # v1.67.9 (screens) item 17: the same "in use" answer as every other screen (409, where it is used, Make inactive)
         from DataTools.usage import active_field, usage, used_message
-        n, kinds = usage(obj)
+        # v1.105.3 (accounting test): a draft invoice, entry, payment or statement with its own lines was refused as "in use – it is used in
+        # document lines" – its own lines go with it (only while it can still be edited; a posted record keeps every check)
+        own = ()
+        ew = getattr(r, 'edit_when', None)
+        if getattr(r, 'children', None) and (ew is None or ew(obj)):
+            own = tuple(self.app.regs[ck].model for _l, ck, _fk in r.children if ck in self.app.regs and self.app.regs[ck].model is not r.model)
+        n, kinds = usage(obj, own)
         if n:
             return Response({'detail': used_message(obj, n, kinds), 'used': n, 'kinds': kinds, 'active_field': active_field(r.model),
                              'code': 'used'}, status=status.HTTP_409_CONFLICT)
@@ -516,6 +549,26 @@ def created_ref(res):
     return None
 
 
+def as_download(res, request):
+    """v1.101.3 an action answering with a file (a PDF preview, Print as…, Print proposal): the screen's action dialog asks for JSON,
+    so the file goes back in the record's answer as result.download {name, mime, data (base64)} – the screen saves / opens it.
+    A caller asking for the file itself (no JSON in Accept, e.g. a script) gets the plain file as before."""
+    import base64
+    import re as _re
+    accept = request.META.get('HTTP_ACCEPT', '') or ''
+    mime = (res.get('Content-Type') or '').split(';')[0].strip()
+    if 'application/json' not in accept or mime in ('application/json', 'text/html', '') or getattr(res, 'streaming', False):
+        return None
+    cd = res.get('Content-Disposition') or ''
+    if '=?' in cd:   # Django MIME-encodes a header with a name that is not plain ASCII
+        from email.header import decode_header
+        cd = ''.join(t.decode(c or 'utf-8', 'replace') if isinstance(t, bytes) else t for t, c in decode_header(cd))
+    m = _re.search(r'filename\*?=(?:UTF-8\'\')?"?([^";]+)"?', cd)
+    from urllib.parse import unquote
+    name = unquote(m.group(1)) if m else ('document.pdf' if mime == 'application/pdf' else 'download')
+    return {'name': name, 'mime': mime, 'data': base64.b64encode(res.content).decode('ascii')}
+
+
 class RegisterActionView(Base):
     @guard
     def post(self, request, kind, pk, action):
@@ -524,7 +577,7 @@ class RegisterActionView(Base):
         if obj is None:
             raise Http404
         a = next((x for x in r.actions if x.name == action), None)
-        if a is None:
+        if a is None or getattr(a, 'many', False) or not a.offered(request):   # v1.82.0 a group action runs from the list (bulk)
             raise Http404
         if not action_ok(r, a, obj, request):
             if not (r.manages(request) or r.can_create(request) or r.can_edit(obj, request)):   # v1.56.1 a viewer: refused as a right, not a state
@@ -537,10 +590,17 @@ class RegisterActionView(Base):
         with transaction.atomic():
             res = a.run(obj, request, f)
         if isinstance(res, HttpResponse):
-            return res
+            dl = as_download(res, request)
+            if dl is None:
+                return res
+            body = detail(r, r.model.objects.get(pk=obj.pk), request)
+            body['result'] = {'message': f'{a.label}: {dl["name"]} is ready (downloaded).', 'download': dl}
+            return Response(body)
         body = detail(r, r.model.objects.get(pk=obj.pk), request)
         if isinstance(res, dict):
             body['result'] = jsonable(res)
+            if res.get('tables'):   # v1.83.1 an action may show tables of its own on the record (a posting preview)
+                body['tables'] = list(body.get('tables') or []) + list(body['result']['tables'])
         elif res is not None and hasattr(res, '_meta') and (res.__class__ is not obj.__class__ or res.pk != obj.pk):
             body['created'] = created_ref(res)
         return Response(body)
@@ -618,7 +678,25 @@ class OptionsView(Base):
                 xs = [u for u in xs if u.pk in ids]
             return Response([{'id': u.pk, 'label': user_name(u)} for u in xs[:limit]])
         if name not in self.app.options:
-            raise Http404
+            # v1.93.1: a link to a record of a register without its own option list (hierarchy line parent, the cheque book of a
+            # payment, the facility of a loan …) asked for options/<register>/ and got "not found" – the picker stayed empty.
+            # The register's own records (what the user may see) are offered then.
+            r = self.app.regs.get(name)
+            if r is None or not r.can_open(request):
+                raise Http404
+            qs, lbl, search = r.scope(request), (lambda x: str(x)), tuple(r.search or ())
+            if q.get('parent'):
+                fk, _, pid = q['parent'].partition(':')
+                if pid.isdigit() and fk in {f.name for f in qs.model._meta.fields}:
+                    qs = qs.filter(**{fk: pid})
+            if q.get('q') and search:
+                cond = Q()
+                for s_ in search:
+                    cond |= Q(**{s_ + '__icontains': q['q']})
+                qs = qs.filter(cond)
+            if ids:
+                qs = qs.filter(pk__in=ids)
+            return Response([{'id': x.pk, 'label': lbl(x)} for x in qs[:limit]])
         qs_fn, lbl, search = self.app.options[name]
         from .engine import in_branches
         qs = in_branches(qs_fn(), request)   # v1.22.0
@@ -658,7 +736,9 @@ class RegisterExportView(Base):
             if bg is not None:
                 return bg
         IJ.set_total(n)
-        cols = [fmeta(r, c) for c in tuple(dict.fromkeys(r.cols + getattr(r, 'export_extra', ()))) if not r.link_off(c)]
+        from .engine import fa_sets as _fas
+        _fh = _fas(r, request)[0]   # v1.105.2 Settings › Field access: a hidden field is not exported
+        cols = [fmeta(r, c) for c in tuple(dict.fromkeys(r.cols + getattr(r, 'export_extra', ()))) if not r.link_off(c) and c not in _fh]
         dm = dyn_map(r, request)   # v1.67.27: every dynamic field of the register in the export
         cols += [dyn_meta(x) for x in dm.values()]
         fks = []
@@ -675,7 +755,8 @@ class RegisterExportView(Base):
         head_font, head_fill = Font(bold=True, color='FFFFFF'), PatternFill('solid', fgColor='334155')
 
         def sheet(no):
-            ws = wb.create_sheet(r.plural[:26] + (f' {no}' if no > 1 else ''))
+            title = re.sub(r'[\[\]:*?/\\]+', '-', str(r.plural)).strip(" '-")[:26] or 'Sheet'   # v1.101.0 Excel refuses [ ] : * ? / \\ in a sheet name
+            ws = wb.create_sheet(title + (f' {no}' if no > 1 else ''))
             for i, c in enumerate(cols, 1):
                 ws.column_dimensions[_col_letter(i)].width = max(12, min(40, len(c['label']) + 4))
             hd = []
@@ -809,10 +890,23 @@ class RegisterBulkView(Base):
         a = None
         if act.startswith('do:'):
             a = next((x for x in r.actions if x.name == act[3:]), None)
-            need(a is not None, 'Unknown action.')
+            need(a is not None and a.offered(request), 'Unknown action.')
             for n, l, t, req in a.fields:
                 if req and t not in ('bool', 'file', 'files') and d.get(n) in (None, ''):
                     raise AppError(f'{l} is required.', n)
+            if getattr(a, 'many', False):   # v1.82.0 one run with all the selected rows (merge, deliver together, one invoice)
+                for i in ids:
+                    obj = objs.get(i)
+                    if obj is None:
+                        failed.append({'id': i, 'error': 'Not found or not yours.'})
+                    elif not action_ok(r, a, obj, request):
+                        failed.append({'id': i, 'error': f'"{a.label}" is not possible for this record now.'})
+                if failed:
+                    return Response({'done': [], 'failed': failed, 'message': 'Nothing was done – take these rows out of the selection.'})
+                with transaction.atomic():
+                    res = a.run([objs[i] for i in ids], request, In(_Data(d)))
+                res = res if isinstance(res, dict) else {}
+                return Response({'done': ids, 'failed': [], **jsonable(res)})
         elif act == 'set':
             fld_name = str(d.get('field') or '')
             need(fld_name in r.form or fld_name in dyn_map(r, request), 'Choose a field of the form.')   # v1.67.27 dynamic fields too
@@ -834,7 +928,7 @@ class RegisterBulkView(Base):
                             raise AppError('This record cannot be changed.')
                         save(r, obj, In(_Data({fld_name: d.get('value')})), request, False)
                     else:
-                        if not (r.manages(request) and getattr(r, 'deletable', False)):
+                        if not r.can_delete(request):
                             raise AppError('These records cannot be deleted – cancel or archive them instead.')
                         from DataTools.usage import usage, used_message   # v1.67.9 (screens) item 17
                         n_, k_ = usage(obj)

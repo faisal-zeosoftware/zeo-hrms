@@ -196,6 +196,15 @@ class emp_master(models.Model):
                         linked.tenants.add(company_instance)
                     logger.info(f"Self-service on for {self.emp_code} with its own login {linked.username}.")
                     raise _KeepLinked()
+                # v1.80.4 (#213): the e-mail of a user of THIS company (an administrator who is also an employee) – that user is
+                # linked, no second login is made (a user of another company is never taken over; one employee per user)
+                if email and company_instance is not None:
+                    same = user_model.objects.filter(email__iexact=email, tenants=company_instance).exclude(email='').first()
+                    if same is not None and not emp_master.objects.filter(users=same).exclude(pk=self.pk).exists():
+                        self.users = same
+                        super().save(update_fields=['users'])
+                        logger.info(f"Employee {self.emp_code} linked to the existing user {same.username} (same e-mail).")
+                        raise _KeepLinked()
                 # Check if a user already exists for this employee code
                 user = user_model.objects.filter(username=username).first()
                 # v1.18.0: employee codes repeat between companies (EMP1001 …). A login of ANOTHER company with the same code
@@ -1155,7 +1164,7 @@ class GeneralRequest(models.Model):
         ).first() or ApprovalWorkflow.objects.filter(request_type=self.request_type).first()
 
         if not workflow:
-            workflow = ApprovalWorkflow(request_type=self.request_type, approval_type='reporting_manager')   # v1.73.19 (item 5): no set-up – the step made at the start (reporting manager) decides; a 'No approval' set-up was saved here, so every later request of the type was approved by itself
+            workflow = ApprovalWorkflow(request_type=self.request_type, approval_type=__import__('ZeoAdmin.approval_defaults', fromlist=['x']).fallback_kind())   # v1.88.0 (#203) no chain: approved as made in a company with no approval by default (else the reporting manager); v1.73.19 (item 5): no set-up – the step made at the start (reporting manager) decides; a 'No approval' set-up was saved here, so every later request of the type was approved by itself
 
         approval_type = workflow.approval_type
         if self.request_type.use_common_workflow:   # v1.7.0: later levels come from the common workflow too
@@ -1582,7 +1591,8 @@ def create_initial_general_approval(sender, instance, created, **kwargs):   # v1
             approval_type = 'multi_approval' if instance.request_type.use_common_workflow else 'no_approval'
             # v1.73.1 (ESS test B9) a request type HR never gave an approval workflow went straight to "Approved" – nobody approved
             # it. It now goes to the reporting manager; only a workflow set to "No approval" approves automatically.
-            if approval_type == 'no_approval' and getattr(instance.employee, 'emp_reporting_manager_id', None):
+            if approval_type == 'no_approval' and getattr(instance.employee, 'emp_reporting_manager_id', None) \
+                    and __import__('ZeoAdmin.approval_defaults', fromlist=['x']).fallback_kind() == 'reporting_manager':   # v1.88.0 (#203)
                 approval_type = 'reporting_manager'
 
         # ---------------- NO APPROVAL ----------------
@@ -2207,7 +2217,8 @@ def create_initial_document_approval(sender, instance, created, **kwargs):   # v
             approval_type = 'no_approval' if not getattr(instance.employee, 'emp_reporting_manager_id', None) else 'reporting_manager'
         # v1.73.1 (ESS test B9) no workflow for this document type: the reporting manager approves (it was approved at once,
         # by nobody); only a workflow set to "No approval" approves automatically
-        if not workflow and getattr(instance.employee, 'emp_reporting_manager_id', None):
+        if not workflow and getattr(instance.employee, 'emp_reporting_manager_id', None) \
+                and __import__('ZeoAdmin.approval_defaults', fromlist=['x']).fallback_kind() == 'reporting_manager':   # v1.88.0 (#203)
             approval_type = 'reporting_manager'
 
         # -------------------------------------------------
@@ -2437,7 +2448,7 @@ class EmployeeResignation(models.Model):
 
         # ✅ ADD fallback (same as GeneralRequest)
         if not workflow:
-            workflow = ResignationApprovalWorkflow(approval_type='reporting_manager')   # v1.73.19 (item 5): no set-up – the step made at the start (reporting manager) decides; a 'No approval' set-up was saved here, so every later request of the type was approved by itself
+            workflow = ResignationApprovalWorkflow(approval_type=__import__('ZeoAdmin.approval_defaults', fromlist=['x']).fallback_kind())   # v1.88.0 (#203) no chain: approved as made in a company with no approval by default (else the reporting manager); v1.73.19 (item 5): no set-up – the step made at the start (reporting manager) decides; a 'No approval' set-up was saved here, so every later request of the type was approved by itself
 
         approval_type = workflow.approval_type
 

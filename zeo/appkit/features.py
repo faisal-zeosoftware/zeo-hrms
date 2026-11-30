@@ -64,11 +64,17 @@ def state(app):
     except Exception:   # noqa: BLE001 – no table yet
         st = None
     out = {}
+    std = None
+    if callable(getattr(app, 'standard_features', None)):   # v1.98.0 an app's basics may depend on its industry
+        try:
+            std = set(app.standard_features())
+        except Exception:   # noqa: BLE001
+            std = None
     for f in feats:
         if st is not None and f.key in st:
             out[f.key] = bool(st[f.key])
         else:
-            out[f.key] = f.standard or bool(used(f))
+            out[f.key] = (f.key in std if std is not None else f.standard) or bool(used(f))
     c[app.slug] = out
     return out
 
@@ -120,6 +126,70 @@ def save(app, values, user=None):
     return cur
 
 
+def counts(*parts):
+    """v1.101.2 in_use of a feature: the records of the given models (or querysets, or functions) – kept on in a company that already uses it"""
+    def n():
+        t = 0
+        for x in parts:
+            try:
+                t += int(x() if callable(x) and not hasattr(x, 'objects') else (x.objects.count() if hasattr(x, 'objects') else x.count()))
+            except Exception:   # noqa: BLE001
+                pass
+        return t
+    return n
+
+
+def filled(model, *names):
+    """v1.101.2 in_use of a feature that shows fields: the records where one of the fields holds something (text not empty, a link or a date set,
+    a yes, a number other than 0, a list not empty)"""
+    def n():
+        from django.db.models import Q
+        q = Q(pk__in=[])
+        for name in names:
+            try:
+                f = model._meta.get_field(name)
+            except Exception:   # noqa: BLE001
+                continue
+            t = f.get_internal_type()
+            if f.many_to_many:
+                q |= Q(**{f'{name}__isnull': False})
+            elif t == 'BooleanField':
+                q |= Q(**{name: True})
+            elif t in ('CharField', 'TextField', 'EmailField', 'URLField', 'SlugField'):
+                q |= ~Q(**{name: ''}) & Q(**{f'{name}__isnull': False})
+            elif t in ('DecimalField', 'IntegerField', 'PositiveIntegerField', 'PositiveSmallIntegerField', 'SmallIntegerField', 'FloatField', 'BigIntegerField'):
+                q |= ~Q(**{name: 0}) & Q(**{f'{name}__isnull': False})
+            elif t == 'JSONField':
+                q |= Q(**{f'{name}__isnull': False}) & ~Q(**{name: []}) & ~Q(**{name: {}}) & ~Q(**{name: ''})
+            else:
+                q |= Q(**{f'{name}__isnull': False})
+        try:
+            return model.objects.filter(q).distinct().count()
+        except Exception:   # noqa: BLE001
+            return 0
+    return n
+
+
+def regs_used(app, *kinds):
+    """v1.101.2 in_use: the records of the app's registers of these kinds"""
+    return counts(*[(lambda k=k: app.regs[k].model.objects.count()) for k in kinds])
+
+
+def _context(app, what, kind=None):
+    """v1.101.2 what does not apply to this company at all (e.g. India GST fields in a UAE company): app.context_hidden(what, kind) → set"""
+    fn = getattr(app, 'context_hidden', None)
+    if not callable(fn):
+        return set()
+    c = _cache()
+    k = ('ctx', app.slug, what, kind)
+    if k not in c:
+        try:
+            c[k] = set(fn(what, kind) or ())
+        except Exception:   # noqa: BLE001
+            c[k] = set()
+    return c[k]
+
+
 def hidden_regs(app):
     s = state(app)
     out = set()
@@ -130,7 +200,7 @@ def hidden_regs(app):
     for f in getattr(app, 'features', []):
         if s.get(f.key, True):
             out -= set(f.regs)
-    return out
+    return out | _context(app, 'regs')
 
 
 def hidden_fields(app, kind):
@@ -142,7 +212,7 @@ def hidden_fields(app, kind):
     for f in getattr(app, 'features', []):
         if s.get(f.key, True):
             out -= set(f.fields.get(kind, ()))
-    return out
+    return out | _context(app, 'fields', kind)
 
 
 def hidden_settings(app):
@@ -151,7 +221,7 @@ def hidden_settings(app):
     for f in getattr(app, 'features', []):
         if not s.get(f.key, True):
             out |= set(f.settings)
-    return out
+    return out | _context(app, 'settings')
 
 
 def listing(app):

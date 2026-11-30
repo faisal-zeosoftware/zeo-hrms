@@ -18,14 +18,26 @@ MODULES = {
     'people': ['ZeoPeople'],
     'hse': ['ZeoHSE'],
     'inventory': ['ZeoInventory'],                                                                   # v1.75.0
+    'accounting': ['ZeoLedger'],                                                                     # v1.80.6 (#218) the business apps
+    'sales': ['ZeoSales'],
+    'purchase': ['ZeoPurchase'],
+    'manufacturing': ['ZeoMfg'],
+    'garage': ['ZeoGarage'],                                                                         # v1.101.0 the other apps on the app kit
+    'pos': ['ZeoPOS'],
+    'jobcosting': ['ZeoJobCost'],
+    'documents': ['ZeoDocs'],                                                                        # v1.105.3 the Documents app (documents, correspondence, signatures …)
     'settings': ['UserManagement', 'Chatter'],
 }
 MODULE_LABELS = {'hrms': 'HR', 'payroll': 'Payroll', 'projects': 'Projects', 'crm': 'CRM', 'property': 'Property',
-                 'maintenance': 'Maintenance', 'assets': 'Asset Management', 'people': 'People', 'hse': 'HSE', 'inventory': 'Inventory', 'settings': 'Company & users'}
+                 'maintenance': 'Maintenance', 'assets': 'Asset Management', 'people': 'People', 'hse': 'HSE', 'inventory': 'Inventory', 'accounting': 'Accounting', 'sales': 'Sales', 'purchase': 'Purchase',
+                 'manufacturing': 'Manufacturing', 'garage': 'Garage', 'pos': 'POS', 'jobcosting': 'Job Costing', 'documents': 'Documents', 'settings': 'Company & users'}
 SKIP_WORDS = ('log', 'template', 'notification', 'token', 'history', 'snapshot', 'setting', 'layout', 'udf', 'customfield', 'extra', 'comment', 'announcementview', 'clock', 'critirea', 'attachment',
               'fieldvalue', 'fielddef', 'bulkupload', 'emailconfiguration', 'through', 'cache', 'permission', 'inbox', 'auditlog', 'audittrail',
               'sequence', 'filestore', 'crmevent', 'maintevent', 'hseevent', 'peopleevent', 'propertyevent', 'assetevent', 'ticketevent',   # v1.38.0 housekeeping rows
               'invevent', 'invfile', 'invsequence', 'stockvalue', 'costlayer', 'costapplication',   # v1.75.0 Inventory ledger internals
+              'mfgevent', 'mfgfile', 'mfgsequence', 'garageevent', 'garagefile', 'garagesequence', 'posevent', 'posfile', 'possequence',   # v1.101.0
+              'jobevent', 'jobfile', 'jobsequence',
+              'doccounter', 'docgrant',   # v1.105.3 Documents internals (numbering, folder rights)
               'crmfile', 'maintfile', 'hsefile', 'peoplefile', 'propertyfile', 'assetfile', 'ticketfile', 'taskfile')
 # v1.38.0: 'audit' alone hid the asset counts (ZeoAssets.Audit) and HSE audits; only audit logs / trails are skipped
 KEEP_MODELS = {'ZeoAssets.Audit', 'ZeoHSE.Audit', 'ZeoHSE.AuditFinding'}
@@ -247,4 +259,30 @@ def label_of(obj):
 def record_link(key, pk):
     if key == 'EmpManagement.emp_master':
         return f'/main-sidebar/sub-sidebar/employee-details/{pk}/details'
+    if key.lower() == 'zeodocs.document':   # v1.105.3 a document opens in the Documents app
+        return f'/main-sidebar/documents?doc={pk}'
+    if key.lower() == 'zeodocs.correspondence':
+        return f'/main-sidebar/documents?tab=corr&corr={pk}'
+    page = kit_page(key)   # v1.101.0 a record of an app-kit app opens on its own screen (Sales order, production order, job, POS sale …)
+    if page:
+        return f'{page}{pk}'
     return f'/main-sidebar/report-options/rec/{key}/{pk}'
+
+
+def kit_page(key):
+    """'/main-sidebar/<app>/r/<register>/' of a model of an app on the app kit ('' when none)"""
+    try:
+        from zeo.appkit.engine import REGISTRY
+        label, _, name = key.partition('.')
+        a = REGISTRY.get(label)
+        if a is None or not getattr(a, 'page', ''):
+            return ''
+        for kind, r in a.regs.items():
+            if r.model._meta.model_name == name.lower() and not r.child_of:
+                return f'{a.page}r/{kind}/'
+        for kind, r in a.regs.items():
+            if r.model._meta.model_name == name.lower():
+                return f'{a.page}r/{kind}/'
+    except Exception:   # noqa: BLE001
+        return ''
+    return ''

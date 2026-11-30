@@ -14,6 +14,10 @@ Settings › Print templates (company administrators and the right manage_printt
   GET/PATCH branding/ ; POST/DELETE branding/file/?kind=logo|stamp|signature
 Everyone who may print the document:
   GET  print/<doc_type>/<pk>/               the PDF with the company's default design (ESS: own documents only)
+v1.103.0 the Sales, Purchase and Accounting documents (family "trade"):
+  POST copy/ (multipart file, doc_type, name)   "Copy my current invoice" – a new design that looks like the file
+  POST ask/ {doc_type, settings, language, text}   "Tell ZEO what to change" – the changed design (not saved) and what changed
+  GET  partners/?q=                         customers / suppliers for a design of their own (defaults/ takes partner_id)
 """
 import logging
 
@@ -25,6 +29,8 @@ from rest_framework.views import APIView
 from . import contexts as C
 from . import appdocs as _AD   # v1.67.6 (setup) items 6 / 7
 from . import designs as D
+from . import smart as _SM   # v1.103.0
+from . import trade as _TR   # v1.103.0
 from . import services as S
 from .engine import FONT_CHOICES, PrintError, available
 from .models import PrintBranding, PrintDefault, PrintTemplate
@@ -39,6 +45,17 @@ def _tr(msg):
         return tr(msg)
     except Exception:   # noqa: BLE001
         return msg
+
+
+def _trn(n):
+    """a message, or (message with {0} …, values)"""
+    if isinstance(n, tuple):
+        try:
+            from Translations.i18n import tr
+            return tr(n[0], *n[1:])
+        except Exception:   # noqa: BLE001
+            return n[0].format(*n[1:])
+    return _tr(n)
 
 
 def bad(msg, code=400, **extra):
@@ -72,12 +89,26 @@ def tpl_json(t, defaults=None, full=False):
     d = {'id': t.pk, 'doc_type': t.doc_type, 'name': t.name, 'description': t.description, 'is_sample': t.is_sample, 'sample_key': t.sample_key,
          'language': t.language, 'mode': t.mode, 'version': t.version, 'updated_at': t.updated_at, 'copied_from': t.copied_from_id,
          'look': (t.settings or {}).get('look', t.sample_key), 'defaults': [
-             {'id': r.pk, 'branch_id': r.branch_id, 'language': r.language} for r in (defaults or []) if r.template_id == t.pk]}
+             {'id': r.pk, 'branch_id': r.branch_id, 'language': r.language, 'partner_id': r.partner_id, 'partner': _partner_name(r.partner_id)}
+             for r in (defaults or []) if r.template_id == t.pk]}
     if full:
         html, css = S.sources(t)
         d.update(settings=t.settings, html=t.html if t.mode == 'html' else html, css=t.css if t.mode == 'html' else S.editable_css(t),
                  blocks=D.block_catalogue(t.doc_type), placeholders=S.placeholders(t.doc_type, 'en' if t.language == 'bi' else t.language))
+        if t.doc_type in _TR.BY_KEY:   # v1.103.0 what the no-code designer offers
+            d.update(trade=_TR.catalogue(t.doc_type), ai=_SM._ai_on())
     return d
+
+
+def _partner_name(pid):
+    if not pid:
+        return ''
+    try:
+        from django.apps import apps
+        p = apps.get_model('ZeoMasters', 'Partner').objects.filter(pk=pid).first()
+        return str(p) if p is not None else f'#{pid}'
+    except Exception:   # noqa: BLE001
+        return f'#{pid}'
 
 
 class MetaView(Base):
@@ -93,7 +124,7 @@ class MetaView(Base):
             k['samples' if t['is_sample'] else 'own'] += 1
         defs = {}
         for r in PrintDefault.objects.select_related('template'):
-            if r.branch_id is None and r.language == '':
+            if r.branch_id is None and r.language == '' and r.partner_id is None:
                 defs[r.doc_type] = {'id': r.template_id, 'name': r.template.name}
         Br = apps.get_model('OrganisationManager', 'brnch_mstr')
         return Response({
@@ -274,7 +305,8 @@ class DefaultsView(Base):
     def get(self, request):
         self.need_manage()
         return Response([{'id': r.pk, 'doc_type': r.doc_type, 'branch_id': r.branch_id, 'language': r.language, 'template_id': r.template_id,
-                          'template': r.template.name} for r in PrintDefault.objects.select_related('template').order_by('doc_type', 'branch_id')])
+                          'template': r.template.name, 'partner_id': r.partner_id, 'partner': _partner_name(r.partner_id)}
+                         for r in PrintDefault.objects.select_related('template').order_by('doc_type', 'branch_id')])
 
     def post(self, request):
         self.need_manage()
@@ -282,11 +314,14 @@ class DefaultsView(Base):
         if t is None:
             return bad('Choose a template.')
         bid = request.data.get('branch_id') or None
+        pid = request.data.get('partner_id') or None
         try:
-            r = S.set_default(request.data.get('doc_type') or t.doc_type, t, int(bid) if bid else None, request.data.get('language') or '', self.uid())
+            r = S.set_default(request.data.get('doc_type') or t.doc_type, t, int(bid) if bid else None, request.data.get('language') or '', self.uid(),
+                              partner_id=int(pid) if pid else None)
         except (PrintError, ValueError) as e:
             return bad(getattr(e, 'message', str(e)))
-        return Response({'id': r.pk, 'doc_type': r.doc_type, 'branch_id': r.branch_id, 'language': r.language, 'template_id': r.template_id}, status=201)
+        return Response({'id': r.pk, 'doc_type': r.doc_type, 'branch_id': r.branch_id, 'language': r.language, 'template_id': r.template_id,
+                         'partner_id': r.partner_id, 'partner': _partner_name(r.partner_id)}, status=201)
 
 
 class DefaultView(Base):
@@ -450,3 +485,79 @@ class PrintView(Base):
         name = f'{C.BY_KEY[doc_type][1]} {pk}'.replace('/', '-')
         r['Content-Disposition'] = f'{"attachment" if request.query_params.get("download") else "inline"}; filename="{name}.pdf"'
         return r
+
+
+# ------------------------------------------------------------------ v1.103.0 designing the business documents without programming
+class CopyView(Base):
+    """POST copy/ – "Copy my current invoice": the file of the document the company prints today → a new design (a copy of the Classic
+    sample with the colours, header, columns, names and texts found in the file), ready to adjust in the editor."""
+
+    def post(self, request):
+        self.need_manage()
+        dt = request.data.get('doc_type') or ''
+        if dt not in _TR.BY_KEY or not _AD.app_active(dt):
+            return bad('Choose a Sales, Purchase or Accounting document.')
+        f = request.FILES.get('file')
+        if f is None:
+            return bad('Choose the PDF, photo or Word file of the document you print today.')
+        if f.size > 15 * 1024 * 1024:
+            return bad('The file is too big (15 MB at most).')
+        name = f.name or 'document'
+        if not name.lower().endswith(('.pdf', '.png', '.jpg', '.jpeg', '.webp', '.docx', '.xlsx', '.txt')):
+            return bad('Use a PDF, a photo (PNG / JPG) or a Word file.')
+        try:
+            settings, lang, how, notes = _SM.copy_design(request, dt, name, f.read())
+        except ValueError as e:
+            return bad(str(e))
+        src = PrintTemplate.objects.filter(doc_type=dt, is_sample=True, sample_key='classic').first()
+        if src is None:
+            return bad('The samples of this document are missing – open Settings › Print templates again.', 409)
+        label = (request.data.get('name') or '').strip()[:120] or f'{_TR.BY_KEY[dt][1].split(" (")[0]} – copied from {name[:60]}'
+        t = S.copy(src, self.uid(), label)
+        S.save(t, {'settings': settings, 'language': lang, 'description': 'Copied from ' + name[:80], 'note': 'copied from ' + name[:80]}, self.uid())
+        out = tpl_json(t, full=True)
+        out.update(copy_how=how, copy_notes=[_trn(n) for n in notes])
+        return Response(out, status=201)
+
+
+class AskView(Base):
+    """POST ask/ {doc_type | template_id, settings, language, text} – the design changed as asked (not saved: the editor shows it and
+    the user saves), with the list of changes and what was not understood."""
+
+    def post(self, request):
+        self.need_manage()
+        d = request.data
+        dt = d.get('doc_type') or ''
+        if d.get('template_id'):
+            t = PrintTemplate.objects.filter(pk=d['template_id']).first()
+            if t is None:
+                raise Http404
+            dt = t.doc_type
+        if dt not in _TR.BY_KEY:
+            return bad('Changes by asking are for the Sales, Purchase and Accounting documents.')
+        if not isinstance(d.get('settings'), dict):
+            return bad('Settings must be an object.')
+        try:
+            s, lang, done, missed, how = _SM.ask_change(request, dt, d['settings'], d.get('language') or 'en', d.get('text') or '')
+        except ValueError as e:
+            return bad(str(e))
+        return Response({'settings': s, 'language': lang, 'changes': done, 'not_understood': missed, 'how': how})
+
+
+class PartnersView(Base):
+    """GET partners/?q= – customers and suppliers to give a design of their own"""
+
+    def get(self, request):
+        self.need_manage()
+        from django.apps import apps
+        from django.db.models import Q
+        P = apps.get_model('ZeoMasters', 'Partner')
+        q = (request.query_params.get('q') or '').strip()
+        qs = P.objects.all()
+        if q:
+            f = Q(name__icontains=q)
+            for fld in ('code', 'number', 'arabic_name'):
+                if any(x.name == fld for x in P._meta.get_fields()):
+                    f |= Q(**{fld + '__icontains': q})
+            qs = qs.filter(f)
+        return Response([{'id': p.pk, 'name': str(p)} for p in qs.order_by('name')[:30]])

@@ -387,13 +387,18 @@ class AssetCustomFieldValueSerializer(serializers.ModelSerializer):
                 raise serializers.ValidationError({'field_value': 'Enter a date (YYYY-MM-DD).'})
             if t in ('dropdown', 'radio'):
                 opts = [str(o) for o in ((field.dropdown_values if t == 'dropdown' else field.radio_values) or [])]
-                if str(value) not in opts:
+                hit = {o.lower(): o for o in opts}.get(str(value).strip().lower())   # v1.105.2 "medium" is Medium (as the other designers)
+                if hit is None:
                     raise serializers.ValidationError({'field_value': f'Choose one of: {", ".join(opts)}.'})
+                attrs['field_value'] = hit
             if t == 'checkbox':
                 opts = [str(o) for o in (field.checkbox_values or [])]
-                bad = [v.strip() for v in str(value).split(',') if v.strip() and v.strip() not in opts]
+                low = {o.lower(): o for o in opts}
+                items = [v.strip() for v in str(value).split(',') if v.strip()]
+                bad = [v for v in items if v.lower() not in low]
                 if bad:
                     raise serializers.ValidationError({'field_value': f'{", ".join(bad)} is not an option ({", ".join(opts)}).'})
+                attrs['field_value'] = ','.join(low[v.lower()] for v in items)
         return attrs
 
     def to_representation(self, instance):
@@ -778,6 +783,11 @@ class AssetRequestSerializer(serializers.ModelSerializer):
                 ).first()
 
             # ❌ ONLY THIS SHOULD BLOCK
+            if not workflow and __import__('ZeoAdmin.approval_defaults', fromlist=['x']).fill_missing():   # v1.88.0 (#203) no chain: "No approval" is made, never refused
+                workflow = AssetApprovalWorkflow.objects.filter(
+                    asset_type=asset_type,
+                    branch__in=[employee.emp_branch_id]
+                ).first()
             if not workflow:
                 raise serializers.ValidationError({
                     "approval": "Approval workflow is not configured."

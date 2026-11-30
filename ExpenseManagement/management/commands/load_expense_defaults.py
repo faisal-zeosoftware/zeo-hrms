@@ -1,6 +1,7 @@
 """
 UAE starter set for Expense management: categories and a default policy.
 
+
     python manage.py load_expense_defaults --schema=<company schema>     (one company)
     python manage.py load_expense_defaults                               (every company)
 
@@ -11,6 +12,16 @@ from decimal import Decimal as D
 
 from django.core.management.base import BaseCommand
 from django_tenants.utils import get_tenant_model, schema_context
+
+def _default_roles():
+    """v1.88.0 (#203): a company with no approval by default gets "No approval" (["none"]); else the reporting manager and branch HR"""
+    try:
+        from ZeoAdmin.approval_defaults import no_approval_mode
+        if no_approval_mode():
+            return ['none']
+    except Exception:   # noqa: BLE001
+        pass
+    return ['reporting_manager', 'branch_hr']
 
 # (code, name, kind, gl account, receipt above AED, description required)
 CATEGORIES = [
@@ -54,7 +65,7 @@ def load(stdout=None):
     pol = ExpensePolicy.objects.filter(is_default=True).first()
     if pol is None and not ExpensePolicy.objects.filter(name='Standard expense policy').exists():
         pol = ExpensePolicy.objects.create(name='Standard expense policy', is_default=True, mileage_rate=D('0.50'), per_diem_rate=D('150'),
-                                           currency='AED', approval_roles=['reporting_manager', 'branch_hr'],
+                                           currency='AED', approval_roles=_default_roles(),
                                            description='Default policy – change the rates and limits to the company rules.')
         for code, (pe, pd, pr, act) in LIMITS.items():
             ExpensePolicyLimit.objects.create(policy=pol, category=cats[code], per_expense_limit=pe, per_day_limit=pd,

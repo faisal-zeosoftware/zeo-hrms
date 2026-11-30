@@ -72,7 +72,16 @@ def overtime_rows(request, g):
         d0 = date.fromisoformat(g['from'])
     if g.get('to'):
         d1 = date.fromisoformat(g['to'])
-    qs = OT.objects.filter(date__range=(d0, d1)).select_related('employee', 'approved_by')
+    qs = OT.objects.filter(date__range=(d0, d1))
+    if not g.get('month') and not g.get('from') and not g.get('to'):
+        # v1.86.1 (BUG-009): the standard list (the last 31 days) also shows the overtime HR entered in the last 31 days for an
+        # earlier day – an entry for a day more than 31 days back was saved but never shown
+        from django.db.models import Q as _Q
+        from datetime import datetime as _dt, time as _tm
+        since = timezone.make_aware(_dt.combine(_zt_today() - timedelta(days=31), _tm.min))
+        qs = OT.objects.filter(_Q(date__range=(d0, d1)) | _Q(source='MANUAL', created_at__gte=since))
+        d0 = min([d0] + list(qs.values_list('date', flat=True).order_by('date')[:1]))
+    qs = qs.select_related('employee', 'approved_by')
     hr = _ot_hr(request)
     team = team_ids(request)
     x = ctx(request)
@@ -361,6 +370,10 @@ class LateEarlyView(APIView):
     v1.67.16 (bug list 11/11 item 2): a late in / early out request made on this screen (by the employee for themself, or by HR
     for an employee). Same numbering, workflow check and approval levels as before (calendars LateinEarlyoutRequest)."""
     permission_classes = [IsAuthenticated]
+
+    @staticmethod
+    def zeo_model_for(kwargs):   # v1.105.2 its record (Design this form, Arrange fields, notes): the request of calendars
+        return apps.get_model('calendars', 'LateinEarlyoutRequest')
 
     def get(self, request):
         rows = late_early_rows(request, request.query_params)

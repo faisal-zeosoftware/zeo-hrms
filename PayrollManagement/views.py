@@ -989,12 +989,24 @@ def ensure_loan_chain(t):
         return None
     from OrganisationManager.models import brnch_mstr
     from .models import LoanApprovalLevels
-    w = LoanApprovalWorkflow.objects.create(loan_type=t, approval_type='reporting_manager')
-    LoanApprovalLevels.objects.create(workflow=w, level=1, role='Reporting Manager')
+    k = __import__('ZeoAdmin.approval_defaults', fromlist=['x']).new_kind()   # v1.88.0 (#203) "No approval" in a company with no approval by default
+    w = LoanApprovalWorkflow.objects.create(loan_type=t, approval_type=k)
+    LoanApprovalLevels.objects.create(workflow=w, level=1, role='Reporting Manager' if k == 'reporting_manager' else 'No approval')
     brs = list(t.branch.all()) or list(brnch_mstr.objects.all())
     if brs:
         w.branch.add(*brs)
     return w
+
+
+def ensure_loan_setup(user=None):
+    """v1.86.1 (BUG-001): the standard loan types and their approval chains – made the first time anything reads them (the loan type
+    list, the setup guide), so every screen shows the same setup from the start"""
+    try:
+        ensure_loan_defaults(user)
+        for t in LoanType.objects.filter(loan_approval_workflows__isnull=True, use_common_workflow=False):
+            ensure_loan_chain(t)
+    except Exception:   # noqa: BLE001 – never blocks a screen
+        logging.getLogger(__name__).exception('default loan types')
 
 
 class LoanTypeviewset(viewsets.ModelViewSet):

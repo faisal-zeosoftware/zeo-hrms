@@ -6,7 +6,7 @@ Add after the Projects portal guard in settings.MIDDLEWARE:
 from django.db import connection
 from django.http import JsonResponse
 
-ALLOWED = ('/zeo-property/api/portal/', '/users/', '/core/', '/media/', '/static/')
+ALLOWED = ('/zeo-property/api/portal/', '/zeo-masters/api/portal/', '/users/', '/core/', '/media/', '/static/')   # v1.96.0 (#241) the trade portal
 
 
 class PortalGuardMiddleware:
@@ -24,6 +24,12 @@ class PortalGuardMiddleware:
                         portal = is_portal_user(connection.schema_name, uid)
                     except Exception:
                         portal = False   # tables not migrated in this company
+                    if not portal:   # v1.96.0 (#241) a customer / supplier portal login
+                        try:
+                            from ZeoMasters.portal import is_portal_user as trade_user
+                            portal = trade_user(connection.schema_name, uid)
+                        except Exception:
+                            portal = False
                     if portal:
                         return JsonResponse({'detail': 'Portal users can only use the portal.'}, status=403)
         return self.get_response(request)

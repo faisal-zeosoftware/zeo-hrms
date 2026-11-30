@@ -36,6 +36,15 @@ CHOICES = [
     ('ZeoHR.HRTicket', 'HR ticket'), ('ZeoHR.DisciplinaryCase', 'Disciplinary case'), ('RecruitmentManagement.Candidate', 'Candidate'),
     ('ZeoCRM.Opportunity', 'CRM opportunity'), ('ZeoProperty.Lease', 'Lease'), ('ZeoProjects.Ticket', 'Support ticket'),
 ]
+# v1.102.0 the business documents of every app (their delivery also carries "document" – the ZEO document of ZeoConnect.specs)
+CHOICES += [('ZeoPurchase.Request', 'Purchase request'), ('ZeoPurchase.Order', 'Purchase order'), ('ZeoPurchase.Receipt', 'Goods receipt'),
+            ('ZeoPurchase.Bill', 'Supplier bill'), ('ZeoSales.Order', 'Sales quotation / order'), ('ZeoSales.Delivery', 'Delivery'),
+            ('ZeoSales.TaxInvoice', 'Tax invoice / credit note'), ('ZeoInventory.StockDoc', 'Stock document'), ('ZeoLedger.Entry', 'Journal entry'),
+            ('ZeoLedger.Document', 'Invoice / bill (Accounting)'), ('ZeoLedger.Payment', 'Receipt / payment'), ('ZeoMfg.ProductionOrder', 'Production order'),
+            ('ZeoGarage.Job', 'Garage job card'), ('ZeoPOS.Shift', 'POS shift'), ('ZeoCRM.Quotation', 'CRM quotation'), ('ZeoProperty.Bill', 'Property bill'),
+            ('ZeoMaintenance.WorkOrder', 'Work order'), ('ZeoAssets.AssetCard', 'Asset'), ('ZeoJobCost.MaterialRequest', 'Material request (job)'),
+            ('ZeoJobCost.JobProfile', 'Job (Job Costing)'), ('ZeoMasters.Partner', 'Customer / supplier'), ('ZeoMasters.Product', 'Item'),
+            ('ZeoHSE.Incident', 'HSE incident')]
 EVENTS = ('created', 'updated', 'deleted')
 _cache = {}   # schema → (until, {model key: [webhook ids]})
 
@@ -156,9 +165,24 @@ def fire(obj, event):
     hooks = [hid for hid, brs in found if wants(brs, br)]
     if not hooks:
         return
-    from .models import WebhookDelivery
+    from .models import Webhook, WebhookDelivery
+    # v1.102.0 fix: a webhook deleted or switched off in another worker is still in this worker's cache for up to a minute – its delivery
+    # row failed on the foreign key and the user's own save was refused ("A record with the same code / number already exists …")
+    live = set(Webhook.objects.filter(pk__in=hooks, active=True).values_list('pk', flat=True))
+    hooks = [h for h in hooks if h in live]
+    if not hooks:
+        forget()
+        return
     payload = {'event': f'{key.lower()}.{event}', 'model': key, 'id': obj.pk, 'at': timezone.now().isoformat(),
                'company': getattr(connection, 'schema_name', ''), 'branch_id': br if br is not None else branch_of(obj), 'data': record_data(obj)}
+    if event != 'deleted':   # v1.102.0 the ZEO document, as API v1 /erp/ returns it
+        try:
+            from ZeoConnect.specs import by_model
+            sp = [s for s in by_model(type(obj)) if s.matches(obj)]
+            if sp:
+                payload['document'] = json.loads(json.dumps(sp[0].build(obj), default=str))
+        except Exception:   # noqa: BLE001
+            log.debug('webhook document', exc_info=True)
     schema = getattr(connection, 'schema_name', '')
     ids = [WebhookDelivery.objects.create(webhook_id=hid, event=payload['event'], payload=payload).pk for hid in hooks]
     transaction.on_commit(lambda: threading.Thread(target=_thread, args=(schema, ids), daemon=True).start())

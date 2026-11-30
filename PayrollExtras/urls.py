@@ -8,7 +8,12 @@ urlpatterns = [
     path('api/health/', V.HealthView.as_view()),
     path('api/rules/', V.RulesCoverageView.as_view()),
     path('api/employee-salary/', V.EmployeeSalarySetupView.as_view()),     # v1.73.8 salary in New employee                 # v1.73.7 payroll rules and who they apply to
+    path('api/template-doubles/', V.TemplateDoublesView.as_view()),         # v1.79.9 (#208) one salary template per employee – Keep one
     path('api/templates/<int:pk>/defaults/', V.TemplateDefaultsView.as_view()),   # v1.73.7                        # v1.73.7 payroll health check
+    path('api/starter/', V.StarterView.as_view()),   # v1.80.1 (#205) Load defaults
+    path('api/templates/', V.TemplateManageView.as_view()),                 # v1.79.9 (#208) Salary templates in the new look
+    path('api/templates/<int:pk>/', V.TemplateManageView.as_view()),
+    path('api/templates/<int:pk>/<str:action>/', V.TemplateManageView.as_view()),
     path('api/employees/', V.EmployeesView.as_view()),
     path('api/commission/plans/', V.PlansView.as_view()),
     path('api/commission/entries/', V.EntriesView.as_view()),

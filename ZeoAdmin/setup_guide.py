@@ -5,7 +5,7 @@ the country pack's defaults, saves them on Next and lists what is missing in pla
 Checks of level 'block' stop Next (and go-live); 'warn' are listed and can be accepted at go-live with a note.
 Re-running a step adds what is missing and never deletes data.
 """
-from zeo.tz import today as _zt_today   # v1.73.16 the user's / company's day, not the server's UTC day
+from zeo.tz import today as _zt_today, local as _zt_local   # v1.73.16 the user's / company's day, not the server's UTC day
 import datetime
 import logging
 from decimal import Decimal
@@ -111,6 +111,149 @@ def branches():
 def categories():
     C = M('OrganisationManager', 'ctgry_master')
     return list(C.objects.filter(Q(ctgry_is_active=True) | Q(ctgry_is_active__isnull=True)).order_by('ctgry_title'))
+
+
+import threading as _threading
+_ME = _threading.local()
+
+
+def set_user(u):
+    """v1.80.4 (#213) the signed-in user of the request (the step "Your employee record")"""
+    _ME.u = u
+
+
+def cur_user():
+    return getattr(_ME, 'u', None)
+
+
+def my_record(user):
+    """the active employee linked to the user (None when there is none)"""
+    if user is None or not getattr(user, 'pk', None):
+        return None
+    return employees().filter(users_id=user.pk).order_by('id').first()
+
+
+def admins_linked():
+    """an administrator of the company is linked to an active employee"""
+    try:
+        from tenant_users.permissions.models import UserTenantPermissions as UTP
+        ids = list(UTP.objects.filter(is_superuser=True).values_list('profile_id', flat=True))
+    except Exception:   # noqa: BLE001
+        return True
+    return employees().filter(users_id__in=ids).exists()
+
+
+def me_linked():
+    u = cur_user()
+    return my_record(u) is not None if u is not None and getattr(u, 'pk', None) else admins_linked()
+
+
+def _uname(u):
+    """(first, last) of a user – the full name split, else the sign-in name"""
+    full = ''
+    try:
+        full = (u.get_full_name() or '').strip()
+    except Exception:   # noqa: BLE001
+        pass
+    full = full or ' '.join(x for x in (getattr(u, 'first_name', ''), getattr(u, 'last_name', '')) if x).strip() or (u.username or '').split('@')[0]
+    a, _, b = full.partition(' ')
+    return a, b
+
+
+def _me_state():
+    u = cur_user()
+    if u is None or not getattr(u, 'pk', None):
+        return None
+    me = my_record(u)
+    out = {'user': ' '.join(_uname(u)).strip() or u.username, 'email': u.email or '',
+           'linked': {'id': me.pk, 'code': me.emp_code, 'name': f'{me.emp_first_name or ""} {me.emp_last_name or ""}'.strip()} if me else None}
+    if me:
+        return out
+    em = (u.email or '').strip().lower()
+    cands = []
+    for e in employees().filter(users__isnull=True).order_by('emp_code')[:500]:
+        mail = (e.emp_personal_email or e.emp_company_email or '').strip().lower()
+        cands.append({'id': e.pk, 'code': e.emp_code, 'name': f'{e.emp_first_name or ""} {e.emp_last_name or ""}'.strip(), 'email': mail, 'match': bool(em) and mail == em})
+    cands.sort(key=lambda c: not c['match'])
+    opts = {}
+    for key, label, field_ in (('branch', 'OrganisationManager.brnch_mstr', 'branch_name'), ('department', 'OrganisationManager.dept_master', 'dept_name'),
+                               ('designation', 'OrganisationManager.desgntn_master', 'desgntn_job_title'), ('category', 'OrganisationManager.ctgry_master', 'ctgry_title')):
+        try:
+            opts[key] = [{'id': r[0], 'name': r[1]} for r in M(*label.split('.')).objects.order_by(field_).values_list('id', field_)[:500]]
+        except Exception:   # noqa: BLE001
+            opts[key] = []
+    first_ = lambda k: opts[k][0]['id'] if len(opts[k]) == 1 else None   # noqa: E731 – one choice is chosen already
+    code = ''
+    try:
+        from EmployeeProfile.services import auto_code_enabled, preview_code
+        b = first_('branch')
+        if auto_code_enabled(b):
+            code = preview_code(b) or ''
+    except Exception:   # noqa: BLE001
+        pass
+    from zeo.tz import today as _t
+    out.update({'candidates': cands, 'options': opts,
+                'prefill': {'first': _uname(u)[0], 'last': _uname(u)[1], 'email': u.email or '', 'joined': _t().isoformat(), 'code': code,
+                            'branch': first_('branch'), 'department': first_('department'), 'designation': first_('designation'), 'category': first_('category')}})
+    return out
+
+
+def act_link_me(v, user, base_url=''):
+    """the administrator picks their own row (after an upload) – the row is linked to their user; no second login"""
+    E = M('EmpManagement', 'emp_master')
+    if my_record(user) is not None:
+        raise GuideError(tr('Your user is already linked to an employee record.'))
+    e = employees().filter(pk=v.get('me_employee') or 0).first()
+    if e is None:
+        raise GuideError(tr('Choose your row in the employees.'), problems={'me_employee': tr('Required.')})
+    if e.users_id and e.users_id != user.pk:
+        raise GuideError(tr('This employee already has a login of their own – choose your own row.'))
+    E.objects.filter(pk=e.pk).update(users=user)
+    return tr('Your user is linked to the employee {0}.', f'{e.emp_code} {e.emp_first_name or ""}'.strip())
+
+
+def act_create_me(v, user, base_url=''):
+    """the administrator's own employee record, linked to their user (no second login)"""
+    import datetime as _dt
+    E = M('EmpManagement', 'emp_master')
+    if my_record(user) is not None:
+        raise GuideError(tr('Your user is already linked to an employee record.'))
+    probs = {}
+    first = str(v.get('me_first') or '').strip()
+    if not first:
+        probs['me_first'] = tr('Required.')
+    try:
+        joined = _dt.date.fromisoformat(str(v.get('me_joined') or '')[:10])
+    except ValueError:
+        joined = None
+        probs['me_joined'] = tr('Required.')
+    refs = {}
+    for key, label in (('branch', 'OrganisationManager.brnch_mstr'), ('department', 'OrganisationManager.dept_master'),
+                       ('designation', 'OrganisationManager.desgntn_master'), ('category', 'OrganisationManager.ctgry_master')):
+        refs[key] = M(*label.split('.')).objects.filter(pk=v.get('me_' + key) or 0).first()
+        if refs[key] is None:
+            probs['me_' + key] = tr('Required.')
+    code = str(v.get('me_code') or '').strip()
+    if not code and refs.get('branch') is not None:
+        try:
+            from EmployeeProfile.services import auto_code_enabled, allocate_code
+            if auto_code_enabled(refs['branch'].pk):
+                code = allocate_code(refs['branch'].pk) or ''
+        except Exception:   # noqa: BLE001
+            log.exception('setup guide: employee code')
+    if not code:
+        probs['me_code'] = tr('Required.')
+    elif E.objects.filter(emp_code__iexact=code).exists():
+        probs['me_code'] = tr('Already used.')
+    if probs:
+        raise GuideError(tr('Fill in the marked fields.'), problems=probs)
+    email = str(v.get('me_email') or user.email or '').strip()
+    with transaction.atomic():
+        e = E(emp_code=code[:50], emp_first_name=first[:100], emp_last_name=str(v.get('me_last') or '').strip()[:100], emp_joined_date=joined,
+              emp_personal_email=email or None, emp_branch_id=refs['branch'], emp_dept_id=refs['department'], emp_desgntn_id=refs['designation'],
+              emp_ctgry_id=refs['category'], users=user, is_active=True)
+        e.save(authenticated_user=user)
+    return tr('Your employee record {0} is made and linked to your user.', code)
 
 
 def employees():
@@ -361,6 +504,12 @@ def save_company(v, user):
         ps.save()
     g.policies = pol
     g.save(update_fields=['policies', 'updated_at'])
+    try:   # v1.105.4: the head office takes the new licence, TRN and the rest of the company (only empty fields)
+        from ZeoApps.branchinherit import inherit
+        with transaction.atomic():
+            inherit(user)
+    except Exception:   # noqa: BLE001
+        pass
 
 
 # ---------------------------------------------------------------------- 3 branches
@@ -509,6 +658,10 @@ def act_load_org(v, user):
     for model, f, code_f, names in ((D, 'dept_name', 'dept_code', ['Administration', 'Human Resources', 'Finance', 'Operations', 'Sales', 'IT']),
                                     (G, 'desgntn_job_title', 'desgntn_code', ['Manager', 'Supervisor', 'Officer', 'Assistant', 'Driver', 'Labourer']),
                                     (C, 'ctgry_title', 'ctgry_code', ['Office', 'Labour'])):
+        if model.objects.exists():
+            # v1.105.4: only a list that is still empty gets these – next to the standard lists of the company they made
+            # near-duplicates ("IT" beside "Information Technology", "Office" beside "Office Staff" with no leave policy)
+            continue
         for n in names:
             if not model.objects.filter(**{f'{f}__iexact': n}).exists():
                 kw = {f: n, code_f: n[:3].upper() + str(model.objects.count() + 1)}
@@ -522,6 +675,24 @@ def act_load_org(v, user):
                     log.exception('setup guide: list %s', n)
                     continue
                 added += 1
+    # v1.105.4: the button also promised grades and employment types – none were added
+    try:
+        from OrgStructure import seed as OS
+        with transaction.atomic():
+            added += len(OS.load_employment_types())
+        Gr = M('OrgStructure', 'Grade')
+        if not Gr.objects.exists():
+            try:
+                from ZeoApps.branchinherit import company_row
+                cur = getattr(getattr(company_row(), 'currency', None), 'currency_code', '') or 'AED'
+            except Exception:   # noqa: BLE001
+                cur = 'AED'
+            with transaction.atomic():
+                for lvl, (code, name) in enumerate((('G1', 'Entry level'), ('G2', 'Staff'), ('G3', 'Senior staff'), ('G4', 'Supervisor / lead'), ('G5', 'Manager')), 1):
+                    Gr.objects.create(code=code, name=name, level=lvl, currency=cur[:3], created_by_id=getattr(user, 'pk', None))
+                    added += 1
+    except Exception:   # noqa: BLE001
+        log.exception('setup guide: grades and employment types')
     return tr('Standard lists loaded: {0} added; existing entries kept.', added)
 
 
@@ -714,6 +885,18 @@ def act_confirm_eid(v, user):
         if (s, e) != (h.start_date, h.end_date):
             h.start_date, h.end_date = s, e
             h.save(update_fields=['start_date', 'end_date'])
+        # v1.105.4: a confirmed date is no longer "(expected)" on the calendar, payslips and reminders
+        from CountryPack.holidays import EXPECTED_SUFFIX, EXPECTED_NOTE
+        upd = []
+        plain = (h.description or '')[:-len(EXPECTED_SUFFIX)] if (h.description or '').endswith(EXPECTED_SUFFIX) else None
+        if plain and not H.objects.filter(description=plain).exclude(pk=h.pk).exists():   # the name is unique
+            h.description = plain
+            upd.append('description')
+        if hasattr(h, 'note') and (h.note or '') == EXPECTED_NOTE:
+            h.note = ''
+            upd.append('note')
+        if upd:
+            h.save(update_fields=upd)
         ids.append(h.pk)
     g = guide()
     eid = dict(g.eid or {})
@@ -771,15 +954,30 @@ def s_leave():
         'tables': [{'title': tr('Leave policies'), 'columns': [tr('Policy'), tr('Categories'), tr('Annual')], 'rows': rows, 'add': MS + 'leave-options/leave-policies'}],
         'fields': [field('types', 'Leave types', tr('{0} leave types', LT.objects.count()), readonly=True)],
         'actions': [{'key': 'load_leave', 'label': tr('Load the standard leave setup'), 'help': tr('Leave types and policies of the country; existing ones are kept.')}],
-        'links': [link('Leave policies', 'leave-options/leave-policies'), link('Leave types', 'leave-options/leave-master')],
+        'links': [link('Leave policies', 'leave-options/leave-policies'), link('Leave types', 'leave-options/leave-setup')],
         'matrix': True,
         'checks': [
-            chk('types', LT.objects.exists(), 'Load the leave types.', MS + 'leave-options/leave-master'),
+            chk('types', LT.objects.exists(), 'Load the leave types.', MS + 'leave-options/leave-setup'),
             chk('policy', pols, 'Add a leave policy.', MS + 'leave-options/leave-policies'),
             chk('categories', not missing, tr('No leave policy for: {0}.', ', '.join(missing)), MS + 'leave-options/leave-policies'),
             chk('opening', Bal.objects.exists() or not employees().exists(), 'Import the opening leave balances (or start them from today) – step 11.', None, 'warn'),
-        ],
+        ] + _leave_one_home(),
     }
+
+
+def _leave_one_home():
+    """v1.87.0 (#201): employees no leave policy reaches, and old leave settings not yet moved to the policy lines"""
+    try:
+        from LeavePolicy import merge as MG
+        np_ = MG.no_policy(5)
+        mg = MG.status()
+    except Exception:   # noqa: BLE001
+        return []
+    return [chk('employees_policy', not np_['count'],
+                tr('{0} employee(s) have no leave policy (e.g. {1}) – give their category a policy or mark one policy as the default.', np_['count'], ', '.join(np_['names'])),
+                MS + 'leave-options/leave-policies', 'warn'),
+            chk('one_home', not mg['needed'], tr('{0} leave setting(s) are still kept in the old places – move them on Leave types.', mg['count']),
+                MS + 'leave-options/leave-setup', 'warn')]
 
 
 def act_load_leave(v, user):
@@ -815,10 +1013,18 @@ def s_payroll():
         'fills': ['Components, formulas and statutory schemes of the country', tr('Bank file of the country: {0}', BANK_FILES.get(pk, 'bank upload')), 'Payslip layout'],
         'fields': [
             field('components', 'Salary components', ' · '.join(SC.objects.order_by('id').values_list('name', flat=True)[:6]) or tr('None yet'), readonly=True),
-            field('structures', 'Salary structures', ' · '.join(SS.objects.order_by('id').values_list('name', flat=True)[:6]) or tr('None yet'), readonly=True),
-            field('cycle', 'Attendance cut-off', 'month' if not ps or ps.attendance_cycle_type == 'MONTH' else 'custom', 'select', [('month', 'Calendar month (1st – last day)'), ('custom', 'Custom cut-off')]),
-            field('cycle_start', 'Cut-off: from day', ps.cycle_start_day if ps and ps.cycle_start_day else 26, 'number'),
+            field('structures', 'Salary templates', ' · '.join(SS.objects.order_by('id').values_list('name', flat=True)[:6]) or tr('None yet'), readonly=True),
+            # v1.79.8 (#209): the cut-off day only for a custom cut-off; salary and WPS for the whole month; the pay date's month; the month in words
+            field('cycle', 'Leave and overtime count', 'month' if not ps or ps.attendance_cycle_type == 'MONTH' else 'custom', 'select',
+                  [('month', 'For the calendar month (1st – last day)'), ('custom', 'Up to a cut-off day')]),
+            dict(field('cycle_end', 'Cut-off day', ps.cycle_end_day if ps and ps.cycle_end_day else 25, 'number',
+                       help='Leave and overtime up to this day count in this month; after it, in next month\'s payslip.'), show_if={'key': 'cycle', 'value': 'custom'}),
+            dict(field('salary_period', 'Salary and WPS', _sp(ps), 'select', [('month', 'The whole month (recommended)'), ('window', 'Only the cut-off period')],
+                       help='The whole month: salary, joiners, leavers and the WPS file cover the 1st to the last day.'), show_if={'key': 'cycle', 'value': 'custom'}),
             field('payday', 'Pay date (day of the month)', ps.payday if ps and ps.payday else 28, 'number'),
+            field('pay_next_month', 'Pay date in', 'next' if _pnm(ps) else 'same', 'select', [('same', 'The same month'), ('next', 'The next month')]),
+            field('month_words', 'This month', _month_words(ps), readonly=True,
+                  help='Each group with its own cut-off or pay date (office staff, labour …): Payroll › Setup › Payroll rules.'),
             field('bank_file', 'Bank file', BANK_FILES.get(pk, 'Bank upload'), readonly=True, purple=True),
             field('payslip_language', 'Payslip', s.payslip_language if s else 'reader', 'select', M('PayrollPlus', 'PayrollPlusSettings').PAYSLIP_LANG if s else []),
             field('statutory', 'Statutory schemes', tr('{0} schemes', stat), readonly=True),
@@ -827,8 +1033,8 @@ def s_payroll():
                   help='The payroll auditor compares each payslip with last month, the contract and the attendance. When ticked, a run is '
                        'approved only after it was audited (Payroll › AI payroll auditor).'),
         ],
-        'links': [link('Salary components', 'salary-options/salary'), link('Salary structures', 'salary-options/salary-structure'),
-                  link('Pay structure', 'salary-options/pay-structure'), link('Statutory schemes', 'salary-options/statutory-schemes'),
+        'links': [link('Load defaults', 'salary-options/pay-structure?defaults=1'), link('Payroll rules', 'salary-options/pay-structure'), link('Salary components', 'salary-options/salary'),
+                  link('Salary templates', 'salary-options/salary-structure'), link('Statutory schemes', 'salary-options/statutory-schemes'),
                   link('Payroll controls', 'salary-options/payroll-controls')],
         'matrix': True,
         'info_only': not payroll_on(),
@@ -862,16 +1068,56 @@ def _audit_required():
         return False
 
 
+def _sp(ps):
+    try:
+        from PayrollPlus.payrules import options
+        return options(ps)['salary_period'] if ps else 'month'
+    except Exception:   # noqa: BLE001
+        return 'window'
+
+
+def _pnm(ps):
+    try:
+        from PayrollPlus.payrules import options
+        return bool(ps and options(ps)['pay_next_month'])
+    except Exception:   # noqa: BLE001
+        return False
+
+
+def _month_words(ps):
+    """v1.79.8 (#209): 'November 2026: salary 01/11/2026 – 30/11/2026 · leave and overtime 26/10/2026 – 25/11/2026 · paid 28/11/2026'"""
+    from zeo.tz import today
+    d = today()
+    if ps is None:
+        return tr('{0}: salary and leave for the calendar month', tr(d.strftime('%B')) + d.strftime(' %Y'))
+    try:
+        from PayrollPlus.payrules import describe
+        m = describe(ps, d.year, d.month)
+    except Exception:   # noqa: BLE001
+        return ''
+    out = tr('{0}: salary {1} – {2} · leave and overtime {3} – {4}', tr(d.strftime('%B')) + d.strftime(' %Y'), m['salary_from'], m['salary_to'], m['inputs_from'], m['inputs_to'])
+    return out + (' · ' + tr('paid {0}', m['pay_date']) if m.get('pay_date') else '')
+
+
 def save_payroll(v, user):
     ps = company_paystructure(create=True)
     if v.get('cycle') == 'custom':
-        d = _int(v.get('cycle_start') or 26, 1, 31, 'Cut-off: from day')
-        ps.attendance_cycle_type, ps.cycle_start_day, ps.cycle_end_day = 'CUSTOM', d, (d - 1) or 31
+        if v.get('cycle_end') not in (None, ''):   # v1.79.8 (#209): the cut-off day itself (leave and overtime up to it)
+            e = _int(v.get('cycle_end'), 1, 31, 'Cut-off day')
+        else:   # an older form: "from day"
+            e = (_int(v.get('cycle_start') or 26, 1, 31, 'Cut-off: from day') - 1) or 31
+        ps.attendance_cycle_type, ps.cycle_end_day, ps.cycle_start_day = 'CUSTOM', e, (e % 31) + 1
     elif v.get('cycle') == 'month':
         ps.attendance_cycle_type = 'MONTH'
     if v.get('payday') not in (None, ''):
         ps.payday = _int(v['payday'], 1, 31, 'Pay date (day of the month)')
     ps.save()
+    try:   # v1.79.8 (#209)
+        from PayrollPlus.payrules import save_options
+        save_options(ps.pk, salary_period=v.get('salary_period') if v.get('salary_period') in ('month', 'window') else None,
+                     pay_next_month=None if v.get('pay_next_month') not in ('same', 'next') else v.get('pay_next_month') == 'next')
+    except Exception:   # noqa: BLE001
+        log.exception('payroll rule options')
     s = pp_settings()
     if s is not None and v.get('payslip_language') in ('reader', 'en', 'en_ar'):
         s.payslip_language = v['payslip_language']
@@ -934,6 +1180,12 @@ def approval_rows():
     """One row per request type: the first chain's approvers (levels 1-3), how many other chains there are (per type /
     branch) and whether anything is set up."""
     rows, missing = [], []
+    try:   # v1.86.1 (BUG-001): the standard loan types and chains exist before the guide reads them (they were made only when the
+        # Loan types list was first opened, so the guide said "No types yet" and changed after a visit to that screen)
+        from PayrollManagement.views import ensure_loan_setup
+        ensure_loan_setup(cur_user())
+    except Exception:   # noqa: BLE001
+        pass
     for label, wf_model, lv_model, path in APPROVAL_TYPES:
         if not has(lv_model) or (wf_model and not has(wf_model)):
             continue
@@ -958,16 +1210,17 @@ def approval_rows():
             tfk = next((f for f in W_._meta.concrete_fields if f.is_relation and f.name in ('request_type', 'loan_type', 'asset_type')), None)
             if tfk is not None and not tfk.related_model.objects.exists():
                 types_none = True
-        first = chains[0] if chains else [tr('No types yet') if types_none else tr('Not set up')]
+        from .approval_defaults import no_approval_mode as _nam   # v1.88.0 (#203): nothing set up = approved as made
+        first = chains[0] if chains else [tr('No types yet') if types_none else (tr('No approval') if _nam() else tr('Not set up'))]
         cells = (first + [''] * 3)[:3]
         if len(first) > 3:
             cells[2] = cells[2] + ' …'
         note = '' if len(chains) < 2 else tr('+ 1 other chain (per type or branch)') if len(chains) == 2 else \
             tr('+ {0} other chains (per type or branch)', len(chains) - 1)
-        if types_none:
+        if types_none and not _nam():
             note = tr('Add a type first; "Set up the standard chains" then gives it the reporting manager.')
         rows.append({'cells': [tr(label)] + cells, 'link': MS + path, 'set': bool(chains) or types_none, 'note': note})
-        if not chains and not types_none:
+        if not chains and not types_none and not _nam():
             missing.append(tr(label))
     return rows, missing
 
@@ -976,10 +1229,11 @@ def s_approvals():
     rows, missing = approval_rows()
     s = pp_settings()
     try:
-        from .approval_defaults import missing as _missing
-        refused = [(tr(k), v) for k, v in _missing()]
+        from .approval_defaults import missing as _missing, no_approval_mode as _nam
+        mode = _nam()
+        refused = [] if mode else [(tr(k), v) for k, v in _missing()]   # v1.88.0 (#203): with no approval by default nothing is refused
     except Exception:
-        refused = []
+        refused, mode = [], False
     try:   # v1.56.1 the standard chains route requests to the reporting manager
         from EmpManagement.models import emp_master as _E
         no_mgr = _E.objects.filter(is_active=True, emp_reporting_manager__isnull=True).count()
@@ -997,13 +1251,16 @@ def s_approvals():
             'fields': [
                 field('segregation', 'Payroll: the preparer cannot approve', bool(s.segregation) if s else True, 'check'),
                 field('settlement_due_days', 'Final settlement due (days)', s.settlement_due_days if s else 14, 'number'),
-                field('wps_late_days', 'Salary paid by (day of the next month)', s.wps_late_days if s else 15, 'number'),
+                field('wps_late_days', 'WPS deadline: warn if salary is paid after day … of the next month', s.wps_late_days if s else 15, 'number'),
             ],
-            'actions': [{'key': 'standard_chains', 'label': tr('Switch on the approval hierarchy'),
-                         'help': tr('The reporting manager approves every request type from now on; add levels in the approval screens.')}],
+            'actions': ([{'key': 'make_no_approval', 'label': tr('Make these No approval'),
+                          'help': tr('{0} – they get "No approval" (approved as made); chains set up stay.', '; '.join(f'{k} ({", ".join(v)})' for k, v in refused))}]
+                        if refused else []) + [{'key': 'standard_chains', 'label': tr('Switch on the approval hierarchy'),
+                         'help': tr('Then choose who approves each request type (nothing changes by itself).') if mode else
+                         tr('The reporting manager approves every request type from now on; add levels in the approval screens.')}],
             'links': [link('HR features', 'settings/hr-features'), link('Payroll controls', 'salary-options/payroll-controls')],
             'checks': [
-                chk('no_chain', not refused, tr('Some request types have no set-up yet: {0} – use the button below or open HR settings › HR features.',
+                chk('no_chain', not refused, tr('Some request types have no set-up yet: {0} – use "Make these No approval" or open HR settings › HR features.',
                                                 '; '.join(f'{k} ({", ".join(v)})' for k, v in refused)), None),
                 chk('segregation', not payroll_on() or (s and s.segregation), 'Payroll approver is not the preparer: switch on the control.', MS + 'salary-options/payroll-controls', 'warn'),
             ],
@@ -1011,16 +1268,22 @@ def s_approvals():
     return {
         'fills': ['Suggested chains by company size', 'Delegation while an approver is on leave', 'Escalation days per request'],
         'approvals': rows,
+        # v1.88.0 (#203): the chain of each request type is chosen here (nothing changes until it is chosen and applied)
         'fields': [
             field('segregation', 'Payroll: the preparer cannot approve', bool(s.segregation) if s else True, 'check'),
             field('settlement_due_days', 'Final settlement due (days)', s.settlement_due_days if s else 14, 'number'),
-            field('wps_late_days', 'Salary paid by (day of the next month)', s.wps_late_days if s else 15, 'number'),
-        ],
-        'actions': [{'key': 'standard_chains', 'label': tr('Set up the standard chains'),
-                     'help': tr('The reporting manager approves every request type that has no chain yet; existing chains are kept.')}],
+            field('wps_late_days', 'WPS deadline: warn if salary is paid after day … of the next month', s.wps_late_days if s else 15, 'number'),
+        ] + _chain_fields(),
+        'actions': ([{'key': 'make_no_approval', 'label': tr('Make these No approval'),
+                      'help': tr('{0} – they get "No approval" (approved as made) and every new type or branch gets "No approval" too; chains set up stay.',
+                                 '; '.join(f'{k} ({", ".join(v)})' for k, v in refused))}] if refused else []) + [
+                    {'key': 'preview_chains', 'label': tr('Show what changes'),
+                     'help': tr('Choose No approval or Reporting manager for a request type above, then see what changes – nothing is saved.')},
+                    {'key': 'standard_chains', 'label': tr('Apply the chosen chains'),
+                     'help': tr('Only the request types with a choice change; "Keep as it is" leaves the chains. Approval levels: open the screen of the type.')}],
         'links': [link('Payroll controls', 'salary-options/payroll-controls'), link('Out of office (delegation)', 'settings/out-of-office')],
         'checks': [
-            chk('no_chain', not refused, tr('Requests are refused until these have a chain: {0} – use "Set up the standard chains".',
+            chk('no_chain', not refused, tr('Requests are refused or sent to the reporting manager because these have no chain: {0} – use "Make these No approval".',
                                             '; '.join(f'{k} ({", ".join(v)})' for k, v in refused)), None),
             chk('chains', not missing, tr('No approval chain set up yet: {0}.', ', '.join(missing)), None, 'warn'),
             chk('no_manager', not no_mgr, tr('{0} employees have no reporting manager – the reporting manager approves their requests, so their requests are refused until one is set.', no_mgr),
@@ -1035,13 +1298,64 @@ def act_standard_chains(v, user):
     if not feat('approvals'):   # v1.75.1 the button of a company without approval set-up switches the hierarchy on
         from ZeoApps.hrfeatures import save as _fsave
         _fsave({'approvals': True}, user)
+        from .approval_defaults import no_approval_mode as _nam
+        if _nam():   # v1.88.0 (#203): nothing changes by itself – the user chooses the chain of each request type
+            return tr('The approval hierarchy is on. Every request type is still "No approval": choose who approves each one below and apply it.')
         added = ensure(user=user)
         return tr('The approval hierarchy is on: the reporting manager approves every request type.') + (' ' + '; '.join(added) if added else '')
-    added = ensure(user=user)
-    return tr('Standard chains set up: {0}.', '; '.join(added)) if added else tr('Every request type already has a chain.')
+    # v1.88.0 (#203): only the request types the user chose change (before: the reporting manager for every type without a chain)
+    from .approval_defaults import apply_choices
+    ch = _chosen(v)
+    if not ch:
+        return tr('Choose No approval or Reporting manager for a request type first – nothing was changed.')
+    done = apply_choices(ch, user)
+    return tr('Chains changed: {0}.', '; '.join(done)) if done else tr('Nothing to change.')
+
+
+def _chain_fields():
+    """v1.88.0 (#203) one choice per request type (default: keep as it is) with what it is now"""
+    from .approval_defaults import CHOICES, KIND_LABEL, current
+    out = []
+    for i, (label, wf, _) in enumerate(CHOICES):
+        if not has(wf):
+            continue
+        cur = current(label)
+        from .approval_defaults import no_approval_mode as _nam
+        now = ', '.join(f'{tr(KIND_LABEL.get(k, k))} ({n})' for k, n in sorted(cur.items())) or (tr('No chain – approved as made') if _nam() else tr('No chain'))
+        out.append(field(f'chain_{i}', tr(label), 'keep', 'select', [('keep', 'Keep as it is'), ('no_approval', 'No approval'),
+                                                                     ('reporting_manager', 'Reporting manager')], help=tr('Now: {0}', now)))
+    return out
+
+
+def _chosen(v):
+    from .approval_defaults import CHOICES
+    out = {}
+    for i, (label, _, _) in enumerate(CHOICES):
+        k = (v or {}).get(f'chain_{i}')
+        if k in ('no_approval', 'reporting_manager'):
+            out[label] = k
+    return out
+
+
+def act_preview_chains(v, user):
+    from .approval_defaults import plan_choices
+    rows = plan_choices(_chosen(v))
+    if not rows:
+        return tr('Nothing would change – choose No approval or Reporting manager for a request type.')
+    return tr('Would change (not saved yet): {0}.', '; '.join(f'{tr(l)}: {a} → {b}' for l, a, b in rows))
+
+
+def act_make_no_approval(v, user):
+    from .approval_defaults import make_no_approval
+    before, added = make_no_approval(user)
+    return tr('"No approval" for: {0}. New types and branches get "No approval" from now on.', '; '.join(f'{tr(k)} ({", ".join(x)})' for k, x in before) or tr('nothing missing'))
 
 
 def save_approvals(v, user):
+    ch = _chosen(v)   # v1.88.0 (#203): a chain chosen per request type and saved with the step is applied too
+    if ch:
+        from .approval_defaults import apply_choices
+        apply_choices(ch, user)
     s = pp_settings()
     if s is None:
         return
@@ -1058,7 +1372,8 @@ def s_employees():
     E = employees()
     n = E.count()
     no_cat = E.filter(emp_ctgry_id__isnull=True).count() if n else 0
-    no_mgr = E.filter(emp_reporting_manager__isnull=True, emp_reports_to__isnull=True).count() if n else 0
+    # v1.105.4: one employee without a manager is the head of the company – only the others are a gap
+    no_mgr = max(0, E.filter(emp_reporting_manager__isnull=True, emp_reports_to__isnull=True).count() - 1) if n else 0
     iban = 0
     try:
         BD = M('EmpManagement', 'EmployeeBankDetail')
@@ -1087,10 +1402,12 @@ def s_employees():
             field('golive_rows', 'Employee exceptions (paid up to, unpaid days, gratuity start)', tr('{0} employees', G.objects.count()) if G else '0', readonly=True, purple=True),
             field('loans', 'Open loans and advances', tr('Imported – {0} loans', loans) if loans else tr('None'), readonly=True),
         ],
-        'links': [link('Employees (import)', 'sub-sidebar/employee-master'), link('Leave balances', 'leave-options/leave-master'),
+        'links': [link('Employees (import)', 'sub-sidebar/employee-master'), link('Leave balances', 'leave-options/leave-balance'),
                   link('Loans', 'salary-options/loans')],
         'template': 'golive',
+        'me': _me_state(),   # v1.80.4 (#213) the administrator's own employee record
         'checks': [
+            chk('me', me_linked(), 'Link your user to your employee record – create it or pick your row (step 11).', None, 'block'),
             chk('employees', n, 'Import the employees.', MS + 'sub-sidebar/employee-master'),
             chk('category', no_cat == 0, tr('{0} employees have no category.', no_cat), MS + 'sub-sidebar/employee-master'),
             chk('manager', no_mgr == 0, tr('{0} employees have no reporting manager.', no_mgr), MS + 'sub-sidebar/employee-master', 'warn'),
@@ -1296,7 +1613,7 @@ def s_golive():
         'blocking': out, 'warnings': warn, 'accepted': g.accepted or {},
         'trial': {'id': trial.pk, 'name': trial.name, 'status': trial.status} if trial else None,
         'info': [tr(x) for x in GAPS],
-        'live_at': g.live_at.isoformat() if g.live_at else None,
+        'live_at': _zt_local(g.live_at).isoformat() if g.live_at else None,
         'links': [link('Payroll runs', 'salary-options/pay-roll'), link('AI payroll auditor', 'zeo-ai/payroll-auditor'), link('Test company', 'settings/test-company')],
         'checks': [chk('trial', not payroll_on() or trial, 'Run a trial payroll for the first month and check it.', MS + 'salary-options/pay-roll', 'warn')],
     }
@@ -1331,8 +1648,8 @@ STATE = {'start': s_start, 'company': s_company, 'branches': s_branches, 'number
          'users': s_users, 'modules': s_modules, 'communication': s_communication, 'golive': s_golive}
 SAVE = {'start': save_start, 'company': save_company, 'numbering': save_numbering, 'time': save_time, 'payroll': save_payroll,
         'approvals': save_approvals, 'employees': save_employees, 'modules': save_modules, 'communication': save_communication}
-ACTIONS = {'standard_chains': act_standard_chains, 'country_defaults': act_country_defaults, 'load_org': act_load_org, 'load_time': act_load_time, 'confirm_eid': act_confirm_eid, 'load_leave': act_load_leave,
-           'invite': act_invite, 'test_mail': act_test_mail}
+ACTIONS = {'standard_chains': act_standard_chains, 'preview_chains': act_preview_chains, 'make_no_approval': act_make_no_approval, 'country_defaults': act_country_defaults, 'load_org': act_load_org, 'load_time': act_load_time, 'confirm_eid': act_confirm_eid, 'load_leave': act_load_leave,
+           'invite': act_invite, 'test_mail': act_test_mail, 'link_me': act_link_me, 'create_me': act_create_me}
 
 
 # ====================================================================== progress
@@ -1386,11 +1703,13 @@ def overview(full=False):
             copied = {'source': c.get('source') or '', 'branch': c.get('branch') or '', 'new_branch': c.get('new_branch') or ''}
     except Exception:
         copied = None
-    return {'steps': rows, 'current': g.current or 'start', 'done': done, 'total': len(rows), 'live_at': g.live_at.isoformat() if g.live_at else None,
+    return {'steps': rows, 'current': g.current or 'start', 'done': done, 'total': len(rows), 'live_at': _zt_local(g.live_at).isoformat() if g.live_at else None,
             'opened_at': g.opened_at.isoformat() if g.opened_at else None, 'copied_from': copied}
 
 
-def step(key):
+def step(key, user=None):
+    if user is not None:
+        set_user(user)
     if key not in STATE:
         raise GuideError(tr('Not found.'), status=404)
     key, no, title, stage, can_skip, optional = BY_KEY[key]
@@ -1404,9 +1723,13 @@ def post(key, data, user, base_url=''):
     """{action: save | skip | <step action> | go_live, values: {...}} → (message, step state)."""
     if key not in STATE:
         raise GuideError(tr('Not found.'), status=404)
+    set_user(user)
     action = data.get('action') or 'save'
     v = data.get('values') or {}
     g = guide()
+    # v1.80.4 (#213): the administrator's own employee record is mandatory – step 11 cannot be completed, nor go-live forced, without it
+    if ((key == 'employees' and action in ('complete', 'next')) or (key == 'golive' and action in ('go_live', 'complete'))) and not me_linked():
+        raise GuideError(tr('Link your user to your employee record first (step 11 › Your employee record).'))
     msg = ''
     if action == 'skip':
         if not BY_KEY[key][4]:

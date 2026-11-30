@@ -66,15 +66,26 @@ def report_json(cr, user=None):
 
 class MetaView(Base):
     def get(self, request):
-        from DashboardManagement.reports import REPORTS, _allowed
-        reports = [{'key': k, 'title': v[0], 'section': v[1], 'period': v[4]} for k, v in REPORTS.items() if _allowed(self.c, v[5])]
-        try:   # v1.53.1 report names in the user's language
-            from Translations.reports import localize_list
-            reports = localize_list(reports, request)
-        except Exception:
-            pass
+        from DashboardManagement.reports import REPORTS, ReportListView, _allowed
+        try:   # v1.105.4 the reports of the report centre (its titles, the apps of the company, its country and organisation fields; the
+            # designed statements and the CRM industry reports too) – the designer offered reports the company does not have
+            listed = ReportListView().get(request).data.get('reports') or []
+            reports = [{'key': r['key'], 'title': r['title'], 'section': r.get('section') or '', 'period': r.get('period')} for r in listed
+                       if not str(r['key']).startswith('c-')]
+        except Exception:   # noqa: BLE001
+            reports = [{'key': k, 'title': v[0], 'section': v[1], 'period': v[4]} for k, v in REPORTS.items() if _allowed(self.c, v[5])]
+            try:   # v1.53.1 report names in the user's language
+                from Translations.reports import localize_list
+                reports = localize_list(reports, request)
+            except Exception:
+                pass
         reports += [{'key': r['key'], 'title': r['title'], 'section': r['section'], 'period': r['period'], 'custom': True} for r in B.listing(request, self.c)]
-        return Response({'models': B.models_for(self.c), 'reports': sorted(reports, key=lambda r: (r['section'], r['title'])),
+        try:
+            from . import defaults as _df
+            places = _df.places()
+        except Exception:   # noqa: BLE001
+            places = []
+        return Response({'places': places, 'models': B.models_for(self.c), 'reports': sorted(reports, key=lambda r: (r['section'], r['title'])),
                          'groups': _groups(), 'ops': B.OPS, 'periods': [{'key': k, 'label': l} for k, l in D.PERIODS], 'admin': self.c.admin})
 
 
@@ -164,6 +175,13 @@ def dash_json(db, user, c=None, full=False):
     out = {'id': db.pk, 'name': db.name, 'description': db.description, 'shared': db.shared, 'groups': db.groups, 'owner': _owner(db.owner),
            'owner_id': db.owner_id, 'can_edit': db.owner_id == user.pk or bool(c and c.admin), 'cards_count': len(db.cards or []), 'updated_at': db.updated_at,
            'suite': _suite(db.cards or []), 'options': db.options or {}}   # v1.62.0 reports: the HRMS report centre opens an HR dashboard first
+    try:   # v1.105.4 where this dashboard is the default: for everybody (the company) and for this user
+        from .models import DashboardDefault
+        from . import defaults as _df
+        out['default_for'] = sorted(DashboardDefault.objects.filter(dashboard_id=db.pk).values_list('key', flat=True))
+        out['my_default_for'] = sorted(k for k, v in _df.my_defaults(user).items() if v == db.pk)
+    except Exception:   # noqa: BLE001
+        out['default_for'], out['my_default_for'] = [], []
     if full:
         out['cards'] = db.cards or []
         if c is not None:   # v1.73.6: the cards this person may run – the others are hidden (kept when the owner saves)
@@ -174,11 +192,22 @@ def dash_json(db, user, c=None, full=False):
 def may_run(c, key):
     """v1.73.6: may the person (AccessControl ctx) run the report of a card? Report-builder reports (c-<id>) check themselves."""
     key = str(key or '')
-    if key.startswith('c-'):
+    if key.startswith(('c-', 'gl-fr-', 'crmx-')):   # v1.105.4 the designed statements and the CRM industry reports check themselves when run
         return True
     from DashboardManagement.reports import REPORTS, _allowed
     spec = REPORTS.get(key)
-    return bool(spec) and _allowed(c, spec[5])
+    if not spec or key in _hidden_reports():   # v1.105.4 a report of an app the company does not have (or not of its country): no card
+        return False
+    return _allowed(c, spec[5])
+
+
+def _hidden_reports():
+    """v1.105.4 the reports the report centre hides in this company (apps not active, country, organisation fields)"""
+    try:
+        from DashboardManagement.reports import _apps_hidden, _country_hidden, _org_hidden
+        return set(_org_hidden()) | set(_country_hidden()) | set(_apps_hidden())
+    except Exception:   # noqa: BLE001
+        return set()
 
 
 def usable(db, user, c):
@@ -319,7 +348,58 @@ class AppDashboardView(Base):
     """v1.73.6: GET /insights/api/dashboards/for-app/<app>/ – the default dashboard of an app (for "View dashboard" on its home)."""
     def get(self, request, app):
         from . import defaults
-        db = defaults.for_app(app)
+        db = defaults.for_app(app, request.user)
+        if db is None and self.c.admin:   # v1.105.4 the dashboards of the apps added since (made once, as on Reports › Dashboards)
+            try:
+                defaults.ensure(request.user)
+                db = defaults.for_app(app, request.user)
+            except Exception:   # noqa: BLE001
+                db = None
         if db is None or not B.visible(db, request.user, self.c) or not usable(db, request.user, self.c):
             return Response({'id': None})
         return Response({'id': db.pk, 'name': db.name})
+
+
+class DashboardDefaultView(Base):
+    """v1.105.4 POST /insights/api/dashboards/<pk>/default/ {place, scope: me | company} – this dashboard opens first there: for me, or for
+    everybody (an administrator; the dashboard must be shared). DELETE (same body or ?place=&scope=) – back to the standard one."""
+    def _args(self, request):
+        d = request.data if request.method == 'POST' else (request.data or request.query_params)
+        from . import defaults
+        place = defaults.place_key(d.get('place') or '')
+        scope = 'company' if d.get('scope') == 'company' else 'me'
+        return place, scope, {x['key'] for x in defaults.places()}
+
+    def post(self, request, pk):
+        from . import defaults
+        from .models import DashboardDefault
+        db = CustomDashboard.objects.filter(pk=pk).first()
+        if db is None or not B.visible(db, request.user, self.c):
+            return bad('Not found.', 404)
+        place, scope, ok = self._args(request)
+        if place not in ok:
+            return bad('Choose where the dashboard opens first.')
+        if scope == 'company':
+            if not self.c.admin:
+                return bad('Only an administrator makes a dashboard the default for everybody.', 403)
+            if db.shared == 'me':
+                return bad('Share the dashboard first (Customize › Who sees it) – a default for everybody must be seen by them.')
+            DashboardDefault.objects.update_or_create(key=place, defaults={'dashboard_id': db.pk})
+        else:
+            defaults.set_my_default(request.user, place, db.pk)
+        return Response(dash_json(db, request.user, self.c, full=True))
+
+    def delete(self, request, pk):
+        from . import defaults
+        from .models import DashboardDefault
+        db = CustomDashboard.objects.filter(pk=pk).first()
+        if db is None:
+            return bad('Not found.', 404)
+        place, scope, ok = self._args(request)
+        if scope == 'company':
+            if not self.c.admin:
+                return bad('Only an administrator changes the default for everybody.', 403)
+            DashboardDefault.objects.filter(key=place, dashboard_id=db.pk).update(dashboard_id=None)
+        elif defaults.my_defaults(request.user).get(place) == db.pk:
+            defaults.set_my_default(request.user, place, None)
+        return Response(dash_json(db, request.user, self.c, full=True))

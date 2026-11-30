@@ -208,6 +208,12 @@ def present(key, columns, rows, totals, request=None, has_employee=None):
                 c['fmt'] = 'datetime'
         elif t == 'number':
             c['fmt'] = _fmt(k, c.get('label') or '', vals)
+            # v1.105.3 (accounting test): in the accounting reports the opening and closing balances showed as "-1,606.5" and "0" beside
+            # "3,685.50" – every amount column of an accounting report now has two decimals (counts, days and rates stay as they are)
+            if str(key).startswith('gl-') and c['fmt'] in ('int', 'dec') and not NOT_MONEY.search(c.get('label') or '') \
+                    and k not in ('items', 'days', 'periods', 'months', 'n', 'count', 'rows', 'seq', 'qty', 'quantity', 'rate', 'units', 'lines',
+                                  'branches', 'number', 'year', 'week', 'month', 'to_sort', 'ratio'):
+                c['fmt'] = 'money'
         else:
             if any(isinstance(v, dtime) for v in vals):   # times without seconds
                 for r in rows:

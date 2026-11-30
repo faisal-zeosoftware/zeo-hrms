@@ -757,3 +757,19 @@ class EmployeePension(models.Model):
     note = models.CharField(max_length=255, blank=True, default='')
     updated_by_id = models.IntegerField(null=True, blank=True)
     updated_at = models.DateTimeField(auto_now=True)
+
+
+class PayRuleOption(models.Model):
+    """v1.79.8 (#209): options of a payroll rule (PayrollManagement.PayStructure) kept beside it (no change to the core table).
+    salary_period: 'month' = salary, pro-rata and WPS for the whole calendar month; the cut-off only decides which leave, overtime,
+                   absence and late inputs count (after the cut-off they go to next month's payslip);
+                   'window' = the whole payslip on the cut-off window (the behaviour before 1.79.8, kept for existing rules).
+    pay_next_month: the pay date (PayStructure.payday) falls in the month after the salary month (e.g. labour paid on the 1st)."""
+    structure_id = models.PositiveIntegerField(unique=True)
+    salary_period = models.CharField(max_length=10, default='window', choices=[('month', 'Whole month'), ('window', 'Cut-off window')])
+    pay_next_month = models.BooleanField(default=False)
+    pay_calendar_id = models.PositiveIntegerField(null=True, blank=True, help_text='v1.80.2 (#217): the pay calendar of a rule paid weekly / every two weeks / twice a month')
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        verbose_name = 'payroll rule option'

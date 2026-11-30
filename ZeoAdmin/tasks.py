@@ -59,6 +59,10 @@ def daily(schema=None):
         from ZeoApps.services import is_active
         return eid_reminder() if is_active('hrms') else 'no HR'
     out['eid'] = _each(_eid, 'ZeoAdmin_setupguide', schema)
+    def _occ():   # v1.87.0 (#202) leave grants by occasion (the last 7 days, so a missed day is caught up) and the lapse of unused days
+        from LeavePolicy.occasions import daily as occ_daily
+        return occ_daily()
+    out['leave_occasions'] = _each(_occ, 'LeavePolicy_leaveoccasion', schema)
     if schema is None:   # v1.54.0 Active Directory: new users, groups and disabled accounts every night
         try:
             from ZeoCloud.directory import nightly
@@ -81,6 +85,11 @@ def history_nightly(schema=None):
     """v1.62.0 log and history cleaning of the companies that switched the nightly job on; the shared staging / temporary files."""
     from .history import clean_server_files, nightly
     out = _each(nightly, 'ZeoAdmin_historypolicy', schema)
+
+    def _compact():   # v1.105.7 the tables of archives deleted for good are compacted at night (space back to the disk)
+        from .archive import compact, settings_row
+        return compact() if settings_row().compact_nightly else 0
+    out['archive_compact'] = _each(_compact, 'ZeoAdmin_archivebatch', schema)
     if schema is None:
         try:
             out['server_files'] = clean_server_files()

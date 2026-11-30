@@ -122,26 +122,34 @@ def render(request, key, data, shown):
 
 def _statement_body(rows, sale, with_pdc, fc, cur, on):
     show_fc = fc == 'show'
-    items = [r for r in rows if r.get('section') == 'Open items']
-    pdcs = [r for r in rows if r.get('section') not in ('Open items', 'Balance')]
-    th = ('<tr><th>Date</th><th>Document</th><th>Number</th><th>Reference</th><th>Due date</th><th class="n">Overdue (days)</th>'
+    br_ = any(r.get('branch') for r in rows)   # v1.79.6 a head office with its branches: a Branch column (and a subtotal per branch)
+    items = [r for r in rows if r.get('section') in ('Open items', 'Branch total')]
+    pdcs = [r for r in rows if r.get('section') not in ('Open items', 'Balance', 'Branch total')]
+    th = ('<tr>' + ('<th>Branch</th>' if br_ else '') + '<th>Date</th><th>Document</th><th>Number</th><th>Reference</th><th>Due date</th><th class="n">Overdue (days)</th>'
           + ('<th>Currency</th><th class="n">Open in currency</th>' if show_fc else '') + f'<th class="n">Outstanding ({E(cur)})</th></tr>')
     trs = []
     age = OrderedDict((k, 0.0) for k in ('Not due', '1–30 days', '31–60 days', '61–90 days', 'Over 90 days'))
     tot = 0.0
+    bcol = '<td></td>' if br_ else ''
     for r in items:
+        if r.get('section') == 'Branch total':
+            trs.append(f'<tr class="sub"><td colspan="{(8 if show_fc else 6) + (1 if br_ else 0)}">Total {E(str(r.get("branch") or ""))}'
+                       + (f' (post-dated cheques {_money(r.get("_pdct"))}, net {_money(r.get("net"))})' if r.get('_pdct') else '')
+                       + f'</td><td class="n">{_money(r.get("_out"))}</td></tr>')
+            continue
+        bcol = f'<td>{E(str(r.get("branch") or ""))}</td>' if br_ else ''
         v = float(r.get('outstanding') or 0)
         tot += v
         d = r.get('days') or 0
         k = 'Not due' if d <= 0 else '1–30 days' if d <= 30 else '31–60 days' if d <= 60 else '61–90 days' if d <= 90 else 'Over 90 days'
         age[k] += v
-        trs.append(f'<tr><td>{_d(r.get("date"))}</td><td>{E(str(r.get("type") or ""))}</td><td>{E(str(r.get("number") or ""))}</td>'
+        trs.append(f'<tr>{bcol}<td>{_d(r.get("date"))}</td><td>{E(str(r.get("type") or ""))}</td><td>{E(str(r.get("number") or ""))}</td>'
                    f'<td>{E(str(r.get("reference") or ""))}</td><td>{_d(r.get("due"))}</td><td class="n">{r.get("days") or ""}</td>'
                    + (f'<td>{E(str(r.get("currency") or ""))}</td><td class="n">{_money(r.get("amount_currency"))}</td>' if show_fc else '')
                    + f'<td class="n">{_money(v)}</td></tr>')
     if not trs:
-        trs.append(f'<tr><td colspan="{9 if show_fc else 7}">Nothing open on the date.</td></tr>')
-    trs.append(f'<tr class="tot"><td colspan="{8 if show_fc else 6}">Total outstanding</td><td class="n">{_money(tot)}</td></tr>')
+        trs.append(f'<tr><td colspan="{(9 if show_fc else 7) + (1 if br_ else 0)}">Nothing open on the date.</td></tr>')
+    trs.append(f'<tr class="tot"><td colspan="{(8 if show_fc else 6) + (1 if br_ else 0)}">Total outstanding</td><td class="n">{_money(tot)}</td></tr>')
     out = f'<table><thead>{th}</thead><tbody>{"".join(trs)}</tbody></table>'
     out += ('<table class="age"><thead><tr>' + ''.join(f'<th>{E(k)}</th>' for k in age) + '<th>Total</th></tr></thead><tbody><tr>'
             + ''.join(f'<td>{_money(v)}</td>' for v in age.values()) + f'<td><b>{_money(tot)}</b></td></tr></tbody></table>')
@@ -152,12 +160,15 @@ def _statement_body(rows, sale, with_pdc, fc, cur, on):
         for r in pdcs:
             v = float(r.get('pdc') or 0)
             ptot += v
-            prs.append(f'<tr><td>{E(str(r.get("type") or "").replace("Cheque ", ""))}</td><td>{_d(r.get("due"))}</td><td>{E(str(r.get("reference") or "").split(" · against ")[0])}</td>'
-                       f'<td>{E(str(r.get("number") or ""))}</td><td>{E((str(r.get("reference") or "").split(" · against ") + [""])[1] if " · against " in str(r.get("reference") or "") else str(r.get("reference") or "").replace("against ", ""))}</td>'
+            ref = str(r.get("reference") or "")
+            bank = r.get('_bank') if '_bank' in r else (ref.split(" · against ")[0] if not ref.startswith("against ") else "")   # v1.79.6 the bank and the documents apart
+            against = r.get('_against') if '_against' in r else (ref.split(" · against ", 1)[1] if " · against " in ref else ref.replace("against ", ""))
+            prs.append(f'<tr>' + (f'<td>{E(str(r.get("branch") or ""))}</td>' if br_ else '') + f'<td>{E(str(r.get("type") or "").replace("Cheque ", ""))}</td><td>{_d(r.get("due"))}</td>'
+                       f'<td>{E(str(bank or ""))}</td><td>{E(str(r.get("number") or ""))}</td><td>{E(str(against or ""))}</td>'
                        + (f'<td>{E(str(r.get("currency") or ""))}</td><td class="n">{_money(r.get("amount_currency"))}</td>' if show_fc else '')
                        + f'<td class="n">{_money(v)}</td></tr>')
-        prs.append(f'<tr class="tot"><td colspan="{7 if show_fc else 5}">Total post-dated cheques</td><td class="n">{_money(ptot)}</td></tr>')
-        out += (f'<div class="pdc"><h2>{E(word)}</h2><table><thead><tr><th>Cheque no.</th><th>Cheque date</th><th>Bank</th><th>{"Receipt" if sale else "Payment"}</th><th>Against</th>'
+        prs.append(f'<tr class="tot"><td colspan="{(7 if show_fc else 5) + (1 if br_ else 0)}">Total post-dated cheques</td><td class="n">{_money(ptot)}</td></tr>')
+        out += (f'<div class="pdc"><h2>{E(word)}</h2><table><thead><tr>' + ('<th>Branch</th>' if br_ else '') + f'<th>Cheque no.</th><th>Cheque date</th><th>Bank</th><th>{"Receipt" if sale else "Payment"}</th><th>Against</th>'
                 + ('<th>Currency</th><th class="n">Amount in currency</th>' if show_fc else '') + f'<th class="n">Amount ({E(cur)})</th></tr></thead><tbody>{"".join(prs)}</tbody></table></div>')
     net = tot - ptot
     word = 'Less post-dated cheques received' if sale else 'Less post-dated cheques issued'
@@ -173,14 +184,15 @@ def _statement_body(rows, sale, with_pdc, fc, cur, on):
 
 def _ledger_body(rows, fc, cur):
     show_fc = fc == 'show'
-    th = ('<tr><th>Date</th><th>Transaction</th><th>Number</th><th>Reference</th><th>Description</th>'
+    br_ = any(r.get('branch') for r in rows)   # v1.79.6 a head office with its branches
+    th = ('<tr>' + ('<th>Branch</th>' if br_ else '') + '<th>Date</th><th>Transaction</th><th>Number</th><th>Reference</th><th>Description</th>'
           + ('<th>Currency</th><th class="n">Amount in currency</th>' if show_fc else '')
           + f'<th class="n">Debit ({E(cur)})</th><th class="n">Credit ({E(cur)})</th><th class="n">Balance ({E(cur)})</th></tr>')
     trs = []
     for r in rows:
         t = str(r.get('type') or '')
-        cls = ' class="sub"' if t in ('Opening balance', 'Closing balance') else ''
-        trs.append(f'<tr{cls}><td>{_d(r.get("date"))}</td><td>{E(t)}</td><td>{E(str(r.get("number") or ""))}</td><td>{E(str(r.get("reference") or ""))}</td>'
+        cls = ' class="sub"' if t in ('Opening balance', 'Closing balance', 'Branch opening balance', 'Branch closing balance') else ''
+        trs.append(f'<tr{cls}>' + (f'<td>{E(str(r.get("branch") or ""))}</td>' if br_ else '') + f'<td>{_d(r.get("date"))}</td><td>{E(t)}</td><td>{E(str(r.get("number") or ""))}</td><td>{E(str(r.get("reference") or ""))}</td>'
                    f'<td>{E(str(r.get("description") or ""))}</td>'
                    + (f'<td>{E(str(r.get("currency") or "") if r.get("amount_currency") is not None else "")}</td><td class="n">{_money(r.get("amount_currency"))}</td>' if show_fc else '')
                    + f'<td class="n">{_money(r.get("debit"))}</td><td class="n">{_money(r.get("credit"))}</td><td class="n">{_money(r.get("balance"))}</td></tr>')

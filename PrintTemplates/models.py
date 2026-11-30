@@ -88,8 +88,10 @@ class PrintDefault(models.Model):   # v1.62.0 print
     branch_id = models.IntegerField(null=True, blank=True, help_text='empty = every branch')
     language = models.CharField(max_length=2, blank=True, default='', help_text="empty = any language; 'en' / 'ar'")
     template = models.ForeignKey(PrintTemplate, on_delete=models.CASCADE, related_name='defaults')
+    # v1.103.0 one customer's / supplier's own design (ZeoMasters.Partner id; the Sales, Purchase and Accounting documents)
+    partner_id = models.IntegerField(null=True, blank=True, db_index=True, help_text='empty = every customer / supplier')
     updated_by_id = models.IntegerField(null=True, blank=True)
     updated_at = models.DateTimeField(auto_now=True)
 
     class Meta:
-        unique_together = [('doc_type', 'branch_id', 'language')]
+        unique_together = [('doc_type', 'branch_id', 'language', 'partner_id')]

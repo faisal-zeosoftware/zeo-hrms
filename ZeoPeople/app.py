@@ -1124,3 +1124,33 @@ app.reg(Reg('key_result', KeyResult, 'Key result', 'Key results', 'Goals',
                                  ('confidence', 'Confidence', 'choice:on_track=On track|at_risk=At risk|off_track=Off track', True),
                                  ('note', 'What changed', 'text', False)))],
             help='A key result measures an objective: from a start value to a target (or done / not done). Check in to record the current value.'))
+
+
+# ------------------------------------------------------------------ v1.101.2 Settings › Features: a simple start (keep this block last)
+# A new company sees forms and e-signature; benefits, surveys, recognition, 360° reviews and goals are features (Settings › Features);
+# a company that already uses one keeps it.
+from zeo.appkit.features import Feature as _F, regs_used as _used   # noqa: E402
+
+app.features = [
+    _F('forms', 'Forms', 'Forms', 'Own forms (requests, declarations, checklists) filled in by the employees.', standard=True, regs=('form_template', 'form_submission'),
+       in_use=_used(app, 'form_submission')),
+    _F('esign', 'E-signature', 'E-signature', 'Documents sent to employees to sign.', standard=True, regs=('sign_request',), in_use=_used(app, 'sign_request')),
+    _F('benefits', 'Benefits', 'Benefits', 'Benefit plans (medical, education, housing), enrolments and claims.', regs=('benefit_plan', 'enrolment', 'claim'),
+       in_use=_used(app, 'enrolment', 'claim')),
+    _F('surveys', 'Surveys', 'Surveys', 'Engagement and pulse surveys.', regs=('survey',),
+       in_use=lambda: app.regs['survey'].model.objects.exclude(number='SRV-TEMPLATE').count()),   # not the pack's template
+    _F('recognition', 'Recognition and rewards', 'Recognition', 'Awards, recognitions between colleagues and rewards.', regs=('award', 'recognition', 'reward'),
+       in_use=_used(app, 'recognition')),
+    _F('reviews', '360° reviews and development plans', '360° reviews', 'Competencies, 360° reviews with reviewers, development plans.',
+       regs=('competency', 'review_360', 'reviewer', 'development_plan'), in_use=_used(app, 'review_360', 'development_plan')),
+    _F('goals', 'Goals (OKR)', 'Goals', 'Objectives and key results with check-ins.', regs=('okr', 'key_result'), in_use=_used(app, 'okr')),
+]
+app.presets = {'all': ('Everything', tuple(f.key for f in app.features))}
+
+
+# ------------------------------------------------------------------ v1.105.3 guided workflows (a 360° reviewer could not decline)
+from zeo.appkit.flows import step as _st, steps as _steps   # noqa: E402
+_steps(app, 'reviewer', [
+    _st('decline', 'Declined', 'declined', ('pending',), style='danger'),
+    _st('reinvite', 'Ask again', 'pending', ('declined',)),
+], lock=False)

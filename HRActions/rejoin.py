@@ -120,7 +120,13 @@ def plan(rj, treatment, leave_type_id=None, count='working'):
         from LeavePolicy.engine import balance_row
         bal = float(balance_row(emp.pk, lt.pk).balance or 0)
         take = g['days'] if treatment == 'leave' else min(g['days'], max(bal, 0))
-        if treatment == 'leave' and bal < g['days'] and not lt.negative:
+        try:   # v1.87.0 (#201): "below zero" is on the employee's policy line
+            from LeavePolicy.engine import line_for as _lf
+            _ln = _lf(emp, lt.pk)
+            _neg = bool(lt.negative or (_ln is not None and _ln.allow_negative))
+        except Exception:   # noqa: BLE001
+            _neg = bool(lt.negative)
+        if treatment == 'leave' and bal < g['days'] and not _neg:
             out['problems'].append(f'Only {bal:g} days of {lt.name} – choose "balance first, rest unpaid" or another leave type.')
         out['lines'].append(f'{take:g} day(s) as {lt.name} (balance {bal:g} → {bal - take:g}).')
         if treatment == 'split' and g['days'] - take > 0:

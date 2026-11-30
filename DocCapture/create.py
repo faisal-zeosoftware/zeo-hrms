@@ -7,7 +7,7 @@ from decimal import Decimal, InvalidOperation
 from django.db import transaction
 
 TARGETS = {'sales_quote': ('quote',), 'sales_order': ('order', 'quote'), 'purchase_quote': ('po', 'rfq_quote'),
-           'purchase_request': ('request', 'rfq', 'po'), 'price_list': ('price_list',)}
+           'purchase_request': ('request', 'rfq', 'po'), 'price_list': ('price_list',), 'supplier_bill': ('bill',)}   # v1.96.0 (#242)
 
 
 class CaptureError(Exception):
@@ -41,6 +41,9 @@ def rights(request, kind, target):
         from ZeoSales.app import USERS, app
         return app, app.activated() and app.any(request, *USERS)
     from ZeoPurchase.app import BUY, MGR, REQ, app
+    if target == 'bill':   # v1.96.0 (#242) the bill is entered by accounts payable
+        from ZeoPurchase.app import AP
+        return app, app.activated() and app.any(request, *AP)
     if target == 'price_list':   # master data: the Purchase manager, with Supplier prices switched on
         from .pricelist import feature_on
         return app, app.activated() and app.any(request, *MGR) and feature_on()
@@ -217,6 +220,8 @@ def _purchase(request, app, job, payload, partner, target):
         return {'target': 'purchase.rfq', 'id': q.pk, 'number': q.number, 'link': f'/main-sidebar/zeo-purchase/r/rfq/{q.pk}',
                 'message': f'RFQ {q.number} created for {len(lines)} item(s), {len(sups)} supplier(s).'}
     must(partner is not None, 'Choose the supplier (or add it as a new supplier).', 'partner')
+    if target == 'bill':
+        return _bill(request, app, job, payload, partner)
     upd = bool(payload.get('update_prices')) and may_update_prices(request)
     vfrom, vto, lead = ddate(payload.get('valid_from')) or ddate(payload.get('date')), ddate(payload.get('valid_until')), payload.get('lead_days')
     if target == 'price_list':
@@ -283,3 +288,72 @@ def _purchase(request, app, job, payload, partner, target):
                                       valid_from=vfrom, valid_to=vto)).capitalize() + '.'
     return {'target': 'purchase.order', 'id': o.pk, 'number': o.number, 'link': f'/main-sidebar/zeo-purchase/r/order/{o.pk}',
             'message': f'Purchase order {o.number} created as a draft ({o.total:,.2f}) – check it and submit it for approval.' + pl}
+
+
+# ------------------------------------------------------------------ v1.96.0 (#242) supplier bills
+def find_order(partner, payload, text=''):
+    """the supplier's purchase order the bill is for: chosen, else a PO number written on the bill, else the supplier's only order still to bill"""
+    import re
+    from ZeoPurchase.models import Order
+    open_ = Order.objects.filter(supplier=partner, status__in=('approved', 'sent', 'part_received', 'received'))
+    pid = payload.get('po_id')
+    if str(pid or '').isdigit():
+        o = Order.objects.filter(pk=int(pid)).first()
+        must(o is not None and o.supplier_id == partner.pk, 'The purchase order chosen is not one of this supplier.', 'po_id')
+        return o, 'chosen'
+    hay = ' '.join(str(payload.get(k) or '') for k in ('reference', 'po_number', 'notes')) + ' ' + (text or '')
+    for o in open_.order_by('-date'):
+        if o.number and re.search(r'(?<![A-Za-z0-9])' + re.escape(o.number) + r'(?![0-9])', hay):
+            return o, f'PO number {o.number} on the bill'
+    left = [o for o in open_ if any(Decimal(ln.qty) > ln.billed_qty for ln in o.lines.all())]
+    if len(left) == 1:
+        return left[0], 'the only order of the supplier still to bill'
+    return None, ''
+
+
+def bill_lines(o, lines):
+    """the bill's lines on the order lines: by item, else by description; the quantity and price as billed"""
+    out, extra = [], []
+    pool = list(o.lines.select_related('product'))
+    used = set()
+    for l in lines:
+        ln = next((x for x in pool if x.pk not in used and l['product'] and x.product_id == l['product']), None)
+        if ln is None and l['description']:
+            d = l['description'].strip().lower()
+            ln = next((x for x in pool if x.pk not in used and (x.description or '').strip().lower() == d), None)
+        if ln is None:
+            extra.append(l['description'] or str(l['product']))
+            continue
+        used.add(ln.pk)
+        price = l['price'] * (1 - l['discount'] / 100) / (1 - Decimal(ln.discount or 0) / 100) if l['price'] is not None else Decimal(ln.price)
+        out.append({'line': ln.pk, 'qty': str(l['qty']), 'price': str(price.quantize(Decimal('0.000001')))})
+    return out, extra
+
+
+def _bill(request, app, job, payload, partner):
+    """the supplier's invoice as a purchase bill: matched to the order (price) and the receipts (quantity) – the three-way match; the same invoice
+    number twice refused; a mismatch stops it unless the payables manager accepts it"""
+    from ZeoPurchase import services as S
+    from ZeoPurchase.app import MGR
+    ref = str(payload.get('reference') or '').strip()[:60]
+    must(ref, "Enter the supplier's invoice number.", 'reference')
+    dup = S.duplicate_bill(partner.pk, ref)
+    must(not dup, f'{partner} invoice {ref} is entered already ({dup}).', 'reference')
+    o, how = find_order(partner, payload, job.text or '')
+    must(o is not None, f'Choose the purchase order of {partner} this invoice is for (no PO number was found on it).', 'po_id')
+    lines = _lines(payload, need_product=False, request=request, kind=job.kind, job=job)
+    rows, extra = bill_lines(o, lines)
+    must(rows, f'None of the invoice lines is on {o.number} – check the matches.', 'lines')
+    _, problems = S.match(o, rows)
+    force = bool(payload.get('accept_differences')) and app.any(request, *MGR)
+    must(not problems or force, 'The invoice does not match the order and the receipts: ' + ' '.join(problems)
+         + ' A purchase manager can accept the differences.', 'lines')
+    b = S.bill(o, ref, rows, on=ddate(payload.get('date')), user=request.user, force=force)
+    app.event('order', o.pk, f'Bill {ref} entered from {job.source_name or "a document"} (document capture, {how})', request.user)
+    msg = f'Bill {ref} of {partner} entered on {o.number} ({how})'
+    if extra:
+        msg += f" – not on the order, left out: {', '.join(extra)[:200]}"
+    if problems:
+        msg += ' – differences accepted: ' + ' '.join(problems)
+    return {'target': 'purchase.bill', 'id': o.pk, 'number': ref, 'link': f'/main-sidebar/zeo-purchase/r/order/{o.pk}', 'message': msg + '.',
+            'bill_id': getattr(b, 'pk', None)}

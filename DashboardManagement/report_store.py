@@ -9,6 +9,7 @@ background (DataTools/import_jobs.py) and downloaded when ready. A short report 
     GET dashboard/api/reports/page/<token>/?page=&size=&q=&sort=&dir=
     POST dashboard/api/reports/page/<token>/export/ {'format': 'xlsx' | 'csv'} → a job (count, then the file)
 """
+import re
 import json
 import os
 import sqlite3
@@ -174,7 +175,7 @@ def export(rows, params, ctx):
                 raise ValueError(f'{count:,} rows are more than one Excel sheet holds (1,048,575) – export CSV, or narrow the report.')
             from openpyxl import Workbook
             wb = Workbook(write_only=True)
-            ws = wb.create_sheet((m['title'] or 'Report')[:30])
+            ws = wb.create_sheet(re.sub(r'[\[\]:*?/\\]+', '-', str(m['title'] or 'Report')).strip(" '-")[:30] or 'Report')   # v1.101.0 a / in the title
             ws.append(labels)
             for row in cur:
                 ws.append(['' if v is None else v for v in row])

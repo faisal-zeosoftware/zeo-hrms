@@ -3,7 +3,8 @@ from django.db import models
 
 KINDS = (('sales_quote', 'Customer enquiry → sales quotation'), ('sales_order', 'Customer PO → sales order'),
          ('purchase_quote', 'Supplier quote → supplier quote / purchase order'), ('purchase_request', 'Purchase request → request / RFQ / PO'),
-         ('price_list', 'Supplier price list → supplier prices'))
+         ('price_list', 'Supplier price list → supplier prices'),
+         ('supplier_bill', 'Supplier invoice → purchase bill (matched to the order and receipts)'))   # v1.96.0 (#242)
 
 
 class CaptureJob(models.Model):

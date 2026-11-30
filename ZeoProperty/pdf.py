@@ -180,13 +180,22 @@ def build(kind, o, app):
         story.append(signatures(P, name, prof, 'Buyer', o.party.name))
 
     elif kind == 'bill':
-        head, name, prof = letterhead(P, 'Credit note' if o.is_credit else 'Invoice', number)
+        # v1.105.2 a UAE tax invoice (Executive Regulation Art. 59): "Tax Invoice" when VAT is charged, the supplier's and the
+        # recipient's TRN, the date of supply, the rate and the VAT in AED; a supply without VAT prints as an invoice
+        from .uae import bill_tax_info
+        tx = bill_tax_info(o)
+        title = ('Tax credit note' if tx['taxable'] else 'Credit note') if o.is_credit else ('Tax Invoice' if tx['taxable'] else 'Invoice')
+        head, name, prof = letterhead(P, title, number)
         story += head
         who = o.party or o.owner
-        story += [kv(P, [('To', who.name if who else ''), ('Address', getattr(who, 'address', '')), ('Date', d(o.created_at)), ('Due date', d(o.due_date)), ('Unit', o.unit.label if o.unit_id else ''),
-                         ('Lease / sale', (o.lease.number if o.lease_id else '') or (o.sale.number if o.sale_id else '')), ('Period', f'{d(o.period_from)} – {d(o.period_to)}' if o.period_from else ''),
+        story += [kv(P, [('To', who.name if who else ''), ('Address', getattr(who, 'address', '')), ('Recipient TRN', tx['recipient_trn']),
+                         ('Invoice date', d(o.invoice_date or o.created_at)), ('Date of supply', d(tx['supply_date'])), ('Due date', d(o.due_date)),
+                         ('Unit', o.unit.label if o.unit_id else ''), ('Lease / sale', (o.lease.number if o.lease_id else '') or (o.sale.number if o.sale_id else '')),
+                         ('Period', f'{d(o.period_from)} – {d(o.period_to)}' if o.period_from else ''), ('Place of supply', tx['emirate_name']),
                          ('Accounting ref.', o.external_ref), ('Credit note for', o.credit_of.number if o.credit_of_id else '')]), S()]
-        story += [grid(P, ['Description', 'Amount', 'VAT', 'Total'], [[o.description or o.charge.name, money(o.amount), money(o.vat), money(o.total)]], [110, 22, 22, 24], right=(1, 2, 3)), S(2)]
+        story += [grid(P, ['Description', 'Amount', 'VAT treatment', 'VAT rate', f'VAT ({tx["currency"]})', 'Total'],
+                       [[o.description or o.charge.name, money(o.amount), tx['treatment_label'], f'{tx["rate"]:g} %', money(o.vat), money(o.total)]],
+                       [70, 22, 28, 16, 20, 22], right=(1, 3, 4, 5)), S(2)]
         story += [kv(P, [('Paid', f'{c} {money(o.paid)}'), ('Balance', f'{c} {money(o.balance)}'), ('Status', o.get_status_display())], 3), S(6)]
         story.append(signatures(P, name, prof, 'Received by', ''))
 

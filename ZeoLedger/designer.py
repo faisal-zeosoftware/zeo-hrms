@@ -506,7 +506,7 @@ def spec(key):
         lang = q.get('lang') if q.get('lang') in ('en', 'ar', 'both') else 'en'
         b = getattr(run, 'branches', None)
         from ZeoApps.reports import SLUG_PAGE
-        cols, rows, extra = compute(fr, run.date_from, run.date_to, branch=b[0] if b and len(b) == 1 else None, lang=lang, page=SLUG_PAGE['accounting'])
+        cols, rows, extra = compute(fr, run.date_from, run.date_to, branch=(b[0] if len(b) == 1 else list(b)) if b is not None else None, lang=lang, page=SLUG_PAGE['accounting'])
         if any((ln or {}).get('label_ar') for ln in (fr.lines or [])):
             extra['options'] = [dict(LANG, value=lang)]
         return cols, rows, extra

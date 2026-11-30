@@ -61,9 +61,13 @@ urlpatterns = [
     path('doc-capture/', include('DocCapture.urls')),        # v1.79.4 Document capture
     path('zeo-purchase/', include('ZeoPurchase.urls')),      # v1.78.0 Purchase
     path('zeo-manufacturing/', include('ZeoMfg.urls')),      # v1.79.0 Manufacturing
+    path('zeo-job-costing/', include('ZeoJobCost.urls')),   # v1.94.0 Job Costing (the other team's 1.100.0)
+    path('zeo-pos/', include('ZeoPOS.urls')),                # v1.94.0 POS
+    path('zeo-garage/', include('ZeoGarage.urls')),          # v1.85.0 Garage (the other team's 1.83.0 patch)
     path('zeo-people/', include('ZeoPeople.urls')),               # v1.36.0 People
     path('zeo-hr/', include('ZeoHR.urls')),                       # v1.48.0 HR operations
     path('insights/', include('ZeoInsights.urls')),               # v1.53.0 report builder and dashboard builder
+    path('zeo-connect/', include('ZeoConnect.urls')),   # v1.102.0 Settings › Integrations
     path('zeo-admin/', include('ZeoAdmin.urls')),                 # v1.52.0 administration: scheduled reports, API keys, webhooks, imports, out of office, health
     path('zeo-ai/', include('ZeoAI.urls')),                       # v1.37.0 AI assistants
     path('accounting/', include('ZeoAccounting.urls')),          # v1.35.0 accounting integration

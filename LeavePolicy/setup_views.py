@@ -126,7 +126,29 @@ class SetupListView(APIView):
             out.append({'id': lt.pk, 'name': lt.name, 'code': lt.code, 'category': lt.leave_category, 'type': lt.type, 'unit': lt.unit,
                         'branch': str(lt.branch) if lt.branch_id else '', 'policies': len(ls), 'summary': _summary(lt, ls),
                         'more_rules': sorted({k for l in ls for k in more.of(l)}), 'problems': problems(lt, ls, rules.get(lt.pk))})
-        return Response({'types': out, 'problems': sum(len(t['problems']) for t in out)})
+        from . import merge as MG   # v1.87.0 (#201)
+        try:
+            mg = MG.status()
+        except Exception:   # noqa: BLE001
+            mg = None
+        return Response({'types': out, 'problems': sum(len(t['problems']) for t in out), 'merge': mg, 'no_policy': MG.no_policy()})
+
+
+class MergeView(APIView):
+    """v1.87.0 (#201) GET: what moves to the policy lines and what to check; POST: move it (once, one transaction)."""
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request):
+        if not _can(request, READ):
+            return Response({'detail': tr('Only HR sees the leave setup.')}, status=403)
+        from . import merge as MG
+        return Response(MG.plan(False))
+
+    def post(self, request):
+        if not _can(request, WRITE):
+            return Response({'detail': tr('Only HR changes the leave setup.')}, status=403)
+        from . import merge as MG
+        return Response(MG.apply(request.user))
 
 
 class SetupView(APIView):
@@ -160,14 +182,15 @@ class SetupView(APIView):
         opts = {'types': [{'id': x.pk, 'name': x.name} for x in LT.objects.exclude(pk=lt.pk).order_by('name')],
                 'designations': [{'id': x.pk, 'name': x.desgntn_job_title} for x in M('OrganisationManager', 'desgntn_master').objects.all()],
                 'departments': [{'id': x.pk, 'name': x.dept_name} for x in M('OrganisationManager', 'dept_master').objects.all()],
-                'locations': locs}
+                'locations': locs,
+                'branches': [{'id': x.pk, 'name': x.branch_name} for x in M('OrganisationManager', 'brnch_mstr').objects.all()]}   # v1.87.0 (#201)
         src = copy_of(lt.pk, set(LeavePolicyLine.objects.filter(policy__active=True).values_list('leave_type_id', flat=True)))
         srct = M('calendars', 'leave_type').objects.filter(pk=src).select_related('branch').first() if src else None
         return Response({'copy_of': {'id': srct.pk, 'name': srct.name, 'branch': str(srct.branch) if srct.branch_id else ''} if srct else None,
                          'type': {'id': lt.pk, 'name': lt.name, 'code': lt.code, 'leave_category': lt.leave_category, 'type': lt.type, 'unit': lt.unit,
                                   'negative': lt.negative, 'description': lt.description, 'allow_half_day': lt.allow_half_day,
                                   'include_weekend': lt.include_weekend, 'include_holiday': lt.include_holiday, 'valid_from': lt.valid_from,
-                                  'valid_to': lt.valid_to, 'branch': lt.branch_id},
+                                  'valid_to': lt.valid_to, 'branch': lt.branch_id, 'include_dashboard': lt.include_dashboard},
                          'rule': _rule_row(lt, rule), 'lines': rows, 'options': opts,
                          'problems': [] if (srct and not lines) else problems(lt, [l for l in lines.values()], rule)})
 
@@ -179,6 +202,21 @@ class SetupView(APIView):
         if lt is None:
             return Response({'detail': tr('Not found.')}, status=404)
         errors = {}
+        # v1.80.4 (#210): days / accrual changes that move employees' leave need the preview and the answer first
+        from . import change as CH
+        ch = []
+        for row in request.data.get('lines') or []:
+            p = LeavePolicy.objects.filter(pk=row.get('policy_id') or 0).first()
+            if p is None:
+                continue
+            o = LeavePolicyLine.objects.filter(policy=p, leave_type_id=lt.pk).first()
+            old = (o.days_per_year, o.accrual) if o else None
+            new = (row.get('days_per_year', o.days_per_year if o else 0), row.get('accrual', o.accrual if o else 'monthly')) if row.get('on') else None
+            ch.append((p, lt.pk, old, new))
+        try:
+            chk = CH.check(ch, request.data.get('change'))
+        except CH.PreviewNeeded as e:
+            return Response(CH.response(e.preview), status=400)
         for p in request.data.get('policies') or []:
             yb = p.get('year_basis')
             if yb in ('month', 'joining'):
@@ -209,6 +247,8 @@ class SetupView(APIView):
                 return str(e)
             why = '; '.join(f'{k} – {flat(v)}' for k, v in errors.items())
             return Response({'lines': errors, 'detail': tr('Some policies were not saved: {0}', why)}, status=400)
+        if chk:   # v1.80.4 (#210) the answer: leave adjustment lines from the date
+            CH.apply(chk[0], chk[1], request.user)
         return self.get(request, pk)
 
 
@@ -262,5 +302,12 @@ class GrantsView(APIView):
             bad['employees'] = [tr('Choose the employees.')]
         if bad:
             return Response(bad, status=400)
-        rows = more.grant([e.pk for e in emps], lt.pk, days, on, d['reason'].strip(), user_id=request.user.pk)
+        # v1.87.0 (#202): with the paid / unpaid choice and an optional "use within N days" (LeaveGrant + its ledger line)
+        from . import occasions
+        pay = d.get('pay') if d.get('pay') in ('paid', 'unpaid') else 'type'
+        try:
+            within = int(d.get('within_days')) if d.get('within_days') not in (None, '') else None
+        except (TypeError, ValueError):
+            return Response({'within_days': [tr('Give a whole number of days.')]}, status=400)
+        rows = occasions.manual([e.pk for e in emps], lt.pk, days, on, d['reason'].strip(), pay=pay, within_days=within, user_id=request.user.pk)
         return Response({'granted': len(rows), 'ids': rows, 'detail': tr('{0:g} days of {1} given to {2} employee(s).', days, lt.name, len(rows))}, status=201)

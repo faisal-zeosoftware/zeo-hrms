@@ -64,9 +64,15 @@ def match_partner(info, kind):
         if a and qs.filter(pk=a.target_id).exists():
             return {'status': 'matched', 'by': 'learnt before', 'score': 1, **_pinfo(qs.get(pk=a.target_id)), 'options': []}
     if trn and len(trn) >= 10:
-        p = qs.filter(tax_id__icontains=trn).first()
-        if p:
-            return {'status': 'matched', 'by': 'TRN', 'score': 1, **_pinfo(p), 'options': []}
+        ps = list(qs.filter(tax_id__icontains=trn)[:20])
+        if len(ps) == 1:
+            return {'status': 'matched', 'by': 'TRN', 'score': 1, **_pinfo(ps[0]), 'options': []}
+        if ps:   # v1.81.0 a head office and its branches share one TRN (UAE): the name decides, else the user is asked – never the first one
+            scored = sorted(((max(sim(name, p.name), sim(name, getattr(p, 'legal_name', '') or '')) if name else 0, p) for p in ps), key=lambda x: -x[0])
+            opts = [{**_pinfo(p), 'score': round(sc, 2)} for sc, p in scored]
+            if name and scored[0][0] >= 0.9 and (len(scored) == 1 or scored[1][0] < scored[0][0] - 0.05):
+                return {'status': 'matched', 'by': 'TRN and name', 'score': round(scored[0][0], 2), **_pinfo(scored[0][1]), 'options': opts[1:]}
+            return {'status': 'check', 'by': 'TRN shared by several', 'score': 0.8, **_pinfo(scored[0][1]), 'options': opts[1:]}
     if mail:
         p = qs.filter(email__iexact=mail).first()
         if p is None:

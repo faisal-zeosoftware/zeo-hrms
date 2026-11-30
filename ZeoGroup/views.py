@@ -43,7 +43,8 @@ class DashboardView(_G):
         if g['role'] in ('owner', 'admin'):
             R.sync(g)
         fresh = request.query_params.get('fresh') in ('1', 'true')
-        return Response(dict(S.dashboard(g, acting_user(g, request.user), fresh), group=as_json(g)))
+        from .filters import Filters   # v1.106.2
+        return Response(dict(S.dashboard(g, acting_user(g, request.user), fresh, Filters(request.query_params)), group=as_json(g)))
 
 
 class ReportsView(_G):
@@ -231,3 +232,154 @@ class RatesView(_G):
         self.group(request, key, 'copy')
         ExchangeRate.objects.filter(key=key, pk=request.query_params.get('id')).delete()
         return self.get(request, key)
+
+
+# ================================================================== v1.106.0 multi-company ERP
+from . import erp as E, ic as IC   # noqa: E402
+
+
+def _d(v):
+    from datetime import date
+    try:
+        return date.fromisoformat(str(v)[:10]) if v else None
+    except ValueError:
+        return None
+
+
+class FinanceView(_G):
+    """GET ?fresh=1&currency=XXX – cash and bank, receivables, payables, stock, revenue, profit, open orders per company and the total"""
+    need = 'finance'
+
+    def get(self, request, key):
+        g = self.group(request, key)
+        from .filters import Filters   # v1.106.2
+        return Response(E.finance(g, request.query_params.get('fresh') in ('1', 'true'), (request.query_params.get('currency') or '').upper()[:3] or None,
+                                  Filters(request.query_params)))
+
+
+class DocumentsView(_G):
+    """GET ?kind=sales_orders|invoices|purchase_orders|bills&from=&to=&status=&q= – one list over every company"""
+    need = 'documents'
+
+    def get(self, request, key):
+        g = self.group(request, key)
+        p = request.query_params
+        return Response(E.documents(g, p.get('kind') or 'sales_orders', _d(p.get('from')), _d(p.get('to')), p.get('status') or '', p.get('q') or ''))
+
+
+class MastersView(_G):
+    """GET – what can be copied and the last copies · POST {source, targets, kinds, overwrite}"""
+    need = 'masters'
+
+    def get(self, request, key):
+        g = self.group(request, key)
+        return Response({'kinds': [dict(k, title=tr(k['title'])) for k in E.copy_kinds()], 'history': E.actions(g, 'copy', 30)})
+
+    def post(self, request, key):
+        g = self.group(request, key)
+        d = request.data
+        return Response(E.copy_data(g, request.user, d.get('source'), d.get('targets') or [], d.get('kinds') or [], bool(d.get('overwrite'))))
+
+
+class InterCompanyView(_G):
+    """GET – inter-company documents made (orders → purchase orders, invoices → bills) and the inter-company positions ·
+    POST {retry: id} · POST {action: net, a, b} · POST {action: settle, payer, payee, amount, payer_bank, payee_bank, date}"""
+    need = 'ic'
+
+    def get(self, request, key):
+        g = self.group(request, key)
+        return Response({'docs': IC.rows(g, request.query_params.get('kind') or None, request.query_params.get('status') or None),
+                         'positions': E.ic_positions(g), 'history': [a for a in E.actions(g, None, 60) if a['kind'] in ('netting', 'settle')]})
+
+    def post(self, request, key):
+        g = self.group(request, key)
+        d = request.data
+        if d.get('retry'):
+            r = IC.retry(g, int(d['retry']))
+            return Response({'status': getattr(r, 'status', ''), 'note': getattr(r, 'note', '')})
+        self.group(request, key, 'netting')
+        if d.get('action') == 'net':
+            return Response(E.net_off(g, request.user, d.get('a'), d.get('b'), _d(d.get('date'))))
+        if d.get('action') == 'settle':
+            return Response(E.settle(g, request.user, d.get('payer'), d.get('payee'), d.get('amount'), str(d.get('payer_bank') or ''),
+                                     str(d.get('payee_bank') or ''), _d(d.get('date'))))
+        return Response({'detail': tr('Unknown action.')}, status=400)
+
+
+class AssetsView(_G):
+    """GET ?company=schema – the assets of a company; ?employees=schema – its employees · POST {action: asset|recharge, …}"""
+    need = 'assets'
+
+    def get(self, request, key):
+        g = self.group(request, key)
+        p = request.query_params
+        if p.get('employees'):
+            return Response({'employees': E.employees_of(g, p['employees'])})
+        return Response({'assets': E.assets_of(g, p.get('company')) if p.get('company') else [],
+                         'history': [a for a in E.actions(g, None, 60) if a['kind'] in ('asset', 'recharge')]})
+
+    def post(self, request, key):
+        g = self.group(request, key)
+        d = request.data
+        if d.get('action') == 'recharge':
+            return Response(E.recharge(g, request.user, d.get('source'), d.get('target'), int(d.get('employee') or 0), d.get('month'),
+                                       d.get('percent') or 100, d.get('income_account') or '', d.get('their_account') or ''))
+        return Response(E.transfer_asset(g, request.user, d.get('source'), int(d.get('asset') or 0), d.get('target'), _d(d.get('date')),
+                                         d.get('books', True) not in (False, 'false', 0)))
+
+
+class GroupApprovalsView(_G):
+    """GET – purchase orders waiting for the group and the rules · POST {approve: id, company} · POST/PUT/DELETE rules"""
+    need = 'approve'
+
+    def get(self, request, key):
+        g = self.group(request, key)
+        return Response({'waiting': E.waiting(g), 'rules': E.rules(g), 'can_rules': 'rules' in RIGHTS_OF(g)})
+
+    def post(self, request, key):
+        g = self.group(request, key)
+        d = request.data
+        if d.get('approve'):
+            return Response(E.approve_po(g, request.user, d.get('company'), int(d['approve'])))
+        self.group(request, key, 'rules')
+        return Response({'rules': E.save_rule(g, request.user, d, d.get('id'))})
+
+    def delete(self, request, key):
+        g = self.group(request, key, 'rules')
+        return Response({'rules': E.delete_rule(g, request.query_params.get('id'))})
+
+
+class AccessView(_G):
+    """GET – who has which companies · POST {email, companies, groups, admin} · DELETE {email, companies}"""
+    need = 'users'
+
+    def get(self, request, key):
+        g = self.group(request, key)
+        return Response({'users': E.access_rows(g), 'groups': E.permission_groups(g), 'history': E.actions(g, 'access', 30)})
+
+    def post(self, request, key):
+        g = self.group(request, key)
+        d = request.data
+        if d.get('remove'):
+            return Response(E.remove_access(g, request.user, d.get('email'), d.get('companies') or []))
+        return Response(E.give_access(g, request.user, d.get('email'), d.get('companies') or [], d.get('groups') or [], bool(d.get('admin'))))
+
+
+class DrillView(_G):
+    """v1.106.1 GET ?metric=…&company=schema – the rows behind a figure of the Group view (one company or all)"""
+    need = 'dashboard'
+
+    def get(self, request, key):
+        from . import alerts as AL
+        g = self.group(request, key)
+        metric = request.query_params.get('metric') or ''
+        fin = metric in ('cash_bank', 'receivables', 'payables', 'stock', 'revenue_month', 'revenue_year', 'profit_year', 'open_sales', 'open_purchases',
+                         'erp_approvals', 'overdue_receivables', 'overdue_payables', 'low_stock')
+        if fin:
+            self.group(request, key, 'finance')
+        from .filters import Filters   # v1.106.2 the same filters as the figure
+        data = AL.drill(g, acting_user(g, request.user), metric, request.query_params.get('company') or '', Filters(request.query_params))
+        for c in data['columns']:
+            c['label'] = tr(c['label'])
+        data['title'] = tr(data['title'])
+        return Response(data)

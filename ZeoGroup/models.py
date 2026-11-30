@@ -10,8 +10,9 @@ from django.db import models
 
 class GroupRole(models.Model):
     """A person with a role on the whole group (besides the account owner, who has every group right)."""
-    HR_HEAD, VIEWER = 'hr_head', 'viewer'
-    ROLES = [(HR_HEAD, 'Group HR head – every company, HR rights'), (VIEWER, 'Group viewer – group dashboard and reports only')]
+    HR_HEAD, VIEWER, FINANCE = 'hr_head', 'viewer', 'finance'
+    ROLES = [(HR_HEAD, 'Group HR head – every company, HR rights'), (VIEWER, 'Group viewer – group dashboard and reports only'),
+             (FINANCE, 'Group finance head – finance view, master data, inter-company, group approvals')]   # v1.106.0
     account = models.ForeignKey('ZeoCloud.Account', on_delete=models.CASCADE, null=True, blank=True, related_name='group_roles',
                                 help_text='Empty on a server of its own (Enterprise): the group is every company of the server')
     user = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name='zeo_group_roles')
@@ -86,3 +87,56 @@ class ExchangeRate(models.Model):
     class Meta:
         ordering = ['currency', '-month']
         unique_together = [('key', 'currency', 'to_currency', 'month')]
+
+
+# ------------------------------------------------------------------ v1.106.0 multi-company ERP
+class IcDoc(models.Model):
+    """an inter-company document made in another company of the group: sales order → purchase order, customer invoice → supplier bill"""
+    KINDS = [('order', 'Sales order → purchase order'), ('bill', 'Customer invoice → supplier bill')]
+    kind = models.CharField(max_length=8, choices=KINDS)
+    src_schema = models.CharField(max_length=63)
+    src_id = models.IntegerField()
+    src_number = models.CharField(max_length=40, blank=True)
+    tgt_schema = models.CharField(max_length=63)
+    tgt_id = models.IntegerField(null=True, blank=True)
+    tgt_number = models.CharField(max_length=40, blank=True)
+    status = models.CharField(max_length=8, default='done', choices=[('done', 'Made'), ('problem', 'Problem')])
+    note = models.CharField(max_length=500, blank=True)
+    amount = models.DecimalField(max_digits=18, decimal_places=2, default=0)
+    meta = models.JSONField(default=dict, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        unique_together = [('kind', 'src_schema', 'src_id')]
+        ordering = ['-updated_at']
+
+
+class GroupApprovalRule(models.Model):
+    """a document of a company of the group above an amount needs the group's approval too (e.g. the parent's finance head)"""
+    key = models.CharField(max_length=20, db_index=True, help_text='group key: acc<id> or server')
+    doc = models.CharField(max_length=16, default='purchase_order', choices=[('purchase_order', 'Purchase order')])
+    schema = models.CharField('company (empty: every company of the group)', max_length=63, blank=True)
+    min_amount = models.DecimalField('above (company currency)', max_digits=18, decimal_places=2)
+    note = models.CharField(max_length=200, blank=True)
+    is_active = models.BooleanField(default=True)
+    by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True, related_name='+')
+    at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ['key', 'schema', 'min_amount']
+
+
+class GroupAction(models.Model):
+    """log of the group operations of 1.106.0: master data / set-up copies, netting, asset transfers, recharges, user access"""
+    key = models.CharField(max_length=20, db_index=True)
+    kind = models.CharField(max_length=16)
+    text = models.CharField(max_length=300)
+    payload = models.JSONField(default=dict, blank=True)
+    result = models.JSONField(default=dict, blank=True)
+    ok = models.BooleanField(default=True)
+    by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True, related_name='+')
+    at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ['-id']

@@ -91,7 +91,8 @@ class Source:
         except Exception:   # noqa: BLE001
             frm = ''
         d = self._date(row) if self._date else (getattr(row, 'uploaded_at', None) or getattr(row, 'created_at', None))
-        return {'ref': f'{self.key}:{row.pk}', 'source': self.key, 'group': tr(self.group), 'name': self.name(row), 'size': size,
+        grp = self.group_tr() if getattr(self, 'group_tr', None) else tr(self.group)   # v1.105.1 '<App> – <register>' in the user's language
+        return {'ref': f'{self.key}:{row.pk}', 'source': self.key, 'group': grp, 'name': self.name(row), 'size': size,
                 'date': d, 'from': ' '.join(str(frm or '').split())}
 
 
@@ -214,6 +215,8 @@ def _folder_ok(folder, who, src, record_id):
 
 def for_folder(folder, who):
     """the linked files of a record folder, grouped by where they come from (the folder's own rights are checked by the caller)"""
+    from .services import _kit_folders
+    _kit_folders()   # v1.105.1 the files of every app
     if folder.kind != 'record' or not folder.provider or folder.record_id is None:
         return []
     groups = {}
@@ -233,10 +236,12 @@ def for_folder(folder, who):
 
 def resolve(ref, who):
     """(source, row, record folder) for "<source>:<pk>" when the user may open it; raises LookupError / services.Refused"""
+    from .services import _kit_folders
+    _kit_folders()   # v1.105.1 the files of every app
     from . import services as S
     from .models import DocFolder
     try:
-        key, pk = str(ref).split(':', 1)
+        key, pk = str(ref).rsplit(':', 1)   # v1.105.1 an app's source key has colons (kitfile:zeo-sales:order)
         src = SOURCES[key]
         row = src.all().filter(pk=int(pk)).first()
     except (ValueError, KeyError, AttributeError, TypeError):
@@ -254,6 +259,8 @@ def resolve(ref, who):
 
 def search(who, q, limit=200):
     """linked files whose file name, number, note or source matches the words – in the record folders the user may see"""
+    from .services import _kit_folders as _kf
+    _kf()   # v1.105.1
     from . import services as S
     from .models import DocFolder
     q = ' '.join(str(q or '').split())

@@ -84,6 +84,23 @@ CONTENT = {
                 observations=['Fire exit clear', 'Playground surface damaged'],
                 toolbox=['Child safeguarding', 'Bus safety'],
                 deals=['Grade 1 admission – sibling', 'Corporate scholarship', 'After-school sports programme']),
+    # v1.101.0 automotive service (Garage) and food and beverage (POS)
+    'AUT': dict(customers=['Gulf Rent a Car', 'Desert Fleet Logistics', 'Marina Limousine Services', 'Walk-in customers'],
+                projects=['Second workshop bay fit-out'],
+                equipment=['Two-post lift L-1', 'Wheel alignment machine', 'Air compressor', 'Diagnostic scanner'],
+                sites=['Al Quoz workshop'],
+                incidents=['Technician cut hand on sheet metal', 'Near miss – car rolled off the lift ramp'],
+                observations=['Oil spill near bay 2', 'Lift inspection tag up to date', 'Good housekeeping in the parts store'],
+                toolbox=['Working under vehicles', 'Handling used oil'],
+                deals=['Fleet maintenance – 40 vehicles', 'Rental cars – annual service', 'Limousine fleet – tyres contract']),
+    'FNB': dict(customers=['Corporate lunches – Sharq Towers', 'Wedding catering – Al Bahar Hall', 'School canteen – Salmiya', 'Walk-in guests'],
+                projects=['Second branch opening – Salmiya'],
+                equipment=['Shawarma grill', 'Walk-in chiller', 'Combi oven', 'Juice extractor'],
+                sites=['Kuwait City restaurant'],
+                incidents=['Cook burnt hand at the grill', 'Waiter slipped on wet kitchen floor'],
+                observations=['Chiller temperature log complete', 'Floor wet without sign', 'Food handlers wearing gloves'],
+                toolbox=['Food hygiene', 'Hot surfaces and knives'],
+                deals=['Office catering – monthly', 'Event catering – 300 guests', 'School canteen contract']),
     'IT': dict(customers=['Deccan Retail Ltd', 'Konkan Logistics', 'Sahyadri Hospitals', 'Malabar Finance'],
                projects=['Retail ERP roll-out', 'Logistics mobile app', 'Hospital cloud migration'],
                equipment=['Build server', 'Firewall', 'Conference room display'],
@@ -92,7 +109,38 @@ CONTENT = {
                observations=['Cable management needed in bay 3', 'Fire drill completed'],
                toolbox=['Office ergonomics'],
                deals=['ERP implementation – retail chain', 'Annual support – logistics app', 'Cloud migration – hospital']),
+    # v1.105.4
+    'TRD': dict(customers=['Al Barsha Supermarket', 'Gulf Contracting Supplies', 'Northern Emirates Retail', 'City Hotel Supplies'],
+                projects=['New warehouse racking', 'Distributor appointment – northern emirates'],
+                equipment=['Forklift 3 t', 'Delivery truck 3 t', 'Pallet racking – aisle A', 'Cold room'],
+                sites=['Sharjah warehouse', 'Dubai showroom'],
+                incidents=['Helper hit by falling carton', 'Near miss – forklift reversing'],
+                observations=['Racking upright damaged in aisle A', 'Forklift daily check done', 'Aisle blocked by pallets'],
+                toolbox=['Forklift safety', 'Manual handling'],
+                deals=['Annual supply contract – Al Barsha Supermarket', 'Hotel supplies tender', 'New distributor – northern emirates']),
+    'SRV': dict(customers=['Skyline Business Tower', 'Harbour View Hotel', 'Al Noor Schools Group', 'Gulf Logistics Park'],
+                projects=['Operating model review – Harbour View Hotel', 'ISO 9001 implementation – Gulf Logistics', 'Annual audit support – Al Noor Schools'],
+                equipment=['Company car', 'Meeting room display', 'Laptop pool'],
+                sites=['Head office'],
+                incidents=['Consultant slipped at client site'],
+                observations=['Fire exit kept clear', 'Cables across walkway in meeting room'],
+                toolbox=['Office safety', 'Driving to client sites'],
+                deals=['Strategy review – hotel group', 'HR policy manual – school group', 'Cost reduction study – logistics']),
 }
+
+
+def content(ind, sub='', cities=None):
+    """v1.105.4 what the company talks about: its industry's, with the customers, projects, equipment, sites and deals of its type of business.
+    With the company's cities, its sites are in those cities (a UAE factory is not at "Sohar plant")."""
+    from .demo_subs import data
+    from .demo_hse import sites
+    out = dict(CONTENT[ind])
+    for k, v in data(ind, sub).items():
+        if k in out:
+            out[k] = list(v)
+    if cities is not None:
+        out['sites'] = sites(ind, sub, cities, out.get('projects'))
+    return out
 
 
 def _d(y, m, day):
@@ -104,9 +152,12 @@ def _past(months):
 
 
 def add(B, spec, level, today, ctx, rows, months, br, br_of):
-    key, cc, ind, name, code, cities = spec
-    C, I, T = COUNTRIES[cc], INDUSTRIES[ind], CONTENT[ind]
+    from .demo_data import unpack
+    key, cc, ind, name, code, cities, sub = unpack(spec)
+    C, I, T = COUNTRIES[cc], INDUSTRIES[ind], content(ind, sub, cities)
     apps = set(I['apps']) & set(ctx.get('apps') or I['apps'])
+    if ctx.get('only'):   # v1.105.0 "Only these apps"
+        apps &= set(ctx['only'])
     big = LEVELS[level]['size'] == 'full'
     b0 = list(br)[0]
     gm = rows[0]['code']
@@ -265,33 +316,10 @@ def add(B, spec, level, today, ctx, rows, months, br, br_of):
                     wo.append({'@month': mo, '@date': _d(y, m, min(last, d0 + plus)), '@endpoint': WO + '{ref:' + ref + '}/do/' + act + '/', '@body': body})
         B.nsheet('Maintenance – work orders', 'action', '', 'monthly', MA, wo, 'Maintenance › Work orders', 'Maintenance', 'Maintenance')
 
-    # ------------------------------------------------------------------ HSE: sites, observations, toolbox talks, incidents, inspections
+    # ------------------------------------------------------------------ HSE (v1.105.4: the HSE of the type of business, every record through its workflow)
     if 'hse' in apps:
-        hs = []
-        for k, s in enumerate(T['sites']):
-            hs.append({'@ref': f'SITE{k}', '@endpoint': '/zeo-hse/api/masters/sites/', '@body': {'code': f'{code}-S{k + 1}', 'name': s, 'branch': branch(list(br)[k % len(br)]),
-                                                                                            'manager': emp(heads[0] if heads else gm), 'risk_class': 'high' if ind in ('OG', 'CON') else 'medium'}})
-        B.nsheet('HSE – sites', 'action', '', 'setup', A, hs, 'HSE › Sites', 'HSE', 'HSE')
-        ob, tb, inc = [], [], []
-        hse_off = next((r['code'] for r in rows if 'HSE' in r['dept'] or 'QHSE' in r['dept']), heads[0] if heads else gm)
-        for k, (y, m, last) in enumerate(mon):
-            mo = f'{y}-{m:02d}'
-            for t in range(2 if big else 1):
-                txt = T['observations'][(k * 2 + t) % len(T['observations'])]
-                ob.append({'@month': mo, '@date': _d(y, m, min(last, 4 + t * 10)), '@as': hse_off, '@endpoint': '/zeo-hse/api/observations/',
-                           '@body': {'description': txt, 'kind': 'safe_act' if 'good' in txt.lower() or 'passed' in txt.lower() or 'completed' in txt.lower() or 'order' in txt.lower() else 'unsafe_condition',
-                                     'site': '{ref:SITE' + str(t % len(T['sites'])) + '}'}})
-            tb.append({'@month': mo, '@date': _d(y, m, min(last, 2)), '@as': hse_off, '@endpoint': '/zeo-hse/api/toolbox/',
-                       '@body': {'topic': T['toolbox'][k % len(T['toolbox'])], 'site': '{ref:SITE0}', 'date': _d(y, m, min(last, 2)),
-                                 'attendee_count': 12, 'key_points': 'Talk given to the morning shift (demo).'}})
-            if k % 2 == 0 or big:
-                ttl = T['incidents'][k % len(T['incidents'])]
-                inc.append({'@month': mo, '@date': _d(y, m, min(last, 15)), '@endpoint': '/zeo-hse/api/incidents/',
-                            '@body': {'title': ttl, 'description': f'{ttl}. First aid given, area made safe (demo).', 'occurred_at': f'{_d(y, m, min(last, 15))}T10:30:00',
-                                      'site': '{ref:SITE0}', 'treatment': 'none' if 'near miss' in ttl.lower() else 'first_aid', 'potential_severity': 2 + k % 3}})
-        B.nsheet('HSE – observations', 'action', '', 'monthly', MA, ob, 'HSE › Observations', 'HSE', 'HSE')
-        B.nsheet('HSE – toolbox talks', 'action', '', 'monthly', MA, tb, 'HSE › Toolbox talks', 'HSE', 'HSE')
-        B.nsheet('HSE – incidents', 'action', '', 'monthly', MA, inc, 'HSE › Incidents and near misses', 'HSE', 'HSE')
+        from . import demo_hse
+        demo_hse.add(B, ind, sub, code, T, rows, heads, gm, mon, big, br, today)
 
     # ------------------------------------------------------------------ Projects: customers and projects
     if 'projects' in apps:

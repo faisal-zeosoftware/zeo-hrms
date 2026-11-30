@@ -4,7 +4,7 @@ cost, perpetual or periodic accounting with journals to the Accounting outbox, t
 Inventory ↔ GL reconciliation. Items and partners are the shared masters (ZeoMasters)."""
 from decimal import Decimal
 
-from django.db.models import Q, Sum
+from django.db.models import Max, Q, Sum
 
 from zeo.appkit.engine import Act, App, AppError, Reg, d, in_branches, today
 
@@ -12,6 +12,9 @@ from . import services as S
 from .models import (KitComponent, Requisition, RequisitionLine, LotRecord, Attribute, AttributeValue, CategoryAttribute, ConsignmentPrice, ConsignmentSettlement, ItemAttribute, TemplateAxis, Variant, VariantTemplate, CountPlan, ItemLink, LINK_KINDS, PackingRule, Tag, ReorderRule, ACCOUNT_ROLES, CATEGORY_ROLES, PROD_ROLES, SET_ROLES, CategoryAccounts, METHODS, ROLES, AccountSet, Bin, ClosingJV, InvEvent, InvFile, InvSequence, InvSettings, ItemSetting, ItemUnit, LandedCharge, UnitSetting,
                      LandedCost, OperationType, PeriodClose, PutawayRule, Reason, Reservation, StandardCost, StockDoc, StockDocLine, StockMove, Warehouse)
 from .packs import PACKS
+from . import group as GR   # v1.84.0 (#142)
+from .models import InterCompany, StockArchive
+from .models import TraceEvent   # v1.101.2 (#130)
 
 PAGE = '/main-sidebar/zeo-inventory/'
 PREFIX = {'receipt': 'GRN', 'delivery': 'DN', 'transfer': 'TRF', 'adjustment': 'ADJ', 'count': 'CNT', 'scrap': 'SCR', 'consumption': 'ISS',
@@ -23,13 +26,16 @@ app = App(
     pack_labels={k: v['label'] for k, v in PACKS.items()}, pack_descriptions={k: v['description'] for k, v in PACKS.items()},
     industry_from_company={'RET': 'retail', 'MFG': 'manufacturing', 'HC': 'food', 'FNB': 'food', 'TRD': 'retail'},
     pack_models={'reason': (Reason, 'code')},
-    links=(('ZeoAccounting', 'Accounting', 'Stock journals (perpetual) and the closing stock JV (periodic) go to the accounting outbox.'),
+    # v1.105.4 (wizard check): the link was to ZeoAccounting (the outbox, not an app) – the home page said "Accounting · not installed"
+    # in a company keeping its books in ZEO Accounting
+    links=(('ZeoLedger', 'Accounting', 'Stock journals (perpetual) and the closing stock JV (periodic) go to the accounting outbox – ZEO Accounting '
+                                       'takes them in (Journals from other apps), or the connected accounting software.'),
            ('ZeoAssets', 'Asset Management', 'Spare parts are items of the shared item master; their stock can be kept here.')),
     page=PAGE,
 )
-app.settings_fields = ('currency', 'default_set', 'accounting_mode', 'posting_timing', 'costing_level', 'default_method', 'allow_lifo', 'ageing_buckets',
+app.settings_fields = ('currency', 'default_set', 'accounting_mode', 'posting_timing', 'costing_level', 'default_method', 'allow_lifo', 'ageing_buckets', 'requisition_approval',
                       'dp_amount', 'dp_cost', 'dp_qty', 'dp_weight', 'dp_percent', 'adj_reason', 'adj_limit', 'provision_matrix',
-                      'negative', 'soft_close_date', 'backdate_days')
+                      'negative', 'soft_close_date', 'backdate_days', 'track_trace', 'gln')
 
 MGR = ('inv_manager',)
 STORE = ('inv_manager', 'inv_storekeeper')
@@ -61,6 +67,33 @@ def settings_check(s, request):
         raise AppError('The costing level cannot change once stock has moved (the costs are kept per level).', 'costing_level')
     if moved and old.accounting_mode != s.accounting_mode and s.lock_date is None:
         raise AppError('Close the stock period first, then change between perpetual and periodic from the next day.', 'accounting_mode')
+    if moved and old.accounting_mode != s.accounting_mode:
+        # v1.105.3 the new accounting starts the day after the closed period: nothing may be posted after it yet (before: stock posted after
+        # the close under the old mode was never journaled – periodic to perpetual – or journaled and then adjusted again by the closing JV)
+        last = StockMove.objects.aggregate(m=Max('date'))['m']
+        lastv = S.StockValue.objects.aggregate(m=Max('valuation_date'))['m']
+        last = max(x for x in (last, lastv) if x) if (last or lastv) else None
+        if last and last > s.lock_date:
+            how = 'post the closing stock JV' if old.accounting_mode == 'periodic' else 'close the stock period'
+            raise AppError(f'Stock has moved after {s.lock_date:%d/%m/%Y} (the last posting is on {last:%d/%m/%Y}) – {how} up to {last:%d/%m/%Y} '
+                           f'first; the {s.accounting_mode} accounting then starts the next day.', 'accounting_mode')
+    if moved and (old.default_method or 'average') != (s.default_method or 'average'):
+        # v1.105.3 the costing is replayed from the first movement with the item's method: items that moved under the company default keep
+        # it (their method is written on the item) – the new default is for new items. Before: every such item was costed again from its
+        # first movement with the new method, changing closed periods, posted journals and the cost of past sales without a word.
+        moved_ids = set(StockMove.objects.values_list('product_id', flat=True).distinct())
+        for p in _Product.objects.filter(pk__in=moved_ids):
+            ist = ItemSetting.objects.filter(product=p).first()
+            if ist is not None and (ist.method or ist.tracking in ('lot', 'serial')):
+                continue
+            if getattr(p, 'valuation', '') in ('fifo', 'standard'):
+                cur = p.valuation
+            else:
+                cur = old.default_method or 'average'
+            if ist is None:
+                ItemSetting.objects.create(product=p, method=cur)
+            else:
+                ItemSetting.objects.filter(pk=ist.pk).update(method=cur)
     if s.default_method == 'lifo' and not s.allow_lifo:
         raise AppError('LIFO is not allowed under IFRS (IAS 2.25) – tick "offer LIFO" only for management reports.', 'default_method')
     for f, top in (('dp_amount', 3), ('dp_cost', 6), ('dp_qty', 4), ('dp_weight', 4), ('dp_percent', 3)):
@@ -89,6 +122,11 @@ from ZeoMasters.models import Location as _Loc, Product as _Product, ProductCate
 
 app.option('items', items_qs, item_label, ('number', 'name', 'code', 'barcode'), _Product)
 app.option('categories', lambda: _Cat.objects.all(), lambda x: x.name, ('name', 'code'), _Cat)
+try:   # v1.93.0 (#165) the project of an order / document
+    from ProjectManagement.models import Project as _Pj
+    app.option('projects', lambda: _Pj.objects.filter(is_active=True).exclude(status__in=('completed', 'cancelled', 'closed')), lambda x: x.title, ('title',), _Pj)
+except Exception:   # noqa: BLE001
+    pass
 app.option('locations', lambda: _Loc.objects.all(), lambda x: str(x), ('name', 'code'), _Loc)
 app.option('warehouses', lambda: Warehouse.objects.filter(is_active=True), lambda x: str(x), ('code', 'name'), Warehouse)
 app.option('bins', lambda: Bin.objects.filter(is_active=True).select_related('warehouse'), lambda x: str(x), ('code', 'name', 'warehouse__code'), Bin)
@@ -345,6 +383,29 @@ def a_reverse(o, request, f):
     return {'message': f'Reversed by {rev.number}.', 'open': f'r/doc/{rev.pk}'}
 
 
+def _posted_today(o):
+    return bool(o.posted_at) and S._company_day(o.posted_at) == today()
+
+
+def a_undo_today(o, request, f):
+    """v1.101.1 the posting deleted (Inventory manager, with the reason) once nothing came after it"""
+    reason = f.s('reason')
+    res = run(lambda: S.undo_same_day(o, request.user, reason))
+    app.event('doc', o.pk, f'Posting deleted ({res["moves"]} stock movement(s), {res["journals"]} journal(s) in the outbox): '
+                           f'{reason}. Was: {res["summary"]}', request.user)
+    return {'message': f'{o.number}: the posting is deleted – the stock and its value are as before; the document stays cancelled.'
+                       + (f' {res["closing"]}' if res.get('closing') else '')}
+
+
+def a_doc_reopen(o, request, f):
+    """v1.101.1 the posting undone and the document back to draft (same number) to correct and post again – the rules of a_undo_today"""
+    reason = f.s('reason')
+    res = run(lambda: S.undo_same_day(o, request.user, reason, to_draft=True))
+    app.event('doc', o.pk, f'Reopened to edit – the posting undone ({res["moves"]} stock movement(s), {res["journals"]} journal(s) in the outbox): '
+                           f'{reason}. Was: {res["summary"]}', request.user)
+    return {'message': f'{o.number} is a draft again – correct it and post it.' + (f' {res["closing"]}' if res.get('closing') else '')}
+
+
 def a_cancel(o, request, f):
     o.status = 'cancelled'
     o.save(update_fields=['status'])
@@ -420,6 +481,12 @@ def doc_extra(o, request):
                                         ('unit_cost', 'Unit cost', 'number'), ('value', 'Value', 'number')], [{**m, 'lot': m['lot'] or m['serial']} for m in moves]))
     if out['journals']:
         tabs.append(tbl('Journals', JCOLS, jrows(out['journals'])))
+    if o.ic_link_id:   # v1.84.0 (#142)
+        rows = [{'item': str(x.product), 'qty': float(abs(x.base_qty or 0)), 'group_cost': float(x.ic_cost or 0), 'transfer_price': float(x.transfer_price or 0),
+                 'markup': float(round(abs(Decimal(x.base_qty or 0)) * (Decimal(x.transfer_price or 0) - Decimal(x.ic_cost or 0)), 2))} for x in o.lines.select_related('product')]
+        tabs.insert(0, tbl(f'Inter-company – {o.ic_link} ({o.get_ic_status_display() or "—"}{", " + o.ic_ref if o.ic_ref else ""})',
+                           [('item', 'Item', 'text'), ('qty', 'Quantity', 'number'), ('group_cost', 'Group cost (unit)', 'number'),
+                            ('transfer_price', 'Transfer price (unit)', 'number'), ('markup', 'Inter-company profit', 'number')], rows))
     out['tables'] = tabs
     return out
 
@@ -923,11 +990,11 @@ R = app.reg
 R(Reg('doc', StockDoc, 'Stock document', 'Stock documents', 'Stock',
       cols=('number', 'kind', 'date', 'warehouse', 'to_warehouse', 'partner', 'reference', 'total_qty', 'total_value', 'status'),
       form=('operation', 'kind', 'date', 'document_date', 'warehouse', 'to_warehouse', 'partner', 'supplier', 'reason', 'reference', 'charge_to', 'return_of',
-            'two_step', 'expected_date', 'currency', 'rate', 'ship_to', 'site_contact', 'site_phone', 'requested_date', 'ship_method', 'driver', 'vehicle', 'tags', 'note'),
+            'two_step', 'expected_date', 'currency', 'rate', 'ship_to', 'site_contact', 'site_phone', 'requested_date', 'ship_method', 'driver', 'vehicle', 'tags', 'project', 'note'),
       manage=STORE, view=VIEW, search=('number', 'reference', 'charge_to', 'partner__name'),
       filters=('operation', 'kind', 'status', 'warehouse', 'to_warehouse', 'partner', 'reason', 'delivery_status', 'tags'), title='number', subtitle='kind',
       defaults=doc_defaults, check=doc_check, saver=doc_saver, edit_when=lambda o: o.status == 'draft', extra=doc_extra, scope_fn=doc_scope,
-      info=('total_qty', 'total_value', 'posted_at', 'posted_by', 'reversal_of', 'origin_app', 'origin_ref'),
+      info=('total_qty', 'total_value', 'posted_at', 'posted_by', 'reversal_of', 'origin_app', 'origin_ref', 'ic_link', 'ic_ref', 'ic_status'),
       children=(('Lines', 'line', 'doc'), ('Returns', 'doc', 'return_of')), deletable=True,
       actions=[Act('serials', 'Serial numbers (bulk)', a_serials, lambda o, r: o.status == 'draft' and app.any(r, *STORE),
                    fields=(('product', 'Item', 'opt:items', True), ('serials', 'Serial numbers (one per line, or a range SN0001-SN0050)', 'text', True),
@@ -950,13 +1017,26 @@ R(Reg('doc', StockDoc, 'Stock document', 'Stock documents', 'Stock',
                Act('return', 'Make a return', a_return, lambda o, r: o.status == 'posted' and o.kind in ('delivery', 'receipt') and app.any(r, *STORE)),
                Act('reverse', 'Reverse', a_reverse, lambda o, r: o.status == 'posted' and not o.reversal_of_id and app.any(r, 'inv_manager', 'inv_accountant'),
                    style='danger', fields=(('date', 'Reversal date (empty: today)', 'date', False), ('note', 'Why', 'text', True))),
-               Act('cancel', 'Cancel', a_cancel, when(('draft',), *STORE), style='danger', fields=(('note', 'Why', 'text', False),))],
+               Act('cancel', 'Cancel', a_cancel, when(('draft',), *STORE), style='danger', fields=(('note', 'Why', 'text', False),)),
+               # v1.101.1 a mistake found the same day: the posting is deleted (stock, value, journal in the outbox), the document stays cancelled
+               Act('undo_today', 'Delete the posting', a_undo_today,
+                   lambda o, r: o.status == 'posted' and not o.origin_app and not o.reversal_of_id and (_posted_today(o) or S.any_day(o)) and app.any(r, 'inv_manager'),
+                   style='danger', fields=(('reason', 'Why', 'text', True),),
+                   confirm='The stock movements, their value and the journal waiting in the Accounting outbox are deleted, as if the document '
+                           'had not been posted; it stays as cancelled with the reason. Only when every later transaction of its items in its '
+                           'warehouse is deleted first, its journal is not in Accounting yet and its period is open.'),
+               Act('reopen', 'Edit (back to draft)', a_doc_reopen,
+                   lambda o, r: o.status == 'posted' and not o.origin_app and not o.reversal_of_id and (_posted_today(o) or S.any_day(o)) and app.any(r, 'inv_manager'),
+                   fields=(('reason', 'Why', 'text', True),),
+                   confirm='The posting is undone (stock, value and the outbox journal, as for Delete the posting) and the same document, with its '
+                           'number, goes back to draft: correct it and post it again.')],
       help='Every stock movement: receive, deliver, transfer, adjust, count, scrap, use internally, return, opening stock. '
            'Post to move the stock and its value; reverse to correct.'))
 R(Reg('line', StockDocLine, 'Line', 'Lines', 'Stock',
       cols=('product', 'adj_type', 'qty', 'uom', 'unit_cost', 'cost_amount', 'counted_qty', 'base_qty', 'lot', 'serial', 'expiry', 'bin', 'to_bin', 'weight', 'value'),
       form=('doc', 'product', 'owner', 'adj_type', 'uom', 'qty', 'unit_cost', 'cost_amount', 'counted_qty', 'lot', 'serial', 'expiry', 'bin', 'to_bin', 'weight', 'volume',
-            'return_reason', 'condition', 'decision', 'note'),
+            'return_reason', 'condition', 'decision', 'transfer_price', 'note', 'cost_category_id', 'work_package_id'),
+      links={'cost_category_id': 'jobcosting.categories', 'work_package_id': 'jobcosting.packages'},   # v1.94.0 Job Costing
       manage=STORE, view=VIEW, child_of='doc', search=('product__name', 'product__number', 'lot', 'serial'), filters=(), title='product',
       defaults=line_defaults, check=line_check, edit_when=lambda o: o.doc.status == 'draft', files=False, deletable=True,
       info=('expected_qty', 'factor', 'base_qty', 'base_cost', 'value')))
@@ -997,6 +1077,80 @@ R(Reg('close', PeriodClose, 'Period close', 'Period closes', 'Costing', cols=('n
                Act('reopen', 'Reopen', a_reopen, lambda o, r: o.status == 'closed' and app.is_admin(r) or (o.status == 'closed' and app.any(r, *MGR)),
                    style='danger', fields=(('note', 'Why', 'text', True),))],
       help='Perpetual accounting: run the cost adjustment, post every cost amount and close the stock period.'))
+# ------------------------------------------------------------------ v1.84.0 (#142) group companies and the archive
+def ic_check(o, request, old):
+    must((o.other_schema or '').strip(), 'Enter the code of the other ZEO company.', 'other_schema')
+    o.other_schema = o.other_schema.strip()
+    name = GR._company_name(o.other_schema)
+    must(name is not None, GR._t('There is no ZEO company with the code "{0}".', o.other_schema), 'other_schema')
+    must(o.other_schema != GR.here(), 'A company cannot be its own group company.', 'other_schema')
+    must(GR._member(request.user, o.other_schema), GR._t('You are not a user of {0} with an Inventory role – ask its administrator.', name), 'other_schema')
+    o.other_name = o.other_name or name
+    must(o.markup is None or Decimal(o.markup) >= 0, 'The mark-up cannot be negative.', 'markup')
+
+
+def ic_extra(o, request):
+    probs = GR.check_link(o)
+    rows = [{'check': p} for p in probs] or [{'check': 'Linked both ways – deliveries to this customer are inter-company sales.'}]
+    return {'tables': [tbl('Link', [('check', 'Status', 'text')], rows)]}
+
+
+def arc_saver(o, request, creating, old):
+    if creating and not o.number:
+        o.number = app.next_number('archive', 'ARC')
+    o.created_by = o.created_by or request.user
+    o.save()
+    return o
+
+
+def _dmy(v):
+    from datetime import date as _D
+    if isinstance(v, str):
+        v = _D.fromisoformat(v[:10])
+    return v.strftime('%d/%m/%Y') if v else ''
+
+
+def a_arc_preview(o, request, f):
+    try:
+        p = GR.preview(o.cut_off)
+    except GR.GroupError as e:
+        raise AppError(e.message)
+    o.preview = p
+    o.save(update_fields=['preview'])
+    return {'message': GR._t('Up to {0}: {1} items, {2} movements and {3} cost entries go to the archive; {4} items are kept as they are.',
+                             _dmy(o.cut_off), p['keys'], p['moves'], p['values'], len(p['kept']))}
+
+
+def a_arc_run(o, request, f):
+    try:
+        GR.archive(o, request.user)
+    except GR.GroupError as e:
+        raise AppError(e.message)
+    app.event('archive', o.pk, f'Archived up to {_dmy(o.cut_off)}: {o.moves} movements, {o.values} cost entries', request.user)
+    return {'message': GR._t('Archived up to {0}: {1} items, {2} movements, {3} cost entries. Checked: valuation, ageing, stock ledger and clearing '
+                             'accounts from that day on are as before.', _dmy(o.cut_off), o.keys, o.moves, o.values)}
+
+
+def arc_extra(o, request):
+    p = o.preview or {}
+    kept = o.skipped if o.status == 'done' else p.get('kept', [])
+    return {'tables': [tbl('Kept (not archived)', [('item', 'Item', 'text'), ('why', 'Why', 'text')],
+                           [{'item': x.get('item') or x.get('key'), 'why': x.get('why')} for x in kept])]}
+
+
+R(Reg('groupco', InterCompany, 'Group company', 'Group companies', 'Setup', cols=('other_name', 'other_schema', 'partner', 'markup', 'receive_warehouse', 'auto_receive', 'is_active'),
+      form=('partner', 'other_schema', 'other_name', 'markup', 'receive_warehouse', 'auto_receive', 'is_active', 'note'), manage=MGR, view=ALL,
+      search=('other_name', 'other_schema', 'partner__name'), filters=('is_active',), title='other_name', subtitle='other_schema', check=ic_check, extra=ic_extra,
+      deletable=True, files=False,
+      help='A customer / supplier that is another ZEO company of the group. Deliveries to it are inter-company sales at cost + mark-up; '
+           'it receives them as goods receipts. Set it up in both companies.'))
+R(Reg('archive', StockArchive, 'Archive', 'Archive of old movements', 'Costing', cols=('number', 'cut_off', 'status', 'keys', 'moves', 'values'),
+      form=('cut_off', 'note'), manage=MGR, view=('inv_accountant', 'inv_viewer'), search=('number',), filters=('status',), title='number', subtitle='cut_off',
+      saver=arc_saver, edit_when=lambda o: o.status == 'draft', extra=arc_extra, info=('keys', 'moves', 'values', 'created_by', 'done_at'), files=False,
+      actions=[Act('preview', 'Preview', a_arc_preview, lambda o, r: o.status == 'draft' and app.any(r, *MGR)),
+               Act('archive', 'Archive', a_arc_run, lambda o, r: o.status == 'draft' and app.any(r, *MGR), style='primary',
+                   confirm='The movements up to this date go to the archive; each item keeps its balance (quantity, value, age). Reports start from this date.')],
+      help='A closed stock period only. Each item keeps a balance brought forward; the reports from the cut-off on stay exactly the same (checked).'))
 R(Reg('warehouse', Warehouse, 'Warehouse', 'Warehouses', 'Setup', cols=('code', 'name', 'branch', 'shared_location', 'removal', 'allow_negative', 'is_transit', 'is_active'),
       form=('code', 'name', 'branch', 'address', 'shared_location', 'removal', 'negative', 'allow_negative', 'is_transit', 'tags', 'users', 'is_active'), manage=MGR, view=ALL,
       search=('code', 'name'), filters=('is_active', 'branch'), title='name', subtitle='code', saver=wh_saver, extra=wh_extra,
@@ -1028,7 +1182,7 @@ R(Reg('item_unit', ItemUnit, 'Item unit', 'Item units', 'Setup', cols=('product'
       help="The other units an item is bought, sold or moved in, with the item's own conversion (1 CTN = 24 PCS); the default purchase and sales units."))
 R(Reg('item', ItemSetting, 'Item stock setting', 'Item stock settings', 'Setup',
       cols=('product', 'method', 'tracking', 'removal', 'standard_cost', 'min_qty', 'reorder_qty', 'shelf_life_days'),
-      form=('product', 'method', 'tracking', 'removal', 'catch_weight', 'standard_cost', 'account_set', 'production_set', 'negative', 'returnable', 'deposit', 'lot_prefix', 'min_life_days', 'tags', 'min_qty', 'reorder_qty', 'shelf_life_days', 'note'),
+      form=('product', 'method', 'tracking', 'removal', 'catch_weight', 'standard_cost', 'account_set', 'production_set', 'negative', 'returnable', 'deposit', 'lot_prefix', 'min_life_days', 'tags', 'min_qty', 'reorder_qty', 'shelf_life_days', 'supplier_warranty_months', 'track_trace', 'note'),
       manage=MGR, view=ALL,
       search=('product__name', 'product__number', 'product__code'), filters=('method', 'tracking', 'account_set', 'tags', 'returnable'), title='product', check=item_check, extra=item_extra,
       actions=[Act('change_set', 'Change the account set', a_change_set, lambda o, r: app.any(r, 'inv_manager', 'inv_accountant'),
@@ -1217,6 +1371,13 @@ def tpl_extra(o, request):
                        tbl('Variant items', [('item', 'Item', 'text'), ('label', 'Variant', 'text'), ('on_hand', 'On hand', 'number')], vs)]}
 
 
+def a_reprice(o, request, f):
+    ch = run(lambda: S.reprice_variants(o, request.user))
+    app.event('template', o.pk, f'Variant prices set: {len(ch)} changed' + (' – ' + '; '.join(f'{n}: {a} → {b}' for n, a, b in ch[:10]) if ch else ''),
+              request.user)
+    return o
+
+
 def plan_variants_option():
     return VariantTemplate.objects.all().select_related('product')
 
@@ -1230,8 +1391,8 @@ R(Reg('attribute', Attribute, 'Attribute', 'Attributes', 'Setup', cols=('name', 
       form=('name', 'code', 'kind', 'unit', 'makes_variants', 'sequence', 'is_active'), manage=MGR, view=ALL, search=('name', 'code'), filters=('kind', 'makes_variants'),
       title='name', files=False, deletable=True, children=(('Values', 'attr_value', 'attribute'),),
       help='Properties of items – brand, voltage, grade (descriptive, searchable) and size, colour (they can make variants).'))
-R(Reg('attr_value', AttributeValue, 'Attribute value', 'Attribute values', 'Setup', cols=('attribute', 'value', 'code', 'sequence', 'is_active'),
-      form=('attribute', 'value', 'code', 'sequence', 'is_active'), manage=MGR, view=ALL, child_of='attribute', search=('value', 'code'), filters=('attribute',),
+R(Reg('attr_value', AttributeValue, 'Attribute value', 'Attribute values', 'Setup', cols=('attribute', 'value', 'code', 'price_extra', 'sequence', 'is_active'),
+      form=('attribute', 'value', 'code', 'price_extra', 'sequence', 'is_active'), manage=MGR, view=ALL, child_of='attribute', search=('value', 'code'), filters=('attribute',),
       title='value', files=False, deletable=True))
 R(Reg('cat_attribute', CategoryAttribute, 'Category attribute', 'Category attributes', 'Setup', cols=('category', 'attribute', 'required', 'sequence'),
       form=('category', 'attribute', 'required', 'sequence'), manage=MGR, view=ALL, search=('category__name', 'attribute__name'), filters=('category', 'required'),
@@ -1244,7 +1405,9 @@ R(Reg('template', VariantTemplate, 'Item with variants', 'Items with variants', 
       form=('product', 'code_pattern', 'name_pattern', 'excluded', 'note'), manage=MGR, view=ALL, search=('product__name', 'product__code'), title='product', filters=(),
       check=tpl_check, extra=tpl_extra, files=False, deletable=True, children=(('Axes', 'axis', 'template'), ('Variants', 'variant', 'template')),
       actions=[Act('generate', 'Make the variants', a_generate, lambda o, r: app.any(r, *MGR), style='primary',
-                   confirm='Every combination of the axis values (less the excluded ones) becomes an item in Masters › Items.')],
+                   confirm='Every combination of the axis values (less the excluded ones) becomes an item in Masters › Items.'),
+               Act('reprice', 'Set the variant prices', a_reprice, lambda o, r: app.any(r, *MGR) and o.variants.exists(),
+                   confirm="Every variant's sale price becomes the template's sale price plus the price extras of its values.")],
       help='An item that comes in sizes and colours: each combination is an item of its own (own stock, cost, barcode); stock documents take a size × colour grid.'))
 R(Reg('axis', TemplateAxis, 'Axis', 'Axes', 'Setup', cols=('template', 'attribute', 'values', 'sequence'), form=('template', 'attribute', 'values', 'sequence'),
       manage=MGR, view=ALL, child_of='template', search=('attribute__name',), filters=(), title='attribute', check=axis_check, files=False, deletable=True))
@@ -1290,10 +1453,15 @@ def lot_extra(o, request):
     tr = S.trace(o.product, o.lot, o.serial)
     out_ = [x for x in tr if x['kind'] in ('delivery', 'dropship out') and x['partner']]
     on = S.on_hand(o.product, lot=o.lot or None, serial=o.serial or None)
-    return {'trace': tr, 'customers': out_, 'on_hand': float(on),
+    return {'trace': tr, 'customers': out_, 'on_hand': float(on), 'warranty_until': o.warranty_until,
             'tables': [tbl('Trace (every movement)', [('date', 'Date', 'date'), ('document', 'Document', 'text'), ('kind', 'Movement', 'text'), ('warehouse', 'Warehouse', 'text'),
                                                       ('partner', 'Supplier / customer', 'text'), ('qty', 'Quantity', 'number')], tr),
-                       tbl('Delivered to (recall list)', [('date', 'Date', 'date'), ('document', 'Delivery', 'text'), ('partner', 'Customer', 'text'), ('qty', 'Quantity', 'number')], out_)]}
+                       tbl('Delivered to (recall list)', [('date', 'Date', 'date'), ('document', 'Delivery', 'text'), ('partner', 'Customer', 'text'), ('qty', 'Quantity', 'number')], out_),
+                       tbl('Genealogy (production)', [('direction', 'Direction', 'text'), ('level', 'Level', 'number'), ('order', 'Production order', 'text'),   # v1.101.2 (#130)
+                                                      ('item', 'Item', 'text'), ('lot', 'Lot / serial', 'text'), ('qty', 'Quantity', 'number')],
+                           S.genealogy(o.product, o.lot, o.serial)),
+                       tbl('Fitted in it (child serials)', [('item', 'Item', 'text'), ('serial', 'Serial number', 'text'), ('status', 'Status', 'text')],   # v1.101.2 (#130)
+                           [{'item': str(c.product), 'serial': c.serial, 'status': c.get_status_display()} for c in o.children.select_related('product')])]}
 
 
 def a_lot_status(o, request, f):
@@ -1322,9 +1490,47 @@ def a_recall(o, request, f):
     return {'message': f'{o.serial or o.lot} recalled: blocked in stock; {len(cust)} deliveries to {len({c["partner"] for c in cust})} customers listed for returns.'}
 
 
+def a_trace_mark(status):
+    def fn(o, request, f):
+        from . import tracktrace as TT
+        TT.mark([o], status, f.s('reference'), request.user)
+        app.event('trace', o.pk, f'{o.get_status_display()}' + (f' – {f.s("reference")}' if f.s('reference') else ''), request.user)
+        return o
+    return fn
+
+
+def trace_bulk(status):
+    def fn(objs, request, f):
+        from . import tracktrace as TT
+        n = TT.mark([o for o in objs if o.status != status], status, f.s('reference') if f else '', request.user)
+        return {'message': f'{n} event(s) marked {dict(TraceEvent._meta.get_field("status").choices)[status].lower()}.'}
+    return fn
+
+
+R(Reg('trace', TraceEvent, 'Track and trace event', 'Track and trace events', 'Stock',   # v1.101.2 (#130)
+      cols=('date', 'kind', 'product', 'gtin', 'serial', 'lot', 'expiry', 'qty', 'doc', 'partner', 'partner_gln', 'status', 'reference'),
+      form=('reference',), manage=MGR, view=ALL, create='none', search=('serial', 'lot', 'gtin', 'product__name', 'doc__number', 'reference'),
+      filters=('status', 'kind', 'regime', 'product'), title='serial', subtitle='kind', files=False, edit_when=lambda o: False,
+      info=('regime', 'own_gln', 'done_at'),
+      actions=[Act('exported', 'Mark exported', a_trace_mark('exported'), lambda o, r: o.status == 'to_send' and app.any(r, *MGR)),
+               Act('sent', 'Mark sent', a_trace_mark('sent'), lambda o, r: o.status in ('to_send', 'exported', 'error') and app.any(r, *MGR),
+                   fields=(('reference', "Regulator's reference", 'text', False),)),
+               Act('refused', 'Mark refused', a_trace_mark('error'), lambda o, r: o.status in ('exported', 'sent') and app.any(r, *MGR),
+                   fields=(('reference', 'Why it was refused', 'text', True),)),
+               Act('cancel', 'Mark cancelled', a_trace_mark('cancelled'), lambda o, r: o.status in ('exported', 'sent', 'error') and app.any(r, *MGR),
+                   fields=(('reference', 'Cancellation reference', 'text', True),)),
+               Act('exported_all', 'Mark the selected exported', trace_bulk('exported'), lambda o, r: o.status == 'to_send' and app.any(r, *MGR), many=True),
+               Act('sent_all', 'Mark the selected sent', trace_bulk('sent'), lambda o, r: o.status in ('to_send', 'exported') and app.any(r, *MGR), many=True,
+                   fields=(('reference', "Regulator's reference", 'text', False),))],
+      help="Pharmaceutical track and trace (UAE Tatmeen, Saudi SFDA): each serial number or batch of an item marked \"track and trace\" that is received, "
+           "delivered, sold, used, returned or scrapped is an event of the regulator's kind with GTIN, serial, batch, expiry and the GLNs. Export the list "
+           "(Excel) for the regulator's portal or service provider and mark the events sent; sending them to the regulator's web services is switched on "
+           "only after the company's registration and the interface are confirmed."))
+app.option('lot-records', lambda: LotRecord.objects.exclude(serial='').select_related('product'), lambda x: f'{x.serial} – {x.product}',
+           ('serial', 'product__name', 'product__code'), LotRecord)   # v1.101.2 (#130) the parent serial
 R(Reg('lot', LotRecord, 'Lot / serial number', 'Lots and serial numbers', 'Stock',
       cols=('product', 'lot', 'serial', 'supplier_lot', 'expiry', 'status'),
-      form=('product', 'lot', 'serial', 'supplier_lot', 'supplier', 'mfg_date', 'expiry', 'best_before', 'alert_date', 'warranty_until', 'attributes', 'note'),
+      form=('product', 'lot', 'serial', 'supplier_lot', 'supplier', 'mfg_date', 'expiry', 'best_before', 'alert_date', 'warranty_until', 'parent', 'attributes', 'note'),
       manage=STORE, view=ALL, search=('lot', 'serial', 'supplier_lot', 'product__name', 'product__number'), filters=('status', 'product', 'supplier'),
       title='product', subtitle='lot', extra=lot_extra, files=True, deletable=False,
       actions=[Act('status', 'Change the quality status', a_lot_status, lambda o, r: app.any(r, *STORE),
@@ -1352,6 +1558,11 @@ def req_saver(o, request, creating, old):
 
 def a_req_submit(o, request, f):
     must(o.lines.exists(), 'Add the items first.')
+    if not S.settings().requisition_approval:   # v1.88.0 (#203): approval off (a new company) – a submitted requisition is approved at once
+        o.status, o.approved_by = 'approved', request.user
+        o.save(update_fields=['status', 'approved_by'])
+        app.event('requisition', o.pk, 'Approved (no approval needed)', request.user)
+        return {'message': f'{o.number} approved – the store can issue it.'}
     o.status = 'submitted'
     o.save(update_fields=['status'])
     app.event('requisition', o.pk, 'Submitted for approval', request.user)
@@ -1405,18 +1616,31 @@ R(Reg('reason', Reason, 'Reason', 'Reasons', 'Setup', cols=('code', 'name', 'kin
 
 # ------------------------------------------------------------------ hooks for Sales, Purchase, Manufacturing (v1.76 – v1.79)
 def h_post_doc(*, kind, warehouse_id, lines, date=None, partner_id=None, reference='', origin_app='', origin_ref='', to_warehouse_id=None, return_of_id=None,
-               user=None, reason_code=''):
-    """another app posts a stock document: lines [{product_id, qty, unit_cost, lot, serial, expiry}] → {id, number, value, lines: [value]}"""
+               user=None, reason_code='', ship_to='', project_id=None, operation_code='', currency='', rate=None):
+    """another app posts a stock document: lines [{product_id, qty, unit_cost, lot, serial, expiry}] → {id, number, value, lines: [value]}
+    v1.89.0 (#196) ship_to – the Sales order's ship-to address on the delivery note"""
     doc = StockDoc.objects.create(kind=kind, date=date or today(), document_date=date or today(), warehouse_id=warehouse_id, to_warehouse_id=to_warehouse_id,
+                                  ship_to=ship_to or '', project_id=project_id or None,   # v1.93.0 (#165)
                                   partner_id=partner_id, reference=reference[:80], origin_app=origin_app[:20], origin_ref=origin_ref[:60], return_of_id=return_of_id,
                                   number=app.next_number(f'doc_{kind}', PREFIX.get(kind, 'STK')), created_by=user)
     doc.branch_id = doc.warehouse.branch_id
+    # v1.101.2 the unit costs in the currency of the other app's document (a purchase order in EUR): kept in the company currency at
+    # the rate of the day (before: a EUR price was taken as dirhams – a receipt of EUR 50 was valued AED 50)
+    cur = (currency or '').upper()
+    if cur and cur != (S.settings().currency or '').upper():
+        doc.currency = cur
+        doc.rate = Decimal(str(rate)) if rate else S.fx_rate(cur, doc.date)
+        if doc.rate is None:
+            raise S.InvError(f'Enter the exchange rate of {cur} (none found in Accounting for {doc.date:%d/%m/%Y}).', 'rate')
+        doc.save(update_fields=['currency', 'rate'])
     doc.reason = Reason.objects.filter(code=reason_code).first() if reason_code else None   # v1.79.0 Manufacturing: the moves go to work in progress
-    doc.save(update_fields=['branch', 'reason'])
+    doc.operation = OperationType.objects.filter(warehouse_id=warehouse_id, code=operation_code).first() if operation_code else None   # v1.96.0 (#249)
+    doc.save(update_fields=['branch', 'reason', 'operation'])
     for x in lines:
-        StockDocLine.objects.create(doc=doc, product_id=x['product_id'], qty=Decimal(str(x.get('qty') or 0)),
+        StockDocLine.objects.create(doc=doc, product_id=x['product_id'], qty=Decimal(str(x.get('qty') or 0)), uom_id=x.get('uom_id'),   # v1.86.0 the row's unit
                                     unit_cost=Decimal(str(x['unit_cost'])) if x.get('unit_cost') not in (None, '') else None,
-                                    counted_qty=x.get('counted_qty'), lot=x.get('lot') or '', serial=x.get('serial') or '', expiry=x.get('expiry'))
+                                    counted_qty=x.get('counted_qty'), lot=x.get('lot') or '', serial=x.get('serial') or '', expiry=x.get('expiry'),
+                                    bin_id=x.get('bin_id'), to_bin_id=x.get('to_bin_id'))   # v1.96.0 (#249) picking to the line bin and put-away
     S.post(doc, user)
     doc.refresh_from_db()
     return {'id': doc.pk, 'number': doc.number, 'value': float(doc.total_value), 'lines': [float(ln.value) for ln in doc.lines.all()]}
@@ -1517,6 +1741,9 @@ def _ops_extra():
 
 
 app.features = [
+    _F('projects', 'Stock issued to projects', 'Projects', 'A stock document for a project (material issued to a site, returned from it): its journal carries the project '
+       'dimension in Accounting and its value counts as the project cost.', fields={'doc': ('project',)},
+       in_use=lambda: StockDoc.objects.filter(project__isnull=False).count()),   # v1.93.0 (#165)
     _F('methods', 'Costing methods other than moving average', 'Costing', 'FIFO, lot, serial and LIFO (management only) per item; the company default method.',
        fields={'item': ('method',)}, settings=('default_method', 'allow_lifo'),
        in_use=lambda: ItemSetting.objects.exclude(method__in=('', 'average')).count() + (S.settings().default_method != 'average')),
@@ -1574,3 +1801,147 @@ app.presets = {
     'manufacturing': ('Manufacturing', ('bins', 'lots', 'uom', 'standard_cost', 'requisitions', 'reorder', 'count_plans', 'methods')),
     'all': ('Everything', tuple(f.key for f in app.features)),
 }
+
+
+# ------------------------------------------------------------------ v1.96.0 international options (#245): wave / batch / zone picking, cross-docking, RFID,
+# demand forecasting
+from . import intl as INTL   # noqa: E402
+from .models import PickWave, RfidTag   # noqa: E402
+
+
+def _irun(fn):
+    try:
+        return fn()
+    except S.InvError as e:
+        raise AppError(e.message, e.field)
+
+
+def a_wave(objs, request, f):
+    w = _irun(lambda: INTL.make_wave(objs, f.s('kind') or 'batch', request.user))
+    return {'message': f'{w.number}: {len(w.lines)} pick row(s) for {len(objs)} deliveries.', 'open': f'r/wave/{w.pk}'}
+
+
+def a_crossdock(o, request, f):
+    b = Bin.objects.filter(warehouse=o.warehouse, code=f.s('bin')).first()
+    tr, m = _irun(lambda: INTL.crossdock(o, b, request.user))
+    return {'message': f'{tr.number}: {len(m)} line(s) straight to the dock bin {b.code} for ' + ', '.join(sorted({x["delivery"].number or str(x["delivery"].pk) for x in m})) + '.'}
+
+
+_rdoc = app.regs['doc']
+_rdoc.actions = list(_rdoc.actions) + [
+    Act('wave', 'Pick together (wave / batch / zone)', a_wave, lambda o, r: o.kind == 'delivery' and o.status == 'draft' and app.any(r, *STORE), many=True,
+        fields=(('kind', 'Picking', 'choice:batch=Batch (the items added up)|zone=Zone (each zone its part)|wave=Wave (each order apart)', False),)),
+    Act('crossdock', 'Cross-dock to waiting deliveries', a_crossdock, lambda o, r: o.kind == 'receipt' and o.status == 'posted' and app.any(r, *STORE),
+        fields=(('bin', 'Dock bin (code)', 'text', True),))]
+
+
+def wave_extra(o, request):
+    cols = [('order', 'Order', 'text'), ('item', 'Item', 'text'), ('qty', 'Quantity', 'number'), ('bin', 'Bin', 'text'), ('zone', 'Zone', 'text')]
+    if o.kind == 'zone':
+        return {'tables': [tbl(f'Zone {z}', cols[1:], rows) for z, rows in INTL.zones(o).items()]}
+    return {'tables': [tbl('Pick list (in walking order)', cols if o.kind == 'wave' else cols[1:], o.lines)],
+            **({'warnings': ['Some items are short in the warehouse.']} if any(r.get('short') for r in o.lines) else {})}
+
+
+def a_wave_done(o, request, f):
+    _irun(lambda: INTL.confirm_wave(o, request.user))
+    return {'message': 'Picked – the deliveries are posted from their bins.'}
+
+
+R(Reg('wave', PickWave, 'Pick wave', 'Pick waves', 'Stock', cols=('number', 'warehouse', 'kind', 'status', 'picker', 'created_at'), form=(), manage=STORE, view=ALL,
+      create='none', search=('number',), filters=('warehouse', 'kind', 'status'), title='number', extra=wave_extra, files=False,
+      actions=[Act('done', 'Picked – post the deliveries', a_wave_done, lambda o, r: o.status == 'open' and app.any(r, *STORE), style='primary')],
+      help='Several deliveries picked in one walk: batch adds the same item up, zone gives each zone its part, wave keeps the orders apart; rows in the bin order.'))
+
+
+def a_rfid_read(o, request, f):
+    epcs = [x for x in (f.s('epcs') or '').replace(',', ' ').split() if x]
+    b = Bin.objects.filter(warehouse=o, code=f.s('bin')).first() if f.s('bin') else None
+    k, n, u = _irun(lambda: INTL.read_tags(epcs, f.s('reader') or 'manual', o, b))
+    return {'message': f'{len(k)} known tag(s), {len(n)} new (from their SGTIN), {len(u)} unknown.'}
+
+
+R(Reg('rfid', RfidTag, 'RFID tag', 'RFID tags', 'Stock', cols=('epc', 'product', 'serial', 'warehouse', 'bin', 'last_seen', 'last_reader'),
+      form=('epc', 'product', 'serial', 'lot'), manage=MGR, view=ALL, search=('epc', 'serial', 'product__name'), filters=('warehouse',), title='epc', files=False, deletable=True,
+      help='RFID tags (SGTIN-96) of the items: where each was last read; the reads of the readers update them.'))
+_rwh = app.regs['warehouse']
+_rwh.actions = list(getattr(_rwh, 'actions', []) or []) + [
+    Act('rfid', 'RFID read', a_rfid_read, lambda o, r: app.any(r, *STORE), fields=(('epcs', 'Tags read (EPC hex, one per line)', 'textarea', True),
+                                                                            ('reader', 'Reader', 'text', False), ('bin', 'At bin (code)', 'text', False)))]
+
+
+def a_fc_reorder(o, request, f):
+    r = _irun(lambda: INTL.forecast_reorder(o.product, o.warehouse, int(o.lead_time_days or 14)))
+    if f.s('apply') == 'yes':
+        o.min_qty, o.max_qty = Decimal(str(r['reorder_point'])), Decimal(str(r['max_level']))
+        o.save(update_fields=['min_qty', 'max_qty'])
+    return {'message': f'Forecast {r["forecast"]} a month; reorder point {r["reorder_point"]} (safety stock {r["safety_stock"]}), maximum {r["max_level"]}'
+                       + (' – applied.' if f.s('apply') == 'yes' else '.')}
+
+
+_rro = app.regs['reorder']
+_rro.actions = list(_rro.actions) + [Act('forecast', 'From the demand forecast', a_fc_reorder, lambda o, r: app.any(r, *MGR),
+                                         fields=(('apply', 'Apply to the rule', 'choice:no=Show only|yes=Apply', False),))]
+app.features += [_F('waves', 'Wave, batch and zone picking; cross-docking', 'Warehouse', 'Several deliveries picked in one walk; received items straight to waiting deliveries.',
+                    regs=('wave',), in_use=lambda: PickWave.objects.count()),
+                 _F('rfid', 'RFID', 'Warehouse', 'SGTIN-96 tags of the items read by readers: where each item was last seen; counts by tag.', regs=('rfid',),
+                    in_use=lambda: RfidTag.objects.count())]
+app.presets['all'] = ('Everything', tuple(f.key for f in app.features))
+
+
+# ------------------------------------------------------------------ v1.101.2 a simple start (keep this block last)
+# A new company sees warehouses, items, stock documents (receipt, delivery, transfer, adjustment, count, scrap) and the reasons. Landed
+# costs, reservations, the stock period close and archive, inter-company, account sets, tags, delivery details (site, driver, vehicle,
+# weight), return inspection and the warehouse rules are features (Settings › Features); a company that already uses one keeps it.
+from django.db.models import Q as _Q   # noqa: E402
+
+from zeo.appkit.features import Feature as _F2, counts as _counts   # noqa: E402
+
+_DISPATCH = ('ship_to', 'site_contact', 'site_phone', 'requested_date', 'ship_method', 'driver', 'vehicle')
+app.features += [
+    _F2('landed', 'Landed costs', 'Costing', 'Freight, customs and insurance of a shipment added to the cost of its items (by value, quantity, weight or volume).',
+        regs=('landed', 'charge'), in_use=_counts(LandedCost)),
+    _F2('reservations', 'Reservations', 'Stock control', 'Stock held for a customer, an order or a project until a date.', regs=('reservation',),
+        in_use=_counts(Reservation)),
+    _F2('period_close', 'Stock period close and archive', 'Costing', 'Close a stock month (no more postings dated in it), a soft close date and how many '
+        'days back a user may post; old movements archived.', regs=('close', 'archive'), settings=('soft_close_date', 'backdate_days'),
+        in_use=_counts(PeriodClose, StockArchive, lambda: int(bool(S.settings().soft_close_date) or bool(S.settings().backdate_days)))),
+    _F2('intercompany', 'Group companies', 'Stock control', 'Deliveries to a group company received there on their own, at a transfer price.',
+        regs=('groupco',), fields={'line': ('transfer_price',)}, in_use=_counts(InterCompany)),
+    _F2('account_sets', 'Account sets per item group', 'Costing', 'Other stock, cost of sales and variance accounts for an item, a category or a warehouse. '
+        'Off: the standard account set.', regs=('accounts', 'cat_accounts'), fields={'item': ('account_set', 'production_set')},
+        in_use=_counts(lambda: max(AccountSet.objects.count() - 1, 0), CategoryAccounts,
+                       lambda: ItemSetting.objects.filter(_Q(account_set__isnull=False) | _Q(production_set__isnull=False)).count())),
+    _F2('tags', 'Tags', 'Stock control', 'Coloured tags on documents, warehouses and items to find and report on them.', regs=('tag',),
+        fields={'doc': ('tags',), 'warehouse': ('tags',), 'item': ('tags',)}, in_use=_counts(Tag)),
+    _F2('dispatch', 'Delivery details', 'Warehouse', 'Ship-to address, site contact, requested date, delivery method, driver and vehicle on a delivery; '
+        'weight and volume of the lines.', fields={'doc': _DISPATCH, 'line': ('weight', 'volume')},
+        in_use=_counts(lambda: StockDoc.objects.filter(_Q(driver__gt='') | _Q(vehicle__gt='') | _Q(ship_to__gt='') | _Q(site_contact__gt='')).count())),
+    _F2('return_check', 'Return inspection', 'Stock control', 'For each returned line: the reason, its condition and what is done with it (restock, '
+        'repair, scrap).', fields={'line': ('return_reason', 'condition', 'decision')},
+        in_use=_counts(lambda: StockDocLine.objects.filter(_Q(return_reason__gt='') | _Q(condition__gt='') | _Q(decision__gt='')).count())),
+    _F2('warehouse_rules', 'Warehouse and item rules', 'Warehouse', 'Per warehouse or item: the removal order, negative stock allowed or not, '
+        'storekeepers of the warehouse, a shared location. Off: the company rules of Settings.',
+        fields={'warehouse': ('shared_location', 'removal', 'negative', 'allow_negative', 'users'), 'item': ('removal', 'negative')},
+        in_use=_counts(lambda: Warehouse.objects.filter(_Q(users__isnull=False) | _Q(allow_negative=True) | _Q(shared_location__isnull=False) | ~_Q(negative='')).distinct().count(),
+                       lambda: ItemSetting.objects.exclude(removal='').count() + ItemSetting.objects.exclude(negative='').count())),
+]
+for _f in app.features:
+    if _f.key == 'requisitions':
+        _f.settings = tuple(_f.settings) + ('requisition_approval',)
+    if _f.key == 'landed_estimates':
+        _f.needs = tuple(_f.needs) + ('landed',)
+    if _f.key == 'two_step':
+        _f.fields['warehouse'] = tuple(_f.fields.get('warehouse', ())) + ('is_transit',)
+for _k in ('food', 'trading'):
+    app.presets[_k] = (app.presets[_k][0], tuple(app.presets[_k][1]) + ('landed', 'dispatch'))
+app.presets['all'] = ('Everything', tuple(f.key for f in app.features))
+
+# ------------------------------------------------------------------ v1.105.3 guided workflows (the status moved only by typing it in the form)
+from zeo.appkit.flows import step as _st, steps as _steps   # noqa: E402
+_steps(app, 'reservation', [
+    _st('release', 'Release', 'released', ('active',), style='danger'),
+    _st('used', 'Used', 'used', ('active',), fields=(('reference', 'Used for (reference)', 'text', False),)),
+], lock=False)
+
+from . import app3  # noqa: E402,F401  v1.105.3 pallets, receipt route and quality check, ATP, expiry warnings, slow stock, customer consignment

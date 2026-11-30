@@ -3646,6 +3646,10 @@ def create_initial_approval(sender, instance, created, **kwargs):
             branch=instance.employee.emp_branch_id
         ).first()
 
+        if not workflow and __import__('ZeoAdmin.approval_defaults', fromlist=['x']).fill_missing():   # v1.88.0 (#203) no chain: "No approval" is made, never refused
+            workflow = LatinEarlyApprovalWorkflow.objects.filter(
+                branch=instance.employee.emp_branch_id
+            ).first()
         if not workflow:
             raise ValidationError("Approval workflow not configured for this branch.")
 

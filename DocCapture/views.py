@@ -19,7 +19,8 @@ log = logging.getLogger(__name__)
 MAX_FILE = 15 * 1024 * 1024
 EXT = ('.pdf', '.png', '.jpg', '.jpeg', '.webp', '.xlsx', '.xlsm', '.xls', '.csv', '.tsv', '.docx', '.eml', '.txt')
 TARGET_LABELS = {'quote': 'Sales quotation', 'order': 'Sales order (confirmed)', 'po': 'Purchase order (draft)', 'rfq_quote': 'Supplier quote on an RFQ',
-                 'request': 'Purchase request', 'rfq': 'Request for quotation (RFQ)', 'price_list': "The supplier's price list (Purchase › Supplier prices)"}
+                 'request': 'Purchase request', 'rfq': 'Request for quotation (RFQ)', 'price_list': "The supplier's price list (Purchase › Supplier prices)",
+                 'bill': 'Purchase bill on the order (three-way match)'}   # v1.96.0 (#242)
 
 
 def err(msg, code=400, field=None):
@@ -51,6 +52,12 @@ class MetaView(APIView):
                 if ok:
                     targets.append({'value': t, 'label': TARGET_LABELS[t]})
             out['kinds'].append({'value': k, 'label': label, 'targets': targets, 'allowed': bool(targets)})
+        try:   # v1.96.0 (#242) the open purchase orders a supplier bill can be matched to
+            from ZeoPurchase.models import Order as _PO
+            out['orders'] = [{'id': o.pk, 'label': f'{o.number} – {o.supplier} – {o.date:%d/%m/%Y} ({o.total:,.2f})'}
+                             for o in _PO.objects.filter(status__in=('approved', 'sent', 'part_received', 'received')).select_related('supplier').order_by('-date')[:80]]
+        except Exception:   # noqa: BLE001
+            out['orders'] = []
         try:
             from ZeoPurchase.models import Rfq
             out['rfqs'] = [{'id': r.pk, 'label': f'{r.number} – {r.date:%d/%m/%Y} ({len(r.lines or [])} items)'}

@@ -8,6 +8,7 @@ held and on stock already sold; back-dated moves corrected by the cost adjustmen
 from decimal import Decimal
 
 from django.conf import settings
+from ZeoAdmin.approval_defaults import approval_on   # v1.88.0 (#203) approval switches start off in a new company
 from django.db import models
 
 from zeo.appkit.models import AppSettingsBase, EventBase, FileBase, PackItem, SequenceBase
@@ -49,6 +50,9 @@ ACCOUNT_ROLES = (
     ('consign_payable', 'Consignment payable (supplier stock used)', '2170'), ('payable', 'Accounts payable', '2100'),
     ('revenue', 'Sales revenue', '4000'), ('sales_returns', 'Sales returns', '4100'), ('cost_variance', 'Cost variance', '5845'),
     ('shipment_clearing', 'Shipment clearing', '2155'),
+    # v1.84.0 (#142) inter-company transfers
+    ('ic_receivable', 'Inter-company receivable', '1230'), ('ic_payable', 'Inter-company payable', '2130'),
+    ('ic_revenue', 'Inter-company sales', '4070'), ('ic_cogs', 'Inter-company cost of sales', '5070'),
 )
 DEFAULT_ACCOUNTS = {k: c for k, _, c in ACCOUNT_ROLES}
 # v1.75.0 as Sage 300 I/C: the account set (one per item) holds the inventory-side accounts; the item category holds the sales side
@@ -80,6 +84,16 @@ VALUE_KINDS = (('direct', 'Direct cost'), ('landed', 'Landed cost'), ('revaluati
 
 class InvSettings(AppSettingsBase):
     currency = models.CharField(max_length=3, default='AED')
+    track_trace = models.CharField('pharma track and trace', max_length=2, blank=True, default='',
+                                   choices=(('', 'Off'), ('AE', 'UAE – Tatmeen'), ('SA', 'Saudi Arabia – SFDA Drug Track and Trace')),
+                                   help_text='v1.101.2 (#130): the items marked "track and trace" make an event for each serial number / batch moved')
+    gln = models.CharField("the company's GLN", max_length=13, blank=True, help_text='Global Location Number (GS1) given at the registration with the regulator')
+    expiry_warn_days = models.PositiveIntegerField('warn of expiry (days before)', default=30,
+                                                   help_text='v1.105.3 the storekeepers are told once when a lot in stock comes this close to its expiry')
+    slow_days = models.PositiveIntegerField('slow-moving: no issue for (days)', default=90)
+    dead_days = models.PositiveIntegerField('dead stock: no issue for (days)', default=180)
+    sscc_prefix = models.CharField('GS1 company prefix (SSCC)', max_length=11, blank=True,
+                                   help_text='v1.105.3 pallet / container numbers as SSCC-18 (00); empty: LPN numbers')
     accounting_mode = models.CharField('inventory accounting', max_length=10, choices=MODES, default='perpetual')
     posting_timing = models.CharField('journal timing (perpetual)', max_length=10, choices=TIMING, default='immediate')
     costing_level = models.CharField('costing level', max_length=10, choices=LEVELS, default='company')
@@ -94,6 +108,8 @@ class InvSettings(AppSettingsBase):
                                         help_text='[[days held over, % provided], …] e.g. [[180, 25], [365, 100]]; expired lots 100 %')
     adj_limit = models.DecimalField('adjustments above this value need the inventory manager', null=True, blank=True, max_digits=16, decimal_places=3)
     adj_reason = models.BooleanField('a reason on every adjustment', default=True)
+    requisition_approval = models.BooleanField('material requisitions need approval', default=approval_on,
+                                               help_text='Off: a submitted requisition is approved at once')   # v1.88.0 (#203)
     accounts = models.JSONField(default=dict, blank=True, help_text='account code per role – empty roles take the default codes')
     default_set = models.ForeignKey('AccountSet', null=True, blank=True, on_delete=models.SET_NULL, related_name='+', verbose_name='default account set')
     ageing_buckets = models.CharField('ageing buckets (days)', max_length=60, default='30,60,90,180')
@@ -104,6 +120,7 @@ class InvSettings(AppSettingsBase):
     dp_qty = models.PositiveSmallIntegerField('decimals – quantity', default=3)
     dp_weight = models.PositiveSmallIntegerField('decimals – weight and volume', default=3)
     dp_percent = models.PositiveSmallIntegerField('decimals – percentages', default=3)
+    archived_to = models.DateField('movements archived up to', null=True, blank=True)   # v1.84.0 (#142)
 
     class Meta:
         permissions = [(k, f'Inventory role: {v}') for k, v in ROLES]
@@ -154,6 +171,10 @@ class Warehouse(models.Model):
     kind = models.CharField('warehouse type', max_length=10, default='internal',
                             choices=(('internal', 'Our warehouse'), ('customer', 'Consignment at a customer')))
     partner = models.ForeignKey(PARTNER, null=True, blank=True, on_delete=models.PROTECT, related_name='+', verbose_name='customer (consignment)')
+    receipt_steps = models.CharField('receipt route', max_length=1, default='1',
+                                     choices=(('1', 'One step – received into stock'), ('2', 'Two steps – receive, then put away'),
+                                              ('3', 'Three steps – receive, quality check, then put away')),
+                                     help_text='v1.105.3 two or three steps: goods wait in the input (or quality) bin until put away')
     address = models.CharField(max_length=255, blank=True)
     is_active = models.BooleanField(default=True)
 
@@ -275,6 +296,14 @@ class ItemSetting(models.Model):
     min_qty = models.DecimalField('reorder point', default=0, **QTY)
     reorder_qty = models.DecimalField('reorder quantity', default=0, **QTY)
     shelf_life_days = models.PositiveIntegerField(null=True, blank=True)
+    track_trace = models.BooleanField('pharma track and trace', default=False,
+                                      help_text='v1.101.2 (#130): its serial numbers / batches are reported to the regulator (Inventory › Settings › track and trace)')
+    supplier_warranty_months = models.PositiveSmallIntegerField('supplier warranty (months)', null=True, blank=True,
+                                                                help_text="v1.101.2 (#130): the lots / serial numbers received from a supplier get their warranty end date")
+    inspect_receipt = models.BooleanField('quality check on receipt', default=False,
+                                          help_text='v1.105.3 received into the quality bin and held until checked (passed, failed or partly)')
+    sample_percent = models.DecimalField('sample to check (%)', max_digits=6, decimal_places=2, default=100)
+    check_list = models.TextField('quality checklist', blank=True, help_text='One check per line (appearance, labels, temperature …)')
     note = models.CharField(max_length=255, blank=True)
 
     class Meta:
@@ -354,6 +383,7 @@ class StockDoc(models.Model):
     reason = models.ForeignKey(Reason, null=True, blank=True, on_delete=models.SET_NULL, related_name='+')
     reference = models.CharField('reference (PO, SO, DN, invoice …)', max_length=80, blank=True)
     charge_to = models.CharField('charged to (project, department, asset …)', max_length=120, blank=True)
+    project = models.ForeignKey('ProjectManagement.Project', null=True, blank=True, on_delete=models.SET_NULL, related_name='+', db_constraint=False)   # v1.93.0 (#165)
     return_of = models.ForeignKey('self', null=True, blank=True, on_delete=models.SET_NULL, related_name='returns', verbose_name='return of')
     status = models.CharField(max_length=10, choices=DOC_STATUS, default='draft')
     note = models.TextField(blank=True)
@@ -369,6 +399,11 @@ class StockDoc(models.Model):
     transit_status = models.CharField(max_length=10, blank=True, choices=(('', '—'), ('transit', 'In transit'), ('partly', 'Partly received'),
                                                                          ('received', 'Received'), ('closed', 'Closed short')))
     shipment_of = models.ForeignKey('self', null=True, blank=True, on_delete=models.SET_NULL, related_name='arrivals', verbose_name='arrival of the shipment')
+    # v1.84.0 (#142) inter-company: the delivery to / the receipt from a company of the group
+    ic_link = models.ForeignKey('InterCompany', null=True, blank=True, on_delete=models.SET_NULL, related_name='docs', verbose_name='group company')
+    ic_ref = models.CharField('document in the group company', max_length=40, blank=True)
+    ic_status = models.CharField('inter-company status', max_length=10, blank=True,
+                                 choices=(('', '—'), ('sent', 'Sent – waiting for receipt'), ('received', 'Received'), ('cancelled', 'Cancelled')))
     currency = models.CharField(max_length=3, blank=True, help_text='Empty: the company currency; the unit costs are in this currency')
     rate = models.DecimalField('exchange rate', max_digits=16, decimal_places=8, null=True, blank=True, help_text='Company currency per 1 unit of the document currency')
     ship_to = models.TextField('ship-to address', blank=True)
@@ -423,6 +458,12 @@ class StockDocLine(models.Model):
     expiry = models.DateField(null=True, blank=True)
     bin = models.ForeignKey(Bin, null=True, blank=True, on_delete=models.SET_NULL, related_name='+')
     to_bin = models.ForeignKey(Bin, null=True, blank=True, on_delete=models.SET_NULL, related_name='+', verbose_name='to bin')
+    container = models.ForeignKey('Container', null=True, blank=True, on_delete=models.PROTECT, related_name='+', verbose_name='pallet / container',
+                                  help_text='v1.105.3 the pallet or container (LPN / SSCC) the goods are in – received into, taken from, moved with')
+    to_container = models.ForeignKey('Container', null=True, blank=True, on_delete=models.PROTECT, related_name='+', verbose_name='into pallet / container')
+    unpack = models.BooleanField('take out of the pallet', default=False)
+    cost_category_id = models.IntegerField('cost category (Job Costing)', null=True, blank=True)   # v1.94.0
+    work_package_id = models.IntegerField('work package (Job Costing)', null=True, blank=True)
     weight = models.DecimalField('weight (kg)', null=True, blank=True, **QTY)
     volume = models.DecimalField('volume (CBM)', null=True, blank=True, **QTY)
     value = models.DecimalField(default=0, **MONEY)
@@ -430,6 +471,8 @@ class StockDocLine(models.Model):
     condition = models.CharField(max_length=10, blank=True, choices=(('', '—'), ('new', 'As new'), ('used', 'Used / opened'), ('damaged', 'Damaged'), ('faulty', 'Faulty')))
     decision = models.CharField(max_length=10, blank=True, choices=(('', 'Restock'), ('restock', 'Restock'), ('repair', 'Send to repair (quarantine)'), ('scrap', 'Scrap')))
     note = models.CharField(max_length=255, blank=True)
+    transfer_price = models.DecimalField('transfer price (inter-company)', null=True, blank=True, **COST)   # v1.84.0 (#142)
+    ic_cost = models.DecimalField("group cost (the seller's cost)", null=True, blank=True, **COST)
 
     class Meta:
         ordering = ['id']
@@ -464,6 +507,8 @@ class StockMove(models.Model):
                                     help_text='transfer in ← its transfer out; return ← the move it returns')
     offset_role = models.CharField(max_length=20, blank=True, help_text='account role on the other side of the inventory account')
     value = models.DecimalField('value booked (direct + adjustments)', default=0, **MONEY)
+    age_date = models.DateField('received on (age)', null=True, blank=True, help_text='v1.84.0 a balance brought forward by the archive keeps the age of its stock')
+    container = models.ForeignKey('Container', null=True, blank=True, on_delete=models.PROTECT, related_name='moves')   # v1.105.3
     created_at = models.DateTimeField(auto_now_add=True)
 
     class Meta:
@@ -649,6 +694,8 @@ class AttributeValue(models.Model):
     attribute = models.ForeignKey(Attribute, on_delete=models.CASCADE, related_name='values')
     value = models.CharField(max_length=60)
     code = models.CharField('code (SKU part)', max_length=12, blank=True, help_text='RED, XL … – used in variant codes')
+    price_extra = models.DecimalField('price extra', max_digits=14, decimal_places=4, default=0,
+                                      help_text='v1.101.2 (#130): added to the template\'s sale price for the variants with this value (XXL + 5.00); may be negative')
     sequence = models.PositiveSmallIntegerField(default=10)
     is_active = models.BooleanField(default=True)
 
@@ -902,7 +949,10 @@ class LotRecord(models.Model):
     expiry = models.DateField('expiry', null=True, blank=True)
     best_before = models.DateField(null=True, blank=True)
     alert_date = models.DateField('alert from', null=True, blank=True)
+    alerted_on = models.DateField('expiry warning sent', null=True, blank=True)   # v1.105.3
     warranty_until = models.DateField(null=True, blank=True)
+    parent = models.ForeignKey('self', null=True, blank=True, on_delete=models.SET_NULL, related_name='children', verbose_name='fitted in (parent serial)',
+                               help_text='v1.101.2 (#130): the serial number this one is built into – set by production when one unit is made, or by hand')
     status = models.CharField(max_length=10, choices=LOT_STATUS, default='available')
     attributes = models.JSONField(default=dict, blank=True, help_text='grade, shade, origin …')
     note = models.TextField(blank=True)
@@ -961,3 +1011,245 @@ class RequisitionLine(models.Model):
 
     class Meta:
         ordering = ['id']
+
+
+class InterCompany(models.Model):
+    """v1.84.0 (#142) a company of the group: the customer / supplier that stands for it here, its ZEO company, the transfer price
+    (cost + mark-up) and the warehouse its goods come into. Active only when the other company links back to this one."""
+    partner = models.OneToOneField(PARTNER, on_delete=models.PROTECT, related_name='+', verbose_name='customer / supplier for the company')
+    other_schema = models.CharField('ZEO company (code)', max_length=63, help_text='The code of the other company in ZEO')
+    other_name = models.CharField('company name', max_length=150, blank=True)
+    markup = models.DecimalField('mark-up % on cost', default=0, max_digits=7, decimal_places=3)
+    receive_warehouse = models.ForeignKey(Warehouse, null=True, blank=True, on_delete=models.SET_NULL, related_name='+',
+                                          verbose_name='its goods come into', help_text='The warehouse of the receipts from this company')
+    auto_receive = models.BooleanField('receive at once (no check on arrival)', default=False)
+    is_active = models.BooleanField(default=True)
+    note = models.TextField(blank=True)
+
+    class Meta:
+        ordering = ['other_name']
+        verbose_name = 'Group company'
+
+    def __str__(self):
+        return self.other_name or self.other_schema
+
+
+class StockArchive(models.Model):
+    """v1.84.0 (#142) one archive run: the movements up to the cut-off of the items archived moved to the archive; each item keeps a
+    balance brought forward (quantity, value and the age of its stock) so the reports from the cut-off on stay exact."""
+    number = models.CharField(max_length=20, blank=True)
+    cut_off = models.DateField('archive up to')
+    status = models.CharField(max_length=10, choices=(('draft', 'Draft'), ('done', 'Archived')), default='draft')
+    keys = models.PositiveIntegerField('items archived', default=0)
+    moves = models.PositiveIntegerField('movements archived', default=0)
+    values = models.PositiveIntegerField('cost entries archived', default=0)
+    skipped = models.JSONField('kept (not archived) and why', default=list, blank=True)
+    preview = models.JSONField(default=dict, blank=True)
+    note = models.TextField(blank=True)
+    created_by = models.ForeignKey(USER, null=True, blank=True, on_delete=models.SET_NULL, related_name='+')
+    created_at = models.DateTimeField(auto_now_add=True)
+    done_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        ordering = ['-cut_off', '-id']
+
+    def __str__(self):
+        return self.number or f'Archive {self.cut_off}'
+
+
+class ArchiveRow(models.Model):
+    """an archived movement / cost entry, as it was (read by the archive report)"""
+    archive = models.ForeignKey(StockArchive, on_delete=models.CASCADE, related_name='rows')
+    kind = models.CharField(max_length=8)   # move / value
+    date = models.DateField(db_index=True)
+    product_id = models.IntegerField(db_index=True)
+    warehouse_id = models.IntegerField(null=True, blank=True)
+    doc_id = models.IntegerField(null=True, blank=True)
+    data = models.JSONField(default=dict)
+
+    class Meta:
+        ordering = ['date', 'id']
+
+
+class ScanLog(models.Model):
+    """v1.96.0 (#243) a scan made on a phone (offline or online) and sent to a draft stock document: its id from the phone makes a scan count
+    once however often the phone sends it"""
+    uid = models.CharField(max_length=64, unique=True)
+    doc = models.ForeignKey('StockDoc', on_delete=models.CASCADE, related_name='scans')
+    code = models.CharField(max_length=120)
+    qty = models.DecimalField(max_digits=18, decimal_places=4, default=1)
+    bin_code = models.CharField('bin', max_length=40, blank=True)
+    scanned_at = models.DateTimeField('scanned on the phone', null=True, blank=True)
+    result = models.CharField(max_length=10, choices=(('ok', 'Added'), ('error', 'Not added')), default='ok')
+    message = models.CharField(max_length=255, blank=True)
+    user = models.ForeignKey(USER, null=True, blank=True, on_delete=models.SET_NULL, related_name='+')
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ['-id']
+
+
+# ------------------------------------------------------------------ v1.97.0 international options (#245): wave / batch / zone picking, cross-docking, RFID
+class PickWave(models.Model):
+    number = models.CharField(max_length=30, blank=True)
+    warehouse = models.ForeignKey(Warehouse, on_delete=models.PROTECT, related_name='+')
+    kind = models.CharField('picking', max_length=6, choices=(('wave', 'Wave (orders released together)'), ('batch', 'Batch (one walk, the items added up)'),
+                                                              ('zone', 'Zone (each zone picks its part)')), default='batch')
+    docs = models.ManyToManyField(StockDoc, related_name='waves', blank=True, verbose_name='deliveries')
+    lines = models.JSONField('pick list', default=list, blank=True)
+    status = models.CharField(max_length=10, choices=(('open', 'To pick'), ('picked', 'Picked'), ('done', 'Delivered')), default='open')
+    picker = models.ForeignKey(USER, null=True, blank=True, on_delete=models.SET_NULL, related_name='+')
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ['-id']
+
+    def __str__(self):
+        return self.number or f'Wave {self.pk}'
+
+
+class RfidTag(models.Model):
+    epc = models.CharField('EPC (hex)', max_length=48, unique=True)
+    product = models.ForeignKey(PRODUCT, null=True, blank=True, on_delete=models.SET_NULL, related_name='+', verbose_name='item')
+    serial = models.CharField(max_length=60, blank=True)
+    lot = models.CharField(max_length=40, blank=True)
+    warehouse = models.ForeignKey(Warehouse, null=True, blank=True, on_delete=models.SET_NULL, related_name='+')
+    bin = models.ForeignKey(Bin, null=True, blank=True, on_delete=models.SET_NULL, related_name='+')
+    last_seen = models.DateTimeField(null=True, blank=True)
+    last_reader = models.CharField(max_length=60, blank=True)
+
+    class Meta:
+        ordering = ['epc']
+
+    def __str__(self):
+        return self.epc
+
+
+class TraceEvent(models.Model):
+    """v1.101.2 (#130) a pharmaceutical track and trace event of a serial number or batch, to send to the regulator"""
+    regime = models.CharField(max_length=2, choices=(('AE', 'UAE – Tatmeen'), ('SA', 'Saudi Arabia – SFDA')))
+    kind = models.CharField('event', max_length=10, choices=(('supply', 'Supply / import'), ('accept', 'Accept (received)'), ('dispatch', 'Dispatch'),
+                                                            ('sale', 'Pharmacy sale'), ('consume', 'Consume (hospital)'), ('return', 'Return'),
+                                                            ('deactivate', 'Deactivate (damaged, expired, recalled)'), ('transfer', 'Transfer'), ('export', 'Export')))
+    date = models.DateField()
+    product = models.ForeignKey(PRODUCT, on_delete=models.PROTECT, related_name='+', verbose_name='item')
+    gtin = models.CharField('GTIN', max_length=14, blank=True)
+    serial = models.CharField('serial number', max_length=60, blank=True)
+    lot = models.CharField('batch', max_length=40, blank=True)
+    expiry = models.DateField(null=True, blank=True)
+    qty = models.DecimalField('quantity', max_digits=14, decimal_places=4, default=1)
+    doc = models.ForeignKey('StockDoc', null=True, blank=True, on_delete=models.SET_NULL, related_name='trace_events', verbose_name='stock document')
+    partner = models.ForeignKey(PARTNER, null=True, blank=True, on_delete=models.SET_NULL, related_name='+', verbose_name='other party')
+    partner_gln = models.CharField("other party's GLN", max_length=13, blank=True)
+    own_gln = models.CharField('our GLN', max_length=13, blank=True)
+    status = models.CharField(max_length=10, default='to_send', choices=(('to_send', 'To send'), ('exported', 'Exported'), ('sent', 'Sent'),
+                                                                          ('error', 'Refused'), ('cancelled', 'Cancelled')))
+    reference = models.CharField("regulator's reference", max_length=60, blank=True)
+    done_at = models.DateTimeField(null=True, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ['-date', '-id']
+
+    def __str__(self):
+        return f'{self.get_kind_display()} {self.serial or self.lot}'
+
+
+
+# ------------------------------------------------------------------ v1.105.3 warehouse: pallets / containers, quality check on receipt,
+# customer consignment usage
+CONTAINER_KINDS = (('pallet', 'Pallet'), ('carton', 'Carton / case'), ('container', 'Shipping container'), ('tote', 'Tote / crate'))
+CONTAINER_STATUS = (('open', 'Being packed'), ('stored', 'In stock'), ('shipped', 'Shipped'), ('empty', 'Empty'))
+
+
+class Container(models.Model):
+    """a pallet, carton or container with its own number (LPN, or SSCC-18 with the GS1 prefix): moved, counted and shipped whole"""
+    number = models.CharField('LPN / SSCC', max_length=24, unique=True, blank=True)
+    kind = models.CharField(max_length=10, choices=CONTAINER_KINDS, default='pallet')
+    warehouse = models.ForeignKey(Warehouse, null=True, blank=True, on_delete=models.PROTECT, related_name='+')
+    bin = models.ForeignKey(Bin, null=True, blank=True, on_delete=models.SET_NULL, related_name='+')
+    status = models.CharField(max_length=8, choices=CONTAINER_STATUS, default='open')
+    partner = models.ForeignKey(PARTNER, null=True, blank=True, on_delete=models.SET_NULL, related_name='+', verbose_name='shipped to')
+    last_doc = models.ForeignKey('StockDoc', null=True, blank=True, on_delete=models.SET_NULL, related_name='+', verbose_name='last document')
+    reference = models.CharField(max_length=80, blank=True)
+    weight = models.DecimalField('gross weight (kg)', null=True, blank=True, **QTY)
+    note = models.CharField(max_length=255, blank=True)
+    created_by = models.ForeignKey(USER, null=True, blank=True, on_delete=models.SET_NULL, related_name='+')
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ['-id']
+
+    def __str__(self):
+        return f'{self.number} ({self.get_kind_display()})'
+
+
+class ReceiptCheck(models.Model):
+    """the quality check of a received line: the goods wait in the quality bin until passed, failed or passed in part"""
+    number = models.CharField(max_length=20, blank=True)
+    doc = models.ForeignKey('StockDoc', on_delete=models.CASCADE, related_name='checks', verbose_name='goods receipt')
+    line = models.ForeignKey('StockDocLine', null=True, blank=True, on_delete=models.SET_NULL, related_name='+')
+    product = models.ForeignKey(PRODUCT, on_delete=models.PROTECT, related_name='+', verbose_name='item')
+    warehouse = models.ForeignKey(Warehouse, on_delete=models.PROTECT, related_name='+')
+    bin = models.ForeignKey(Bin, null=True, blank=True, on_delete=models.SET_NULL, related_name='+', verbose_name='waiting in')
+    lot = models.CharField(max_length=40, blank=True)
+    serial = models.CharField(max_length=60, blank=True)
+    expiry = models.DateField(null=True, blank=True)
+    container = models.ForeignKey(Container, null=True, blank=True, on_delete=models.SET_NULL, related_name='+')
+    qty = models.DecimalField('received', **QTY)
+    sample_qty = models.DecimalField('sample to check', default=0, **QTY)
+    accepted = models.DecimalField(default=0, **QTY)
+    rejected = models.DecimalField(default=0, **QTY)
+    checklist = models.JSONField(default=list, blank=True, help_text='[{check, result}]')
+    status = models.CharField(max_length=8, default='pending', choices=(('pending', 'To check'), ('passed', 'Passed'), ('partial', 'Passed in part'),
+                                                                         ('failed', 'Failed')))
+    reject_to = models.CharField('rejected goods', max_length=8, blank=True, choices=(('return', 'Returned to the supplier'), ('damaged', 'To the damaged bin'),
+                                                                                    ('scrap', 'Scrapped')))
+    putaway_doc = models.ForeignKey('StockDoc', null=True, blank=True, on_delete=models.SET_NULL, related_name='+', verbose_name='put-away')
+    reject_doc = models.ForeignKey('StockDoc', null=True, blank=True, on_delete=models.SET_NULL, related_name='+', verbose_name='rejected goods document')
+    note = models.TextField(blank=True)
+    checked_by = models.ForeignKey(USER, null=True, blank=True, on_delete=models.SET_NULL, related_name='+')
+    checked_at = models.DateTimeField(null=True, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ['-id']
+
+    def __str__(self):
+        return f'{self.number} {self.product}'
+
+
+class CustomerUsage(models.Model):
+    """customer consignment: what the customer used (or sold) of our stock at its site – delivered from the consignment warehouse and invoiced"""
+    number = models.CharField(max_length=20, blank=True)
+    partner = models.ForeignKey(PARTNER, on_delete=models.PROTECT, related_name='+', verbose_name='customer')
+    warehouse = models.ForeignKey(Warehouse, on_delete=models.PROTECT, related_name='+', verbose_name='consignment warehouse')
+    date = models.DateField()
+    reference = models.CharField("customer's report / reference", max_length=80, blank=True)
+    status = models.CharField(max_length=10, default='draft', choices=(('draft', 'Draft'), ('posted', 'Posted'), ('cancelled', 'Cancelled')))
+    delivery = models.ForeignKey('StockDoc', null=True, blank=True, on_delete=models.SET_NULL, related_name='+', verbose_name='delivery')
+    invoice_number = models.CharField('invoice', max_length=40, blank=True)
+    total = models.DecimalField('invoiced (before VAT)', default=0, **MONEY)
+    note = models.TextField(blank=True)
+    posted_by = models.ForeignKey(USER, null=True, blank=True, on_delete=models.SET_NULL, related_name='+')
+    posted_at = models.DateTimeField(null=True, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ['-date', '-id']
+
+    def __str__(self):
+        return self.number or f'Usage {self.pk}'
+
+
+class CustomerUsageLine(models.Model):
+    usage = models.ForeignKey(CustomerUsage, on_delete=models.CASCADE, related_name='lines')
+    product = models.ForeignKey(PRODUCT, on_delete=models.PROTECT, related_name='+', verbose_name='item')
+    qty = models.DecimalField('used', **QTY)
+    price = models.DecimalField('unit price', null=True, blank=True, **COST)
+    tax_code = models.CharField('VAT', max_length=10, default='SR')
+    lot = models.CharField(max_length=40, blank=True)
+    note = models.CharField(max_length=160, blank=True)
+
+    def __str__(self):
+        return f'{self.product} × {self.qty}'

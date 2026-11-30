@@ -69,6 +69,31 @@ AR = {
     # 1.74.0 development
     'انشي': 'create', 'انشئ': 'create', 'اصنع': 'make', 'وحده مخصصه': 'custom module', 'وحده': 'module', 'سجل مخصص': 'custom register', 'اضف حقل': 'add a field',
 }
+# v1.80.4 (#219) Accounting, Sales, Purchase, Inventory, Manufacturing and People – written as usual, normalised as the questions are
+ERP_AR = {
+    'الميزان التجريبي': 'trial balance', 'ميزان المراجعة': 'trial balance', 'الأرباح والخسائر': 'profit and loss', 'الارباح والخسائر': 'profit and loss',
+    'قائمة الدخل': 'income statement', 'الميزانية العمومية': 'balance sheet', 'المركز المالي': 'balance sheet', 'رصيد البنك': 'bank balance',
+    'الرصيد البنكي': 'bank balance', 'أرصدة البنوك': 'bank balance', 'رصيد النقدية': 'cash position', 'التدفق النقدي': 'cash flow',
+    'الذمم المدينة': 'receivables', 'المدينون': 'receivables', 'الذمم الدائنة': 'payables', 'الدائنون': 'payables', 'أعمار الذمم': 'ageing',
+    'ضريبة القيمة المضافة': 'vat', 'كشف حساب العميل': 'customer statement', 'كشف حساب المورد': 'supplier statement', 'الموازنة': 'budget',
+    'مقابل الفعلي': 'against actual', 'هذا الربع': 'this quarter', 'الربع الماضي': 'last quarter', 'المحاسبة': 'accounting', 'الحسابات': 'accounting',
+    'المبيعات': 'sales', 'مبيعات': 'sales', 'المنتجات': 'products', 'منتجات': 'products', 'الأصناف': 'items', 'أصناف': 'items', 'الصنف': 'item', 'صنف': 'item',
+    'أفضل': 'top', 'الأكثر مبيعا': 'best selling', 'أوامر البيع': 'sales orders', 'للتسليم': 'to deliver', 'مندوب المبيعات': 'salesperson',
+    'الفواتير غير المدفوعة': 'unpaid invoices', 'فواتير غير مدفوعة': 'unpaid invoices', 'سلمت ولم تفوتر': 'delivered, not invoiced',
+    'المشتريات': 'purchases', 'مشتريات': 'purchases', 'المورد': 'supplier', 'الموردين': 'suppliers', 'الموردون': 'suppliers',
+    'فواتير الموردين': 'supplier bills', 'المستحقة': 'due', 'مستحقة': 'due', 'أوامر الشراء المفتوحة': 'open purchase orders', 'أوامر الشراء': 'purchase orders',
+    'للاستلام': 'to receive', 'البضاعة المستلمة غير المفوترة': 'received, not billed', 'المستلمة غير المفوترة': 'received, not billed', 'أداء الموردين': 'supplier performance',
+    'المخزون': 'stock', 'مخزون': 'stock', 'قيمة المخزون': 'stock value', 'المستودع': 'warehouse', 'المستودعات': 'warehouses', 'المخزن': 'warehouse',
+    'حد إعادة الطلب': 'reorder level', 'إعادة الطلب': 'reorder', 'حركة المخزون': 'stock moves', 'حركات المخزون': 'stock moves', 'أعمار المخزون': 'stock ageing',
+    'الدفعات': 'lots', 'تاريخ الانتهاء': 'expiry',
+    'الإنتاج': 'production', 'انتاج': 'production', 'أوامر الإنتاج': 'production orders', 'أوامر التصنيع المفتوحة': 'open manufacturing orders',
+    'أوامر التصنيع': 'manufacturing orders', 'التصنيع': 'manufacturing', 'نقص المواد': 'material shortages', 'استهلاك المواد': 'material usage',
+    'مراكز العمل': 'work centres', 'مركز العمل': 'work centre', 'الانحرافات': 'variances',
+    'الشكاوى المفتوحة': 'open grievances', 'التظلمات المفتوحة': 'open grievances', 'الشكاوى': 'grievances', 'التظلمات': 'grievances',
+    'خطابات الموارد البشرية المعلقة': 'pending hr letters', 'خطابات الموارد البشرية': 'hr letters', 'في فترة الإشعار': 'on notice', 'فترة الإشعار': 'notice period',
+    'الإنذارات': 'warnings', 'إنذارات': 'warnings', 'إنذار': 'warning', 'اصدر': 'issue', 'أصدر': 'issue',
+}
+AR.update({norm_ar(k): v for k, v in ERP_AR.items()})
 AR_KEYS = sorted(AR, key=len, reverse=True)
 
 # English synonyms → the word the rules use
@@ -136,7 +161,19 @@ INTENTS = [
                   r'\bwhat needs my (attention|action)\b')),
     # 1.73.0 – the setup check of one app ("is CRM ready?", "check the HSE setup")
     ('app_setup', I(r'(?=.*\b(check|ready|readiness|missing|complete|gaps?)\b)(?=.*\b(crm|property|maintenance|asset management|assets app|hse|health and safety|'
-                    r'projects app|projects|people app|hr operations)\b)(?=.*\b(setup|set up|ready|readiness|configur\w*)\b)')),
+                    r'projects app|projects|people app|hr operations|'
+                    # v1.80.4 (#219) the ERP apps
+                    r'accounting|accounts app|ledger|books|bookkeeping|sales|purchas\w*|procurement|inventory|stock|warehouses?|manufacturing|production|'
+                    r'garage|workshop|pos|point of sale|job costing|job cost)\b)'
+                    r'(?=.*\b(setup|set up|ready|readiness|configur\w*)\b)')),
+    # v1.80.4 (#219) People: grievances, HR letters, notices and warnings – counts from the records, not the letter request or a screen only
+    ('people', I(r'\b(open|pending|waiting|unresolved|new|overdue|how many|list|show|which|count|number of|total)\b.*\b(grievances?|hr complaints?|employee complaints?|'
+                 r'hr letters?|letter requests?|warnings? (issued|given|to employees?|to staff)|employee warnings?|disciplinary( cases)?)\b|'
+                 r'\bwho is (on|serving( their)?) notice\b|\bhow many warnings\b|'
+                 r'\b(employees?|staff|who)\b.*\b(on|serving) (their )?notice( period)?\b|^\s*(grievances?|hr letters?|warnings?)\s*\??\s*$|'
+                 r'\b(grievances?|hr complaints?|hr letters?|letter requests?)\b.*\b(open|pending|waiting|unresolved)\b')),
+    # v1.80.4 (#219) "how do I issue a warning (letter)" is a screen, not a letter request
+    ('howto', I(r'\b(how (do|can|to|should) (i|we)?|where (do|can) (i|we)|how to)\b.*\b(warnings?|disciplinary|show.?cause)\b')),
     ('setup_check', I(r'\b(setup|set up|go live|readiness|ready to go live|configuration)\b.*\b(check|missing|ready|gaps?|complete)\b|\b(check|missing)\b.*\b(setup|go live)\b|\bam i ready\b|\breadiness\b')),
     ('data_quality', I(r'\bdata quality\b|\b(check|wrong|invalid|bad)\b.*\b(iban|emirates id|data)\b|\bduplicates?\b|\bmissing documents?\b|\b(iban|emirates id)s?\b.*\b(wrong|invalid|check)\b')),
     ('fix_eid', I(r'\b(fix|format|correct)\b.*\bemirates id')),

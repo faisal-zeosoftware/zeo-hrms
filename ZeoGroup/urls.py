@@ -15,4 +15,13 @@ urlpatterns = [
     path('api/<str:key>/transfer/<str:what>/', V.TransferView.as_view()),
     path('api/<str:key>/roles/', V.RolesView.as_view()),
     path('api/<str:key>/roles/<int:pk>/', V.RolesView.as_view()),
+    # v1.106.0 multi-company ERP
+    path('api/<str:key>/finance/', V.FinanceView.as_view()),
+    path('api/<str:key>/documents/', V.DocumentsView.as_view()),
+    path('api/<str:key>/masters/', V.MastersView.as_view()),
+    path('api/<str:key>/intercompany/', V.InterCompanyView.as_view()),
+    path('api/<str:key>/assets/', V.AssetsView.as_view()),
+    path('api/<str:key>/approvals/', V.GroupApprovalsView.as_view()),
+    path('api/<str:key>/access/', V.AccessView.as_view()),
+    path('api/<str:key>/drill/', V.DrillView.as_view()),   # v1.106.1
 ]

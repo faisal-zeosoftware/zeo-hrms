@@ -84,7 +84,8 @@ app = MastersApp(
     pack_descriptions={'general': 'No pack items'}, industry_from_company={}, pack_models={},
     page='/main-sidebar/zeo-masters/',
 )
-app.settings_fields = ('duplicate_check', 'lock_shared', 'credit_control', 'credit_overdue_days')   # v1.44.0 credit control
+app.settings_fields = ('duplicate_check', 'lock_shared', 'credit_control', 'credit_overdue_days', 'print_template', 'print_colour', 'print_bank',
+                      'print_words')   # v1.101.3 print templates   # v1.44.0 credit control
 
 EDIT = ('mst_manager', 'app_manager')
 VIEW = ('any_app',)
@@ -110,6 +111,27 @@ app.provide('masters.partners', active_partners, partner_label, ('name', 'number
 
 
 # ------------------------------------------------------------------ checks
+CREDIT_FIELDS = ('credit_limit', 'temp_credit_limit', 'temp_limit_until', 'credit_review_date', 'credit_grace_days')
+
+
+def _credit_fields_guard(o, request, old):
+    """v1.89.0 (#197) with Sales › "credit limits are set by an approved request", only a credit controller changes the credit fields here;
+    the others ask with Sales › Credit approvals › New credit limit request"""
+    try:
+        from ZeoSales.models import SalesSettings
+        from ZeoSales.app import app as sales_app
+        on = SalesSettings.get().credit_limit_approval
+    except Exception:   # noqa: BLE001 – Sales not installed
+        return
+    if not on or sales_app.any(request, 'sal_credit'):
+        return
+    for f in CREDIT_FIELDS:
+        was = getattr(old, f, None) if old is not None else None
+        now_ = getattr(o, f, None)
+        if (was or None) != (now_ or None):
+            raise AppError('Credit limits are set by an approved request: Sales › Credit approvals › New credit limit request.', f)
+
+
 def partner_check(o, request, old):
     s = app.settings()
     if o.kind == 'individual':
@@ -133,6 +155,7 @@ def partner_check(o, request, old):
     PT.set_roles(o, codes)
     if o.status == 'blocked' and not o.blocked_reason:
         raise AppError('Say why the partner is blocked.', 'blocked_reason')
+    _credit_fields_guard(o, request, old)   # v1.89.0 (#197)
     # v1.44.0 tax number by country, e-invoice defaults
     o.country_code = (o.country_code or '').strip().upper()[:2]
     bad = ACC.clean_tax_id(o)
@@ -263,9 +286,10 @@ def pair_extra(o, request):
 # ------------------------------------------------------------------ registers
 PARTNER_FORM = ('kind', 'name', 'first_name', 'middle_name', 'last_name', 'arabic_name', 'legal_name', 'company_name', 'parent', 'contact_type',
                 'job_title', 'gender', 'date_of_birth', 'nationality', 'id_type', 'id_number', 'id_expiry', 'tax_id', 'licence_no', 'licence_expiry',
-                'registration_authority', 'mobile', 'phone', 'email', 'other_phones', 'website', 'address', 'city', 'country', 'addresses',
+                'registration_authority', 'mobile', 'phone', 'email', 'other_phones', 'website', 'address', 'city', 'country', 'addresses', 'gln',
                 'street', 'building_no', 'additional_no', 'district', 'postal_code', 'state', 'country_code',
-                'preferred_language', 'preferred_channel', 'roles', 'tags', 'payment_term', 'price_book', 'currency', 'credit_limit', 'employee',
+                'preferred_language', 'preferred_channel', 'print_layout', 'print_language', 'roles', 'tags', 'payment_term', 'supplier_term', 'price_book', 'currency', 'credit_limit',
+                'temp_credit_limit', 'temp_limit_until', 'credit_review_date', 'credit_grace_days', 'employee',
                 'einvoice_channel', 'einvoice_id', 'einvoice_scheme', 'buyer_id_type', 'buyer_id',
                 'accounting_ref', 'consent', 'consent_on', 'retain_until', 'notes')
 
@@ -317,7 +341,7 @@ preg = app.reg(Reg(
             'used_in': [('app', 'App', 'text'), ('record', 'Record', 'text'), ('number', 'Number', 'text'), ('name', 'Name', 'text'),
                         ('roles', 'Role', 'text'), ('active', 'Active', 'text')]},
     info=('used_in', 'status', 'blocked_reason', 'credit_hold', 'credit_hold_reason', 'merged_into', 'updated_at'),
-    children=(('People and addresses', 'partner', 'parent'), ('Bank accounts', 'bank', 'partner')),
+    children=(('People and addresses', 'partner', 'parent'), ('Saved addresses', 'partner_address', 'partner'), ('Bank accounts', 'bank', 'partner')),
     actions=[
         Act('block', 'Block', a_block, lambda o, r: o.status == 'active' and app.any(r, *EDIT), style='danger',
             fields=(('reason', 'Why (shown in every app)', 'text', True),)),
@@ -335,6 +359,34 @@ preg = app.reg(Reg(
     ],
     help='People and companies the business deals with – one record each, used by every app (Odoo: contacts / res.partner). '
          'Each app keeps its own details (lease, pipeline, SLA…) in its own record.'))
+
+def address_check(o, request, old):
+    """v1.89.0 (#196) one default invoice and one default delivery address per partner"""
+    if not (o.address or o.street or o.city):
+        raise AppError('Enter the address.', 'address')
+    o.country = (o.country or 'AE').upper()[:2]
+
+
+def address_saver(o, request, creating, old):
+    o.save()
+    from .models import PartnerAddress
+    if o.is_default_invoice:
+        PartnerAddress.objects.filter(partner_id=o.partner_id, is_default_invoice=True).exclude(pk=o.pk).update(is_default_invoice=False)
+    if o.is_default_delivery:
+        PartnerAddress.objects.filter(partner_id=o.partner_id, is_default_delivery=True).exclude(pk=o.pk).update(is_default_delivery=False)
+    return o
+
+
+from .models import PartnerAddress   # noqa: E402  v1.89.0 (#196)
+app.reg(Reg('partner_address', PartnerAddress, 'Saved address', 'Saved addresses', 'Partners',
+            cols=('partner', 'kind', 'label', 'company_name', 'contact_name', 'phone', 'city', 'emirate', 'tax_id', 'is_default_invoice', 'is_default_delivery', 'is_active'),
+            form=('partner', 'kind', 'label', 'company_name', 'contact_name', 'phone', 'email', 'street', 'address', 'city', 'emirate', 'country', 'po_box', 'tax_id',
+                  'is_default_invoice', 'is_default_delivery', 'is_active'),
+            manage=EDIT, view=VIEW, create=('any_app',), child_of='partner', check=address_check, saver=address_saver, deletable=True, files=False,
+            search=('label', 'company_name', 'contact_name', 'address', 'city', 'partner__name'), filters=('kind', 'emirate', 'is_active'), title='label', subtitle='partner',
+            help='Invoice (Bill to), delivery (Ship to) and site addresses with their contact and TRN. Documents keep a copy of the address they were issued with.'))
+app.option('partner-addresses', lambda: PartnerAddress.objects.filter(is_active=True).select_related('partner'), lambda x: f'{x.partner} – {x}',
+           ('label', 'city', 'address', 'street', 'partner__name'), PartnerAddress)
 
 app.reg(Reg('bank', PartnerBank, 'Bank account', 'Bank accounts', 'Partners',
             cols=('partner', 'bank', 'account_name', 'iban', 'swift', 'currency', 'is_default'),
@@ -399,6 +451,18 @@ def item_check(o, request, old):
                     same = False
                 if not same:
                     raise AppError(COST_LOCK_MSG, f)
+    if old is None and _inv_on():
+        # v1.101.2 a new item has no stock yet: its costing method and standard cost are taken (the read-only lock dropped them
+        # without a word – an item created as FIFO or standard was costed at the moving average)
+        data = getattr(request, 'data', None) or {}
+        if hasattr(data, 'get'):
+            if data.get('valuation') in ('average', 'fifo', 'standard'):
+                o.valuation = data.get('valuation')
+            if data.get('standard_cost') not in (None, ''):
+                try:
+                    o.standard_cost = Decimal(str(data.get('standard_cost')))
+                except Exception:   # noqa: BLE001
+                    raise AppError('The standard cost is a number.', 'standard_cost')
     force = str(request.data.get('force_duplicate', '')).lower() in ('1', 'true', 'yes')
     if not force:
         for f, label in (('code', 'code'), ('barcode', 'barcode')):
@@ -537,3 +601,162 @@ app.dashboard, app.my_work, app.daily = dashboard, my_work, daily
 for _r in (preg, ireg, lreg):
     _r.translate_tables = {'used_in': ('app', 'record', 'roles', 'active', 'name')}
     _r.translate_cols = ('apps_text', 'roles_text')
+
+
+# ------------------------------------------------------------------ v1.95.0 (#239) e-mail templates of the documents (Sales and Purchase)
+from .models import MailTemplate   # noqa: E402
+
+
+def mt_check(o, request, old):
+    if o.is_default:
+        MailTemplate.objects.filter(doc_type=o.doc_type, language=o.language, is_default=True).exclude(pk=o.pk or 0).update(is_default=False)
+    from .docout import fill
+    for f_ in ('subject', 'body'):
+        try:
+            str(getattr(o, f_) or '').format_map({k: '' for k in ('number', 'date', 'partner', 'contact', 'total', 'currency', 'due_date', 'reference', 'company', 'user')})
+        except KeyError as ex:
+            raise AppError(f'{{{ex.args[0]}}} is not a placeholder – use {{number}} {{date}} {{partner}} {{contact}} {{total}} {{currency}} {{due_date}} {{reference}} {{company}} {{user}}.', f_)
+        except (ValueError, IndexError):
+            raise AppError('A { or } without its pair – write placeholders as {number}.', f_)
+
+
+app.reg(Reg('mailtpl', MailTemplate, 'E-mail template', 'E-mail templates', 'Setup', cols=('doc_type', 'name', 'language', 'subject', 'attach_pdf', 'is_default', 'is_active'),
+      form=('doc_type', 'name', 'language', 'subject', 'body', 'attach_pdf', 'cc', 'is_default', 'is_active'), manage=EDIT, view=VIEW, search=('name', 'subject'),
+      filters=('doc_type', 'language', 'is_active'), title='name', subtitle='doc_type', check=mt_check, files=False,
+      help='The e-mail a quotation, order, invoice, credit note, request for quotation or purchase order goes out with: the subject and the text with '
+           'placeholders ({number}, {partner}, {total} …) in English or Arabic, the document attached as a PDF in the customer\'s / supplier\'s layout. '
+           'Used by "E-mail" on the document; the default of its language unless another is chosen.'))
+
+
+# ------------------------------------------------------------------ v1.96.0 (#241) the customer / supplier portal login
+from . import portal as _TP   # noqa: E402
+preg.actions = list(preg.actions) + [
+    Act('portal', 'Portal login', lambda o, r, f: _TP.invite_action(o, r, f), lambda o, r: bool(o.email) and app.any(r, *EDIT) and bool(_TP.role_names(o) & {'customer', 'supplier'}),
+        fields=(('reset', 'Reset the password (a login exists)', 'bool', False),), confirm='The customer / supplier gets a login to the portal by e-mail.'),
+    Act('portal_off', 'Close the portal login', lambda o, r, f: _TP.revoke_action(o, r, f), lambda o, r: bool(o.portal_user_id) and app.any(r, *EDIT), style='danger')]
+preg.info = tuple(getattr(preg, 'info', ()) or ()) + ('portal_user',)
+
+
+# ------------------------------------------------------------------ v1.101.3 proposal designs (quotations and estimates printed as proposals)
+from zeo.appkit.engine import Act as _Act   # noqa: E402
+from . import proposals as _PS   # noqa: E402
+from .models import ProposalDesign, ProposalSection   # noqa: E402
+
+
+def _pd_scope(qs, request):
+    _PS.ensure_library()
+    return qs
+
+
+def _pd_saver(o, request, creating, old=None):
+    o.save()
+    if o.is_default:   # one default design for quotations, one for estimates
+        uses = {'quotation': ('quotation', 'both'), 'estimate': ('estimate', 'both'), 'both': ('quotation', 'estimate', 'both')}[o.use_for]
+        ProposalDesign.objects.exclude(pk=o.pk).filter(is_default=True, use_for__in=uses).update(is_default=False)
+
+
+def _pd_preview(o, request, f):
+    from django.http import HttpResponse
+    r = HttpResponse(_PS.sample_pdf(o), content_type='application/pdf')
+    r['Content-Disposition'] = f'inline; filename="{o.name} – preview.pdf"'
+    return r
+
+
+def _pd_copy(o, request, f):
+    from .models import MasterFile
+    secs = list(o.sections.all())
+    files = list(MasterFile.objects.filter(model='psection', object_id__in=[s.pk for s in secs]))
+    c = ProposalDesign.objects.get(pk=o.pk)
+    c.pk = None
+    c.name, c.library_key, c.is_default = f'{o.name} (copy)'[:120], '', False
+    c.save()
+    for s in secs:
+        old = s.pk
+        s.pk, s.design = None, c
+        s.save()
+        for x in [x for x in files if x.object_id == old]:
+            x.pk, x.object_id = None, s.pk
+            x.save()
+    return {'message': f'Copied as "{c.name}" – change it there; the sample stays as it was.'}
+
+
+def _pd_default(o, request, f):
+    o.is_default = True
+    _pd_saver(o, request, False)
+    return {'message': f'{o.name} is now the default design for {o.get_use_for_display().lower()}.'}
+
+
+app.reg(Reg('pdesign', ProposalDesign, 'Proposal design', 'Proposal designs', 'Print',
+            cols=('name', 'industry', 'style', 'use_for', 'is_default', 'is_active'),
+            form=('name', 'industry', 'style', 'use_for', 'description', 'primary_colour', 'accent_colour', 'paper_colour', 'font', 'heading_font',
+                  'is_default', 'is_active'),
+            manage=EDIT, view=VIEW, search=('name', 'description'), filters=('industry', 'style', 'use_for', 'is_active'), title='name', subtitle='description',
+            scope_fn=_pd_scope, saver=_pd_saver, deletable=True, children=(('Sections', 'psection', 'design'),), info=('library_key',),
+            actions=[_Act('preview', 'Preview', _pd_preview, lambda o, r: True, style='primary'),
+                     _Act('copy', 'Make a copy to change', _pd_copy, lambda o, r: app.is_admin(r) or app.any(r, *EDIT)),
+                     _Act('default', 'Use as the default', _pd_default, lambda o, r: not o.is_default and (app.is_admin(r) or app.any(r, *EDIT)))],
+            help='Quotations and Job Costing estimates printed as proposals: cover, letter, about us, the priced lines, terms, clients and a closing '
+                 'page. Five sample designs for each industry are ready – make a copy, change the texts and attach your own pictures.'))
+app.reg(Reg('psection', ProposalSection, 'Proposal section', 'Proposal sections', 'Print',
+            cols=('sequence', 'kind', 'title', 'variable'),
+            form=('design', 'sequence', 'kind', 'variable', 'title', 'eyebrow', 'text', 'image_name'), manage=EDIT, view=VIEW, child_of='pdesign',
+            search=('title', 'text'), filters=('kind',), title='title', subtitle='kind', deletable=True,
+            help='One page or part of the proposal. Attach pictures to it (the cover picture, a page designed elsewhere, client logos, materials). '
+                 '"Insert a field" adds {customer}, {project}, {total} … from a list; "Preview" shows the page; "Ask ZEO AI" writes or improves the text.'))
+from . import proposal_tools as _PT   # noqa: E402  v1.101.3 Insert a field · Preview · Ask ZEO AI
+_PT.attach_section(app, EDIT)
+
+
+# ------------------------------------------------------------------ v1.105.4 Export data (the company's history for a period, to files)
+from .models import DataExport   # noqa: E402
+
+
+def _dx_check(o, request=None, *a):
+    from django.utils import timezone as _tz
+    if o.date_to and o.date_from and o.date_to < o.date_from:
+        raise AppError('"To" is before "From".', 'date_to')
+    if o.date_from and o.date_from > _tz.localdate():
+        raise AppError('"From" is in the future.', 'date_from')
+    if not (o.import_sheets or o.all_data or o.files):
+        raise AppError('Choose at least one of: import-ready accounting sheets, all records, attached files.', 'all_data')
+
+
+def _dx_can_make(o, r):
+    from DataTools.data_export import stale
+    return app.is_admin(r) and (o.status in ('draft', 'done', 'failed') or stale(o))
+
+
+def _dx_make(o, request, f):
+    from django.db import connection as _c, transaction as _t
+    from django.utils import timezone as _tz
+    from DataTools.data_export import dispatch
+    DataExport.objects.filter(pk=o.pk).update(status='queued', progress='Waiting to start…', message='', made_by=request.user, beat=_tz.now())
+    schema, pk = _c.schema_name, o.pk
+    _t.on_commit(lambda: dispatch(schema, pk))
+    return {'message': 'The export is being made in the background. This page shows the progress; you get a notice when the file is ready under Files.'}
+
+
+def _dx_extra(o, request):
+    """the tables in the file, with their rows (from the manifest)"""
+    t = (o.manifest or {}).get('tables') or []
+    if not t:
+        return {}
+    rows = [{'file': x.get('file', ''), 'table': x.get('table', ''), 'rows': x.get('rows', 0), 'filter': x.get('filter', '')} for x in t[:2000]]
+    return {'tables': [{'name': '_tables_in_the_file', 'label': 'Tables in the file', 'rows': rows,
+                        'columns': [{'key': 'file', 'label': 'Folder / workbook', 'type': 'text'}, {'key': 'table', 'label': 'Table', 'type': 'text'},
+                                    {'key': 'rows', 'label': 'Rows', 'type': 'number'}, {'key': 'filter', 'label': 'Records', 'type': 'text'}]}]}
+
+
+app.reg(Reg('data_export', DataExport, 'Data export', 'Data exports', 'Setup', number=('data_export', 'DX'),
+            cols=('number', 'title', 'date_from', 'date_to', 'area', 'fmt', 'status', 'rows', 'created_at'),
+            form=('title', 'date_from', 'date_to', 'area', 'fmt', 'import_sheets', 'all_data', 'audit_logs', 'files'),
+            manage=(), view=(), create='manage', search=('number', 'title'), filters=('status', 'area', 'fmt'), title='number', subtitle='title',
+            check=_dx_check, edit_when=lambda o: o.status in ('draft', 'done', 'failed'),
+            info=('status', 'progress', 'message', 'table_count', 'rows', 'size', 'made_by', 'started_at', 'ended_at'), extra=_dx_extra,
+            actions=[Act('make', 'Make the export file', _dx_make, lambda o, r: _dx_can_make(o, r), style='primary',
+                         confirm='The file holds the company\'s data for the period (salaries and personal details too, when the area includes them). '
+                                 'It is made in the background and kept on this record for admins.')],
+            help='Export the company\'s history from a date to a date as files another software can import – like "Export data" in Zoho. '
+                 'Masters (accounts, customers, suppliers, items, employees) come in full; transactions and their lines in the period. '
+                 'The .zip has import-ready accounting sheets (chart of accounts, contacts, items, opening balances, journals, invoices, bills, payments) '
+                 'and every table of the chosen area, as Excel workbooks or CSV files. Passwords, keys and tokens are never exported. Company admins only.'))

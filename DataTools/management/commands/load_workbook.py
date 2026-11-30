@@ -31,7 +31,7 @@ Special columns (start with @; every other column is a field of the screen – i
   @method, @endpoint, @body, @expect – action rows.
   @until (YYYY-MM-DD) – the row is for a future day (the screen refuses past days): after that day it is left out and counted as "date passed".
   @example  v1.62.0 workbook: any value (e.g. "example") – the row is an example of the template and is never loaded.
-Placeholders in any cell:  {ref:NAME}  {q:App.Model?field=value&field2=value}  (id of the newest match)  {user:username}  {today}  {today:+N} (N days after the load day)
+Placeholders in any cell:  {ref:NAME}  {q:App.Model?field=value&field2=value}  (id of the newest match)  {user:username}  {me} (the user who loads it)  {today}  {today:+N} (N days after the load day)
                            {company} (id of the company being loaded)   {schema}
 Cells that start with [ or { are JSON (lists of lines, several values).
 
@@ -205,10 +205,33 @@ class Loader:
 
     def _user(self, name):
         name = str(name).strip()
-        u = self.U.objects.filter(username=name).first() or self.U.objects.filter(email__iexact=name).first()
+        u = self._user_here(name)   # v1.105.0 the user of THIS company first
+        u = u or self.U.objects.filter(username=name).first() or self.U.objects.filter(email__iexact=name).first()
         if u is None:
             raise ValueError(f'user "{name}" not found')
         return u
+
+    def _user_here(self, name):
+        """v1.105.0 – the login of this company with that name: a user name is unique on the server, so the login of the employee
+        FRC-001 of a second company is "FRC-001.<company>" – the same workbook loaded into two companies acted as the first one's user
+        (refused: no access to this company). The employee of this company with that code, else a member of this company."""
+        from django.db.models import Q
+        from django_tenants.utils import schema_context
+        try:
+            with schema_context(self.schema):
+                from EmpManagement.models import emp_master
+                e = emp_master.objects.filter(emp_code=name).exclude(users__isnull=True).first()
+                if e is not None and e.users_id:
+                    return self.U.objects.filter(pk=e.users_id).first()
+        except Exception:   # noqa: BLE001
+            pass
+        try:
+            for u in self.U.objects.filter(Q(username=name) | Q(username__startswith=name + '.') | Q(email__iexact=name)).order_by('pk')[:20]:
+                if u.is_superuser or u.tenants.filter(schema_name=self.schema).exists():
+                    return u
+        except Exception:   # noqa: BLE001
+            pass
+        return None
 
     def client(self, user):
         c = self.clients.get(user.pk)
@@ -323,7 +346,7 @@ class Loader:
         if not isinstance(v, str) or '{' not in v:
             return v
         # innermost placeholders first, so {q:…{ref:X}…} and {q:…} inside longer text both resolve
-        pat = re.compile(r'\{(ref|q|user|today|company|schema)(?::([^{}]*))?\}')
+        pat = re.compile(r'\{(ref|q|user|today|company|schema|me)(?::([^{}]*))?\}')
         s = v.strip()
         while True:
             ms = list(pat.finditer(s))
@@ -349,6 +372,8 @@ class Loader:
             return self.refs[arg]
         if kind == 'user':
             return self._user(arg).pk
+        if kind == 'me':   # v1.105.0 the user who loads the workbook (the administrator of the company)
+            return self.admin.pk
         if kind == 'q':
             return self.lookup(arg, required=True)
         return ''
@@ -400,7 +425,7 @@ class Loader:
             return int(v)
         if isinstance(v, str):
             s = v.strip()
-            if s[:1] in '[{' and s[-1:] in ']}' and not re.fullmatch(r'\{(ref|q|user|today|company|schema)(:[^{}]*)?\}', s):
+            if s[:1] in '[{' and s[-1:] in ']}' and not re.fullmatch(r'\{(ref|q|user|today|company|schema|me)(:[^{}]*)?\}', s):
                 try:
                     return self.deep(json.loads(s))
                 except ValueError:
@@ -838,7 +863,11 @@ class Loader:
         if how == 'job':   # v1.62.0 the scheduler's daily job of an app (only these – a workbook cannot run anything else)
             from django_tenants.utils import schema_context
             jobs = {'maintenance-daily': ('ZeoMaintenance.app', 'daily'),
-                    'demo-attendance': ('DataTools.demo_attendance', 'from_row')}   # v1.73.15 demo data: punches of one month (takes the row)
+                    'demo-attendance': ('DataTools.demo_attendance', 'from_row'),
+                    # v1.105.0 demo data of every screen (DataTools.demo_screens), the Document Center and the HR modules
+                    'demo-screens': ('DataTools.demo_screens', 'from_row'), 'demo-documents': ('DataTools.demo_documents', 'from_row'),
+                    'demo-hr': ('DataTools.demo_hr', 'from_row'),
+                    'expense-defaults': ('DataTools.demo_export', 'expense_defaults')}   # v1.105.0 the standard expense categories   # v1.73.15 demo data: punches of one month (takes the row)
             for rn, row in rows:
                 self.stop_check()
                 name_ = str(row.get('job') or '').strip()

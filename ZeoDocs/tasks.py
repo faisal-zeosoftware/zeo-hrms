@@ -65,6 +65,9 @@ def dms_daily():
     for t in get_tenant_model().objects.exclude(schema_name__in=list(off) + ['public']):
         try:
             with schema_context(t.schema_name):
+                from ZeoApps.services import is_active
+                if not is_active('documents'):   # v1.105.0 Documents switched off: no expiry reminders, no trash clean-up
+                    continue
                 daily_company()
         except Exception:   # noqa: BLE001
             log.exception('dms daily %s', t.schema_name)

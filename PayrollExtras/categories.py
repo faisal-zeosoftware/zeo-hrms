@@ -56,13 +56,38 @@ def ensure():
                               **dict(zip(FLAGS, fl)))
 
 
+_ROWS = {}   # v1.105.2 schema → (time, rows): a report of 7,000 employees read the categories twice per employee
+
+
+def _forget(**kw):
+    _ROWS.clear()
+
+
+try:
+    from django.db.models.signals import post_save, post_delete
+    post_save.connect(_forget, sender='PayrollExtras.PayrollCategory', dispatch_uid='zeo_pcat_forget_s')
+    post_delete.connect(_forget, sender='PayrollExtras.PayrollCategory', dispatch_uid='zeo_pcat_forget_d')
+except Exception:   # noqa: BLE001
+    pass
+
+
 def rows():
+    import time as _t
+    from django.db import connection as _c
+    k = getattr(_c, 'schema_name', '')
+    hit = _ROWS.get(k)
+    if hit and _t.monotonic() - hit[0] < 10:
+        return list(hit[1])
     Mo = _model()
     try:
         ensure()
-        return list(Mo.objects.all()) if Mo else []
+        out = list(Mo.objects.all()) if Mo else []
     except Exception:   # noqa: BLE001 – the table is not there yet
         return []
+    if len(_ROWS) > 500:
+        _ROWS.clear()
+    _ROWS[k] = (_t.monotonic(), out)
+    return list(out)
 
 
 def keys_with(flag):

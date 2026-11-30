@@ -2937,12 +2937,14 @@ class RequestTypeViewset(viewsets.ModelViewSet):
 
     def perform_create(self, serializer):
         request_type = serializer.save()
+        if ApprovalWorkflow.objects.filter(request_type=request_type).exists():   # v1.88.0 (#203) its chain is made already (no approval by default)
+            return
 
         # v1.73.1 (ESS test B9) a new request type started as "No approval", so every request of it was approved the moment it was
         # sent – by nobody. It starts with the reporting manager; HR chooses "No approval" on the workflow when that is wanted.
         workflow = ApprovalWorkflow.objects.create(
             request_type=request_type,
-            approval_type="reporting_manager"
+            approval_type=__import__('ZeoAdmin.approval_defaults', fromlist=['x']).new_kind()   # v1.88.0 (#203) "No approval" in a company with no approval by default
         )
 
         workflow.branch.set(request_type.branch.all())
@@ -3928,11 +3930,13 @@ class DocRequestTypeViewset(viewsets.ModelViewSet):
     serializer_class = DocRequestTypeSerializer
     def perform_create(self, serializer):
         request_type = serializer.save()
+        if DocumentApprovalWorkflow.objects.filter(request_type=request_type).exists():   # v1.88.0 (#203) its chain is made already
+            return
 
         # v1.73.1 (ESS test B9) as for general request types: the reporting manager approves until HR sets up the workflow
         workflow =  DocumentApprovalWorkflow.objects.create(
             request_type=request_type,
-            approval_type="reporting_manager"
+            approval_type=__import__('ZeoAdmin.approval_defaults', fromlist=['x']).new_kind()   # v1.88.0 (#203) "No approval" in a company with no approval by default
         )
 
         workflow.branch.set(request_type.branch.all())

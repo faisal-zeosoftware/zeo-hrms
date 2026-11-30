@@ -50,44 +50,62 @@ def _num(v):
 
 
 # ------------------------------------------------------------------ dashboard
-def company_summary(comp, user, fresh=False):
-    key = f'zeo:group:sum:{comp.schema_name}'
+def company_summary(comp, user, fresh=False, f=None):
+    from .filters import Filters
+    f = f or Filters()   # v1.106.2 period, branches, departments, expiry and overdue days
+    key = f'zeo:group:sum:{comp.schema_name}:{f.key()}'
     if not fresh:
         hit = cache.get(key)
         if hit:
             return dict(hit, cached=True)
-    today = _zt_today()
-    m_from = today.replace(day=1)
+    today = f.today
+    m_from, m_to, at = f.d0, f.d1, f.as_at
     out = {'company_id': comp.id, 'company': comp.name, 'schema_name': comp.schema_name, 'error': '',
            'employees': 0, 'joiners': 0, 'leavers': 0, 'on_leave': 0, 'payroll_month': '', 'payroll_gross': 0.0,
-           'payroll_net': 0.0, 'payslips': 0, 'documents_30': 0, 'approvals': 0, 'at': timezone.now().isoformat()}
+           'payroll_net': 0.0, 'payslips': 0, 'documents_30': 0, 'approvals': 0, 'at': timezone.now().isoformat(),
+           # v1.106.1 alerts of the ERP apps
+           'erp_approvals': 0, 'overdue_receivables': 0.0, 'overdue_receivables_n': 0, 'overdue_payables': 0.0, 'overdue_payables_n': 0, 'low_stock': 0,
+           'branches': [], 'departments': []}   # v1.106.2 the names, for the filters
     try:
         with schema_context(comp.schema_name):
             from django.apps import apps
             E = apps.get_model('EmpManagement', 'emp_master')
-            act = E.objects.filter(is_active=True)
+            try:
+                out['branches'] = sorted({b for b in apps.get_model('OrganisationManager', 'brnch_mstr').objects.values_list('branch_name', flat=True) if b})
+                out['departments'] = sorted({d for d in apps.get_model('OrganisationManager', 'dept_master').objects.values_list('dept_name', flat=True) if d})
+            except Exception:   # noqa: BLE001 – names for the filter only
+                log.info('group filter names of %s', comp.schema_name)
+            act = f.employees(E.objects.filter(is_active=True))
             out['employees'] = act.count()
-            out['joiners'] = E.objects.filter(emp_joined_date__gte=m_from, emp_joined_date__lte=today).count()
+            out['joiners'] = f.employees(E.objects.filter(emp_joined_date__gte=m_from, emp_joined_date__lte=m_to)).count()
             R = apps.get_model('EmpManagement', 'EmployeeResignation')
-            out['leavers'] = R.objects.exclude(status__iexact='rejected').filter(
-                Q(last_working_date__gte=m_from, last_working_date__lte=today) |
-                Q(last_working_date__isnull=True, resigned_on__gte=m_from, resigned_on__lte=today)).count()
+            out['leavers'] = f.employees(R.objects.exclude(status__iexact='rejected').filter(
+                Q(last_working_date__gte=m_from, last_working_date__lte=m_to) |
+                Q(last_working_date__isnull=True, resigned_on__gte=m_from, resigned_on__lte=m_to)), 'employee__').count()
             L = apps.get_model('calendars', 'employee_leave_request')
-            out['on_leave'] = L.objects.filter(status__iexact='approved', start_date__lte=today, end_date__gte=today,
-                                               employee__is_active=True).values('employee').distinct().count()
+            out['on_leave'] = f.employees(L.objects.filter(status__iexact='approved', start_date__lte=at, end_date__gte=at,
+                                                           employee__is_active=True), 'employee__').values('employee').distinct().count()
             Run = apps.get_model('PayrollManagement', 'PayrollRun')
             Slip = apps.get_model('PayrollManagement', 'Payslip')
-            run = Run.objects.filter(payslips__isnull=False).order_by('-year', '-month').distinct().first()
+            # the last payroll up to the end of the period
+            run = (Run.objects.filter(payslips__isnull=False).filter(Q(year__lt=m_to.year) | Q(year=m_to.year, month__lte=m_to.month))
+                   .order_by('-year', '-month').distinct().first())
             if run is not None:
                 same = Run.objects.filter(year=run.year, month=run.month)
-                agg = Slip.objects.filter(payroll_run__in=same).aggregate(g=Sum('gross_salary'), n=Sum('net_salary'))
+                slips = f.employees(Slip.objects.filter(payroll_run__in=same), 'employee__')
+                agg = slips.aggregate(g=Sum('gross_salary'), n=Sum('net_salary'))
                 out['payroll_month'] = f'{run.year}-{int(run.month):02d}'
                 out['payroll_gross'] = _num(agg['g'])
                 out['payroll_net'] = _num(agg['n'])
-                out['payslips'] = Slip.objects.filter(payroll_run__in=same).count()
-            req = drf_request(user, {'from': today.isoformat(), 'to': (today + dt.timedelta(days=30)).isoformat()})
-            out['documents_30'] = _report_count(req, 'documents')
-            out['approvals'] = _report_count(drf_request(user), 'requests-pending')
+                out['payslips'] = slips.count()
+            req = drf_request(user, {'from': today.isoformat(), 'to': (today + dt.timedelta(days=f.expiry_days)).isoformat()})
+            out['documents_30'] = len(f.expiring(f.rows(_report_rows(req, 'documents'))))    # key kept: expiring within the chosen days
+            out['approvals'] = len(f.rows(_report_rows(drf_request(user), 'requests-pending')))
+        try:   # v1.106.1 ERP alerts: documents waiting for approval, overdue invoices and bills, items below their minimum
+            from .alerts import company_alerts
+            out.update(company_alerts(comp, f))
+        except Exception:   # noqa: BLE001
+            log.exception('group alerts of %s', comp.schema_name)
     except Exception as e:
         log.exception('group summary of %s', comp.schema_name)
         out['error'] = str(e)[:200]
@@ -95,43 +113,51 @@ def company_summary(comp, user, fresh=False):
     return out
 
 
-def _report_count(req, key):
+def _report_rows(req, key):
     try:
         from DashboardManagement.reports import REPORTS, Run
         spec = REPORTS.get(key)
         if not spec:
-            return 0
+            return []
         res = spec[3](Run(req, {'period': spec[4]}))
-        return len(res[1] or [])
+        return list(res[1] or [])
     except Exception:
-        log.exception('group report count %s', key)
-        return 0
+        log.exception('group report rows %s', key)
+        return []
+
+
+def _report_count(req, key):
+    return len(_report_rows(req, key))
 
 
 def _one(args):
     from django.db import close_old_connections
-    comp, user, fresh = args
+    comp, user, fresh, f = args
     try:
-        return company_summary(comp, user, fresh)
+        return company_summary(comp, user, fresh, f)
     finally:
         close_old_connections()     # each worker thread has its own connection
 
 
-def dashboard(group, user, fresh=False):
-    comps = group['companies']
+def dashboard(group, user, fresh=False, f=None):
+    from .filters import Filters
+    f = f or Filters()
+    all_comps = group['companies']
+    comps = f.pick(group)['companies']
     if len(comps) > 2:     # four companies at a time (each in its own connection / database)
         from concurrent.futures import ThreadPoolExecutor
         with ThreadPoolExecutor(max_workers=4) as ex:
-            rows = list(ex.map(_one, [(c, user, fresh) for c in comps]))
+            rows = list(ex.map(_one, [(c, user, fresh, f) for c in comps]))
     else:
-        rows = [company_summary(c, user, fresh) for c in comps]
-    keys = ['employees', 'joiners', 'leavers', 'on_leave', 'payroll_gross', 'payroll_net', 'payslips', 'documents_30', 'approvals']
+        rows = [company_summary(c, user, fresh, f) for c in comps]
+    keys = ['employees', 'joiners', 'leavers', 'on_leave', 'payroll_gross', 'payroll_net', 'payslips', 'documents_30', 'approvals',
+            'erp_approvals', 'overdue_receivables_n', 'overdue_payables_n', 'low_stock']   # v1.106.1 (amounts stay per company: their own currency)
     total = {k: sum(_num(r.get(k)) for r in rows) for k in keys}
     # v1.53.0: the payroll of companies in other currencies is converted to the group's reporting currency
     out_cur, missing = 'AED', []
     try:
         from . import consolidation as C
-        out_cur = C.reporting_currency(group['key'])
+        out_cur = f.currency or C.reporting_currency(group['key'])
         rates = C.Rates(group['key'])
         by_schema = {c.schema_name: c for c in comps}
         g_rc = n_rc = 0.0
@@ -154,7 +180,11 @@ def dashboard(group, user, fresh=False):
         total['payroll_gross'], total['payroll_net'] = round(g_rc, 2), round(n_rc, 2)
     except Exception:
         log.exception('group dashboard currency')
-    return {'companies': rows, 'total': total, 'today': _zt_today().isoformat(), 'currency': out_cur, 'currency_missing': missing}
+    options = {'companies': [{'schema_name': c.schema_name, 'name': c.name} for c in all_comps],
+               'branches': sorted({b for r in rows for b in r.pop('branches', []) or []}),
+               'departments': sorted({d for r in rows for d in r.pop('departments', []) or []})}
+    return {'companies': rows, 'total': total, 'today': _zt_today().isoformat(), 'currency': out_cur, 'currency_missing': missing,
+            'filters': f.as_json(), 'options': options}
 
 
 # ------------------------------------------------------------------ reports
@@ -252,7 +282,13 @@ def inbox(group, user):
             continue
         try:
             with schema_context(comp.schema_name):
-                for i in pending_approvals(user, drf_request(user)):
+                req = drf_request(user)
+                for i in pending_approvals(user, req):
+                    d = {k: (v.isoformat() if hasattr(v, 'isoformat') else v) for k, v in i.items()}
+                    d.update(company=comp.name, schema_name=comp.schema_name, company_id=comp.id)
+                    items.append(d)
+                from .alerts import erp_waiting   # v1.106.1 purchase and sales orders, journal entries, write-offs, credit approvals
+                for i in erp_waiting(user, req):
                     d = {k: (v.isoformat() if hasattr(v, 'isoformat') else v) for k, v in i.items()}
                     d.update(company=comp.name, schema_name=comp.schema_name, company_id=comp.id)
                     items.append(d)

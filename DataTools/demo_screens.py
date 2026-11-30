@@ -1,0 +1,717 @@
+"""v1.105.0 – demo records for every screen of the business apps that the demo data did not fill.
+
+The demo workbook (demo_data / demo_apps / demo_erp) gives each app its main business flow – orders, invoices, payments, the
+industry's own app. Most other screens stayed empty (measured on 1.104.1: 124 of 511 screens had records). This step fills each
+screen that has fewer records than asked, the way a user would:
+
+  * through the screen's own API (POST /<app>/api/r/<screen>/ – the same checks, numbering, branch rules and workflows as the
+    form), as the company administrator of the demo company;
+  * with values that fit each field (its type, its choices, the records it links to – a customer, an item, a warehouse of the
+    company – names and amounts that look real, dates inside the demo months);
+  * the screens that others depend on first (settings and masters, then documents, then the lines of a document), in passes, so
+    a screen that needs a record of a later screen is tried again once that record exists;
+  * then the flow: most records go through the screen's workflow actions in their order (submit → approve → post …), some stop
+    half-way (drafts, waiting for approval) and a few are rejected or cancelled – so every status of the screen has examples.
+
+Nothing outside the company is touched: actions that send e-mail, WhatsApp or SMS, reach a bank, a web store, an outside AI or an
+EDI partner, and screens that hold keys or connections, are never run here (the demo company is also neutralized: no e-mail).
+
+fill(schema, n=10) → {'screens': …, 'created': …, 'failed': …, 'flow': …, 'by_screen': {app.kind: {...}}}
+"""
+import datetime
+import logging
+import random
+import re
+from decimal import Decimal
+
+log = logging.getLogger(__name__)
+
+ORDER = ['ZeoMasters', 'ZeoInventory', 'ZeoLedger', 'ZeoPurchase', 'ZeoSales', 'ZeoCRM', 'ZeoAssets', 'ZeoMaintenance', 'ZeoProperty',
+         'ZeoMfg', 'ZeoJobCost', 'ZeoPOS', 'ZeoGarage', 'ZeoHR']
+APP_KEY = {'ZeoInventory': 'inventory', 'ZeoLedger': 'accounting', 'ZeoPurchase': 'purchase', 'ZeoSales': 'sales', 'ZeoCRM': 'crm',
+           'ZeoAssets': 'assets', 'ZeoMaintenance': 'maintenance', 'ZeoProperty': 'property', 'ZeoMfg': 'manufacturing',
+           'ZeoJobCost': 'jobcosting', 'ZeoPOS': 'pos', 'ZeoGarage': 'garage'}
+
+# screens never filled here: connections, keys and outside services, the archive, screens that only a job writes
+SKIP = {
+    'ZeoLedger': {'channel', 'exchange', 'ibanchange', 'closetask', 'consgroup', 'iclink', 'iccharge', 'year', 'period', 'currency'},
+    'ZeoSales': {'webstore', 'qpage'},
+    'ZeoPurchase': {'punchout', 'edipartner', 'edimsg', 'portal_invoice'},
+    'ZeoInventory': {'archive', 'groupco', 'rfid'},
+    'ZeoCRM': {'lead_connector', 'mail_inbox', 'ai_suggestion', 'conversation', 'conversation_message', 'campaign_send', 'campaign_recipient'},
+    'ZeoMasters': {'duplicate', 'mailtpl', 'pdesign', 'psection'},
+    'ZeoMfg': {'secretview', 'signal'},
+    'ZeoPOS': set(),
+}
+# workflow actions never run by the demo (they leave the company, change keys, or only show / print)
+NEVER = re.compile(r'(^|_)(email|whatsapp|sms|send_email|send_whatsapp|send_sms|ai|ai_[a-z]+|secret|keys?|new_key|test|fetch|outbox|import|'
+                   r'iban|unlock|rfid|iot_key|h2h_send|bank_status|file|pdf|print_as|preview|portal|zatca_keys|zatca_onboard|excel|'
+                   r'merge|duplicate|copy|archive|rescan|check|read|order_file|orders|stock|cart|start_punch|insert_field|ask_ai|ai_undo)$')
+NEGATIVE = re.compile(r'^(reject|refuse|cancel|void|lost|disqualify|bounce|terminate|block|blacklist|dismiss|ignore|short|broken)$')
+SKIP_FIELDS = {'status', 'state', 'stage_status', 'review_status', 'number', 'created_by', 'updated_by', 'approved_by', 'posted_by'}
+
+FIRST = ['Ahmed', 'Fatima', 'Omar', 'Layla', 'Yousef', 'Mariam', 'Khalid', 'Noura', 'Rashid', 'Sara', 'Hamad', 'Aisha', 'Rahul', 'Priya', 'John', 'Anna']
+LAST = ['Al Mansoori', 'Al Hashimi', 'Haddad', 'Nair', 'Khan', 'Fernandes', 'Al Suwaidi', 'Rahman', 'Mathew', 'Al Zaabi', 'Saleh', 'Pillai']
+COMP = ['Gulf Star Trading', 'Desert Rose Supplies', 'Blue Lagoon Services', 'Al Noor Contracting', 'Emirates Prime Logistics', 'Palm Coast Foods',
+        'Falcon Ridge Engineering', 'Coral Bay Technical', 'Sahara Industrial', 'Crescent Medical Supplies', 'Pearl Harbour Marine', 'Oasis Office Solutions']
+WORDS = ['Standard', 'Premium', 'Quarterly', 'Annual', 'North', 'South', 'Main', 'Express', 'Special', 'Regular', 'Corporate', 'Retail',
+         'Wholesale', 'Project', 'Service', 'Head office', 'Warehouse', 'Showroom', 'Site', 'Branch']
+
+# what a screen needs that its field types do not say (a formula, a pattern, accounts of one kind, numbers that must add up …)
+def _acc(*kinds):
+    return lambda c, i: gl_pk(c, kinds, i)
+
+
+def _open(label, *statuses):
+    """a record of that model still open (a pro-forma of an open order, a certificate of an active subcontract)"""
+    def f(c, i):
+        from django.apps import apps as _apps
+        try:
+            ids = list(_apps.get_model(label).objects.filter(status__in=statuses).order_by('-pk').values_list('pk', flat=True)[:30])
+        except Exception:   # noqa: BLE001
+            return None
+        return c.rnd.choice(ids) if ids else None
+    return f
+
+
+def _month_end_before(d, k):
+    """the last day of the k-th month before the month of d (k = 0: the month before)"""
+    first = d.replace(day=1)
+    for _ in range(k % 6):
+        first = (first - datetime.timedelta(days=1)).replace(day=1)
+    return first - datetime.timedelta(days=1)
+
+
+def _pick_q(label, c, exclude=None, **flt):
+    from django.apps import apps as _apps
+    try:
+        qs = _apps.get_model(label).objects.filter(**flt)
+        if exclude:
+            qs = qs.exclude(**exclude)
+        ids = list(qs.order_by('pk').values_list('pk', flat=True)[:50])
+    except Exception:   # noqa: BLE001
+        return None
+    return c.rnd.choice(ids) if ids else None
+
+
+def _seq(base):
+    return lambda c, i: base + i
+
+
+HINTS = {
+    'ZeoInventory.putaway': {'bin_kind': lambda c, i: c.rnd.choice(['storage', 'picking', 'receiving'])},
+    'ZeoInventory.reorder': {'min_qty': 5, 'max_qty': 60, 'reorder_qty': 25, 'safety_qty': 2},
+    'ZeoInventory.template': {'code_pattern': '{code}-{values}', 'name_pattern': '{name} {values}'},
+    'ZeoLedger.dimtype': {'slot': lambda c, i: (i % 6) + 1},
+    'ZeoLedger.chequebook': {'first_no': lambda c, i: 100000 + i * 1000, 'last_no': lambda c, i: 100000 + i * 1000 + 49,
+                             'next_no': lambda c, i: 100000 + i * 1000, 'digits': 6, '@parents': {'kind': 'bank'}},
+    'ZeoLedger.signatory': {'@parents': {'kind': 'bank'}},
+    'ZeoLedger.schedule': {'pl_account': _acc('expense', 'income'), 'bs_account': _acc('asset', 'liability'), 'months': 12},
+    'ZeoLedger.lease': {'rou_account': _acc('asset'), 'acc_account': _acc('asset'), 'liability_account': _acc('liability'),
+                        'interest_account': _acc('expense'), 'depreciation_account': _acc('expense'), 'clearing_account': _acc('liability'),
+                        'months': 36, 'rate': 6},
+    'ZeoLedger.ecl': {'rates': [{'band': 'current', 'rate': 0.5}, {'band': '1-30', 'rate': 1}, {'band': '31-60', 'rate': 3},
+                                {'band': '61-90', 'rate': 8}, {'band': '91-120', 'rate': 20}, {'band': '120+', 'rate': 50}],
+                      'allowance_account': _acc('asset'), 'expense_account': _acc('expense')},
+    'ZeoLedger.finreport': {'lines': lambda c, i: [{'ref': 'REV', 'label': 'Revenue', 'type': 'accounts', 'accounts': '4', 'sign': 'credit'},
+                                                   {'ref': 'COS', 'label': 'Cost of sales', 'type': 'accounts', 'accounts': '5', 'sign': 'debit'},
+                                                   {'ref': 'GP', 'label': 'Gross profit', 'type': 'formula', 'formula': 'REV-COS'}],
+                            'columns': None},
+    'ZeoLedger.jtemplate': {'lines': lambda c, i: [{'account': gl(c, ('expense',), i), 'side': 'debit', 'percent': 100},
+                                                   {'account': gl(c, ('liability',), i), 'side': 'credit', 'percent': 100}]},
+    'ZeoLedger.allocrule': {'accounts': lambda c, i: gl(c, ('expense',), i), 'to_account': lambda c, i: gl(c, ('expense',), i + 3),
+                            'targets': None},
+    'ZeoLedger.partnercur': {'currency': lambda c, i: ['USD', 'EUR', 'GBP', 'SAR', 'INR'][i % 5], 'allowed': None},
+    'ZeoPurchase.tender': {'price_weight': 60, 'criteria': [{'name': 'Delivery time', 'weight': 25}, {'name': 'Quality', 'weight': 15}]},
+    'ZeoPurchase.asn': {'number': lambda c, i: f'ASN{2400 + i}', 'lines': None},
+    'ZeoSales.carrier': {'tracking_url': 'https://track.demo-carrier.example/{0}'},
+    'ZeoSales.milestone': {'percent': lambda c, i: [20, 30, 25][i % 3], 'amount': None, '@parents': {'status__in': ('quote', 'sent', 'confirmed')}},
+    'ZeoSales.proforma': {'percent': 50, 'amount': None, 'lines': None, 'order': _open('ZeoSales.Order', 'quote', 'sent', 'confirmed')},
+    'ZeoSales.order': {'bill_to': None, 'bill_to_addr': None, 'ship_to_addr': None, 'blanket': None, 'blanket_until': None, 'split_seller': None,
+                       'split_pct': None, 'shares': None, 'price_book': None, 'currency': None},
+    'ZeoJobCost.sheetline': {'package': None, 'employee': None, 'agency_partner': None, 'normal_hours': 8, 'ot_hours': 2, 'idle_hours': 0},
+    'ZeoJobCost.subcert': {'subcontract': _open('ZeoJobCost.Subcontract', 'active', 'approved', 'open')},
+    'ZeoCRM.customer_profile': {'category': None},
+    'ZeoAssets.depreciation': {'period_from': lambda c, i: c.start.replace(day=1).isoformat(),
+                               'period_to': lambda c, i: (c.start.replace(day=28)).isoformat()},
+    'ZeoProperty.lease': {'schedule': None, 'rent_steps': None, 'allocations': None, 'charges': None, 'parties': None, 'occupants': None},
+    'ZeoProperty.budget': {'basis': None, 'year': lambda c, i: c.end.year + 1 + i // 3},
+    'ZeoJobCost.formula': {'expression': lambda c, i: ['2*(L+W)*H', 'L*W', 'L*W*H', '(L+W)*2'][i % 4], 'variables': None},
+    'ZeoJobCost.layout': {'parts': None},
+    'ZeoJobCost.guarantee': {'number': lambda c, i: f'BG{77100 + i}', 'bank': lambda c, i: c.rnd.choice(['Emirates NBD', 'ADCB', 'Mashreq'])},
+    'ZeoLedger.lclg': {'number': lambda c, i: f'LC{55100 + i}'},
+    # v1.105.0 a period close in the past only (a close up to a later day stopped every stock posting of the demo after it)
+    'ZeoInventory.close': {'period_end': lambda c, i: _month_end_before(c.start, i).isoformat()},
+    # periods stay open and posting rights never stop the demo's own postings
+    'ZeoLedger.period': {'status': 'open', 'lock_gl': False, 'lock_ar': False, 'lock_ap': False, 'lock_bank': False, 'lock_apps': False},
+    'ZeoLedger.postright': {'allow_locked': True, 'lock_gl': False, 'lock_ar': False, 'lock_ap': False, 'lock_bank': False, 'lock_apps': False,
+                            'date_from': None, 'date_to': None, 'periods_back': 12, 'periods_ahead': 12},
+    'ZeoLedger.budgetline': {'@parents': {'status__in': ('draft',)}},
+    'ZeoHR.hd_category': {'redirect': ''},   # a helpdesk category for tickets (not sent to the complaint or letter form)
+    'ZeoHR.ticket': {'category': lambda c, i: _pick_q('ZeoHR.HelpdeskCategory', c, redirect='')},   # not one sent to another form
+    'ZeoHR.kb': {'review_on': lambda c, i: (c.end + datetime.timedelta(days=90 + i)).isoformat()},
+}
+
+
+class Ctx:
+    def __init__(self, schema, n, start, end, rnd):
+        self.schema, self.n, self.start, self.end, self.rnd = schema, n, start, end, rnd
+        self.stats = {'screens': 0, 'created': 0, 'failed': 0, 'flow': 0, 'by_screen': {}}
+        self.client = None
+        self.user = None
+
+    def day(self, after=None, span=None):
+        a = after or self.start
+        b = self.end if span is None else min(self.end + datetime.timedelta(days=400), a + datetime.timedelta(days=span))
+        if b <= a:
+            return a
+        return a + datetime.timedelta(days=self.rnd.randint(0, (b - a).days))
+
+
+# ------------------------------------------------------------------ values that fit a field
+def _num_for(name, label, t, rnd, i):
+    s = f'{name} {label}'.lower()
+    if re.search(r'percent|pct|%|rate_pct|discount|vat_rate|margin|share|retention|markup', s):
+        return rnd.choice([5, 10, 12.5, 15])
+    if re.search(r'qty|quantity|count|units|pieces|seats|capacity', s):
+        return rnd.randint(1, 25)
+    if re.search(r'days|terms|lead_time|month|period|hours|minutes|interval|frequency|level|priority|sequence|seq|order|position|weight|age', s):
+        return rnd.randint(1, 30)
+    if re.search(r'year', s):
+        return datetime.date.today().year
+    if re.search(r'amount|price|cost|value|total|budget|limit|fee|rent|salary|rate|charge|balance|deposit|premium|principal|credit', s):
+        return round(rnd.choice([250, 480, 750, 1200, 1850, 2500, 3600, 4800, 7500, 12000]) * (1 + i % 3 * 0.1), 2)
+    return rnd.randint(1, 10) if t == 'int' else round(rnd.uniform(10, 500), 2)
+
+
+def _singular(p):
+    """v1.105.0 a screen's plural as one record: categories → category, boxes → box, items → item"""
+    if re.search(r'[^aeiou]ies$', p):
+        return p[:-3] + 'y'
+    if re.search(r'(ss|x|ch|sh)es$', p):
+        return p[:-2]
+    return p[:-1] if p.endswith('s') and not p.endswith('ss') else p
+
+
+def _text_for(name, label, mx, rnd, i, plural):
+    s = f'{name} {label}'.lower()
+    mx = mx or 120
+    if 'email' in s:
+        v = f'{rnd.choice(FIRST).lower()}.{i}@demo-company.example'
+    elif re.search(r'phone|mobile|tel|whatsapp|fax', s):
+        v = f'+9715{rnd.randint(0, 9)}{rnd.randint(1000000, 9999999)}'
+    elif 'iban' in s:
+        v = iban(rnd)
+    elif re.search(r'(^|_)(code|ref|reference|sku|barcode|serial|tag|plate|lot|batch|no)(_|$)', name) or 'code' in s:
+        v = f'{re.sub("[^A-Z]", "", label.upper())[:3] or "DM"}{i:03d}{rnd.randint(10, 99)}'
+    elif re.search(r'website|url|link', s):
+        v = 'https://www.demo-company.example'
+    elif re.search(r'(^|_)(first_name)', name):
+        v = rnd.choice(FIRST)
+    elif re.search(r'(^|_)(last_name|surname)', name):
+        v = rnd.choice(LAST)
+    elif re.search(r'person|contact|manager|employee|driver|technician|inspector|owner|tenant|signatory|attention|holder|by$|agent', s):
+        v = f'{rnd.choice(FIRST)} {rnd.choice(LAST)}'
+    elif re.search(r'company|supplier|vendor|customer|bank|broker|carrier|insurer|party|lessor|lender|issuer', s):
+        v = f'{rnd.choice(COMP)} LLC'
+    elif re.search(r'address|street|location|area|site', s):
+        v = f'Office {rnd.randint(101, 1909)}, {rnd.choice(["Al Qusais", "Business Bay", "Al Nahda", "Mussafah", "Al Majaz", "JLT"])}'
+    elif re.search(r'city|emirate', s):
+        v = rnd.choice(['Dubai', 'Sharjah', 'Abu Dhabi', 'Ajman'])
+    elif re.search(r'country', s):
+        v = 'United Arab Emirates'
+    elif re.search(r'colou?r', s):
+        v = rnd.choice(['#1f4e9a', '#1f7a4d', '#b38b2d'])
+    elif re.search(r'note|remark|comment|description|reason|detail|instruction|purpose|summary|narration|memo|condition', s):
+        v = f'{label} for demo record {i} – {rnd.choice(["as agreed", "monthly routine", "client request", "per policy", "standard terms"])}.'
+    else:
+        v = f'{rnd.choice(WORDS)} {_singular(str(plural))[:40]} {i}'
+    return v[:mx]
+
+
+def iban(rnd):
+    """a UAE IBAN with correct check digits (AE kk bbb aaaaaaaaaaaaaaaa)"""
+    bban = f'{rnd.choice(["033", "026", "035", "030", "044"])}{rnd.randint(10 ** 15, 10 ** 16 - 1)}'
+    num = int(''.join(str(int(ch, 36)) for ch in bban + 'AE00'))
+    return f'AE{98 - num % 97:02d}{bban}'
+
+
+def _pick(model, rnd, used=None):
+    try:
+        qs = model.objects.all()
+        if hasattr(model, 'is_active'):
+            qs = qs.filter(is_active=True)
+        ids = list(qs.order_by('-pk').values_list('pk', flat=True)[:60])
+    except Exception:   # noqa: BLE001
+        return None
+    if not ids:
+        return None
+    return rnd.choice(ids)
+
+
+def gl(c, kinds=None, i=0):
+    """the code of a postable account of the chart (of one of these kinds: asset, liability, income, expense, equity)"""
+    try:
+        from django.apps import apps as _apps
+        A = _apps.get_model('ZeoLedger', 'GLAccount')
+        qs = A.objects.filter(is_heading=False, is_active=True, control='')
+        if kinds:
+            qs = qs.filter(type__in=kinds)
+        codes = list(qs.order_by('code').values_list('code', flat=True)[:200])
+        return codes[(i * 7) % len(codes)] if codes else None
+    except Exception:   # noqa: BLE001
+        return None
+
+
+def gl_pk(c, kinds, i=0):
+    try:
+        from django.apps import apps as _apps
+        A = _apps.get_model('ZeoLedger', 'GLAccount')
+        code = gl(c, kinds, i)
+        x = A.objects.filter(code=code).first()
+        return x.pk if x else None
+    except Exception:   # noqa: BLE001
+        return None
+
+
+def _opt_pk(r, col, rnd):
+    try:
+        if str(col.get('type')).startswith('fk:'):
+            from django.apps import apps as _apps
+            return _pick(_apps.get_model('ZeoMasters', 'Item'), rnd)
+        name = col.get('options') if isinstance(col.get('options'), str) else None
+        if not name:
+            spec = next((c for c in (r.tables or {}).get(col.get('_field'), ()) if c[0] == col['key']), None)
+            name = spec[3] if spec and len(spec) > 3 else None
+        o = r.app.options.get(name) if name else None
+        if not o:
+            return None
+        ids = list(o[0]().order_by('-pk').values_list('pk', flat=True)[:60])
+        return rnd.choice(ids) if ids else None
+    except Exception:   # noqa: BLE001
+        return None
+
+
+def _value(r, fm, i, c, dates):
+    """a value for one form field (fmeta), or None to leave it out"""
+    from zeo.appkit.engine import field_of
+    name, t, label = fm['name'], fm['type'], str(fm.get('label') or fm['name'])
+    rnd = c.rnd
+    if (name in SKIP_FIELDS and not (name == 'number' and not r.number)) or fm.get('readonly'):
+        return None
+    hs = HINTS.get(f'{r.app.label}.{r.kind}', {})
+    if name in hs:
+        h = hs[name]
+        if h is None:
+            return None
+        return h(c, i) if callable(h) else h
+    if t == 'text':   # v1.105.0 a time field (shown as text): HH:MM – opening hours, happy hours, menu times
+        try:
+            from django.db import models as _M
+            is_time = isinstance(field_of(r.model, name), _M.TimeField)
+        except Exception:   # noqa: BLE001
+            is_time = False
+        if is_time or re.search(r'(^|_)(time|hour)(_from|_to|_start|_end)?$|^(start|end|open|close)s?_(time|at_time)$', name):
+            return '22:00' if re.search(r'(to|end|close|until)', name) else '09:00'
+    if t in ('text', 'textarea') and re.search(r'(^|_)account(s)?(_from|_to)?$|^to_account$', name):
+        return gl(c, None, i)
+    if t == 'text' and name == 'currency':
+        return c.rnd.choice(['USD', 'EUR', 'GBP', 'SAR'])
+    if t in ('fk', 'm2m'):
+        if str(fm.get('options') or '').startswith('link:'):
+            return None
+        try:
+            f = field_of(r.model, name)
+        except Exception:   # noqa: BLE001
+            return None
+        if f.related_model is r.model:
+            return None
+        pk = _pick(f.related_model, rnd)
+        if pk is None:
+            return None
+        return [pk] if t == 'm2m' else pk
+    if t == 'choice':
+        ch = [x['value'] for x in fm.get('choices') or [] if x['value'] not in ('', None)]
+        if not ch:
+            return None
+        if 'default' in fm and rnd.random() < .5:
+            return fm['default']
+        return rnd.choice(ch)
+    if t in ('bool', 'bool3'):
+        if 'default' in fm:
+            return fm['default'] if rnd.random() < .7 else (not fm['default'])
+        return rnd.random() < .5
+    if t == 'date' or t == 'datetime':
+        s = name.lower()
+        if re.search(r'(end|to|until|expiry|expires|due|valid_until|maturity|finish|close|closing|return|deadline|renewal|next|review)', s) and not re.search(r'period_to', s):
+            d = c.day(dates.get('start') or c.start, 60) + datetime.timedelta(days=rnd.randint(15, 120))
+        elif re.search(r'(birth|dob)', s):
+            d = datetime.date(rnd.randint(1975, 1998), rnd.randint(1, 12), rnd.randint(1, 28))
+        else:
+            d = c.day()
+            dates.setdefault('start', d)
+        return d.isoformat() if t == 'date' else f'{d.isoformat()}T{rnd.randint(8, 17):02d}:{rnd.choice([0, 15, 30, 45]):02d}:00'
+    if t in ('int', 'decimal'):
+        if 'default' in fm and re.search(r'(^|_)(version|sequence)$', name):
+            return None
+        return _num_for(name, label, t, rnd, i)
+    if t == 'json':
+        cols = fm.get('columns')
+        if not cols:
+            return None
+        cols = [dict(col, _field=name) for col in cols]
+        rows = []
+        for k in range(rnd.randint(1, 3)):
+            row = {}
+            for col in cols:
+                ct = col.get('type')
+                if ct in ('number', 'decimal', 'int', 'money'):
+                    row[col['key']] = _num_for(col['key'], col.get('label', ''), 'decimal', rnd, k)
+                elif ct == 'date':
+                    row[col['key']] = c.day().isoformat()
+                elif ct in ('select', 'choice') and col.get('options'):
+                    opts = col['options']
+                    o = rnd.choice(opts)
+                    row[col['key']] = o[0] if isinstance(o, (list, tuple)) else (o.get('value') if isinstance(o, dict) else o)
+                elif ct == 'opt' or str(ct).startswith('fk:'):   # a record chosen from a list (item, product, salesperson …)
+                    pk = _opt_pk(r, col, rnd)
+                    if pk is None:
+                        return None
+                    row[col['key']] = pk
+                elif ct == 'bool':
+                    row[col['key']] = rnd.random() < .5
+                elif re.search(r'account', col['key']):
+                    row[col['key']] = gl(c, None, k)
+                elif col['key'] in ('ref', 'code', 'line'):
+                    row[col['key']] = f'L{k + 1}'
+                else:
+                    row[col['key']] = _text_for(col['key'], col.get('label', ''), 60, rnd, k + 1, label)
+            rows.append(row)
+        return rows
+    if t in ('text', 'textarea'):
+        return _text_for(name, label, fm.get('max'), rnd, i, r.plural)
+    return None
+
+
+# ------------------------------------------------------------------ calls through the screens' API
+def _call(c, method, path, data=None, model=None, screen=''):
+    from zeo import throttles as _thr
+    from . import demo_record
+    _thr.INTERNAL.on = True
+    try:
+        url = path + ('&' if '?' in path else '?') + 'schema=' + c.schema
+        r = getattr(c.client, method)(url, data=data, format='json') if data is not None else getattr(c.client, method)(url)
+        try:
+            body = r.json()
+        except Exception:   # noqa: BLE001
+            body = None
+        if demo_record.on():   # v1.105.0 the journal of the upload workbook
+            demo_record.add(method, path, data, r.status_code, body, model, None, screen)
+        return r.status_code, body
+    except Exception as e:   # noqa: BLE001
+        return 500, {'detail': f'{type(e).__name__}: {e}'}
+    finally:
+        _thr.INTERNAL.on = False
+
+
+def _consistent(r, body, metas, c):
+    """links that must belong together: a work package of THE job, an address of THE customer, a document of THE partner"""
+    from zeo.appkit.engine import field_of
+    fks = {}
+    for m in metas:
+        if m['type'] == 'fk' and isinstance(body.get(m['name']), int):
+            try:
+                fks[m['name']] = field_of(r.model, m['name']).related_model
+            except Exception:   # noqa: BLE001
+                pass
+    anchors = [n for n in fks if n in (r.child_of, 'job', 'partner', 'customer', 'supplier', 'order', 'project', 'subcontract', 'building', 'account', 'lease')] \
+        or list(fks)[:1]
+    for a in anchors:
+        am, av = fks.get(a), body.get(a)
+        if am is None or av is None:
+            continue
+        try:
+            arow = am.objects.filter(pk=av).first()
+        except Exception:   # noqa: BLE001
+            continue
+        for n, m in fks.items():
+            if n == a:
+                continue
+            q = None
+            for f in m._meta.fields:   # the linked record points at the anchor (a work package's job)
+                if getattr(f, 'related_model', None) is am:
+                    q = {f.name: av}
+                    break
+            if q is None and arow is not None:   # both point at the same record (the partner of the payment and of the document)
+                for f in m._meta.fields:
+                    rm = getattr(f, 'related_model', None)
+                    if rm is not None and f.name in ('partner', 'customer', 'supplier', 'job', 'project') and hasattr(arow, f.name + '_id'):
+                        q = {f.name + '_id': getattr(arow, f.name + '_id')}
+                        break
+            if q:
+                try:
+                    ids = list(m.objects.filter(**q).order_by('-pk').values_list('pk', flat=True)[:40])
+                except Exception:   # noqa: BLE001
+                    ids = []
+                if ids:
+                    body[n] = c.rnd.choice(ids)
+
+
+def _parent_field(r):
+    from zeo.appkit.engine import field_of
+    try:
+        field_of(r.model, r.child_of)
+        return r.child_of
+    except Exception:   # noqa: BLE001
+        pr = r.app.regs.get(r.child_of)
+        for f in r.model._meta.fields:
+            if pr is not None and getattr(f, 'related_model', None) is pr.model:
+                return f.name
+    return None
+
+
+def _create(app, r, c, i, parent=None):
+    from zeo.appkit.engine import fmeta
+    body, dates, metas = {}, {}, []
+    pf = _parent_field(r) if r.child_of else None
+    for name in r.form:
+        if r.link_off(name):
+            continue
+        try:
+            fm = fmeta(r, name)
+        except Exception:   # noqa: BLE001
+            continue
+        metas.append(fm)
+        if pf and name == pf:
+            continue
+        v = _value(r, fm, i, c, dates)
+        if v is not None:
+            body[name] = v
+    if pf and parent is not None:
+        body[pf] = parent
+    _consistent(r, body, metas, c)
+    extra = HINTS.get(f'{app.label}.{r.kind}', {}).get('@body')
+    if extra:
+        body.update(extra(c, i, body) if callable(extra) else extra)
+    path = f'/{app.slug}/api/r/{r.kind}/'
+    last = None
+    refused = {}
+    for _try in range(4):
+        st, res = _call(c, 'post', path, dict(body), r.model, f'{app.title} › {r.plural}')
+        if st < 300 and isinstance(res, dict) and res.get('id'):
+            return res['id'], None
+        fld_ = None
+        if isinstance(res, dict):
+            fld_ = res.get('field') or next((k for k, v in res.items() if k not in ('detail', 'locked', 'code') and isinstance(v, list)), None)
+        last = (st, (res or {}).get('detail') if isinstance(res, dict) else str(res)[:200], fld_)
+        fld = last[2]
+        msg = str(last[1] or '')
+        if st >= 500 and _try < 2 and any(m['type'] in ('fk', 'm2m') and m['name'] in body for m in metas):
+            for fm in metas:   # the same link twice: choose other records
+                if fm['type'] in ('fk', 'm2m') and fm['name'] in body and fm['name'] != r.child_of:
+                    v = _value(r, fm, i + _try, c, {})
+                    if v is not None:
+                        body[fm['name']] = v
+            continue
+        if st >= 500 or st == 403:
+            break
+        if fld and fld in body:   # change the value the screen refused (a duplicate code, a date before another …)
+            fm = next((m for m in metas if m['name'] == fld), None)
+            seen = refused.setdefault(fld, 0)
+            refused[fld] = seen + 1
+            if fm and fm['type'] in ('date', 'datetime'):
+                d = c.start + datetime.timedelta(days=(c.end - c.start).days // (2 + seen))
+                v = d.isoformat() if fm['type'] == 'date' else f'{d.isoformat()}T10:00:00'
+            elif fm and fm['type'] == 'text' and re.search(r'small letters', msg):
+                v = f'{re.sub("[^a-z]", "", str(fm.get("label", "x")).lower())[:6] or "x"}_{i:03d}'
+            else:
+                v = _value(r, fm, i + 50 + _try * 7, c, {}) if fm else None
+            if v is None or v == body[fld] or (seen >= 1 and not (fm and fm.get('required'))):
+                body.pop(fld, None)
+            else:
+                body[fld] = v
+                if fm and fm['type'] == 'fk':
+                    _consistent(r, body, metas, c)
+        elif fld:   # a field it needs: give it one
+            fm = next((m for m in metas if m['name'] == fld), None)
+            v = _value(r, dict(fm, readonly=False), i, c, dates) if fm else None
+            if v is None:
+                break
+            body[fld] = v
+        elif re.search(r'already|duplicate|exists|unique', msg, re.I):
+            texts = {m['name'] for m in metas if m['type'] in ('text', 'textarea')}
+            for k, v in list(body.items()):
+                if k in texts and isinstance(v, str) and not re.match(r'^\d{4}-\d\d-\d\d', v):
+                    body[k] = (v[:-3] if len(v) > 60 else v) + f' {c.rnd.randint(10, 99)}'
+        else:
+            break
+    return None, last
+
+
+def _flow(app, r, c, pk, k):
+    """run the screen's workflow actions in their order on one record: most go all the way, some stop, a few go the other way"""
+    acts = [a for a in r.actions if not getattr(a, 'many', False) and not NEVER.search(a.name)]
+    if not acts:
+        return 0
+    stop = len(acts) if k % 10 < 6 else (k % 10 - 5)   # 6 of 10 the whole way, the others stop after 1-4 steps
+    neg = k % 10 == 9
+    done = 0
+    for a in acts:
+        if done >= stop:
+            break
+        if NEGATIVE.match(a.name) and not neg:
+            continue
+        if neg and not NEGATIVE.match(a.name) and any(NEGATIVE.match(x.name) for x in acts) and done >= 1:
+            continue
+        body = {}
+        for (n, l, t, q) in a.fields:
+            if t == 'qtylines':
+                continue
+            v = _value(r, {'name': n, 'label': l, 'type': {'number': 'decimal', 'money': 'decimal', 'select': 'text'}.get(t, t)}, k, c, {}) if q else None
+            if v is not None:
+                body[n] = v
+        st, res = _call(c, 'post', f'/{app.slug}/api/r/{r.kind}/{pk}/do/{a.name}/', body, r.model, f'{app.title} › {r.plural}')
+        if st < 300:
+            done += 1
+            if neg and NEGATIVE.match(a.name):
+                break
+    return done
+
+
+def _backdate(r, pk, c, k):
+    """the record was made on a day of the demo months (its history looks real)"""
+    try:
+        d = c.day()
+        ts = datetime.datetime.combine(d, datetime.time(9 + k % 8, (k * 7) % 60))
+        from django.utils import timezone
+        ts = timezone.make_aware(ts) if timezone.is_naive(ts) else ts
+        upd = {}
+        for f in r.model._meta.fields:
+            if f.name in ('created_at', 'created', 'created_on') and f.get_internal_type() == 'DateTimeField':
+                upd[f.name] = ts
+        if upd:
+            r.model.objects.filter(pk=pk).update(**upd)
+            from . import demo_record
+            demo_record.set_date(r.model, pk, d)
+    except Exception:   # noqa: BLE001
+        pass
+
+
+def _app_on(label):
+    key = APP_KEY.get(label)
+    if key is None:
+        return True
+    try:
+        from ZeoApps.services import is_active
+        return is_active(key)
+    except Exception:   # noqa: BLE001
+        return False
+
+
+def fill(schema, n=10, start=None, end=None, seed=7, only=None, user=None, passes=3):
+    """fill the screens of one company (inside its schema context or not) – n records per screen at least"""
+    from django.contrib.auth import get_user_model
+    from django_tenants.utils import schema_context
+    from rest_framework.test import APIClient
+    from zeo.appkit.engine import REGISTRY
+    today = datetime.date.today()
+    c = Ctx(schema, n, start or today.replace(day=1) - datetime.timedelta(days=31), end or today, random.Random(seed))
+    U = get_user_model()
+    logging.getLogger('django.request').setLevel(logging.ERROR)   # a refused try is normal here: not a warning in the log
+    with schema_context(schema):
+        admin = user or U.objects.filter(username=f'{schema}_admin').first() or U.objects.filter(is_superuser=True, is_active=True).order_by('pk').first()
+        c.client = APIClient(HTTP_HOST='localhost')
+        c.client.force_authenticate(admin)
+        labels = [x for x in ORDER if x in REGISTRY] + [x for x in REGISTRY if x not in ORDER]
+        todo = []
+        for label in labels:
+            if only and label not in only:
+                continue
+            if not _app_on(label):
+                continue
+            app = REGISTRY[label]
+            for kind, r in app.regs.items():
+                if kind in SKIP.get(label, set()) or r.create == 'none':
+                    continue
+                todo.append((app, r))
+        tried = {}
+        for p in range(passes):
+            for app, r in todo:
+                key = f'{app.label}.{r.kind}'
+                rec = c.stats['by_screen'].setdefault(key, {'app': app.title, 'screen': str(r.plural), 'before': None, 'created': 0, 'failed': 0, 'flow': 0, 'why': ''})
+                try:
+                    have = r.model.objects.count()
+                except Exception:   # noqa: BLE001
+                    continue
+                if rec['before'] is None:
+                    rec['before'] = have
+                if have >= n:
+                    continue
+                parents = [None]
+                if r.child_of:
+                    try:
+                        from zeo.appkit.engine import field_of
+                        pm = field_of(r.model, _parent_field(r)).related_model
+                        pq = pm.objects.all()
+                        pfil = HINTS.get(key, {}).get('@parents')
+                        if pfil:
+                            pq = pq.filter(**pfil)
+                        elif any(f.name == 'status' for f in pm._meta.fields):   # a document still open takes new lines
+                            op = pq.filter(status__in=('draft', 'new', 'open', 'active', 'pending'))
+                            pq = op if op.exists() else pq
+                        parents = list(pq.order_by('-pk').values_list('pk', flat=True)[:max(3, n // 3)])
+                    except Exception:   # noqa: BLE001
+                        parents = []
+                    if not parents:
+                        rec['why'] = rec['why'] or 'no parent record yet'
+                        continue
+                need_ = n - have
+                fails = 0
+                for k in range(need_):
+                    i = have + k + 1
+                    pk, why = _create(app, r, c, i, parents[k % len(parents)])
+                    if pk:
+                        rec['created'] += 1
+                        c.stats['created'] += 1
+                        _backdate(r, pk, c, i)
+                        if _flow(app, r, c, pk, i):
+                            rec['flow'] += 1
+                            c.stats['flow'] += 1
+                    else:
+                        fails += 1
+                        rec['why'] = f'{why[0]}: {why[1]}' + (f' ({why[2]})' if why and why[2] else '') if why else rec['why']
+                        if fails >= 3 and rec['created'] == 0:
+                            break
+                rec['failed'] = fails if p == passes - 1 or fails else rec['failed']
+                tried[key] = True
+        c.stats['screens'] = len(tried)
+        c.stats['failed'] = sum(1 for v in c.stats['by_screen'].values() if v['created'] == 0 and (v['before'] or 0) < n)
+    return c.stats
+
+
+def chosen_apps(row):
+    """v1.105.0 the app keys of the job row's "apps" (comma-separated; empty: every app) → a set or None"""
+    keys = {a.strip().lower() for a in str(row.get('apps') or '').split(',') if a.strip()}
+    return keys or None
+
+
+from .demo_record import recording   # noqa: E402
+
+
+@recording('screens')
+def from_row(row):
+    """the workbook job "demo-screens" (row: n, start, end, seed)"""
+    from django.db import connection
+    def d(v):
+        try:
+            return datetime.date.fromisoformat(str(v)[:10])
+        except Exception:   # noqa: BLE001
+            return None
+    only = None
+    keys = chosen_apps(row)
+    if keys:   # v1.105.0 "Only these apps": the screens of the chosen apps and of the company core (Masters)
+        from zeo.appkit.engine import REGISTRY
+        from ZeoApps.services import app_of
+        only = [lb for lb in REGISTRY if app_of(lb) is None or app_of(lb) in keys]
+    st = fill(connection.schema_name, int(row.get('n') or 10), d(row.get('start')), d(row.get('end')), int(row.get('seed') or 7), only=only)
+    return {'preventive_jobs': 1, **{k: v for k, v in st.items() if k != 'by_screen'}}

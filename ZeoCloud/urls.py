@@ -1,6 +1,7 @@
 from django.urls import path
 
 from . import views as V
+from . import approval_views as AV
 from . import lifecycle_views as LV   # v1.67.1 (companies)
 
 urlpatterns = [
@@ -20,6 +21,9 @@ urlpatterns = [
     path('api/accounts/<int:pk>/moves/', V.AccountMovesView.as_view()),
     path('api/db-jobs/<str:job>/', V.DbJobView.as_view()),
     path('api/console/me/', V.ConsoleMeView.as_view()),
+    path('api/console/settings/', AV.ConsoleSettingsView.as_view()),             # v1.105.6
+    path('api/console/requests/', AV.ConsoleRequestsView.as_view()),
+    path('api/console/requests/<int:pk>/', AV.ConsoleRequestView.as_view()),
     path('api/console/customers/', V.ConsoleCustomersView.as_view()),
     path('api/console/customers/<int:pk>/', V.ConsoleCustomerView.as_view()),
     path('api/console/customers/<int:pk>/action/', V.ConsoleActionView.as_view()),

@@ -383,8 +383,16 @@ LOOKS = {
                   'description': 'English and Arabic labels side by side, Arabic letterhead on the right.'},
     'arabic': {'name': 'Arabic', 'header': 'letterhead', 'font': 'Cairo', 'heading_font': 'Cairo', 'font_size': 8.8,
                'description': 'The whole document in Arabic, right to left.'},
+    # v1.103.0 for the business documents of Sales, Purchase and Accounting
+    'formal': {'name': 'Formal EN / AR', 'header': 'bilingual', 'font': 'Cairo', 'heading_font': 'Cairo', 'font_size': 8.4,
+               'description': 'Government-style: English and Arabic, boxed, amount in words, signature and stamp.'},
+    'minimal': {'name': 'Minimal', 'header': 'line', 'font': 'Inter', 'heading_font': 'Inter', 'font_size': 9,
+                'description': 'Lots of white space, thin lines and one colour – a clean modern invoice.'},
 }
+TRADE_LOOKS = ('formal', 'minimal')   # only for the business documents
 ARABIC_DOCS = ('payslip', 'final_settlement', 'salary_certificate', 'experience_letter', 'noc', 'salary_transfer') + _AD.CUSTOMER_FACING   # v1.67.6 (setup)
+from . import trade as _TR   # noqa: E402  v1.103.0
+ARABIC_DOCS += tuple(_TR.BY_KEY)
 
 
 def tint(hex_color, f):
@@ -593,10 +601,26 @@ LOOK_CSS['arabic'] = LOOK_CSS['classic'] + """
 html { line-height: 1.45; }
 .sec-title { letter-spacing: 0; text-transform: none; }
 """
+LOOK_CSS['formal'] = LOOK_CSS['bilingual'] + """
+.doc-head { background: none; border: 1pt solid var(--p); border-radius: 0; text-align: center; }
+table.lines th { background: var(--p-dark); }
+.sigs { margin-top: 6mm; }
+"""
+LOOK_CSS['minimal'] = """
+.blk { margin-bottom: 5mm; }
+.doc-head { margin: 2mm 0 6mm; } .doc-title { font-weight: 300; font-size: 1.8em; color: var(--p); letter-spacing: .5pt; }
+.sec-title { font-size: .7em; letter-spacing: 1pt; color: var(--muted); border: none; }
+table.kv th { color: var(--muted); font-weight: 500; } table.kv th, table.kv td { padding: .8mm 0; border: none; }
+table.lines th { background: none; color: var(--muted); font-weight: 600; border-bottom: .8pt solid var(--p); padding: 1.6mm 1.5mm; }
+table.lines td { border-bottom: .3pt solid #eceef2; padding: 1.8mm 1.5mm; }
+.words { background: none; border: none; padding: 0; color: var(--muted); }
+"""
 
 
 def defaults(doc_type, look):
     """Block-editor settings of a sample design."""
+    if doc_type in _TR.BY_KEY:   # v1.103.0
+        return _TR.defaults(doc_type, look)
     blocks_def, orders, family = DOCS[doc_type]
     lk = LOOKS[look]
     order = orders.get('classic' if look == 'arabic' else look)
@@ -613,6 +637,8 @@ def defaults(doc_type, look):
 
 
 def block_catalogue(doc_type):
+    if doc_type in _TR.BY_KEY:   # v1.103.0
+        return _TR.catalogue(doc_type)['blocks']
     blocks_def, _, family = DOCS[doc_type]
     out = [{'key': 'header', 'label': COMMON_BLOCKS['header']}]
     if family == 'form':
@@ -626,6 +652,8 @@ def block_catalogue(doc_type):
 
 def compose(doc_type, settings, lang):
     """Block-editor settings → (html, css) of the template (Django-template HTML with the labels of the language)."""
+    if doc_type in _TR.BY_KEY:   # v1.103.0
+        return _TR.compose(doc_type, settings, lang)
     blocks_def, orders, family = DOCS[doc_type]
     look = settings.get('look') or 'classic'
     hdr = settings.get('header') or LOOKS.get(look, LOOKS['classic'])['header']

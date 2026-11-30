@@ -45,15 +45,18 @@ def r_asset_register(run):
     # v1.12.0: the report centre fills an open end date with 31-12-2999 for reports without a period – book value is as of today then
     on = run.date_to if run.date_to and run.date_to.year < 2999 else run.today
     rows = []
+    cards_ = _cards()
     for a, p, h, s, b in _assets(run):
         st = S.effective_status(a, p)
         cost = S.money(p.purchase_cost)
         bv = Decimal(0) if a.status == 'disposed' else S.book_value(p, a, on)
+        cd = cards_.get(a.pk)   # v1.105.6 with Asset Management: its depreciation and revaluations, as the books have them
+        acc_ = (S.money(cd.accumulated) - S.money(cd.value_adjust)) if cd is not None else cost - bv
         rows.append({'code': p.asset_code, 'name': a.name, 'type': a.asset_type.name, 'serial': a.serial_number, 'branch': names.get(b, ''),
                      'location': p.location, 'status': S.STATUS_LABEL.get(st, st), 'condition': R.nice(a.condition),
                      'held_by': R.full_name(h.employee) if h else (S.holder_label_shared(s) if s else ''),
                      'purchased': a.purchase_date, 'vendor': p.vendor, 'cost': R.money(cost), 'method': p.get_depreciation_method_display(),
-                     'life': str(p.useful_life_months) if p.depreciation_method != 'none' else '', 'accumulated': R.money(cost - bv if a.status != 'disposed' else cost),
+                     'life': str(p.useful_life_months) if p.depreciation_method != 'none' else '', 'accumulated': R.money(acc_ if a.status != 'disposed' else cost),
                      'book_value': R.money(bv), 'warranty_end': p.warranty_end or '', **R.src(a), '_emp': h.employee_id if h else None})
     return [('code', 'Asset code', 'text'), ('name', 'Asset', 'text'), ('type', 'Type', 'text'), ('serial', 'Serial number', 'text'),
             ('branch', 'Branch', 'text'), ('location', 'Location', 'text'), ('status', 'Status', 'text'), ('condition', 'Condition', 'text'),
@@ -178,6 +181,152 @@ def r_asset_verification(run):
             ('next_due', 'Next verification', 'date'), ('state', 'State', 'text')], rows
 
 
+# ------------------------------------------------------------------ v1.105.6 fixed-asset schedule and depreciation forecast (Asset Management)
+def _cards():
+    try:
+        from django.apps import apps
+        Card = apps.get_model('ZeoAssets', 'AssetCard')
+    except LookupError:
+        return {}
+    return {c.hr_asset_id: c for c in Card.objects.select_related('category')}
+
+
+def _events(card, disposals):
+    """(date, kind, cost, adjust, accumulated) of one asset: purchase, additions, opening depreciation, runs, revaluations / impairments,
+    part disposals and the disposal – the movements of the schedule"""
+    from django.apps import apps
+    D0 = Decimal(0)
+    CC = apps.get_model('ZeoAssets', 'CapitalCost')
+    DL = apps.get_model('ZeoAssets', 'DepreciationLine')
+    PD = apps.get_model('ZeoAssets', 'PartDisposal')
+    adds = list(CC.objects.filter(card=card, capitalised=True).values_list('date', 'amount'))
+    parts = list(PD.objects.filter(card=card))
+    runs = list(DL.objects.filter(card=card, run__status='posted').values_list('run__period_to', 'amount'))
+    try:
+        RV = apps.get_model('ZeoLedger', 'AssetReval')
+        revs = [(r.date, r.kind, r.new_value - r.book_value) for r in RV.objects.filter(card_id=card.pk, status='posted')]
+    except LookupError:
+        revs = []
+    start = card.capitalised_on or card.purchase_date
+    original = S.money(card.purchase_cost) - sum((S.money(x[1]) for x in adds), D0) + sum((S.money(x.cost_out) for x in parts), D0)
+    ev = [(start, 'add', original, D0, D0)]
+    ev += [(dt, 'add', S.money(a), D0, D0) for dt, a in adds]
+    opening_acc = S.money(card.accumulated) + sum((S.money(x.acc_out) for x in parts), D0) - sum((S.money(x[1]) for x in runs), D0)
+    if opening_acc:
+        ev.append((card.depreciated_to and min(card.depreciated_to, start) or start, 'opening', D0, D0, opening_acc))
+    ev += [(dt, 'dep', D0, D0, S.money(a)) for dt, a in runs]
+    ev += [(dt, 'impair' if k == 'impairment' else 'reval', D0, S.money(x), D0) for dt, k, x in revs]
+    other = S.money(card.value_adjust) + sum((S.money(x.adjust_out) for x in parts), D0) - sum((S.money(x[2]) for x in revs), D0)
+    if other:   # an impairment entered without the books: dated when the card last changed
+        ev.append((card.updated_at.date(), 'impair', D0, other, D0))
+    ev += [(x.date, 'out', -S.money(x.cost_out), -S.money(x.adjust_out), -S.money(x.acc_out)) for x in parts]
+    ev.sort(key=lambda e: (e[0], e[1] == 'out'))
+    dsp = disposals.get(card.hr_asset_id)
+    if dsp is not None:
+        c = sum((e[2] for e in ev if e[0] <= dsp), D0)
+        a = sum((e[3] for e in ev if e[0] <= dsp), D0)
+        acc = sum((e[4] for e in ev if e[0] <= dsp), D0)
+        ev = [e for e in ev if e[0] <= dsp] + [(dsp, 'out', -c, -a, -acc)]
+    return ev
+
+
+def r_asset_schedule(run):
+    """Fixed-asset schedule (IAS 16.73(e)) per category for the period: cost – opening, additions, revaluations, impairments, disposals,
+    closing; accumulated depreciation – opening, charge, disposals, closing; net book value at both ends"""
+    R = _h()
+    D0 = Decimal(0)
+    cards = _cards()
+    if not cards:
+        return [('category', 'Category', 'text')], []
+    d0 = run.date_from or run.today.replace(month=1, day=1)
+    d1 = run.date_to if run.date_to and run.date_to.year < 2999 else run.today
+    disposals = dict(AssetDisposal.objects.filter(status='approved').values_list('asset_id', 'disposal_date'))
+    vis = {a.pk for a, p, h, s, b in _assets(run)}
+    keys = ('cost_open', 'additions', 'revaluations', 'impairments', 'disposals', 'cost_close', 'acc_open', 'charge', 'acc_out', 'acc_close')
+    by = {}
+    for hid, c in cards.items():
+        if hid not in vis or not c.category.capitalise:
+            continue
+        r = by.setdefault(c.category_id, dict({k: D0 for k in keys}, category=f'{c.category.name} ({c.category.code})'))
+        for dt, kind, dc, da, dacc in _events(c, disposals):
+            if dt < d0:
+                r['cost_open'] += dc + da
+                r['acc_open'] += dacc
+            elif dt <= d1:
+                if kind == 'add':
+                    r['additions'] += dc
+                elif kind == 'reval':
+                    r['revaluations'] += da
+                elif kind == 'impair':
+                    r['impairments'] += da
+                elif kind == 'out':
+                    r['disposals'] += dc + da
+                    r['acc_out'] += dacc
+                else:
+                    r['charge'] += dacc
+    rows = []
+    for r in sorted(by.values(), key=lambda x: x['category']):
+        r['cost_close'] = r['cost_open'] + r['additions'] + r['revaluations'] + r['impairments'] + r['disposals']
+        r['acc_close'] = r['acc_open'] + r['charge'] + r['acc_out']
+        out = {'category': r['category']}
+        out.update({k: R.money(r[k]) for k in keys})
+        out['nbv_open'] = R.money(r['cost_open'] - r['acc_open'])
+        out['nbv_close'] = R.money(r['cost_close'] - r['acc_close'])
+        rows.append(out)
+    return [('category', 'Category', 'text'), ('cost_open', 'Cost – opening', 'number'), ('additions', 'Additions', 'number'),
+            ('revaluations', 'Revaluations', 'number'), ('impairments', 'Impairments', 'number'), ('disposals', 'Disposals', 'number'),
+            ('cost_close', 'Cost – closing', 'number'), ('acc_open', 'Depreciation – opening', 'number'), ('charge', 'Charge for the period', 'number'),
+            ('acc_out', 'On disposals', 'number'), ('acc_close', 'Depreciation – closing', 'number'), ('nbv_open', 'Book value – opening', 'number'),
+            ('nbv_close', 'Book value – closing', 'number')], rows
+
+
+def r_asset_forecast(run):
+    """Depreciation forecast: each asset's depreciation month by month for the period (from the next month not yet depreciated), on the
+    rules the run uses – book value over the life left"""
+    import copy
+    from datetime import date as _d, timedelta
+    R = _h()
+    D0 = Decimal(0)
+    try:
+        from ZeoAssets import services as AS
+        from ZeoAssets.app import app as aapp
+    except Exception:   # noqa: BLE001
+        return [('code', 'Asset code', 'text')], []
+    st = aapp.settings()
+    d0 = run.date_from or run.today
+    d1 = run.date_to if run.date_to and run.date_to.year < 2999 else _d(d0.year + 1, d0.month, 1) - timedelta(days=1)
+    months = []
+    m = _d(d0.year, d0.month, 1)
+    while m <= d1 and len(months) < 24:
+        months.append(m)
+        m = _d(m.year + (m.month == 12), m.month % 12 + 1, 1)
+    vis = {a.pk for a, p, h, s, b in _assets(run)}
+    rows = []
+    for hid, c in _cards().items():
+        if hid not in vis or c.status in ('disposed', 'cwip') or c.method in ('none', 'units') or not c.category.capitalise:
+            continue
+        x = copy.copy(c)
+        row = {'code': c.code, 'name': c.name, 'category': c.category.code, 'book_value': R.money(AS.nbv(c))}
+        total = D0
+        for mo in months:
+            end = AS.month_end(mo)
+            if x.depreciated_to and x.depreciated_to >= end:
+                row[f'm{mo:%Y%m}'] = R.money(D0)
+                continue
+            _, _, amt, _ = AS.depreciation_for(x, mo, end, st)
+            x.accumulated = AS.money(x.accumulated) + amt
+            x.depreciated_to = end
+            row[f'm{mo:%Y%m}'] = R.money(amt)
+            total += amt
+        row['total'] = R.money(total)
+        row['book_value_end'] = R.money(AS.nbv(x))
+        rows.append(row)
+    cols = [('code', 'Asset code', 'text'), ('name', 'Asset', 'text'), ('category', 'Category', 'text'), ('book_value', 'Book value now', 'number')]
+    cols += [(f'm{mo:%Y%m}', f'{mo:%b %Y}', 'number') for mo in months]
+    cols += [('total', 'Total', 'number'), ('book_value_end', 'Book value at the end', 'number')]
+    return cols, rows
+
+
 # key: (title, section, description, function, default period, rights) – same shape as DashboardManagement.reports.REPORTS
 REPORTS = {
     'asset-register': ('Asset register (book value)', 'Requests & exits', 'Every asset with code, branch, status, holder, cost, accumulated depreciation and book value on the period end date.',
@@ -190,6 +339,11 @@ REPORTS = {
                        r_asset_recovery, 'year', ['view_assetdamage', 'view_assetloss', 'view_asset']),
     'asset-verification': ('Asset verification due', 'Requests & exits', 'Periodic physical verification: assets overdue or due in the period, exceptions (not found / damaged) and the last check.',
                            r_asset_verification, 'next90', ['view_asset', 'verify_asset']),
+    'asset-schedule': ('Fixed-asset schedule', 'Requests & exits', 'Per category for the period: cost (opening, additions, revaluations, impairments, disposals, closing), '
+                       'accumulated depreciation (opening, charge, disposals, closing) and book value – the note to the financial statements (IAS 16).',
+                       r_asset_schedule, 'year', ['view_asset']),
+    'asset-forecast': ('Depreciation forecast', 'Requests & exits', 'Each asset\'s depreciation month by month for the period ahead, on the rules of the runs '
+                       '(book value over the life left), with the book value at the end.', r_asset_forecast, 'year', ['view_asset']),
     'asset-disposals': ('Disposals – gain / loss', 'Requests & exits', 'Assets sold, scrapped, donated or written off with book value, value received and gain or loss.',
                         r_asset_disposals, 'year', ['view_asset', 'view_assetdisposal']),
 }
@@ -197,5 +351,5 @@ REPORT_MODELS = {
     'asset-register': {'OrganisationManager.Asset'}, 'asset-maintenance-due': {'OrganisationManager.Asset'},
     'assets-by-employee': {'OrganisationManager.AssetAllocation', 'OrganisationManager.Asset', 'EmpManagement.emp_master'},
     'asset-recovery': {'OrganisationManager.Asset', 'EmpManagement.emp_master'}, 'asset-disposals': {'OrganisationManager.Asset'},
-    'asset-verification': {'OrganisationManager.Asset'},
+    'asset-verification': {'OrganisationManager.Asset'}, 'asset-schedule': {'OrganisationManager.Asset'}, 'asset-forecast': {'OrganisationManager.Asset'},
 }

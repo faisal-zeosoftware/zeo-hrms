@@ -240,6 +240,9 @@ def can_act(step, user):
 
 def decide(step, user, decision, comment='', attachment=None):
     """decision: approved | rejected | changes."""
+    decision = {'approve': 'approved', 'reject': 'rejected', 'change': 'changes'}.get(str(decision or '').strip().lower(), str(decision or '').strip().lower())   # v1.101.0
+    if decision not in ('approved', 'rejected', 'changes'):
+        raise Refused('Approve, reject or ask for changes.')
     if step.status != 'pending':
         raise Refused('This step was already decided or is not active yet.')
     if not can_act(step, user):

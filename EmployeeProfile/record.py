@@ -464,6 +464,8 @@ class RecordView(Base):
             return err
         can_edit = S.is_hr(request, write=True) and not S.visible_emp(request, emp.pk, write=True)[1]
         data = record(request, emp, can_edit)
+        from .customrows import add_to_record   # v1.105.2 the form designer's fields of the lists (family, qualifications, job history, files)
+        add_to_record(data)
         # previous / next in the list the user came from (ids passed by the list) or by code
         order = [int(x) for x in str(request.GET.get('order') or '').split(',') if x.strip().isdigit()]
         if emp.pk in order:
@@ -525,7 +527,7 @@ def directory_rows(request, emps, today=None):
     idn0 = {i.employee_id: i for i in EmployeeIdentity.objects.filter(employee_id__in=ids)}
     # v1.62.0 people: identity details, else the employee's documents (as Expiring documents / self service)
     fbs = S.document_fallbacks(ids)
-    idn = {e: S.merged_identity(e, idn0.get(e), fbs) for e in ids}
+    idn = {e: S.merged_identity(e, idn0.get(e), fbs, looked=True) for e in ids}
     others = S.other_document_badges(ids, today)
     S.ensure_info_bulk(emps, today)   # v1.26.0: one bulk insert instead of ensure_info per employee
     infos = {i.employee_id: i for i in EmploymentInfo.objects.filter(employee_id__in=ids)}
@@ -596,7 +598,12 @@ class DirectoryView(Base):
             qs = qs.filter(Q(emp_first_name__icontains=t) | Q(emp_last_name__icontains=t) | Q(emp_middle_name__icontains=t) | Q(emp_code__icontains=t) |
                            Q(emp_mobile_number_1__icontains=t) | Q(emp_company_email__icontains=t) | Q(emp_personal_email__icontains=t) | Q(person_id__icontains=t) |
                            Q(pk__in=ids_eid))
-        emps = list(qs.order_by('emp_code')[:3000])
+        # v1.105.2 (7,000 employees): the list stopped at 3,000 without saying so – the counters and the list missed the others.
+        # Now up to 20,000 (about 7 s for 7,000); a bigger company is told to narrow the list with the search or the filters.
+        cap = 20000
+        emps = list(qs.order_by('emp_code')[:cap + 1])
+        cut = len(emps) > cap
+        emps = emps[:cap]
         rows = directory_rows(request, emps)
         counters = {'active': sum(1 for r in rows if r['status'] in ('active', 'probation', 'on_notice')),
                     'probation': sum(1 for r in rows if r['probation_days_left'] is not None),
@@ -611,7 +618,8 @@ class DirectoryView(Base):
             rows = [r for r in rows if r['doc'] and r['doc']['days'] <= days]
         if q.get('incomplete') in ('1', 'true'):
             rows = [r for r in rows if r['completeness'] < 100]
-        return Response({'rows': rows, 'count': len(rows), 'counters': counters,
+        return Response({'rows': rows, 'count': len(rows), 'counters': counters, 'truncated': cut,
+                         'note': tr('The first {0} employees are shown – use the search or the filters to find the others.', f'{cap:,}') if cut else '',
                          'can_add': S.has(request, 'add_emp_master') or S.ctx(request).admin, 'can_change': S.is_hr(request, write=True),
                          'can_delete': S.has(request, 'delete_emp_master') or S.ctx(request).admin})
 

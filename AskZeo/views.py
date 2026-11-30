@@ -174,7 +174,8 @@ class AskView(Base):
         Message.objects.create(conversation=conv, role='user', text=q, language=lang, data={'uploads': [{'id': u.pk, 'name': u.name} for u in ups]} if ups else {})
         branch = ','.join(re.findall(r'\d+', str(request.data.get('branch') or '')))
         try:
-            a = engine.answer(request, conv, q, ups, str(request.data.get('suite') or '')[:20], branch, lang)
+            ctx_ = {'screen': str(request.data.get('screen') or '')[:200], 'record': str(request.data.get('record') or '')[:80]}   # v1.81.0 (#220)
+            a = engine.answer(request, conv, q, ups, str(request.data.get('suite') or '')[:20], branch, lang, context=ctx_)
         except S.NoCompany:
             return Response({'detail': tr('Open a company first.')}, status=400)
         except Exception:
@@ -257,14 +258,23 @@ class ChangesView(Base):
 class ChangeView(Base):
     def post(self, request, pk, action):
         ch = Change.objects.filter(pk=pk).first()
-        if ch is None or (ch.user_id != request.user.pk and not self.c.admin):
+        agent_ch = bool(ch is not None and (ch.plan or {}).get('agent'))   # v1.81.0 (#220)
+        if agent_ch:
+            from . import agent as AG
+            if ch.user_id != request.user.pk and not self.c.admin and not (ch.state == 'approval' and AG.can_approve(request, ch)):
+                return Response({'detail': tr('Not found.')}, status=404)
+        elif ch is None or (ch.user_id != request.user.pk and not self.c.admin):
             return Response({'detail': tr('Not found.')}, status=404)
         try:
             if action == 'confirm':
                 changes.confirm(request, ch)
+                if agent_ch and getattr(ch, '_agent_how', '') != 'approval':
+                    AG.after_confirm(request, ch, getattr(ch, '_agent_how', ''))
             elif action == 'undo':
                 changes.undo(request, ch)
-            elif action == 'reject' and (ch.plan or {}).get('via'):   # v1.73.17 an AI tool's draft
+                if agent_ch:
+                    AG.note(request, 'undone', text=ch.title, change=ch)
+            elif action == 'reject' and ((ch.plan or {}).get('via') or agent_ch):   # v1.73.17 an AI tool's draft; v1.81.0 the agent's
                 changes.reject(request, ch)
             elif action == 'cancel':
                 if changes.by_api_key(request):   # v1.73.17 a key withdraws its drafts at /api/v1/ai/changes/<id>/withdraw/
@@ -273,9 +283,13 @@ class ChangeView(Base):
                     return Response({'detail': tr('Only a change that is still a preview can be cancelled.')}, status=400)
                 ch.state = 'cancelled'
                 ch.save(update_fields=['state'])
+                if agent_ch:
+                    AG.note(request, 'rejected', text=ch.title, change=ch)
             else:
                 return Response({'detail': tr('Not found.')}, status=404)
         except changes.Refused as e:
+            if agent_ch:   # v1.81.0 kept in the agent log (outside the change's transaction, which was rolled back)
+                AG.after_fail(request, ch, str(e))
             body = {'detail': str(e), 'change': changes.as_json(Change.objects.get(pk=ch.pk), self.lang)}
             if getattr(e, 'fields', None):
                 body['fields'] = e.fields
@@ -641,3 +655,234 @@ class TestCompanyView(Base):
             PrintLayout.objects.filter(module_key=key).delete()
             CustomModule.objects.filter(key=key).delete()
         return Response(status=204)
+
+
+# ------------------------------------------------------------------ v1.80.3 (#214) the company's words and what can be asked
+class VocabularyView(Base):
+    """GET the company's words (+ how many words Ask ZEO knows); POST {phrase, means, kind} – a new word (admin)"""
+    def get(self, request):
+        from .models import CompanyWord
+        from . import vocabulary as V
+        return Response({'words': [{'id': w.pk, 'phrase': w.phrase, 'means': w.means, 'kind': w.kind, 'active': w.active} for w in CompanyWord.objects.all()],
+                         'known': len(V._company()[3]), 'kinds': [{'value': k, 'label': tr(v)} for k, v in CompanyWord.KINDS]})
+
+    def post(self, request):
+        self.admin_only()
+        from .models import CompanyWord
+        from . import vocabulary as V
+        d = request.data if isinstance(request.data, dict) else {}
+        phrase, means, kind = str(d.get('phrase') or '').strip().lower()[:80], str(d.get('means') or '').strip()[:120], d.get('kind') or 'synonym'
+        if not phrase or not means:
+            return Response({'detail': tr('Give the word and what it means.')}, status=400)
+        if kind not in dict(CompanyWord.KINDS):
+            return Response({'detail': tr('Choose the kind of word.')}, status=400)
+        if phrase == means.lower():
+            return Response({'detail': tr('The word and its meaning are the same.')}, status=400)
+        if CompanyWord.objects.filter(phrase=phrase, kind=kind).exists():
+            return Response({'detail': tr('“{0}” is there already.', phrase)}, status=400)
+        w = CompanyWord.objects.create(phrase=phrase, means=means, kind=kind, created_by_id=request.user.pk)
+        V.forget()
+        return Response({'id': w.pk, 'phrase': w.phrase, 'means': w.means, 'kind': w.kind, 'active': w.active}, status=201)
+
+
+class VocabularyItemView(Base):
+    def put(self, request, pk):
+        self.admin_only()
+        from .models import CompanyWord
+        from . import vocabulary as V
+        w = CompanyWord.objects.filter(pk=pk).first()
+        if w is None:
+            return Response({'detail': tr('Not found.')}, status=404)
+        d = request.data if isinstance(request.data, dict) else {}
+        if 'means' in d:
+            w.means = str(d.get('means') or '').strip()[:120] or w.means
+        if 'active' in d:
+            w.active = bool(d.get('active'))
+        w.save()
+        V.forget()
+        return Response({'id': w.pk, 'phrase': w.phrase, 'means': w.means, 'kind': w.kind, 'active': w.active})
+
+    patch = put
+
+    def delete(self, request, pk):
+        self.admin_only()
+        from .models import CompanyWord
+        from . import vocabulary as V
+        CompanyWord.objects.filter(pk=pk).delete()
+        V.forget()
+        return Response(status=204)
+
+
+class VocabularyTryView(Base):
+    """POST {text} → how Ask ZEO reads it (corrections, company words, the kind of question) – nothing is answered"""
+    def post(self, request):
+        from . import vocabulary as V
+        from .words import canon, intent_of
+        text = str((request.data or {}).get('text') or '')[:500]
+        q, fixes = V.understand(text)
+        return Response({'text': text, 'read_as': q, 'fixes': fixes, 'intent': intent_of(canon(q))})
+
+
+class QuestionsView(Base):
+    """GET what can be asked per app without AI (the apps switched on)"""
+    def get(self, request):
+        from . import vocabulary as V
+        from . import help as H
+        try:
+            act = H.active_apps()
+        except Exception:   # noqa: BLE001
+            act = None
+        return Response({'apps': [dict(a, app=tr(a['app']), questions=[tr(q) for q in a['questions']]) for a in V.catalogue(act)]})
+
+
+# ------------------------------------------------------------------ v1.81.0 (#220) the AI agent: rights, permissions, log, approvals
+def _agent_row_json(r, lang=None):
+    from .models import AGENT_RIGHTS
+    return {'id': r.pk, 'user': r.user_id, 'user_label': (getattr(r.user, 'email', '') or getattr(r.user, 'username', '')) if r.user_id else '',
+            'role': r.group_id, 'role_label': r.group.name if r.group_id else '', **{k: getattr(r, k) for k, _ in AGENT_RIGHTS},
+            'money_limit': None if r.money_limit is None else float(r.money_limit), 'updated_at': r.updated_at.isoformat() if r.updated_at else None}
+
+
+class AgentMeView(Base):
+    """GET what the agent may do for me, and whether it can run now (the company's AI connected)."""
+    def get(self, request):
+        from . import agent as AG, ai
+        r = AG.rights(request, c=self.c)
+        return Response({**AG.rights_json(r, self.lang), 'ai_ready': bool(ai.ready(request)), 'accounting_on': AG._apps_on(),
+                         'waiting_for_me': len(AG.waiting_for(request)) if (r.get('money') or AG.is_company_admin(request, self.c)) else 0})
+
+
+class AgentPermissionsView(Base):
+    """GET the rows of Settings › Ask ZEO › Agent with the users and roles to pick from (admin); POST a row {user | role, switches, money_limit}."""
+    def _admin(self, request):
+        from . import agent as AG
+        if not AG.is_company_admin(request, self.c):
+            from rest_framework.exceptions import PermissionDenied
+            raise PermissionDenied(tr('Only a company administrator can do this.'))
+
+    def get(self, request):
+        self._admin(request)
+        from AccessControl.access import company_perms
+        from .models import AGENT_RIGHTS, DEFAULT_MONEY_LIMIT, AgentPermission
+        users, roles = [], {}
+        for utp in company_perms().select_related('profile').prefetch_related('groups')[:2000]:
+            u = utp.profile
+            users.append({'id': u.pk, 'label': getattr(u, 'email', '') or getattr(u, 'username', ''), 'admin': bool(utp.is_superuser)})
+            for g in utp.groups.all():
+                roles[g.pk] = g.name
+        rows = AgentPermission.objects.select_related('user', 'group')
+        return Response({'rows': [_agent_row_json(r, self.lang) for r in rows], 'users': sorted(users, key=lambda x: x['label'].lower()),
+                         'roles': [{'id': k, 'label': v} for k, v in sorted(roles.items(), key=lambda x: x[1].lower())],
+                         'rights': [{'key': k, 'label': tr(v)} for k, v in AGENT_RIGHTS], 'default_limit': DEFAULT_MONEY_LIMIT,
+                         'note': tr('Company administrators without a row of their own have the agent with every permission and a money limit of {0} AED. '
+                                    'Everybody else has no agent until a row here switches it on. The agent never does more than the user may do on the screens.',
+                                    f'{DEFAULT_MONEY_LIMIT:,}')})
+
+    def _save(self, r, d, request):
+        from decimal import Decimal, InvalidOperation
+        from .models import AGENT_RIGHTS
+        for k, _ in AGENT_RIGHTS:
+            if k in d:
+                setattr(r, k, bool(d.get(k)))
+        if 'money_limit' in d:
+            v = d.get('money_limit')
+            if v in (None, ''):
+                r.money_limit = None
+            else:
+                try:
+                    r.money_limit = Decimal(str(v))
+                except InvalidOperation:
+                    return Response({'money_limit': tr('Give the limit as an amount, or leave it empty for no limit.')}, status=400)
+                if r.money_limit < 0:
+                    return Response({'money_limit': tr('The limit cannot be below zero.')}, status=400)
+        r.updated_by = request.user
+        r.save()
+        return None
+
+    def post(self, request):
+        self._admin(request)
+        from django.contrib.auth import get_user_model
+        from django.contrib.auth.models import Group
+        from AccessControl.access import company_perms
+        from .models import AgentPermission
+        d = request.data if isinstance(request.data, dict) else {}
+        uid, gid = d.get('user'), d.get('role')
+        if bool(uid) == bool(gid):
+            return Response({'detail': tr('Choose a user or a role.')}, status=400)
+        r = AgentPermission()
+        if uid:
+            if not company_perms().filter(profile_id=uid).exists():
+                return Response({'user': tr('Not found.')}, status=404)
+            if AgentPermission.objects.filter(user_id=uid).exists():
+                return Response({'user': tr('This user has a row already – change it.')}, status=400)
+            r.user = get_user_model().objects.get(pk=uid)
+        else:
+            g = Group.objects.filter(pk=gid).first()
+            if g is None:
+                return Response({'role': tr('Not found.')}, status=404)
+            if AgentPermission.objects.filter(group=g).exists():
+                return Response({'role': tr('This role has a row already – change it.')}, status=400)
+            r.group = g
+        bad = self._save(r, d, request)
+        if bad:
+            return bad
+        return Response(_agent_row_json(r, self.lang), status=201)
+
+
+class AgentPermissionView(AgentPermissionsView):
+    def put(self, request, pk):
+        self._admin(request)
+        from .models import AgentPermission
+        r = AgentPermission.objects.filter(pk=pk).first()
+        if r is None:
+            return Response({'detail': tr('Not found.')}, status=404)
+        bad = self._save(r, request.data if isinstance(request.data, dict) else {}, request)
+        return bad or Response(_agent_row_json(r, self.lang))
+
+    patch = put
+
+    def delete(self, request, pk):
+        self._admin(request)
+        from .models import AgentPermission
+        AgentPermission.objects.filter(pk=pk).delete()
+        return Response(status=204)
+
+
+class AgentLogView(Base):
+    """GET the agent log: everything for a company administrator, else the user's own; ?user= ?kind= ?from= ?to= ?change="""
+    def get(self, request):
+        from . import agent as AG
+        from .models import AgentLog
+        qs = AgentLog.objects.select_related('user', 'change')
+        if not AG.is_company_admin(request, self.c):
+            qs = qs.filter(user=request.user)
+        g = request.query_params
+        if g.get('user'):
+            qs = qs.filter(user_id=g.get('user'))
+        if g.get('kind'):
+            qs = qs.filter(kind=g.get('kind'))
+        if g.get('change'):
+            qs = qs.filter(change_id=g.get('change'))
+        if g.get('from'):
+            qs = qs.filter(at__date__gte=g.get('from'))
+        if g.get('to'):
+            qs = qs.filter(at__date__lte=g.get('to'))
+        rows = [{'id': x.pk, 'at': x.at.isoformat(), 'user': (getattr(x.user, 'email', '') or getattr(x.user, 'username', '')) if x.user_id else '',
+                 'kind': x.kind, 'kind_label': tr(x.get_kind_display()), 'tool': x.tool, 'text': x.text, 'screen': x.screen, 'record': x.record,
+                 'change': x.change_id, 'change_state': tr(x.change.get_state_display()) if x.change_id else ''} for x in qs[:500]]
+        from .models import AGENT_LOG_KINDS
+        return Response({'rows': rows, 'kinds': [{'value': k, 'label': tr(v)} for k, v in AGENT_LOG_KINDS]})
+
+
+class AgentApprovalsView(Base):
+    """GET the agent's money changes waiting for approval: those I may approve, and my own waiting ones."""
+    def get(self, request):
+        from . import agent as AG
+        mine = Change.objects.filter(state='approval', user=request.user)
+        out = []
+        for ch in list(AG.waiting_for(request)) + [m for m in mine]:
+            ag = (ch.plan or {}).get('agent') or {}
+            out.append({**changes.as_json(ch, self.lang), 'card': dict(changes.card(ch, self.lang), agent=AG.agent_card(ch, self.lang)),
+                        'amount': ag.get('amount'), 'requested_by': ag.get('requested_by') or getattr(ch.user, 'username', ''),
+                        'requested_at': ag.get('requested_at'), 'can_approve': AG.can_approve(request, ch)})
+        return Response(out)

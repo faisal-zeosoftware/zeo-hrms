@@ -6,6 +6,7 @@ from . import register62   # v1.62.0 people
 from . import weekend_change   # v1.62.6 (item 22)
 from . import rules_views   # v1.65.0 (items 82–97)
 from . import setup_views   # v1.73.8 one page per leave type, grants
+from . import occasion_views   # v1.87.0 (#202)
 
 router = DefaultRouter()
 router.register(r'api/policies', views.PolicyViewSet, basename='leave-policy')
@@ -15,8 +16,14 @@ urlpatterns = [
     path('', include(router.urls)),
     path('api/effective/', views.EffectiveView.as_view()),
     path('api/setup/', setup_views.SetupListView.as_view()),                 # v1.73.8 leave setup per leave type
+    path('api/setup/merge/', setup_views.MergeView.as_view()),               # v1.87.0 (#201) old settings to the policy lines
     path('api/setup/<int:pk>/', setup_views.SetupView.as_view()),
     path('api/grants/', setup_views.GrantsView.as_view()),
+    path('api/occasions/', occasion_views.OccasionsView.as_view()),               # v1.87.0 (#202) leave grants by occasion
+    path('api/occasions/<int:pk>/', occasion_views.OccasionsView.as_view()),
+    path('api/occasions/run/', occasion_views.RunView.as_view()),
+    path('api/occasion-grants/', occasion_views.GrantListView.as_view()),
+    path('api/occasion-grants/<int:pk>/', occasion_views.GrantListView.as_view()),
     path('api/categories/', views.LeaveCategoriesView.as_view()),          # v1.73.7 leave categories
     path('api/categories/<int:pk>/', views.LeaveCategoryOneView.as_view()),
     path('api/coverage/', views.CoverageView.as_view()),                      # v1.62.1

@@ -67,9 +67,17 @@ class PortalMeView(PortalBase):
                          'company': comp.name if comp else '', 'show_hours': s.portal_show_hours, 'show_invoices': s.portal_show_invoices,
                          'products': [{'id': p.id, 'name': p.name} for p in ServiceProduct.objects.filter(is_active=True)],
                          'priorities': [{'value': k, 'label': v} for k, v in PRIORITIES],
+                         'projects': portal_projects(c),   # v1.99.0 for snags and defects on a project
                          'counts': {'open': portal_tickets(c).filter(stage__in=S.OPEN_STAGES).count(),
                                     'waiting_you': portal_tickets(c).filter(stage='waiting_customer').count(),
                                     'approvals': approvals_count(c)}})
+
+
+def portal_projects(c):
+    """v1.99.0 the customer's projects shown on the portal (id, title)"""
+    from ProjectManagement.models import Project
+    pids = list(ProjectProfile.objects.filter(customer=c.customer, portal_visible=True).values_list('project_id', flat=True))
+    return [{'id': k, 'title': v} for k, v in Project.objects.filter(pk__in=pids).values_list('id', 'title').order_by('title')]
 
 
 def approvals_count(c):
@@ -102,6 +110,18 @@ class PortalTicketListView(PortalBase):
         t = S.create_ticket(subject=f.s('subject'), description=f.s('description'), user=request.user, channel='portal',
                             customer=c.customer, contact=c, product=f.obj('product', ServiceProduct),
                             priority=f.choice('priority', PRIORITIES, 'medium'), files=f.filelist())
+        # v1.99.0 a snag or a defect on one of the customer's projects (Job Costing picks it up as a site ticket of the job)
+        if f.s('kind') in ('snag', 'defect') and f.s('project'):
+            pids = set(ProjectProfile.objects.filter(customer=c.customer, portal_visible=True).values_list('project_id', flat=True))
+            try:
+                pid = int(f.s('project'))
+            except ValueError:
+                pid = None
+            if pid in pids:
+                Ticket.objects.filter(pk=t.pk).update(ticket_kind=f.s('kind'), project_id=pid)
+                t.refresh_from_db()
+                from django.db.models.signals import post_save
+                post_save.send(sender=Ticket, instance=t, created=False)
         return Response(RW.ticket_detail(t, staff=False, show_internal=False), status=status.HTTP_201_CREATED)
 
 

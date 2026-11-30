@@ -10,6 +10,7 @@ server), with API keys that carry scopes.
     /api/v1/attendance-days/        attendance:read     ?from=&to=&employee=   (from–to at most 62 days)
     /api/v1/attendance/punches/     attendance:write    POST {employee_id | employee_code, time (ISO), kind: in|out|auto, device_ref}
     /api/v1/payslips/               payroll:read        ?year=&month=&employee=
+    /api/v1/erp/…                   erp:read / erp:write  v1.102.0 the documents of every app (ZeoConnect.inbound)
 
 Rules: an API key only (Authorization: Api-Key zeo_… or X-API-Key) and ?schema=<company>; the key needs the scope of the
 endpoint; the key's user must be a staff user, and the key sees the branches of that user. Lists are paged
@@ -38,6 +39,9 @@ SCOPES = (
     ('attendance:read', 'Attendance days – read'),
     ('attendance:write', 'Attendance punches – add (time clocks)'),
     ('payroll:read', 'Payslip totals – read'),
+    # v1.102.0 the documents of every app (ZeoConnect.inbound)
+    ('erp:read', 'Business documents of every app – read (orders, invoices, stock, journals …)'),
+    ('erp:write', 'Business documents – create (partners, items, requests, orders, quotations, work orders) and send their status'),
     # v1.73.17 API for AI tools (api_ai.py): proposals only – a company administrator approves each in Ask ZEO › Changes
     ('modules:write', 'Custom modules and fields – propose (an administrator approves)'),
     ('reports:write', 'Reports – propose (an administrator approves)'),
@@ -131,6 +135,8 @@ class IndexView(V1):
                              ('leave-requests/', ['GET'], 'leave:read'), ('leave-balances/', ['GET'], 'leave:read'),
                              ('attendance-days/', ['GET'], 'attendance:read'), ('attendance/punches/', ['POST'], 'attendance:write'),
                              ('payslips/', ['GET'], 'payroll:read'),
+                             ('erp/', ['GET'], 'erp:read'), ('erp/<doc>/', ['GET', 'POST'], 'erp:read | erp:write'),   # v1.102.0
+                             ('erp/<doc>/<id>/', ['GET'], 'erp:read'), ('erp/<doc>/<id>/status/', ['POST'], 'erp:write'),
                              ('ai/changes/', ['GET', 'POST'], 'modules:write | reports:write | workflow:write | settings:write'),   # v1.73.17
                              ('ai/changes/<id>/', ['GET'], 'any AI scope'), ('ai/changes/<id>/withdraw/', ['POST'], 'any AI scope'))],
                          'paging': 'page, page_size (max 500)', 'company': 'add ?schema=<company> to every call'})

@@ -61,6 +61,14 @@ class ExpensePolicy(models.Model):
         return self.name
 
     def roles(self):
+        # v1.88.0 (#203): ["none"] = no approval (approved when submitted); empty = as before, unless the company has no approval by default
+        if not self.approval_roles:
+            try:
+                from ZeoAdmin.approval_defaults import no_approval_mode
+                if no_approval_mode():
+                    return ['none']
+            except Exception:   # noqa: BLE001
+                pass
         return list(self.approval_roles or []) or ['reporting_manager', 'branch_hr']
 
 

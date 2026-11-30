@@ -35,6 +35,7 @@ Tables
 from decimal import Decimal
 
 from django.conf import settings
+from ZeoAdmin.approval_defaults import approval_on   # v1.88.0 (#203) approval switches start off in a new company
 from django.db import models
 
 ZERO = Decimal('0.00')
@@ -51,7 +52,9 @@ EQUIPMENT_STATUS = (('in_service', 'In service'), ('under_repair', 'Under repair
 PARTS_COVER = (('none', 'Not included'), ('included', 'Included'), ('limit', 'Included up to a limit'))
 COVER_SCOPE = (('all', 'All equipment of the covered sites'), ('categories', 'Equipment of chosen categories'),
                ('selected', 'Selected equipment only'))
-TICKET_KINDS = (('request', 'Request'), ('callout', 'Emergency call-out'), ('visit', 'Preventive visit'))
+TICKET_KINDS = (('request', 'Request'), ('callout', 'Emergency call-out'), ('visit', 'Preventive visit'),
+                # v1.96.0 Job Costing site tickets (made by Job Costing only)
+                ('site_query', 'Site query (RFI)'), ('snag', 'Snag'), ('defect', 'Defect'))
 COVER_KINDS = (('', '–'), ('covered', 'Covered'), ('warranty', 'Warranty'), ('chargeable', 'Chargeable'), ('internal', 'Internal'))
 
 PRIORITIES = (('low', 'Low'), ('medium', 'Medium'), ('high', 'High'), ('critical', 'Critical'))
@@ -141,7 +144,7 @@ class ProjectsSettings(models.Model):
     waiting_customer_reminder_days = models.PositiveSmallIntegerField(default=3)
     auto_close_resolved_days = models.PositiveSmallIntegerField(default=7, help_text='0 = never close automatically')
     escalation_minutes = models.PositiveIntegerField(default=60, help_text='Escalate again every N minutes while breached')
-    approval_not_covered = models.BooleanField(default=True, help_text='Tickets not covered by an AMC need a manager approval before work starts')
+    approval_not_covered = models.BooleanField(default=approval_on, help_text='Tickets not covered by an AMC need a manager approval before work starts')
     approval_hours_limit = models.DecimalField(max_digits=6, decimal_places=2, default=Decimal('1.00'),
                                                help_text='Time on one ticket beyond this needs approval (0 = no limit)')
     weekly_report_enabled = models.BooleanField(default=True, help_text='E-mail a weekly summary to managers every Monday')
@@ -547,7 +550,7 @@ class DevRequest(models.Model):
     estimated_hours = models.DecimalField(max_digits=8, decimal_places=2, default=ZERO)
     estimated_cost = models.DecimalField(max_digits=14, decimal_places=2, default=ZERO)
     chargeable = models.BooleanField(default=True)
-    needs_customer_approval = models.BooleanField(default=True)
+    needs_customer_approval = models.BooleanField(default=approval_on)
     status = models.CharField(max_length=20, choices=DEV_STATUS, default='submitted', db_index=True)
     requested_by = models.ForeignKey(USER, null=True, blank=True, on_delete=models.SET_NULL, related_name='+')
     requested_at = models.DateTimeField(auto_now_add=True)

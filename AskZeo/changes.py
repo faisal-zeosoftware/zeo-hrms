@@ -81,14 +81,21 @@ def card(ch, lang=None):
         b = (ch.before[i]['values'] if i < len(ch.before or []) else {})
         for f, v in a['values'].items():
             rows.append({'record': a.get('label') or '', 'field': f, 'before': b.get(f, '–') if b else '–', 'after': v})
+    if ch.plan.get('mail'):   # v1.81.1 (#220) the whole e-mail on the card before it is sent
+        from .agent_sales import mail_rows
+        rows += mail_rows(ch.plan['mail'], lang)
     for s in (ch.plan.get('api') or []):
         verb = {'post': 'Make', 'put': 'Change', 'patch': 'Change', 'delete': 'Remove'}.get(s['method'].lower(), s['method'].upper())   # 1.74.0: words, not HTTP verbs
         rows.append({'record': s.get('label') or s['path'], 'field': tr(verb, lang=lang), 'before': '', 'after': s.get('show') or ''})
     s = AskSettings.get()
     blocked = ch.plan.get('group') == 'setup' and not s.may_change_setup and not ch.plan.get('via')   # v1.73.17
-    return {'type': 'change', 'id': ch.pk, 'title': ch.title, 'summary': ch.summary, 'state': ch.state, 'rows': rows[:200], 'more': max(0, len(rows) - 200),
-            'blocked': blocked, 'undoable': ch.undoable,
-            'blocked_text': tr('Ask ZEO may not change setup in this company. An administrator can switch this on in Settings › Ask ZEO.', lang=lang) if blocked else ''}
+    out = {'type': 'change', 'id': ch.pk, 'title': ch.title, 'summary': ch.summary, 'state': ch.state, 'rows': rows[:200], 'more': max(0, len(rows) - 200),
+           'blocked': blocked, 'undoable': ch.undoable,
+           'blocked_text': tr('Ask ZEO may not change setup in this company. An administrator can switch this on in Settings › Ask ZEO.', lang=lang) if blocked else ''}
+    if (ch.plan or {}).get('agent'):   # v1.81.0 (#220) the AI agent's notes: approval, posting, undo
+        from .agent import agent_card
+        out['agent'] = agent_card(ch, lang)
+    return out
 
 
 def by_api_key(request):
@@ -146,15 +153,29 @@ def _fill(v, ids):
 
 def confirm(request, ch):
     from django.core.exceptions import ValidationError
-    _check_owner(request, ch)
-    if ch.state != 'preview':
+    how = ''
+    if (ch.plan or {}).get('agent'):   # v1.81.0 (#220) the AI agent's draft: its rights again, money above the limit → approval
+        from . import agent as AG
+        if ch.state not in ('preview', 'approval'):
+            raise Refused(tr('This change was already {0}.', tr(ch.get_state_display()).lower()))
+        how = AG.before_confirm(request, ch)
+        if how == 'approval':
+            ch._agent_how = how
+            return ch
+    else:
+        _check_owner(request, ch)
+    if ch.state != 'preview' and how != 'approve':
         raise Refused(tr('This change was already {0}.', tr(ch.get_state_display()).lower()))
+    ch._agent_how = how
     # v1.73.17 an AI tool's draft is approved by a company administrator in person – the company switch is for Ask ZEO's own users
     if ch.plan.get('group') == 'setup' and not ch.plan.get('via') and not AskSettings.get().may_change_setup:
         raise Refused(tr('Ask ZEO may not change setup in this company. An administrator can switch this on in Settings › Ask ZEO.'), 403)
     if (ch.plan or {}).get('via'):   # v1.73.17 who approved the AI tool's draft
         ch.plan = dict(ch.plan, via=dict(ch.plan['via'], approved_by=request.user.username, approved_at=timezone.now().isoformat()))
     try:
+        if ch.plan.get('mail'):   # v1.81.1 (#220) the agent's e-mail: sent from the company's e-mail settings, the PDF attached
+            from .agent_sales import send_mail
+            ch.result = send_mail(request, ch)
         if ch.plan.get('records'):
             ch.after = _apply_records(ch)
         if ch.plan.get('custom'):
@@ -218,7 +239,18 @@ def _short(out):
 
 
 def reject(request, ch):
-    """v1.73.17: a company administrator rejects an AI tool's draft (kept in the log as cancelled)."""
+    """v1.73.17: a company administrator rejects an AI tool's draft (kept in the log as cancelled).
+    v1.81.0 (#220): the AI agent's draft – rejected by its user while it is a preview, or by an approver while it waits for approval."""
+    if (ch.plan or {}).get('agent'):
+        from . import agent as AG
+        if ch.state == 'preview' and ch.user_id == request.user.pk or ch.state == 'approval' and (AG.can_approve(request, ch) or ch.user_id == request.user.pk):
+            ch.plan = dict(ch.plan, agent=dict(ch.plan['agent'], rejected_by=request.user.username, rejected_at=timezone.now().isoformat()))
+            ch.state, ch.error = 'cancelled', tr('Rejected by {0}.', request.user.username)
+            ch.save(update_fields=['plan', 'state', 'error'])
+            AG.note(request, 'rejected', text=ch.title, change=ch)
+            return ch
+        raise Refused(tr('This change was already {0}.', tr(ch.get_state_display()).lower()) if ch.state not in ('preview', 'approval')
+                      else tr('This change was proposed to another user.'), 403 if ch.state in ('preview', 'approval') else 400)
     _check_owner(request, ch)
     if ch.state != 'preview':
         raise Refused(tr('This change was already {0}.', tr(ch.get_state_display()).lower()))
@@ -253,20 +285,22 @@ def undo(request, ch):
                     obj.save()
                 else:
                     Mdl.objects.filter(pk=a['id']).delete()
-        if ch.plan.get('api'):
-            ids = (ch.result or {}).get('ids') or {}
-            done = (ch.result or {}).get('done') or []
-            for i, s in reversed(list(enumerate(ch.plan['api']))):
-                u = s.get('undo')
-                if u and 'by_status' in u:   # 1.72.0: the undo depends on what the step's answer said (e.g. revision waiting or applied)
-                    st = ((done[i] if i < len(done) else {}).get('answer') or {}).get('status')
-                    u = u['by_status'].get(st)
-                if not u:
-                    continue
-                try:
-                    apicall.call(request, u['method'], _fill(u['path'], ids), _fill(u.get('data'), ids))
-                except apicall.ApiError as e:
-                    raise Refused(tr('{0}: {1}', s.get('label') or s['path'], e.detail), e.status if e.status < 500 else 400)
+            if ch.plan.get('api'):
+                # v1.80.6 (#218): all the steps are undone or none – a module with records used to keep its records while its
+                # reminder scripts and print layout were already deleted, and the change still said "Applied"
+                ids = (ch.result or {}).get('ids') or {}
+                done = (ch.result or {}).get('done') or []
+                for i, s in reversed(list(enumerate(ch.plan['api']))):
+                    u = s.get('undo')
+                    if u and 'by_status' in u:   # 1.72.0: the undo depends on what the step's answer said (e.g. revision waiting or applied)
+                        st = ((done[i] if i < len(done) else {}).get('answer') or {}).get('status')
+                        u = u['by_status'].get(st)
+                    if not u:
+                        continue
+                    try:
+                        apicall.call(request, u['method'], _fill(u['path'], ids), _fill(u.get('data'), ids))
+                    except apicall.ApiError as e:
+                        raise Refused(tr('Nothing was undone. {0}: {1}', s.get('label') or s['path'], e.detail), e.status if e.status < 500 else 400)
     except ObjectDoesNotExist:
         raise Refused(tr('The record no longer exists.'), 409)
     ch.state, ch.undone_at, ch.undone_by = 'undone', timezone.now(), request.user

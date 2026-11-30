@@ -70,6 +70,12 @@ class CloudMiddleware:
         unsafe = request.method not in SAFE and not READONLY_OK.search(request.path)
         if st['read_only'] and unsafe:
             return _json({'detail': tr('Read-only: the subscription is suspended. You can view, export and print; adding or changing records is off until the invoice is paid.'), 'cloud': 'readonly'}, 423)
+        if unsafe:   # v1.105.6: a test copy (a copy of a licensed company) is read-only after its 14 days
+            from .approvals import test_copy
+            tc = test_copy(schema)
+            if tc is not None and tc['expired']:
+                return _json({'detail': tr('Read-only: this test copy ended on {0}. You can view, export and print. Make a new copy to test again.',
+                                           tc['until'].strftime('%d/%m/%Y')), 'cloud': 'readonly'}, 423)
         if unsafe and link.db_alias:   # v1.26.0: an extra database whose 14-day trial or subscription ended is read-only
             from .services import db_status_of_key
             dst = db_status_of_key(link.db_alias)

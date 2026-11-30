@@ -269,7 +269,9 @@ class CheckView(Base):
         try:
             check(str((request.data or {}).get('code') or ''))
         except ScriptError as e:
-            return Response({'ok': False, 'error': e.message, 'line': e.line})
+            from Translations.i18n import current_lang
+            from .errors_ar import translate   # v1.84.1 (#218) in the reader's language
+            return Response({'ok': False, 'error': translate(e.message, current_lang(request)), 'error_en': e.message, 'line': e.line})
         return Response({'ok': True})
 
 
@@ -285,11 +287,13 @@ class HelpView(Base):
 class ModelsView(Base):
     @guarded
     def get(self, request):
-        from .appdata import registry, is_protected, is_money, routes
+        from .appdata import registry, is_protected, is_money, routes, NOT_READ
         app = request.query_params.get('app') or None
         r = routes()
         out = []
         for d in registry().models_of(app):
+            if d['key'].lower() in NOT_READ:   # v1.80.6 the shared tables of the server
+                continue
             m = registry().get_model(d['key'])
             out.append({'key': d['key'], 'label': d['label'], 'app': d['module'], 'readable': True, 'writable': not is_protected(m) and bool(r.get(d['key'])),
                         'approval': is_money(m)})

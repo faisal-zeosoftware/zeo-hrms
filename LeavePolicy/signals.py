@@ -64,6 +64,11 @@ def _on_leave_saved(sender, instance, created, **kwargs):
                     days = 0.0   # v1.73.8 – nothing left in the balance: every day is unpaid
             engine.post(instance.employee_id, instance.leave_type_id, instance.start_date, 'taken', -days, ref=instance,
                         note=f'{instance.document_number} {instance.start_date:%d/%m/%Y}–{instance.end_date:%d/%m/%Y}')
+            try:   # v1.87.0 (#202): the days come from the open leave grants first (their pay applies to those days)
+                from . import occasions
+                occasions.allocate(instance, days)
+            except Exception:
+                log.exception('v1.87.0 grant use for %s', instance.pk)
             engine.sync_calendar(instance, approved=True)
             engine.resync_year(instance)   # v1.62.2 (item 49): the other approved days of the leave year get their step again
             try:   # v1.65.0 (item 85): leave salary paid before the leave (leave type rule)
@@ -80,6 +85,11 @@ def _on_leave_saved(sender, instance, created, **kwargs):
             _sd = (old or {}).get('start_date') or instance.start_date   # v1.67.19: a future leave is given back on its own date
             engine.post(instance.employee_id, instance.leave_type_id, max(_zt_today(), _sd) if _sd else _zt_today(), 'cancelled', days, ref=instance,
                         note=f'{instance.document_number} cancelled')
+            try:   # v1.87.0 (#202): the grant days of the request are free again
+                from . import occasions
+                occasions.release(instance)
+            except Exception:
+                log.exception('v1.87.0 grant release for %s', instance.pk)
             engine.sync_calendar(instance, approved=False)
             engine.resync_year(instance)   # v1.62.2 (item 49): a cancelled request frees its steps for the later days
             try:   # v1.65.0 (item 85): an advance of the leave salary is cancelled / taken back

@@ -100,13 +100,74 @@ def r_completeness(run):
     return R.EMP_COLS + [('score', 'Complete %', 'number'), ('filled', 'Fields filled', 'text'), ('missing', 'Missing', 'text')], rows
 
 
+def _history_candidates(emps, d_from, d_to):
+    """the employees with anything the history can show: a record in one of the tables of the timeline (any date), a log of their
+    records, or a date of their own (joined, confirmation, probation, leaving) in the period. None: work it out for everyone."""
+    from django.apps import apps
+    from django.db.models import Q
+    ids = [e.pk for e in emps]
+    out = set()
+
+    def inr(d):
+        if d is None:
+            return False
+        d = d.date() if hasattr(d, 'date') and callable(d.date) else d
+        return (not d_from or d >= d_from) and (not d_to or d <= d_to)
+    try:
+        for e in emps:
+            if inr(e.emp_joined_date) or inr(getattr(e, 'emp_date_of_confirmation', None)):
+                out.add(e.pk)
+        for app, model, fk in (('EmployeeProfile', 'ProbationExtension', 'employee_id'), ('HRActions', 'EmployeeTransfer', 'employee_id'),
+                               ('PayrollManagement', 'SalaryRevisionHistory', 'employee_id'), ('calendars', 'employee_leave_request', 'employee_id'),
+                               ('calendars', 'EmployeeRejoining', 'employee_id'), ('ZeoPeople', 'Recognition', 'employee_id'),
+                               ('HRActions', 'EmployeeWarning', 'employee_id'), ('EmpManagement', 'Emp_Documents', 'emp_id_id'),
+                               ('SelfService', 'LetterRequest', 'employee_id'), ('PayrollPlus', 'ExitSettlement', 'employee_id'),
+                               ('EmpManagement', 'EmployeeResignation', 'employee_id'), ('EmpManagement', 'EndOfService', 'resignation__employee_id'),
+                               ('OrgStructure', 'EmployeeOrg', 'employee_id')):
+            try:
+                Mo = apps.get_model(app, model)
+            except LookupError:
+                continue
+            out.update(x for x in Mo.objects.filter(**{f'{fk}__in': ids}).values_list(fk, flat=True).distinct() if x)
+        EI = apps.get_model('EmployeeProfile', 'EmploymentInfo')
+        seen = set()
+        for eid, a, b, c, d in EI.objects.filter(employee_id__in=ids).values_list('employee_id', 'probation_end_date', 'confirmed_on', 'failed_on', 'date_of_leaving'):
+            seen.add(eid)
+            if any(inr(x) for x in (a, b, c, d)):
+                out.add(eid)
+        out.update(set(ids) - seen)   # no employment details yet: made (with the probation) when the history is read
+        if apps.is_installed('Chatter'):
+            RL = apps.get_model('Chatter', 'RecordLog')
+            logged = set(RL.objects.filter(model='EmpManagement.emp_master', action='updated', object_id__in=[str(i) for i in ids])
+                         .values_list('object_id', flat=True).distinct())
+            out.update(int(x) for x in logged if str(x).isdigit())
+            ei = dict(EI.objects.filter(employee_id__in=ids).values_list('pk', 'employee_id'))
+            for oid in RL.objects.filter(model='EmployeeProfile.employmentinfo', action='updated', object_id__in=[str(i) for i in ei]).values_list('object_id', flat=True).distinct():
+                if str(oid).isdigit() and int(oid) in ei:
+                    out.add(ei[int(oid)])
+            IDN = apps.get_model('EmployeeProfile', 'EmployeeIdentity')
+            idn = dict(IDN.objects.filter(employee_id__in=ids).values_list('pk', 'employee_id'))
+            for oid in RL.objects.filter(model='EmployeeProfile.employeeidentity', action='updated', object_id__in=[str(i) for i in idn]).values_list('object_id', flat=True).distinct():
+                if str(oid).isdigit() and int(oid) in idn:
+                    out.add(idn[int(oid)])
+    except Exception:   # noqa: BLE001 – when in doubt, everyone (as before)
+        import logging
+        logging.getLogger(__name__).exception('history candidates')
+        return None
+    return out
+
+
 def r_history(run):
     R = _h()
     rows = []
     d_from = run.date_from
     d_to = run.date_to if run.date_to and run.date_to.year < 2999 else None
     labels = dict(S.HISTORY_TYPES)
-    for e in run.all_employees:
+    emps = list(run.all_employees)
+    cand = _history_candidates(emps, d_from, d_to)   # v1.105.2 only employees that can have an event (7,000 employees: 124 s → seconds)
+    for e in emps:
+        if cand is not None and e.pk not in cand:
+            continue
         for ev in S.timeline(e, None, d_from, d_to):
             rows.append({**R.emp_cols(e), 'date': ev['date'], 'type': labels.get(ev['type'], ev['type']), 'event': ev['title'],
                          'detail': ev['detail'], 'by': ev['by'] or '', **R.src(e)})

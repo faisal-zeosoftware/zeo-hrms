@@ -93,7 +93,8 @@ class AccountingSettings(models.Model):
 
 MAP_KIND = (('component', 'Salary component'), ('payable', 'Payable (net salary, settlement)'), ('provision', 'Provision (gratuity, leave salary)'),
             ('settlement', 'Final settlement line'), ('expense', 'Expense category'), ('property', 'Property (v1.40.0)'),
-            ('allocation', 'Cost allocation (v1.50.0)'), ('projects', 'Projects billing (v1.67.14)'))
+            ('allocation', 'Cost allocation (v1.50.0)'), ('projects', 'Projects billing (v1.67.14)'),
+            ('trade', 'Sales and Purchase without ZEO Accounting (v1.89.0)'))
 
 
 class AccountMap(models.Model):
@@ -143,7 +144,8 @@ SOURCES = (('payroll', 'Payroll run'), ('provision', 'Month-end provisions'), ('
            ('prj_invoice', 'Projects tax invoices'), ('prj_payment', 'Projects payments'),   # v1.67.14 (billing connectors)
            ('recovery', 'Recoveries (settled early, written off)'),   # v1.67.15 (C11)
            ('payroll_pay', 'Salary payments'),   # v1.67.22 (pending C3): Payroll run › Payments › Mark paid
-           ('air_ticket', 'Air tickets bought'))   # v1.67.22 (pending C12): agency invoice / company card
+           ('air_ticket', 'Air tickets bought'),
+           ('sal_invoice', 'Sales invoices / credit notes'), ('pur_bill', 'Purchase bills / debit notes'))   # v1.89.0 (#192)   # v1.67.22 (pending C12): agency invoice / company card
 STATUS = (('draft', 'Draft – check it'), ('ready', 'Ready to post'), ('posting', 'Posting'), ('posted', 'Posted'), ('failed', 'Failed'),
           ('exported', 'Exported'), ('reversed', 'Reversed'), ('cancelled', 'Cancelled'))
 

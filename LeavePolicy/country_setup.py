@@ -245,7 +245,7 @@ def load(pack, user=None):
             except Exception:   # noqa: BLE001
                 pass
         if not WF.objects.filter(request_type=t).exists():
-            wf = WF.objects.create(request_type=t, approval_type='reporting_manager', created_by=user)
+            wf = WF.objects.create(request_type=t, approval_type=__import__('ZeoAdmin.approval_defaults', fromlist=['x']).new_kind(), created_by=user)   # v1.88.0 (#203) "No approval" in a company with no approval by default
             wf.branch.set(Branch.objects.all())
             workflows += 1
     pol = Policy.objects.filter(code=_pol_code(cc)).first()

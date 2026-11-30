@@ -792,3 +792,64 @@ def required_for(user, rules=None):
 def needs_2fa(user, rules=None):
     """Required and not set up yet."""
     return required_for(user, rules) and not totp_on(user)
+
+
+# ------------------------------------------------------------------ v1.86.1 the e-mail code only on a new device, network or country
+TRUST_DAYS = 90
+
+
+def browser_of(request):
+    """the browser / device id the app sends (X-Zeo-Browser, kept in the browser), as a hash; '' when none"""
+    b = (request.META.get('HTTP_X_ZEO_BROWSER', '') if request is not None else '').strip()
+    return sha(b) if b else ''
+
+
+def signin_risk(user, request):
+    """what is new about this sign-in: [] (known device, network and country – no code) or the reasons ('device', 'network',
+    'country'); a request without a device id always asks"""
+    from .models import TrustedSignIn
+    b = browser_of(request)
+    if not b:
+        return ['device']
+    since = timezone.now() - timedelta(days=TRUST_DAYS)
+    rows = TrustedSignIn.objects.filter(user=user, last_at__gte=since)
+    ip = client_ip(request) or ''
+    try:
+        from .geo import country_of
+        cc = country_of(ip) or ''
+    except Exception:
+        cc = ''
+    why = []
+    if not rows.filter(browser=b).exists():
+        why.append('device')
+    if not rows.filter(ip=ip).exists():
+        why.append('network')
+    if cc and not rows.filter(country=cc).exists():
+        why.append('country')
+    return why
+
+
+def trust_signin(user, request):
+    """the sign-in was confirmed (e-mail code) – this device, network and country are known from now on"""
+    from .models import TrustedSignIn
+    b = browser_of(request)
+    if not b:
+        return
+    ip = client_ip(request) or ''
+    try:
+        from .geo import country_of
+        cc = country_of(ip) or ''
+    except Exception:
+        cc = ''
+    row, _ = TrustedSignIn.objects.get_or_create(user=user, browser=b, ip=ip, defaults={'country': cc})
+    row.country = cc or row.country
+    row.last_at = timezone.now()
+    row.save(update_fields=['country', 'last_at'])
+
+
+def touch_signin(user, request):
+    """a sign-in without the code from a known place: the trust is kept fresh"""
+    from .models import TrustedSignIn
+    b = browser_of(request)
+    if b:
+        TrustedSignIn.objects.filter(user=user, browser=b, ip=client_ip(request) or '').update(last_at=timezone.now())

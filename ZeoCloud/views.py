@@ -65,22 +65,32 @@ def plan_json(p):
 
 
 # v1.67.3 (apps) HR is an app of its own (free) – a company can be made without it; `needs` = what the app brings with it
-SIGNUP_KEYS = ['hrms'] + APP_KEYS
-APPS_INFO = [   # v1.79.5 (ZEO Books): ERP first, then Operations, then HR and payroll
+SIGNUP_KEYS = ['hrms', 'documents'] + APP_KEYS   # v1.105.6 Documents (free)
+APPS_INFO = [   # v1.79.5 (ZEO Books): ERP first, then Operations, then HR and payroll; v1.105.6: Industry apps (Property, Garage, HSE) together
     ('accounting', 'Accounting', 'General ledger, invoices and bills, receipts and payments, bank, VAT 201, corporate tax'),
     ('sales', 'Sales', 'Quotations, sales orders, deliveries, invoices, returns and commissions'),
     ('purchase', 'Purchase', 'Requests, quotations, purchase orders, receipts and supplier bills'),
     ('inventory', 'Inventory', 'Warehouses, stock documents, costing, landed cost and stock journals'),
     ('manufacturing', 'Manufacturing', 'Bills of materials, production orders, work centres, costs and planning'),
+    ('pos', 'POS', 'The till, shifts and Z reports, receipts, returns, restaurant tables and kitchen, loyalty'),
+    ('jobcosting', 'Job Costing', 'Estimates, jobs, budgets, job cost, progress billing, retention'),
     ('projects', 'Projects', 'Projects, tasks, timesheets, tickets with SLA, AMC'),
     ('crm', 'CRM', 'Contacts, pipelines, opportunities, activities'),
-    ('property', 'Property', 'Buildings, units, leases, billing, cheques'),
     ('maintenance', 'Maintenance', 'Work orders, inspections, preventive plans'),
     ('assets', 'Asset Management', 'Asset register, QR labels, check-out, physical counts, depreciation'),
+    ('documents', 'Documents', 'Folders, versions, approvals, expiry, correspondence, e-signature (included in every plan)'),
+    ('property', 'Property', 'Buildings, units, leases, billing, cheques'),
+    ('garage', 'Garage', 'Vehicles, appointments, job cards, inspection, estimates, technicians, parts, insurance'),
     ('hse', 'HSE', 'Risk, permits, incidents, inspections, audits'),
     ('hrms', 'HR', 'Leave, attendance, documents, letters, self service, expenses and talent (included in every plan)'),
     ('payroll', 'Payroll', 'Salaries, payslips, WPS, gratuity, loans and final settlement'),
 ]
+APP_GROUP_LABELS = {'business': 'Business apps', 'industry': 'Industry apps', 'hr': 'HR and payroll'}
+
+
+def app_group(key):
+    from .models import INDUSTRY_APPS
+    return 'industry' if key in INDUSTRY_APPS else ('hr' if key in ('hrms', 'payroll', 'people') else 'business')
 
 
 def _odoo_on():
@@ -98,6 +108,7 @@ def account_json(acc, full=False, user=None):
     if full:
         labels = _db_labels(acc)
         out.update(trn=acc.trn, country=acc.country, notes=acc.notes, allowed_email_domain=acc.allowed_email_domain,
+                   trial_companies=acc.trial_companies, trial_one=S._trial_one(acc),   # v1.105.7
                    extra_companies=acc.extra_companies, max_employees=acc.max_employees, max_users=acc.max_users, storage_gb=acc.storage_gb,
                    default_db=acc.db_alias, databases=databases_json(acc),
                    limits=S.limits(acc), usage=S.usage(acc), apps=S.apps_for(acc),
@@ -268,10 +279,25 @@ def duplicate_check(u, src):
     acc = link.account
     if acc.owner_id != u.pk and not S.is_platform_admin(u):
         return Response({'detail': tr('Only the account owner can duplicate a company.')}, status=403)
+    if acc.state in ('trial', 'pending') and not S.is_platform_admin(u):   # v1.105.6: no copy during the trial
+        from .approvals import TRIAL_COPY
+        return Response({'detail': tr(TRIAL_COPY)}, status=409)
     ok, extra, msg = S.check_company_add(acc)
     if not ok:
         return Response({'detail': msg}, status=409)
     return None
+
+
+def duplicate_request(u, src, name):
+    """v1.105.6: None = copy now; a Response = sent to the console for approval"""
+    if src is None or not S.cloud_on() or S.is_platform_admin(u):
+        return None
+    from . import approvals as AP
+    link = AccountCompany.objects.select_related('account').filter(company=src).first()
+    if link is None or not AP.approval_on():
+        return None
+    r = AP.make_request(link.account, 'duplicate_company', {'source_id': src.pk, 'source_name': src.name, 'name': name}, u)
+    return Response({'pending': True, 'request': r.pk, 'message': tr('Your request is sent to Adept for approval. You will get an e-mail when the copy is ready.')}, status=202)
 
 
 class NoticesSeenView(Base):
@@ -289,7 +315,8 @@ class SignupPlansView(APIView):
         S.ensure_plans()
         from UserManagement.models import company as C
         return Response({'plans': [plan_json(p) for p in Plan.objects.filter(active=True)],
-                         'apps': [{'key': k, 'title': t, 'description': d, 'needs': _needs(k)} for k, t, d in APPS_INFO],
+                         'apps': [{'key': k, 'title': t, 'description': d, 'needs': _needs(k), 'group': app_group(k),
+                                   'group_label': APP_GROUP_LABELS[app_group(k)]} for k, t, d in APPS_INFO],
                          'core': _core_text(),   # v1.67.3 (apps)
                          'industries': [{'code': k, 'label': str(v)} for k, v in C.INDUSTRY_CHOICES],
                          'trial_days': 14, 'cloud': S.cloud_on(),
@@ -397,6 +424,18 @@ class SignupView(APIView):
         acc.contact_name, acc.contact_phone = contact, phone   # v1.67.2 (signup)
         acc.save(update_fields=['owner_name', 'contact_name', 'contact_phone'])
         S.event(acc, 'account', f'Sign-up – contact {contact}, {phone}, {acc.country}', None)
+        from . import approvals as AP
+        if AP.approval_on():   # v1.105.6: the console approves first (lead check) – the login and the account wait, no company yet
+            acc.state, acc.trial_ends = 'pending', None
+            acc.save(update_fields=['state', 'trial_ends'])
+            ind = str(d.get('industry') or 'OTH')[:10]
+            r = AP.make_request(acc, 'signup', {'name': company, 'industry': ind, 'apps': apps, 'country_id': getattr(country, 'pk', None),
+                                                'plan': plan.code}, user,
+                                contact={'name': contact, 'phone': phone, 'email': email, 'country': acc.country, 'ip': ip,
+                                         'agent': request.META.get('HTTP_USER_AGENT', '')[:200]})
+            return Response({'pending': True, 'request': r.pk, 'account': acc.id, 'username': user.username,
+                             'message': tr('We will check your request and activate your company shortly. '
+                                           'You will get an e-mail as soon as it is ready.')}, status=202)
         job, schema = S.start_company(acc, company, str(d.get('industry') or 'OTH')[:10], apps, user,
                                       country_id=getattr(country, 'pk', None), signup=True)   # v1.67.2 (signup) country, currency, pack
         return Response({'job': job, 'schema': schema, 'account': acc.id, 'username': user.username, 'expected': S.expected_seconds()}, status=202)
@@ -494,6 +533,16 @@ class StatusView(Base):
             dst = S.db_status_of_key(link.db_alias)
             if dst and dst.get('read_only'):
                 out['read_only'] = True
+        try:   # v1.105.6: a test copy of a licensed company – its banner; read-only after its 14 days
+            from .approvals import copy_banner, test_copy
+            tc = test_copy(schema)
+            if tc is not None:
+                out['test_copy'] = {'until': tc['until'].isoformat(), 'days_left': tc['days_left'], 'expired': tc['expired'], 'of': tc['of']}
+                out['banner'] = copy_banner(schema)
+                if tc['expired']:
+                    out['read_only'] = True
+        except Exception:
+            log.exception('test copy status')
         return Response(out)
 
 
@@ -515,7 +564,8 @@ class AccountCompanyCreateView(Base):
         acc, err = self.account(request, pk)
         if err:
             return err
-        ok, extra, msg = S.check_company_add(acc)
+        admin = S.is_platform_admin(request.user)
+        ok, extra, msg = S.check_company_add(acc, admin=admin)
         if not ok:
             return Response({'detail': msg}, status=409)
         d = request.data
@@ -539,6 +589,13 @@ class AccountCompanyCreateView(Base):
         db, bad = _pick_db(acc, d.get('db'))
         if bad:
             return bad
+        from . import approvals as AP
+        if AP.approval_on() and not admin:   # v1.105.6: the console approves every new company
+            if AP.pending(acc, 'company').filter(payload__name__iexact=name).exists():
+                return Response({'detail': tr('This company is already waiting for approval.')}, status=409)
+            r = AP.make_request(acc, 'company', {'name': name, 'industry': str(d.get('industry') or 'OTH')[:10], 'apps': apps,
+                                                 'country_id': d.get('country'), 'db': db}, request.user)
+            return Response({'pending': True, 'request': r.pk, 'message': tr('Your request is sent to Adept for approval. You will get an e-mail when the company is ready.')}, status=202)
         job, schema = S.start_company(acc, name, str(d.get('industry') or 'OTH')[:10], apps, request.user, extra=extra, country_id=d.get('country'), db=db)
         return Response({'job': job, 'schema': schema, 'extra': extra, 'db': db or acc.db_alias}, status=202)
 
@@ -586,6 +643,10 @@ class AccountDatabasesView(Base):
         label = ' '.join(str(request.data.get('label') or '').split())[:120]
         if len(label) < 2:
             return Response({'detail': tr('Give the database a name, for example Test or Group 2.')}, status=400)
+        from . import approvals as AP
+        if AP.approval_on() and not S.is_platform_admin(request.user):   # v1.105.6
+            r = AP.make_request(acc, 'database', {'label': label}, request.user)
+            return Response({'pending': True, 'request': r.pk, 'message': tr('Your request is sent to Adept for approval. You will get an e-mail when the database is ready.')}, status=202)
         if request.data.get('background'):   # v1.62.1: in the background – the screen polls db-jobs/<job>/ for the %
             try:
                 job = owndb.start_create_db(acc, by=request.user, label=label)
@@ -619,15 +680,25 @@ class AccountDatabaseView(Base):
         label = ' '.join(str(request.data.get('label') or '').split())[:120]
         try:
             if a == 'duplicate':
+                admin = S.is_platform_admin(request.user)
+                if acc.state in ('trial', 'pending') and not admin:   # v1.105.6: no copy during the trial
+                    from .approvals import TRIAL_COPY
+                    return Response({'detail': tr(TRIAL_COPY)}, status=409)
                 ok, msg = S.check_database_add(acc)
                 if not ok:
                     return Response({'detail': msg}, status=409)
                 m = _can_dup(acc, key)
                 if m:
                     return Response({'detail': m}, status=409)
-                job = owndb.start_duplicate_db(acc, key, label or f'Copy of {srv.label or srv.name}', by=request.user,
-                                               neutralize=bool(request.data.get('neutralize')), suffix=str(request.data.get('suffix') or ''))
-                return Response({'job': job}, status=202)
+                lab = label or f'Copy of {srv.label or srv.name}'
+                from . import approvals as AP
+                if AP.approval_on() and not admin:
+                    r = AP.make_request(acc, 'duplicate_db', {'key': key, 'label': lab, 'source_name': srv.label or srv.name,
+                                                              'suffix': str(request.data.get('suffix') or '')}, request.user)
+                    return Response({'pending': True, 'request': r.pk, 'message': tr('Your request is sent to Adept for approval. You will get an e-mail when the copy is ready.')}, status=202)
+                # v1.105.6: a copy is always a neutralized test copy (14 days, then read-only)
+                job = owndb.start_duplicate_db(acc, key, lab, by=request.user, neutralize=True, suffix=str(request.data.get('suffix') or ''))
+                return Response({'job': job, 'test_copy_days': AP.conf().copy_trial_days}, status=202)
             if a == 'default':
                 owndb.set_default_db(acc, key, by=request.user)
             elif a == 'rename':
@@ -860,7 +931,8 @@ def _invite(user, acc):
 
 class ConsoleCustomerView(ConsoleBase):
     FIELDS = ('name', 'trn', 'country', 'notes', 'grace_days', 'extra_companies', 'max_employees', 'max_users', 'storage_gb', 'allowed_email_domain',
-              'contact_name', 'contact_phone')   # v1.67.2 (signup)
+              'contact_name', 'contact_phone',   # v1.67.2 (signup)
+              'trial_companies')   # v1.105.7 several companies during the trial: '' console default / many / one
 
     def get(self, request, pk):
         acc = Account.objects.select_related('plan').filter(pk=pk).first()
@@ -1069,7 +1141,7 @@ class ConsoleCompaniesView(ConsoleBase):
             except Exception:
                 log.exception('archive → inactive')
             return Response(account_json(acc, full=True))
-        ok, extra, msg = S.check_company_add(acc)
+        ok, extra, msg = S.check_company_add(acc, admin=True)   # v1.105.6: Adept may add a company to a trial
         if not ok:
             return Response({'detail': msg}, status=409)
         name = ' '.join(str(d.get('name') or '').split())[:100]

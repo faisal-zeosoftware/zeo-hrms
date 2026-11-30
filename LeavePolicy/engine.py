@@ -441,7 +441,11 @@ def _validate_request(req):
     if fresh and _lr().is_extension(req) and _lr().settings().extension_skips_notice:
         fresh = False   # v1.65.0 (item 84): an extension of an approved leave is asked while away – no notice
     if line.notice_days and fresh and not by_hr and (req.start_date - today).days < line.notice_days:
-        errors.append(tr('{0} must be requested {1} days in advance (from {2:%d/%m/%Y}).', lt.name, line.notice_days, today + timedelta(days=line.notice_days)))
+        if req.start_date < today:   # v1.86.1 (BUG-008): leave already taken – say so (the "from" date read as the system date)
+            errors.append(tr('{0} from {1:%d/%m/%Y} is in the past: an employee asks for {0} {2} days in advance (the earliest start today is {3:%d/%m/%Y}). '
+                             'Leave already taken is recorded by HR.', lt.name, req.start_date, line.notice_days, today + timedelta(days=line.notice_days)))
+        else:
+            errors.append(tr('{0} must be requested {1} days in advance (from {2:%d/%m/%Y}).', lt.name, line.notice_days, today + timedelta(days=line.notice_days)))
     if line.max_per_request and days > line.max_per_request:
         errors.append(tr('{0} is at most {1:g} days per request; this request is {2:g} days.', lt.name, line.max_per_request, days))
     try:   # v1.73.8 – more rules (window, in a row, gap, how often, not next to, who, restricted holidays)
@@ -461,7 +465,7 @@ def _validate_request(req):
     if _lr().document_needed(req, line, days) and not req.lv_document:   # v1.65.0 (item 92): only above N days when the type says so
         errors.append(tr('{0} needs a supporting document (e.g. medical report, certificate) – attach it to the request.', lt.name))
     if line.accrual in ('monthly', 'yearly', 'earned') and lt.type != 'unpaid' and (line.allow_negative or lt.negative):
-        errors += negative_limit_problems(emp, lt, req, days, hourly)   # v1.67.12 (effective, item 62): the limit below zero, when set
+        errors += negative_limit_problems(emp, lt, req, days, hourly, line)   # v1.67.12 (effective, item 62): the limit below zero, when set
     _lop = False
     try:
         from . import more as _more
@@ -482,9 +486,17 @@ def _validate_request(req):
         raise ValidationError(errors)
 
 
-def negative_limit(lt):
+def negative_limit(lt, line=None):
     """v1.67.12 (effective, item 62): how far below zero the balance of this leave type may go (None = no limit, as before) – the
-    leave type rule (Leave › Setup › Leave rules) of the type or of its head-office copy."""
+    leave type rule (Leave › Setup › Leave rules) of the type or of its head-office copy.
+    v1.87.0 (#201): the policy line holds it ("At most below zero"); the type rule only until the old settings are moved."""
+    try:
+        from . import more as _m
+        v = _m.of(line).get('negative_limit') if line is not None else None
+        if v is not None:
+            return max(float(v), 0.0)
+    except Exception:   # noqa: BLE001
+        pass
     try:
         r = _lr().rule_for(lt)
         v = getattr(r, 'negative_limit', None) if r is not None else None
@@ -493,8 +505,8 @@ def negative_limit(lt):
         return None
 
 
-def negative_limit_problems(emp, lt, req, days, hourly=False):
-    lim = negative_limit(lt)
+def negative_limit_problems(emp, lt, req, days, hourly=False, line=None):
+    lim = negative_limit(lt, line)
     if lim is None:
         return []
     bal = float(balance_row(emp.pk, lt.pk).balance or 0)
@@ -638,11 +650,12 @@ def paid_split(req):
     days, rest = approved_and_rest(req, _req_days(req, line))   # v1.62.4 (item 67)
     unit = 0.5 if req.dis_half_day else 1.0
     tail = [(d, 0.0, unit) for d in rest]   # v1.62.4 (item 67): days the approver did not approve – unpaid
+    from .occasions import apply_pay as _gp   # v1.87.0 (#202): days from a grant paid / unpaid other than the leave type
     if lt.type == 'unpaid':
-        return [(d, 0.0, unit) for d in days] + tail
+        return _gp(req, [(d, 0.0, unit) for d in days]) + tail
     slabs = slabs_for(emp, lt)
     if not slabs:
-        return [(d, 1.0, unit) for d in days] + tail
+        return _gp(req, [(d, 1.0, unit) for d in days]) + tail
     policy = line.policy if line else None
     out, years = [], {}
     for d in days:
@@ -651,7 +664,7 @@ def paid_split(req):
             years[y] = year_split(emp, lt, y[0], y[1], extra=req)
         paid, u = years[y].get((req.pk or 0, d), (1.0, unit))
         out.append((d, paid, u))
-    return out + tail
+    return _gp(req, out) + tail
 
 
 def approved_and_rest(req, days):

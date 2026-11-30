@@ -23,6 +23,15 @@ def check(employees, run_id=None):
     def add(code, text, e, link):
         out.append({'code': code, 'text': text, 'employee_id': e.pk if e else None,
                     'employee': (f'{e.emp_first_name or ""} {e.emp_last_name or ""}'.strip() + f' ({e.emp_code})') if e else '', 'link': link})
+    try:   # v1.79.9 (#208): an employee on two salary templates – left out of the payroll until one is kept
+        from .templates import doubles
+        mine = set(ids)
+        for e, names in doubles():
+            if e.pk in mine:
+                add('two_templates', 'Two salary templates: ' + ', '.join(names) + ' – keep one (Salary templates › Keep one); the payroll leaves the employee out until then.',
+                    e, '/main-sidebar/salary-options/salary-structure?doubles=1')
+    except Exception:   # noqa: BLE001
+        pass
     for e in employees:
         rs = rows.get(e.pk, [])
         if not rs:
@@ -71,7 +80,7 @@ def check(employees, run_id=None):
         used = set(M('PayrollManagement', 'SalaryComponent').objects.values_list('payroll_category', flat=True))
         for c in cat_rows():
             if not c.active and c.key in used:
-                out.append({'code': 'inactive_category', 'text': f'Payroll category {c.name} is inactive but salary items use it.', 'employee_id': None,
+                out.append({'code': 'inactive_category', 'text': f'Payroll category {c.name} is inactive but salary components use it.', 'employee_id': None,
                             'employee': '', 'link': '/main-sidebar/salary-options/payroll-categories'})
     except Exception:   # noqa: BLE001
         pass

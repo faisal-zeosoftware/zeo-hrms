@@ -3,6 +3,7 @@ from django.urls import path
 
 from . import api_v1 as A
 from . import api_ai as AI   # v1.73.17
+from ZeoConnect import inbound as ERP   # v1.102.0 the documents of every app
 
 urlpatterns = [
     path('', A.IndexView.as_view()),
@@ -16,6 +17,10 @@ urlpatterns = [
     path('attendance-days/', A.AttendanceDaysView.as_view()),
     path('attendance/punches/', A.PunchesView.as_view()),
     path('payslips/', A.PayslipsView.as_view()),
+    path('erp/', ERP.ErpIndexView.as_view()),                                  # v1.102.0
+    path('erp/<str:path>/', ERP.ErpDocsView.as_view()),
+    path('erp/<str:path>/<int:pk>/', ERP.ErpDocsView.as_view()),
+    path('erp/<str:path>/<int:pk>/<str:action>/', ERP.ErpDocsView.as_view()),
     path('ai/changes/', AI.AIChangesView.as_view()),                          # v1.73.17 API for AI tools
     path('ai/changes/<int:pk>/', AI.AIChangeView.as_view()),
     path('ai/changes/<int:pk>/<str:action>/', AI.AIChangeView.as_view()),

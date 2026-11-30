@@ -95,7 +95,20 @@ PROVIDERS = {
 GENERAL, PERSONAL = 'General', 'My folders'
 
 
+def _kit_folders():
+    """v1.105.1 the folders of every app (ZeoDocs.appfolders) – added once per process"""
+    try:
+        from . import appfolders
+        appfolders.ensure()
+    except Exception:   # noqa: BLE001
+        pass
+
+
 def provider_active(key):
+    if key not in PROVIDERS:
+        _kit_folders()
+        if key not in PROVIDERS:
+            return False
     app = PROVIDERS[key][0]
     if app is None:
         return True
@@ -123,13 +136,53 @@ def _root(name, parent=None):
 
 def ensure_roots():
     """General, My folders and the root folders of the active apps"""
+    _kit_folders()
+    from .appfolders import KIT_FILES
     out = {'general': _root(GENERAL), 'personal': _root(PERSONAL)}
-    for key, p in PROVIDERS.items():
-        if not provider_active(key) or _model(key) is None:
+    # v1.105.1 (the Documents full test): the tree asked the database about 2,400 times (every register of every app: active?
+    # files? its folder?) – now a few questions for all of them
+    have = {f.provider: f for f in Mo.DocFolder.objects.filter(kind='root', deleted_at__isnull=True).exclude(provider='')}
+    active, kinds, roots = {}, {}, {}
+
+    def on(key):
+        app = PROVIDERS[key][0]
+        if app not in active:
+            active[app] = provider_active(key)
+        return active[app]
+
+    def files(key):
+        fm, kind = KIT_FILES.get(key, (None, None))
+        if fm is None:
+            return True
+        if fm not in kinds:
+            try:
+                kinds[fm] = set(fm.objects.values_list('model', flat=True).distinct())
+            except Exception:   # noqa: BLE001
+                kinds[fm] = set()
+        return kind in kinds[fm]
+
+    def root(name, parent):
+        k = (name, parent.pk if parent else None)
+        if k not in roots:
+            roots[k] = _root(name, parent)
+        return roots[k]
+
+    for key, p in list(PROVIDERS.items()):
+        if not on(key) or _model(key) is None:
+            continue
+        if key in have:
+            out[key] = have[key]
+            continue
+        if key.startswith('k:') and not files(key):   # a register's folder comes with its first file
             continue
         parent = None
-        for n in p[2]:
-            parent = _root(n, parent)
+        try:
+            for n in p[2]:
+                parent = root(n, parent)
+        except Exception:   # noqa: BLE001  v1.105.1 one app's folder never stops the tree
+            import logging
+            logging.getLogger(__name__).exception('documents: root of %s', key)
+            continue
         if not parent.provider:
             Mo.DocFolder.objects.filter(pk=parent.pk).update(provider=key)
             parent.provider = key
@@ -169,6 +222,9 @@ def sync_provider(key):
     qs = Model.objects.all()
     if key == 'employee':
         qs = qs.filter(Q(is_active=True) | Q(pk__in=Mo.Document.objects.filter(employee_id__isnull=False).values('employee_id')))
+    if key.startswith('k:'):   # v1.105.1 the records of an app register that have files
+        from .appfolders import with_files
+        qs = with_files(key, qs)
     new = []
     for o in qs.exclude(pk__in=have)[:5000]:
         br = getattr(o, PROVIDERS[key][4], None) if PROVIDERS[key][4] else None
@@ -245,7 +301,9 @@ def folder_rights(folder, who):
         return set()
     # the app's own rights on its system folders
     key, rec = provider_of(folder)
-    if key and private is None:
+    if key and key not in PROVIDERS:
+        _kit_folders()
+    if key and private is None and key in PROVIDERS:
         p = PROVIDERS[key]
         if who.has(*p[5]):
             ok = True

@@ -225,12 +225,31 @@ class PolicySerializer(serializers.ModelSerializer):
 
     def update(self, inst, data):
         lines = data.pop('lines', None)
-        if data.get('is_default'):
+        # v1.80.4 (#210): a change of days / accrual that moves employees' leave needs the preview and the answer first
+        from . import change as CH
+        chk = None
+        if lines is not None:
+            cur = {l.leave_type_id: l for l in inst.lines.all()}
+            ch, seen = [], set()
+            for l in lines:
+                lt = l.get('leave_type_id')
+                seen.add(lt)
+                o = cur.get(lt)
+                old = (o.days_per_year, o.accrual) if o else None
+                new = (l.get('days_per_year', o.days_per_year if o else 0), l.get('accrual', o.accrual if o else 'monthly'))
+                ch.append((inst, lt, old, new))
+            ch += [(inst, lt, (o.days_per_year, o.accrual), None) for lt, o in cur.items() if lt not in seen]
+            req = self.context.get('request')
+            chk = CH.check(ch, (req.data.get('change') if req is not None and hasattr(req, 'data') else None))
+
             LeavePolicy.objects.exclude(pk=inst.pk).update(is_default=False)
         for k, v in data.items():
             setattr(inst, k, v)
         inst.save()
         self._save_lines(inst, lines)
+        if chk:   # v1.80.4 (#210) the answer: leave adjustment lines from the date
+            req = self.context.get('request')
+            CH.apply(chk[0], chk[1], getattr(req, 'user', None))
         return inst
 
 
@@ -238,6 +257,14 @@ class PolicyViewSet(viewsets.ModelViewSet):
     permission_classes = [LeaveHR]
     serializer_class = PolicySerializer
     queryset = LeavePolicy.objects.prefetch_related('lines', 'employees')
+
+    def update(self, request, *a, **kw):   # v1.80.4 (#210): the preview of a change that moves employees' leave
+        from . import change as CH
+        try:
+            with transaction.atomic():
+                return super().update(request, *a, **kw)
+        except CH.PreviewNeeded as e:
+            return Response(CH.response(e.preview), status=400)
 
     def get_serializer_context(self):
         return {**super().get_serializer_context(), 'types': _type_names()}

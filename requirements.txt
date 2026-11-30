@@ -81,5 +81,7 @@ pypdfium2==5.14.0
 # Optional – face recognition punching (large: TensorFlow). Uncomment on servers that use face attendance:
 # deepface
 # tf-keras
+# v1.101.2 bank host-to-host (SFTP) – Accounting › Banks › host-to-host channel:
+paramiko==3.5.1
 # Production web server:
 gunicorn

@@ -23,6 +23,10 @@ class MaintSettings(AppSettingsBase):
     markup_percent = models.DecimalField('recharge mark-up %', max_digits=5, decimal_places=2, default=0)
     currency = models.CharField(max_length=3, default='AED')
     verify_by_requester = models.BooleanField('requester confirms the work', default=False)
+    inv_warehouse = models.ForeignKey('ZeoInventory.Warehouse', null=True, blank=True, on_delete=models.SET_NULL, related_name='+',
+                                      verbose_name='materials store (Inventory)',
+                                      help_text='v1.101.2: when the Inventory app is on and linked, a material cost line with an item that keeps stock '
+                                                'is issued from this Inventory warehouse at its stock cost')
 
     class Meta:
         permissions = [(k, f'Maintenance role: {v}') for k, v in ROLES]
@@ -210,6 +214,8 @@ class CostLine(models.Model):
     vendor_invoice = models.CharField('vendor invoice no.', max_length=40, blank=True)
     item = models.ForeignKey('ZeoMasters.Product', null=True, blank=True, on_delete=models.SET_NULL, related_name='+',
         verbose_name='item (item master)')   # v1.67.4 (masters)
+    inv_doc = models.CharField('Inventory document', max_length=30, blank=True)   # v1.101.2 issued from Inventory
+    returned = models.DecimalField('returned to the store', max_digits=10, decimal_places=2, default=0)   # v1.101.2
 
     class Meta:
         ordering = ['id']

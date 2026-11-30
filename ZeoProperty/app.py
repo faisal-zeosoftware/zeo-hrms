@@ -1102,6 +1102,7 @@ def daily():
 app.dashboard, app.my_work, app.daily = dashboard, my_work, daily
 
 from . import complete  # noqa: E402,F401  v1.40.0 complete property management (registers, rules, hooks on top of this module)
+from . import uae  # noqa: E402,F401  v1.105.2 the UAE gaps: VAT 201, rent month by month, owners' money, Ejari, DLD, holiday homes …
 
 
 # v1.41.0 business partners: partner picker, shared-partner lock and duplicate warning on tenants, owners, brokers, vendors
@@ -1112,3 +1113,66 @@ _attach_partners(app)
 # v1.43.0 item master: item picker on charge types
 from ZeoMasters.item_exts import attach as _attach_items  # noqa: E402
 _attach_items(app)
+
+
+# ------------------------------------------------------------------ v1.101.2 Settings › Features: a simple start (keep this block last)
+# A new company sees buildings, units, tenants, leases, billing, receipts, cheques, refunds and move-outs with their set-up lists. Sales,
+# owners, brokers, projects, service charges, utilities, inspections, vendors, documents and the portal are features (Settings › Features);
+# a company that already uses one keeps it.
+from zeo.appkit.features import Feature as _F, regs_used as _used   # noqa: E402
+
+app.features = [
+    _F('sales', 'Unit sales and reservations', 'Deals', 'Reservations, sale contracts, the waiting list and listings on the portals.',
+       regs=('reservation', 'sale', 'waiting', 'listing'), in_use=_used(app, 'reservation', 'sale', 'waiting', 'listing')),
+    _F('owners', 'Owners and management agreements', 'Portfolio', 'Units of landlords managed for them: agreements, fees and owner statements.',
+       regs=('owner', 'agreement', 'statement'), in_use=_used(app, 'owner', 'agreement', 'statement')),
+    _F('commissions', 'Brokers and commissions', 'Deals', 'External brokers, commission rules and the commissions of leases and sales.',
+       regs=('broker', 'commission_rule', 'commission'), in_use=_used(app, 'broker', 'commission')),
+    _F('projects', 'Projects and floors', 'Portfolio', 'Buildings grouped in projects or portfolios; floors of a building.', regs=('project', 'floor'),
+       in_use=_used(app, 'project', 'floor')),
+    _F('finance_plus', 'Deposit slips, settlement plans and recurring charges', 'Finance', 'Cheques banked on a deposit slip, overdue rent in a '
+       'settlement plan, charges billed every month or year.', regs=('slip', 'settlement', 'recurring'), in_use=_used(app, 'slip', 'settlement', 'recurring')),
+    _F('service_charges', 'Service charge budgets', 'Finance', 'The service charge budget of a building shared over its units.', regs=('budget',),
+       in_use=_used(app, 'budget')),
+    _F('utilities', 'Meters and readings', 'Finance', 'Electricity, water and gas meters of the units; readings billed to the tenant.',
+       regs=('meter', 'reading'), in_use=_used(app, 'meter', 'reading')),
+    _F('inspections', 'Inspections and keys', 'Deals', 'Move-in and move-out inspections with templates and photos; keys and access cards.',
+       regs=('inspection', 'inspection_template', 'key'), in_use=_used(app, 'inspection', 'key')),
+    _F('vendors', 'Vendors and purchase orders', 'Finance', 'Contractors of the buildings and the work ordered from them.', regs=('vendor', 'purchase_order'),
+       in_use=_used(app, 'vendor', 'purchase_order')),
+    _F('documents', 'Documents and templates', 'Portfolio', 'Title deeds, Ejari, permits with expiry; document and message templates.',
+       regs=('document', 'doc_template', 'message_template'), in_use=_used(app, 'document')),
+    _F('portal', 'Tenant portal', 'Customers', 'Announcements to tenants and their requests from the portal.', regs=('announcement', 'portal_request'),
+       in_use=_used(app, 'announcement', 'portal_request')),
+]
+app.presets = {'landlord': ('Landlord / property management', ('owners', 'commissions', 'finance_plus', 'utilities', 'inspections', 'documents', 'portal')),
+               'developer': ('Developer (sales)', ('sales', 'projects', 'commissions', 'documents')),
+               'all': ('Everything', tuple(f.key for f in app.features))}
+
+# v1.105.2 the UAE registers (off for a new company; Settings › Features)
+app.features += [
+    _F('registrations', 'Ejari / Tawtheeq registrations', 'Deals', 'The registration of every lease with Ejari (Dubai), Tawtheeq (Abu Dhabi) or the municipality: '
+       'number, dates, fee; cancelled at move-out.', regs=('registration',), in_use=_used(app, 'registration')),
+    _F('legal', 'Legal cases', 'Customers', 'Rent disputes, bounced-cheque cases, eviction notices and recovery of dues.', regs=('legal_case',), in_use=_used(app, 'legal_case')),
+    _F('utility_accounts', 'Utility accounts', 'Portfolio', 'DEWA, SEWA, ADDC, Empower … accounts of the units, with the clearance at move-out.', regs=('utility_account',),
+       in_use=_used(app, 'utility_account')),
+    _F('holiday_homes', 'Holiday homes', 'Deals', 'Short stays: bookings, nightly rates, Tourism Dirham, the DET permit of the unit.', regs=('booking',), in_use=_used(app, 'booking')),
+    _F('facilities', 'Facility bookings', 'Customers', 'Gym, pool, halls and courts of a building that residents book.', regs=('facility', 'facility_booking'),
+       in_use=_used(app, 'facility', 'facility_booking')),
+]
+app.presets['landlord'] = (app.presets['landlord'][0], app.presets['landlord'][1] + ('registrations', 'utility_accounts', 'legal'))
+app.presets['all'] = ('Everything', tuple(f.key for f in app.features))
+
+# ------------------------------------------------------------------ v1.105.3 guided workflows (the status moved only by typing it in the form)
+from zeo.appkit.flows import step as _st, steps as _steps   # noqa: E402
+_steps(app, 'legal_case', [
+    _st('notice', 'Notice served', 'notice', ('draft',), fields=(('notice_served_on', 'Served on', 'date', True), ('notice_effective_on', 'Notice ends on', 'date', False))),
+    _st('file', 'Filed', 'filed', ('draft', 'notice'), style='primary', fields=(('case_no', 'Case no.', 'text', True), ('filed_on', 'Filed on', 'date', False),
+                                                                          ('authority', 'Authority', 'text', False))),
+    _st('hearing', 'Hearing set', 'hearing', ('filed', 'hearing'), fields=(('next_hearing', 'Next hearing', 'date', True),)),
+    _st('judgment', 'Judgment', 'judgment', ('filed', 'hearing'), style='primary', fields=(('amount_awarded', 'Amount awarded', 'decimal', False),
+                                                                                        ('outcome', 'Outcome', 'textarea', True))),
+    _st('execution', 'Execution', 'execution', ('judgment',)),
+    _st('close', 'Close', 'closed', ('draft', 'notice', 'filed', 'hearing', 'judgment', 'execution'), fields=(('costs', 'Legal costs', 'decimal', False),
+                                                                                                           ('outcome', 'Outcome / settlement', 'textarea', False))),
+])

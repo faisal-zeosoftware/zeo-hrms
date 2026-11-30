@@ -194,6 +194,11 @@ def plan(t):
         payroll_plan(t, emp, out)   # v1.73.7 payroll rule before / after and the salary template switch
     except Exception:
         log.exception('payroll plan failed')
+    try:
+        from .figures import add_to_plan
+        add_to_plan(t, emp, out)   # v1.80.0 (#210) figures before / after, the recalculation questions, the preview token
+    except Exception:
+        log.exception('change figures failed')
     docs = M('EmpManagement', 'Emp_Documents').objects.filter(emp_id=emp).count()
     out['stays'] = out['stays'] + [f'{docs} document(s)', 'attendance, payslips, leave history, loans, assets, goals and training records',
                     'weekend / holiday calendar: follows the new branch unless set for the employee personally']
@@ -288,6 +293,11 @@ def apply(t, user=None):
             if g.branch.filter(pk=old_branch).exists() and not g.branch.filter(pk=t.to_branch_id).exists():
                 g.employee.remove(emp)
                 done.append(f'Removed from punch location {g.location_name}')
+    try:   # v1.80.0 (#210) the answer to the leave question: ledger adjustment lines from the date
+        from .figures import apply_leave
+        done += apply_leave(t, emp, p, user)
+    except ImportError:
+        pass
     ESS = M('PayrollManagement', 'EmployeeSalaryStructure')
     SRH = M('PayrollManagement', 'SalaryRevisionHistory')
     changed_from = {}   # v1.62.2 (item 55): component id → amount before the transfer
@@ -353,11 +363,17 @@ def _salary_from_date(emp, t, old_amounts, user=None):
     except ImportError:
         return out
     eff = t.effective_date
+    if (t.options or {}).get('salary_past') == 'none':   # v1.80.0 (#210): the paid days are not corrected
+        out.append('Salary: days already paid are not corrected (the new salary counts from the next payroll)')
     try:
+        if (t.options or {}).get('salary_past') == 'none':
+            raise StopIteration
         r = C.calculate([emp.pk], eff, component_ids=list(old_amounts), user=user if getattr(user, 'pk', None) else None, save=True)
         n = sum(len(x.get('lines') or []) for x in r.get('rows') or [])
         if n:
             out.append(f'Salary: {n} arrear line(s) for payslips from {eff:%d/%m/%Y}')
+    except StopIteration:
+        pass
     except Exception:
         log.exception('transfer arrears failed')
     if eff.day == 1:

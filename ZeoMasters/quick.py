@@ -411,14 +411,22 @@ def _reg_form(request, reg, fmeta_fn, post, options_base, read):
                      'auto': {}, 'options_base': options_base, 'read': read})
 
 
-def _masters_reg(model):
-    """a record kind kept by another kit app (business partners in HSE, …)"""
+def _masters_reg(model, request=None):
+    """a record kind kept by another kit app (business partners in HSE, …).
+    v1.105.4 (wizard check): Masters first, then a screen the user may open and add to – the first app with a register of the model
+    was taken: "+ Create new Product" on a bill of materials went to CRM's product screen (a CRM feature switched off) and the company
+    admin got "You have no access to products"."""
     from zeo.appkit.engine import REGISTRY, fmeta
-    for a in REGISTRY.values():
-        for r in a.regs.values():
-            if r.model is model:
-                return a, r, fmeta
-    return None, None, None
+    found = [(a, r) for a in REGISTRY.values() for r in a.regs.values() if r.model is model]
+    found.sort(key=lambda x: 0 if getattr(x[0], 'label', '') == 'ZeoMasters' else 1)   # the shared masters own items and partners
+    if request is not None:
+        for a, r in found:
+            try:
+                if r.can_open(request) and r.can_create(request):
+                    return a, r, fmeta
+            except Exception:   # noqa: BLE001
+                continue
+    return (found[0][0], found[0][1], fmeta) if found else (None, None, None)
 
 
 def _kit_meta(request, match, path):
@@ -443,7 +451,7 @@ def _kit_meta(request, match, path):
     reg = next((r for r in app.regs.values() if r.model is model), None)
     owner = app
     if reg is None:
-        owner, reg, _f = _masters_reg(model)
+        owner, reg, _f = _masters_reg(model, request)
     base = path.split('/api/options/', 1)[0]
     if reg is None:
         return _core_meta(request, model, f'{base}/api/options/{name}/?ids={{id}}')
@@ -478,7 +486,7 @@ def _hse_meta(request, match, path):
     reg = next((r for r in H.REGS.values() if r.model is model), None)
     if reg is not None:
         return _reg_form(request, reg, H.fmeta, f'{base}/api/r/{reg.kind}/', f'{base}/api/options/', f'{base}/api/options/{name}/?ids={{id}}')
-    owner, reg, fm = _masters_reg(model)
+    owner, reg, fm = _masters_reg(model, request)
     if reg is None:   # an HSE set-up list (sites, contractors, checklists …): its own masters API
         try:
             from ZeoHSE import views as HV

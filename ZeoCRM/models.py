@@ -1,6 +1,7 @@
 """ZEO CRM (v1.18.0) – contacts, pipelines, opportunities, activities, viewings, offers and listings.
 Works alone; with ZEO Property installed and activated it uses Property's units and turns won deals into reservations."""
 from django.conf import settings
+from ZeoAdmin.approval_defaults import approval_on   # v1.88.0 (#203) approval switches start off in a new company
 from django.db import models
 
 from zeo.appkit.models import AppSettingsBase, EventBase, FileBase, PackItem, SequenceBase
@@ -34,7 +35,7 @@ class CRMSettings(AppSettingsBase):
     capture_key = models.CharField('web form key', max_length=40, blank=True, help_text='Key your website form posts with (POST /zeo-crm/api/capture/<key>/). Empty = capture off')
     assign_leads = models.CharField('assign new leads', max_length=12, default='rules', choices=(('none', 'Do not assign'), ('rules', 'Assignment rules, then round robin'), ('round_robin', 'Round robin to sales agents')))
     # v1.67.28 general CRM (release 2)
-    enquiry_approval = models.BooleanField('enquiries need approval before quoting', default=True)
+    enquiry_approval = models.BooleanField('enquiries need approval before quoting', default=approval_on)
     auto_onboarding = models.BooleanField('start customer onboarding when a deal is won', default=True)
     contract_renewal_opps = models.BooleanField('open renewal opportunities before contracts end', default=True)
     complaint_sla_urgent = models.PositiveSmallIntegerField('complaint resolution – urgent (hours)', default=4)

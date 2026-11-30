@@ -34,10 +34,19 @@ PROTECTED_APPS = {'UserManagement', 'AccessControl', 'ZeoCloud', 'ZeoLicence', '
 PROTECTED_WORDS = ('payroll', 'payslip', 'salary', 'gratuity', 'wps', 'sif', 'balance', 'accrual', 'permission', 'password', 'token', 'secret',
                    'apikey', 'api_key', 'webhook', 'licence', 'license', 'login', 'session', 'otp', 'statutory', 'pension', 'endofservice',
                    'exitsettlement', 'setting', 'audit')
+# v1.80.6 (#218): the year, periods, period locks and posting rights of Accounting are its controls – read only for scripts
+PROTECTED_MODELS = {'zeoledger.period', 'zeoledger.fiscalyear', 'zeoledger.postingright', 'zeoledger.ledgersettings', 'zeoinventory.periodclose',
+                    'zeoledger.vatreturn', 'zeoledger.ctreturn'}
 MONEY_WORDS = ('invoice', 'payment', 'receipt', 'bill', 'journal', 'payout', 'commission', 'loan', 'advance', 'settlement', 'encash', 'expense',
-               'refund', 'deposit', 'cheque', 'pdc', 'creditnote', 'quotation', 'salesorder', 'price', 'budget', 'cost')
+               'refund', 'deposit', 'cheque', 'pdc', 'creditnote', 'quotation', 'salesorder', 'price', 'budget', 'cost',
+               'purchaseorder', 'claim', 'reward', 'depreciation', 'closingjv', 'valuation')   # v1.80.6 (#218)
+# v1.80.6 (#218): every record of these apps holds money – Accounting (journals, invoices, payments), Sales and Purchase documents
+MONEY_APPS = ('ZeoAccounting', 'PayrollPlus', 'ZeoLedger', 'ZeoSales', 'ZeoPurchase')
 HIDDEN_FIELDS = {'password', 'otp', 'otp_created_at', 'face_encoding', 'secret', 'token', 'api_key', 'key_hash', 'refresh_token', 'access_token',
                  'client_secret', 'private_key'}
+# v1.80.6 (#218): the shared tables of the server – the list of companies and their web addresses – are never read by a script,
+# and logins are read only for the people of the open company (the user table is shared by every company on the server)
+NOT_READ = {'usermanagement.company', 'usermanagement.domain'}
 _routes = {}
 _lock = threading.Lock()
 
@@ -78,7 +87,7 @@ def known(key):
     if m is None:
         return None
     k = registry().model_key(m)
-    if k == 'ZeoFlow.customrecord':
+    if k == 'ZeoFlow.customrecord' or k.lower() in NOT_READ:
         return None
     if any(d['key'] == k for d in registry().models_of()):
         return m
@@ -87,12 +96,13 @@ def known(key):
 
 def is_protected(m):
     n = m._meta.model_name.lower()
-    return m._meta.app_label in PROTECTED_APPS or any(w in n for w in PROTECTED_WORDS)
+    return (m._meta.app_label in PROTECTED_APPS or any(w in n for w in PROTECTED_WORDS)
+            or f'{m._meta.app_label}.{n}'.lower() in PROTECTED_MODELS)
 
 
 def is_money(m):
     n = m._meta.model_name.lower()
-    return m._meta.app_label in ('ZeoAccounting', 'PayrollPlus') or any(w in n for w in MONEY_WORDS)
+    return m._meta.app_label in MONEY_APPS or any(w in n for w in MONEY_WORDS)
 
 
 def visible_fields(m):
@@ -189,9 +199,24 @@ class _View:
     zeo_scope = True
 
 
+def listed():
+    """The record types scripts see (data.models, Developer › Models): the apps' types without the shared tables of the server."""
+    return [d for d in registry().models_of() if d['key'].lower() not in NOT_READ]
+
+
+def _company_users(qs):
+    """v1.80.6: only the logins of the open company."""
+    try:
+        return qs.filter(tenants__schema_name=connection.schema_name)
+    except Exception:   # noqa: BLE001
+        return qs.none()
+
+
 def scoped(m, ctx):
     from AccessControl.access import scope_queryset
     routes()
+    if m._meta.label_lower.lower() == 'usermanagement.customuser':
+        return _company_users(scope_queryset(ctx.request(), _View(), m._default_manager.all()))
     kr = _kit.get(registry().model_key(m))
     if kr is not None:   # the register's own rule (roles, own records, branches) – the same rows as its list on screen
         return kr[1].scope(ctx.request())
@@ -199,6 +224,9 @@ def scoped(m, ctx):
 
 
 def plain(v):
+    from django.db.models.fields.files import FieldFile
+    if isinstance(v, FieldFile):   # v1.80.6 (#218): an empty file field (a payslip PDF not made yet) stopped data.search
+        return v.name or ''
     if isinstance(v, models.Model):
         return v.pk
     if isinstance(v, float):
@@ -347,7 +375,7 @@ class DataAPI(SafeObject):
         r = routes()
         return [{'key': d['key'], 'label': d['label'], 'app': d['module'],
                  'writable': not is_protected(registry().get_model(d['key'])) and bool(r.get(d['key'], {}).get('list')),
-                 'approval': is_money(registry().get_model(d['key']))} for d in registry().models_of(app or None)]
+                 'approval': is_money(registry().get_model(d['key']))} for d in registry().models_of(app or None) if d['key'].lower() not in NOT_READ]
 
     def fields(self, key):
         m = self._model(key)
@@ -503,7 +531,10 @@ def link_qs(target):
     m = known(key)
     if m is None:
         return None, None
-    return m._default_manager.all(), (lambda o: str(o)[:120])
+    qs = m._default_manager.all()
+    if m._meta.label_lower.lower() == 'usermanagement.customuser':   # v1.80.6 only the logins of the open company
+        qs = _company_users(qs)
+    return qs, (lambda o: str(o)[:120])
 
 
 # ------------------------------------------------------------------ triggers on any app's records

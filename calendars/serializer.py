@@ -670,6 +670,11 @@ class LeaveRequestSerializer(serializers.ModelSerializer):
             branch__in=[employee.emp_branch_id]
         ).prefetch_related('leave_levels').first()
 
+        if not workflow and __import__('ZeoAdmin.approval_defaults', fromlist=['x']).fill_missing():   # v1.88.0 (#203) no chain: "No approval" is made, never refused
+            workflow = LVApprovalWorkflow.objects.filter(
+                request_type=leave_type,
+                branch__in=[employee.emp_branch_id]
+            ).prefetch_related('leave_levels').first()
         if not workflow:
             raise serializers.ValidationError({
                 # v1.67.19: say where it is set (a new leave type has no workflow until one is added)
@@ -872,6 +877,10 @@ class LateinEarlyoutRequestSerializer(serializers.ModelSerializer):
             branch__id=branch_id 
         ).first()
 
+        if not workflow and __import__('ZeoAdmin.approval_defaults', fromlist=['x']).fill_missing():   # v1.88.0 (#203) no chain: "No approval" is made, never refused
+            workflow = LatinEarlyApprovalWorkflow.objects.filter(
+                branch__id=branch_id 
+            ).first()
         if not workflow:
             raise serializers.ValidationError({
                 "approval": "Approval workflow not configured for this branch."

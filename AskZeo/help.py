@@ -159,14 +159,33 @@ def guide_ok(c, g, active):
     return True
 
 
-def find_guides(c, question, n=2):
+# v1.80.4 (#219) words too common to tie a question to a guide ("Production this month" is not "Run the monthly payroll")
+GENERIC = set('month monthly run new add make set up this last next week year today report list show open get give due check ready total how many much '
+              'what which who where when do does can create first process steps step guide'.split())
+HR_APPS = ('hrms', 'payroll', 'hr', '')
+
+
+def find_guides(c, question, n=2, app=None):
+    """The guides for a question: their own words must match it (not only common words), and – when the question is about an app –
+    a guide of another app is never offered (v1.80.4 #219)."""
     q = tokens(question)
     active = active_apps()
     gs = [g for g in guides() if guide_ok(c, g, active)]
     if not q or not gs:
         return []
     sc = _bm25(q, [(tokens(g['title']['en']) * 3 + tokens(g['words']), 1.0) for g in gs])
-    return [g for s, g in sorted(zip(sc, gs), key=lambda x: -x[0]) if s > 0.5][:n]
+    own = {t for t in q if t not in GENERIC}
+    out = []
+    for s_, g in sorted(zip(sc, gs), key=lambda x: -x[0]):
+        if s_ <= 0.5:
+            continue
+        if not (own & set(tokens(g['title']['en']) + tokens(g['words']))):
+            continue
+        ga = g.get('app') or ''
+        if app and ga and ga != app and not (app in HR_APPS and ga in HR_APPS):
+            continue
+        out.append(g)
+    return out[:n]
 
 
 def find_news(question, n=2):

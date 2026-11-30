@@ -14,9 +14,23 @@ from django.db import transaction
 from .engine import AppError, company_industry, now, user_name
 
 
+def pick(app, code):
+    """the pack suggested for the company: the app's own rule when it has one (v1.93.1: Accounting follows the company's
+    country – a UAE company got "General (no VAT)" and no VAT codes), else its industry map"""
+    fn = getattr(app, 'suggest_pack', None)
+    if fn is not None:
+        try:
+            got = fn(code)
+            if got in app.packs:
+                return got
+        except Exception:   # noqa: BLE001
+            pass
+    return app.industry_from_company.get(code, 'general')
+
+
 def suggested(app):
     code, label = company_industry()
-    return code, label, app.industry_from_company.get(code, 'general')
+    return code, label, pick(app, code)
 
 
 def summary(app, code):
@@ -105,7 +119,17 @@ def activate(app, code, user):
         forget_tables()
     except Exception:
         pass
+    if app.label in ERP_APPS:   # v1.101.2 the ERP apps sell and buy items: the country's tax codes, units and payment terms are loaded with them
+        try:
+            from ZeoMasters.seed import country_code, seed
+            seed(country_code(), user)
+        except Exception:   # noqa: BLE001
+            import logging
+            logging.getLogger(__name__).exception('masters seed on activation of %s', app.label)
     return added
+
+
+ERP_APPS = ('ZeoLedger', 'ZeoAccounting', 'ZeoSales', 'ZeoPurchase', 'ZeoInventory', 'ZeoPOS', 'ZeoGarage', 'ZeoMfg', 'ZeoJobCost', 'ZeoProjects')
 
 
 def to_review(app):

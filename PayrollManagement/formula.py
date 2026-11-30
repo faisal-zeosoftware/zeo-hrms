@@ -49,6 +49,7 @@ VARIABLES = {
     'encashed_days': 'Leave encashed at the leave reset (old rules)',
     'leave_encashment_amount': 'Approved leave encashment not paid yet (Leave encashment approvals)',
     'expense_reimbursement_amount': 'Approved expense reports to be reimbursed with payroll',
+    'sales_commission_amount': 'Approved sales commission statements not paid yet',
     'asset_recovery_amount': 'Asset damage / loss recovery instalments due (deduct with a deduction component)',
     'daily_wage': 'Basic salary ÷ 30',
     'per_year_days': 'Gratuity days per year of service (gratuity table)',

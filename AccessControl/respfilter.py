@@ -124,6 +124,11 @@ def apply(request, view, response):
     c = ctx(request)
     if c.admin:
         return response
+    try:   # v1.105.2 Settings › Field access: the fields hidden from this user, on the screens that are not app kit / REST serializers
+        from .fieldaccess import filter_answer
+        filter_answer(request, view, data)
+    except Exception:
+        log.exception('field access')
     try:
         from EmpManagement.models import emp_master
         if view_model(view) is emp_master and 'view_emp_master' not in c.codes:
@@ -144,6 +149,11 @@ def apply(request, view, response):
 
 
 def install():
+    try:   # v1.105.2 Settings › Field access on every ModelSerializer
+        from .fieldaccess import install as _fa
+        _fa()
+    except Exception:
+        log.exception('field access install')
     from rest_framework.views import APIView
     if getattr(APIView, '_zeo_respfilter', False):
         return

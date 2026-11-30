@@ -32,8 +32,8 @@ app = App(
            ('ZeoProperty', 'Property', 'Assets and locations can be placed in Property buildings and units.')),
     page=PAGE,
 )
-app.settings_fields = ('currency', 'fiscal_year_start', 'capitalise_threshold', 'convention', 'label_size', 'label_title', 'checkout_days',
-                       'audit_approval', 'maintenance_sync')
+app.settings_fields = ('currency', 'fiscal_year_start', 'capitalise_threshold', 'convention', 'dispose_charge', 'sale_tax', 'label_size', 'label_title',
+                       'checkout_days', 'audit_approval', 'maintenance_sync')   # v1.105.6 dispose_charge, sale_tax
 
 MGR = ('ast_manager',)
 COORD = ('ast_manager', 'ast_coordinator')
@@ -94,6 +94,8 @@ def card_check(o, request, old):
         raise AppError('The residual value is more than the cost.', 'residual_value')
     if o.parent_id and (o.parent_id == o.pk or (o.pk and o.parent.parent_id == o.pk)):
         raise AppError('An asset cannot be a part of itself.', 'parent')
+    if o.method == 'units' and not (o.total_units and o.total_units > 0):   # v1.105.6
+        raise AppError('Enter the units over its life (hours, km …) for depreciation by units of use.', 'total_units')
     if o.ownership == 'leased' and not o.lessor:
         raise AppError('Enter the lessor of a leased asset.', 'lessor')
     if old is not None and (old.accumulated != o.accumulated or old.depreciated_to != o.depreciated_to) \
@@ -272,6 +274,8 @@ def a_capitalise(o, request, f):
                                                                          depreciation_start=upd.get('depreciation_start') or o.depreciation_start)
         AssetCard.objects.filter(pk=o.pk).update(**upd)
         uncapitalised(o).update(capitalised=True)
+        if add and o.in_books and f.s('account').strip():   # v1.105.6 the additions into the books (from the account they were booked on)
+            SV.ledger('post_addition', AssetCard.objects.get(pk=o.pk), add, f.s('account').strip(), on, o.code, request.user)
     SV.S().log_event(o.hr_asset_id, 'capitalised', f'Capitalised in Asset Management on {on:%d/%m/%Y}: cost {cur()} {cost}', request.user)
     app.event('asset', o.pk, f'Capitalised on {d(on)} – cost {cur()} {cost:,.2f}' + (f' (added {cur()} {add:,.2f})' if add else ''), request.user)
     return SV.refresh(AssetCard.objects.get(pk=o.pk))
@@ -282,7 +286,10 @@ def a_dispose(o, request, f):
     if not method:
         raise AppError('Choose how the asset is disposed of.', 'method')
     with SV.hr_errors():
-        x = SV.S().request_disposal(o.hr_asset, request.user, method=method, disposal_date=f.dt('date'), value=f.n('value', 0), buyer=f.s('buyer'), reason=f.s('reason'))
+        x = SV.S().request_disposal(o.hr_asset, request.user, method=method, disposal_date=f.dt('date'), value=f.n('value', 0),
+                                    buyer=f.s('buyer') or (str(Partner().objects.filter(pk=f.i('customer')).first() or '') if f.s('customer') else ''), reason=f.s('reason'))
+    if f.s('customer'):   # v1.105.6 the customer: Accounting makes the invoice when the sale is approved
+        Disposal().objects.filter(pk=x.pk).update(buyer_partner_id=f.i('customer'))
     app.event('asset', o.pk, f'Disposal {x.number} requested ({x.get_method_display().lower()}), book value {cur()} {x.book_value}', request.user)
     app.tell(app.users_with_role('ast_manager'), f'Approve disposal {x.number}', f'{o.code} {o.name}: {x.reason}', 'asset', o.pk, f'{o.code} {o.name}',
              PAGE + f'r/asset/{o.pk}', summary=f'Approve disposal {x.number} of {o.code}')
@@ -341,22 +348,123 @@ def card_can(states, *roles):
 
 
 R = app.reg
+# ------------------------------------------------------------------ v1.105.6 the books, impairment, part disposal, meter readings
+def Partner():
+    return djapps.get_model('ZeoMasters', 'Partner')
+
+
+app.option('customers', lambda: Partner().objects.all(), lambda x: str(x), ('name', 'number'))
+
+
+def a_impair(o, request, f):
+    on, val = f.dt('date') or today(), f.n('value')
+    if val is None or val < 0:
+        raise AppError('Enter the recoverable amount (0 or more).', 'value')
+    with transaction.atomic():
+        rv = None
+        try:
+            from ZeoLedger.models import AssetReval
+            from ZeoLedger import group as G
+            if G.asset_gl_on():
+                rv = AssetReval.objects.create(date=on, card_id=o.pk, new_value=val, kind='impairment', note=f.s('reason')[:255])
+                try:
+                    G.post_revaluation(rv, request.user)
+                except Exception as ex:   # noqa: BLE001
+                    raise AppError(f'Accounting: {getattr(ex, "message", ex)}', 'value')
+        except ImportError:
+            pass
+        if rv is None:   # no books: the card alone
+            nb = SV.nbv(o)
+            diff = SV.money(val) - nb
+            if not diff:
+                raise AppError(f'The recoverable amount equals the book value ({nb:,.2f}).', 'value')
+            AssetCard.objects.filter(pk=o.pk).update(value_adjust=SV.money(o.value_adjust) + diff, book_value=SV.money(val))
+    o = AssetCard.objects.get(pk=o.pk)
+    app.event('asset', o.pk, f'Impairment on {d(on)}: book value now {cur()} {SV.nbv(o):,.2f} – {f.s("reason")}', request.user)
+    SV.S().log_event(o.hr_asset_id, 'impaired', f'Impaired on {on:%d/%m/%Y} to {val}: {f.s("reason")}', request.user)
+    return o
+
+
+def a_post_books(o, request, f):
+    e = SV.ledger('post_to_books', o, f.s('account').strip(), f.dt('date') or today(), request.user)
+    if e is None:
+        raise AppError('Accounting\'s "Fixed assets in the books" is off.')
+    AssetCard.objects.filter(pk=o.pk).update(in_books=True)
+    app.event('asset', o.pk, f'Posted to the books: journal {e.number}', request.user)
+    return {'message': f'In the books – journal {e.number}.'}
+
+
+def a_mark_books(o, request, f):
+    AssetCard.objects.filter(pk=o.pk).update(in_books=True)
+    app.event('asset', o.pk, 'Marked as already in the books', request.user)
+    return AssetCard.objects.get(pk=o.pk)
+
+
+def a_partial(o, request, f):
+    from .models import PartDisposal
+    on, pct = f.dt('date') or today(), f.n('percent')
+    method = f.s('method') or 'sale'
+    value = SV.money(f.n('value') or 0)
+    if pct is None or not (0 < pct < 100):
+        raise AppError('The share is more than 0 and less than 100 % (all of it: Dispose).', 'percent')
+    if method == 'sale' and value <= 0:
+        raise AppError('Enter the sale value.', 'value')
+    if method != 'sale' and value:
+        raise AppError('A scrap or write-off has no sale value.', 'value')
+    if not f.s('reason'):
+        raise AppError('Give the reason.', 'reason')
+    with transaction.atomic():
+        c = SV.before_disposal(o.hr_asset_id, on, request.user) or o
+        c = AssetCard.objects.select_for_update().get(pk=c.pk)
+        k = Decimal(pct) / 100
+        cost_out, adj_out, acc_out = SV.money(c.purchase_cost * k), SV.money(c.value_adjust * k), SV.money(c.accumulated * k)
+        gain = value - (cost_out + adj_out - acc_out)
+        cust = f.i('customer') if f.s('customer') else None
+        pd = PartDisposal.objects.create(number=app.next_number('part_disposal', 'PDS'), card=c, date=on, percent=pct, method=method, value=value,
+                                         customer_id=cust, reason=f.s('reason')[:255], cost_out=cost_out, adjust_out=adj_out, acc_out=acc_out, gain_loss=gain)
+        posted = SV.ledger('post_part_disposal', pd)
+        if posted:
+            e, inv = posted
+            pd.entry_id, pd.invoice_id = e.pk, inv.pk if inv else None
+            pd.save(update_fields=['entry_id', 'invoice_id'])
+        cost = SV.money(c.purchase_cost) - cost_out
+        res = SV.money(Decimal(c.residual_value) * (1 - k))
+        AssetCard.objects.filter(pk=c.pk).update(purchase_cost=cost, value_adjust=SV.money(c.value_adjust) - adj_out, accumulated=SV.money(c.accumulated) - acc_out,
+                                                residual_value=res, book_value=cost + SV.money(c.value_adjust) - adj_out - (SV.money(c.accumulated) - acc_out))
+        SV.Profile().objects.filter(asset_id=c.hr_asset_id).update(purchase_cost=cost, salvage_value=res)
+    app.event('asset', o.pk, f'Part disposal {pd.number}: {pct:g} % ({method}), value {cur()} {value:,.2f}, '
+                             + ('gain' if gain >= 0 else 'loss') + f' {cur()} {abs(gain):,.2f}', request.user)
+    return {'message': f'{pd.number}: {pct:g} % disposed – ' + ('gain' if gain >= 0 else 'loss') + f' {abs(gain):,.2f}.'}
+
+
+def a_reading(o, request, f):
+    from .models import UsageReading
+    on, val = f.dt('date') or today(), f.n('reading')
+    last = UsageReading.objects.filter(card=o, date__lte=on).order_by('-date', '-id').first()
+    if val is None or (last and val < last.reading) or (o.units_start is not None and val < o.units_start):
+        raise AppError('The meter cannot go back.', 'reading')
+    UsageReading.objects.create(card=o, date=on, reading=val, note=f.s('note')[:200])
+    app.event('asset', o.pk, f'Meter {val:g} {o.unit_label} on {d(on)}', request.user)
+    return AssetCard.objects.get(pk=o.pk)
+
+
 R(Reg('asset', AssetCard, 'Asset', 'Assets', 'Assets',
       cols=('code', 'name', 'category', 'status', 'holder', 'location', 'condition', 'criticality', 'due_back', 'book_value'),
       form=('name', 'category', 'serial_number', 'model_no', 'manufacturer', 'specification', 'criticality', 'condition', 'location', 'parent',
             'purchase_date', 'purchase_cost', 'supplier', 'invoice_no', 'purchase_order', 'warranty_end', 'ownership', 'lessor', 'lease_end',
             'barcode', 'rfid_tag', 'gps_device', 'method', 'life_months', 'residual_value', 'declining_rate', 'depreciation_start',
-            'accumulated', 'depreciated_to', 'mnt_asset_id', 'property_unit_id', 'notes'),
+            'total_units', 'unit_label', 'units_start', 'accumulated', 'depreciated_to', 'mnt_asset_id', 'property_unit_id', 'notes'),
       manage=COORD + ('ast_finance',), view=VIEW, own=(('holder_employee', 'emp'),),
-      restricted=('purchase_cost', 'residual_value', 'declining_rate', 'accumulated', 'book_value', 'depreciated_to'),
+      restricted=('purchase_cost', 'residual_value', 'declining_rate', 'accumulated', 'book_value', 'depreciated_to', 'value_adjust'),
       can_restricted=lambda r, o: app.is_admin(r) or app.any(r, *FIN),
       search=('code', 'name', 'serial_number', 'barcode', 'rfid_tag', 'holder', 'model_no'),
       filters=('status', 'category', 'location', 'criticality', 'condition', 'ownership', 'holder_employee'),
       title='name', subtitle='code', defaults=card_defaults, check=card_check, saver=card_saver, edit_when=lambda o: o.status != 'disposed',
       links={'mnt_asset_id': 'maintenance.assets', 'property_unit_id': 'property.units'}, extra=card_extra,
-      info=('code', 'holder_employee', 'due_back', 'capitalised_on', 'last_audited_on', 'last_latitude', 'last_longitude', 'last_seen_at', 'hr_asset'),
+      info=('code', 'holder_employee', 'due_back', 'capitalised_on', 'last_audited_on', 'last_latitude', 'last_longitude', 'last_seen_at', 'hr_asset',
+            'value_adjust', 'book_value', 'in_books', 'units_done'),
       children=(('Movements', 'movement', 'card'), ('Reservations', 'reservation', 'card'), ('Parts and components', 'asset', 'parent'),
-                ('Capital costs', 'capital_cost', 'card')),
+                ('Capital costs', 'capital_cost', 'card'), ('Meter readings', 'reading', 'card'), ('Part disposals', 'part_disposal', 'card')),
       actions=[Act('check_out', 'Check out', a_check_out, card_can(('available',), *COORD), style='primary',
                    fields=(('to', 'Give to', TO, True), ('employee', 'Employee / custodian', 'opt:employees', False), ('department', 'Department', 'opt:departments', False),
                            ('location', 'Location', 'opt:locations', False), ('due_back', 'Due back', 'date', False), ('note', 'Note', 'text', False))),
@@ -385,14 +493,30 @@ R(Reg('asset', AssetCard, 'Asset', 'Assets', 'Assets',
                Act('cwip', 'Mark as under construction', a_cwip, lambda o, r: o.status == 'available' and not o.accumulated and app.any(r, *FIN),
                    confirm='The asset will not be depreciated until it is capitalised.'),
                Act('capitalise', 'Capitalise', a_capitalise, lambda o, r: (o.status == 'cwip' or uncapitalised(o).exists()) and app.any(r, *FIN), style='primary',
-                   fields=(('date', 'Capitalisation date', 'date', True), ('depreciation_start', 'Depreciation starts', 'date', False))),
+                   fields=(('date', 'Capitalisation date', 'date', True), ('depreciation_start', 'Depreciation starts', 'date', False),
+                           ('account', 'Books: account the costs were booked on (CWIP, a clearing) – empty: already on the asset account', 'text', False))),
                Act('dispose', 'Dispose', a_dispose, lambda o, r: o.status in ('available', 'lost', 'cwip') and pending(Disposal, o) is None and app.any(r, *FIN), style='danger',
                    fields=(('method', 'Method', 'choice:sale=Sale|scrap=Scrap|donate=Donation|write_off=Write-off', True), ('date', 'Disposal date', 'date', True),
-                           ('value', 'Sale value', 'decimal', False), ('buyer', 'Buyer', 'text', False), ('reason', 'Reason', 'text', True))),
+                           ('value', 'Sale value (before VAT)', 'decimal', False), ('buyer', 'Buyer', 'text', False),
+                           ('customer', 'Customer (Accounting makes the invoice)', 'opt:customers', False), ('reason', 'Reason', 'text', True))),
                Act('approve_disposal', 'Approve disposal', a_decide_disposal(True), lambda o, r: pending(Disposal, o) is not None and app.any(r, *MGR),
                    style='primary', fields=(('note', 'Note', 'text', False),)),
                Act('reject_disposal', 'Reject disposal', a_decide_disposal(False), lambda o, r: pending(Disposal, o) is not None and app.any(r, *MGR),
-                   style='danger', fields=(('note', 'Reason', 'text', True),))],
+                   style='danger', fields=(('note', 'Reason', 'text', True),)),
+               # v1.105.6 the books, impairment, part disposal, meter readings
+               Act('impair', 'Impairment', a_impair, lambda o, r: o.status not in ('disposed',) and app.any(r, *FIN), style='danger',
+                   fields=(('date', 'Date', 'date', True), ('value', 'Recoverable amount (the new book value)', 'decimal', True), ('reason', 'Reason', 'text', True)),
+                   confirm='The book value comes down to the recoverable amount (a reversal: up to what was impaired before); depreciation goes on from it.'),
+               Act('post_books', 'Post to the books', a_post_books, lambda o, r: not o.in_books and o.status != 'disposed' and SV.gl_on() and app.any(r, *FIN),
+                   fields=(('date', 'Date', 'date', True), ('account', 'Account to credit (opening balances, a clearing or supplier account) – code', 'text', True))),
+               Act('mark_books', 'Already in the books', a_mark_books, lambda o, r: not o.in_books and o.status != 'disposed' and app.any(r, *FIN),
+                   confirm='Only when its cost is already in the ledger (a journal or an opening balance entered there).'),
+               Act('partial', 'Part disposal', a_partial, lambda o, r: o.status in ('available', 'lost', 'maintenance') and app.any(r, *MGR), style='danger',
+                   fields=(('date', 'Date', 'date', True), ('percent', 'Share disposed %', 'decimal', True),
+                           ('method', 'Method', 'choice:sale=Sale|scrap=Scrap|write_off=Write-off', True), ('value', 'Sale value (before VAT)', 'decimal', False),
+                           ('customer', 'Customer (Accounting makes the invoice)', 'opt:customers', False), ('reason', 'Reason', 'text', True))),
+               Act('reading', 'Meter reading', a_reading, lambda o, r: o.method == 'units' and o.status != 'disposed' and app.any(r, *COORD),
+                   fields=(('date', 'Date', 'date', True), ('reading', 'Meter', 'decimal', True), ('note', 'Note', 'text', False)))],
       help='Every asset of the company – the same assets as HR → Assets. Check out, move, transfer, reserve, check, capitalise and dispose.'))
 
 R(Reg('movement', Movement, 'Movement', 'Movements', 'Assets', cols=('on', 'card', 'kind', 'from_text', 'to_text', 'employee', 'due_back', 'condition', 'note', 'by'),
@@ -615,6 +739,19 @@ R(Reg('capital_cost', CapitalCost, 'Capital cost', 'Capital costs', 'Finance', c
       help='Costs of an asset under construction, or additions to an asset. They join the cost when the asset is capitalised.'))
 
 
+from .models import PartDisposal, UsageReading   # noqa: E402  v1.105.6
+R(Reg('reading', UsageReading, 'Meter reading', 'Meter readings', 'Finance', cols=('card', 'date', 'reading', 'note'), form=('card', 'date', 'reading', 'note'),
+      manage=COORD, view=VIEW, child_of='card', create='none', search=('card__code', 'note'), filters=('card',), title='date', subtitle='card',
+      edit_when=lambda o: False, files=False,
+      help='Meter readings (hours, km …) of assets depreciated by units of use – the asset\'s "Meter reading" adds one; the run uses the last one of the period.'))
+R(Reg('part_disposal', PartDisposal, 'Part disposal', 'Part disposals', 'Finance',
+      cols=('number', 'date', 'card', 'percent', 'method', 'value', 'cost_out', 'acc_out', 'gain_loss'),
+      form=('card', 'date', 'percent', 'method', 'value', 'customer', 'reason'), manage=(), view=VIEW, create='none', child_of='card',
+      search=('number', 'card__code', 'reason'), filters=('method', 'card'), title='number', subtitle='card', edit_when=lambda o: False, files=False,
+      info=('cost_out', 'adjust_out', 'acc_out', 'gain_loss', 'entry_id', 'invoice_id'),
+      help='Part of an asset sold or scrapped (the asset\'s "Part disposal"): that share of its cost, revaluations and depreciation left the books.'))
+
+
 def run_check(o, request, old):
     if o.period_to < o.period_from:
         raise AppError('"To" is before "From".', 'period_to')
@@ -640,13 +777,16 @@ def run_cards(o):
 
 def dep_calculate(o, request, f):
     s = app.settings()
+    SV.fill_category_accounts()   # v1.105.6 the standard chart's accounts on categories left without them
     lines = []
     for c in run_cards(o):
-        months, opening, amount, closing = SV.depreciation_for(c, o.period_from, o.period_to, s)
+        det = {}
+        months, opening, amount, closing = SV.depreciation_for(c, o.period_from, o.period_to, s, detail=det)
         if amount <= 0:
             continue
         lines.append(DepreciationLine(run=o, card=c, category=c.category, months=months, opening=opening, amount=amount, closing=closing,
-                                      gl_expense=c.category.gl_expense, gl_accumulated=c.category.gl_accumulated))
+                                      gl_expense=c.category.gl_expense, gl_accumulated=c.category.gl_accumulated, units=det.get('units'),
+                                      reading=det.get('reading')))
     with transaction.atomic():
         o.lines.all().delete()
         DepreciationLine.objects.bulk_create(lines)
@@ -660,16 +800,8 @@ def dep_post(o, request, f):
     if not o.lines.exists():
         raise AppError('Calculate the run first – there is nothing to post.')
     with transaction.atomic():
-        for ln in o.lines.select_related('card'):
-            c = AssetCard.objects.select_for_update().get(pk=ln.card_id)
-            if c.depreciated_to and c.depreciated_to >= o.period_from:
-                raise AppError(f'{c.code} is already depreciated up to {d(c.depreciated_to)}. Calculate the run again.')
-            c.accumulated = SV.money(c.accumulated) + ln.amount
-            c.book_value, c.depreciated_to = ln.closing, o.period_to
-            c.save(update_fields=['accumulated', 'book_value', 'depreciated_to'])
-        o.status, o.posted_at, o.posted_by = 'posted', now(), request.user
-        o.save()
-    app.event('depreciation', o.pk, f'Posted and locked by {user_name(request.user)}: {cur()} {o.total:,.2f}', request.user)
+        gl = SV.post_run(o, request.user)   # v1.105.6 one place for posting (also the run up to a disposal date)
+    app.event('depreciation', o.pk, f'Posted and locked by {user_name(request.user)}: {cur()} {o.total:,.2f}' + (f' – journal {gl.number}' if gl else ''), request.user)
     return o
 
 
@@ -681,15 +813,55 @@ def dep_reverse(o, request, f):
         for ln in o.lines.select_related('card'):
             c = AssetCard.objects.select_for_update().get(pk=ln.card_id)
             c.accumulated = max(SV.money(c.accumulated) - ln.amount, Decimal(0))
-            c.book_value = SV.money(c.purchase_cost) - c.accumulated
+            c.book_value = SV.nbv(c)
             prev = DepreciationLine.objects.filter(card=c, run__status='posted').exclude(run=o).order_by('-run__period_to').first()
             c.depreciated_to = prev.run.period_to if prev else None
-            c.save(update_fields=['accumulated', 'book_value', 'depreciated_to'])
+            if ln.reading is not None:   # v1.105.6 the meter back to where the run before left it
+                prevu = DepreciationLine.objects.filter(card=c, run__status='posted', reading__isnull=False).exclude(run=o).order_by('-run__period_to').first()
+                c.units_done = prevu.reading if prevu else None
+            c.save(update_fields=['accumulated', 'book_value', 'depreciated_to', 'units_done'])
         o.status = 'reversed'
         o.note = (f.s('note') or o.note)[:255]
         o.save()
+        _ledger('reverse_depreciation', o, request.user)   # v1.83.1.3
     app.event('depreciation', o.pk, f'Reversed by {user_name(request.user)}' + (f': {f.s("note")}' if f.s('note') else ''), request.user)
     return o
+
+
+def _ledger(fn, *a):
+    """v1.83.1.3 Accounting posts the fixed-asset journals itself when its feature "Fixed assets in the books" is on"""
+    try:
+        from ZeoLedger import group as G, services as LS
+    except Exception:   # noqa: BLE001 – Accounting not installed
+        return None
+    if not G.asset_gl_on():
+        return None
+    try:
+        return getattr(G, fn)(*a)
+    except LS.LedgerError as ex:
+        raise AppError(f'Accounting: {ex.message}')
+
+
+def h_card_from_bill(*, category_id, name, cost, on, supplier_id=None, invoice_no='', branch_id=None, note='', user=None, serial=''):
+    """v1.83.1.3 an asset card for a line of a supplier bill (Accounting › bill › Make asset cards); v1.105.6 with its serial number, in the books
+    (the bill put its cost there)"""
+    c = AssetCard(category_id=category_id, name=name, purchase_date=on, purchase_cost=cost, supplier_partner_id=supplier_id, invoice_no=invoice_no[:60],
+                  branch_id=branch_id, notes=note, serial_number=(serial or '')[:100], in_books=True)
+    if supplier_id:
+        from ZeoMasters.models import Partner
+        c.supplier = str(Partner.objects.filter(pk=supplier_id).first() or '')[:150]
+    SV.apply_category_defaults(c)
+    c.capitalised_on = on
+    card_check(c, None, None)
+    with SV.hr_errors(), SV.busy():
+        SV.write_through(c, user)
+        c.save()
+    c = SV.refresh(c) or c
+    app.event('asset', c.pk, f'Made from the supplier bill {invoice_no}', user)
+    return {'id': c.pk, 'code': c.code}
+
+
+app.hooks.update({'card_from_bill': h_card_from_bill})
 
 
 def journal(o):
@@ -747,6 +919,17 @@ R(Reg('location', Location, 'Location', 'Locations', 'Setup', cols=('code', 'nam
 
 
 def cat_saver(o, request, creating, old):
+    if o.capitalise and not (o.gl_asset and o.gl_accumulated and o.gl_expense):   # v1.105.6 the standard chart's accounts when left empty
+        SV.fill_category_accounts([o]) if o.pk else None
+        if not o.pk:
+            a, acc, exp = SV.account_for(o.code)
+            try:
+                codes = set(djapps.get_model('ZeoLedger', 'GLAccount').objects.filter(code__in=(a, acc, exp)).values_list('code', flat=True))
+            except LookupError:
+                codes = set()
+            o.gl_asset = o.gl_asset or (a if a in codes else '')
+            o.gl_accumulated = o.gl_accumulated or (acc if acc in codes else '')
+            o.gl_expense = o.gl_expense or (exp if exp in codes else '')
     o.save()
     with SV.hr_errors():
         SV.ensure_hr_type(o)
@@ -857,3 +1040,22 @@ def daily():
 app.dashboard, app.my_work, app.daily = dashboard, my_work, daily
 
 from . import app2  # noqa: E402,F401  v1.34.0 release 2: maintenance, helpdesk, spare parts
+
+
+# ------------------------------------------------------------------ v1.101.2 Settings › Features: a simple start (keep this block last)
+# A new company sees the asset register, movements, asset counts, depreciation, locations and categories. Reservations, capital costs,
+# maintenance, the helpdesk and spare parts are features (Settings › Features); a company that already uses one keeps it.
+from zeo.appkit.features import Feature as _F, regs_used as _used   # noqa: E402
+
+app.features = [
+    _F('reservations', 'Asset reservations', 'Assets', 'Book an asset (a car, a laptop, a projector) for dates.', regs=('reservation',), in_use=_used(app, 'reservation')),
+    _F('capital_costs', 'Capital costs', 'Finance', 'Costs added to an asset after purchase (upgrades, installation) and capitalised.', regs=('capital_cost',),
+       in_use=_used(app, 'capital_cost')),
+    _F('maintenance', 'Maintenance of assets', 'Maintenance', 'Work orders and preventive plans for the assets, teams and activities.',
+       regs=('work_order', 'plan', 'team', 'activity'), in_use=_used(app, 'work_order', 'plan')),
+    _F('helpdesk', 'Helpdesk', 'Maintenance', 'Tickets raised for assets with response and fix times (SLA).', regs=('ticket', 'sla', 'team'),
+       in_use=_used(app, 'ticket')),
+    _F('spare_parts', 'Spare parts', 'Maintenance', 'Spare parts with stock by store, movements, requests and counts.',
+       regs=('part', 'stock', 'stock_move', 'part_request', 'part_request_line', 'stock_count', 'stock_count_line'), in_use=_used(app, 'part', 'part_request')),
+]
+app.presets = {'all': ('Everything', tuple(f.key for f in app.features))}

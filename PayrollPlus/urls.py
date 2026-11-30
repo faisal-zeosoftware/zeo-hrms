@@ -3,6 +3,7 @@ from django.urls import include, path
 from rest_framework.routers import DefaultRouter
 
 from . import views as V
+from . import formula_ask as FA   # v1.80.1 (#211)
 from . import workspace as WS   # v1.62.0 payroll
 from . import air_tickets as AT   # v1.62.0 air ticket
 from . import air_rules_views as ATR   # v1.66.0 (items 118–123) air ticket rules
@@ -12,6 +13,7 @@ from . import effective_views as EFV   # v1.67.12 (effective)
 from . import accrual_views as AC   # v1.62.7 (item 18) accrue now – pay later
 from . import monthly_input_views as MIV   # v1.62.11 (item 18b) monthly inputs grid, bulk opening balances
 from . import payctl_views as PCV   # v1.62.11 (items 228, 231) payroll controls
+from . import payrule_views as PRV   # v1.79.8 (#209) payroll rule options
 from . import bulk_settlement as BS   # v1.62.11 (item 230) bulk final settlement
 from . import branch_schemes as BSC   # v1.62.11 (item 229) ADPF / DIFC DEWS per branch
 from . import bankfile_views as BF   # v1.62.11 (item 227) bank file layouts
@@ -25,6 +27,7 @@ router.register(r'statutory', V.StatutoryViewSet, basename='statutory')   # v1.3
 urlpatterns = [
     path('api/', include(router.urls)),
     path('api/settings/', V.SettingsView.as_view()),
+    path('api/formula-ask/', FA.FormulaAskView.as_view()),   # v1.80.1 (#211) Ask ZEO in the formula writer
     path('api/run-progress/', RPV2.RunProgressView.as_view()),                 # v1.75.1
     path('api/run-progress/continue/<int:pk>/', RPV2.RunContinueView.as_view()),   # v1.75.1
     path('api/rule-versions/', EFV.RuleVersionsView.as_view()),               # v1.67.12 (effective, item 64)
@@ -123,6 +126,8 @@ urlpatterns = [
     path('api/monthly-inputs/import/', MIV.MonthlyInputsImportView.as_view()),
     path('api/monthly-inputs/components/', MIV.MonthlyInputComponentsView.as_view()),
     path('api/monthly-inputs/components/<int:pk>/', MIV.MonthlyInputComponentView.as_view()),
+    path('api/pay-rules/', PRV.PayRulesView.as_view()),                                 # v1.79.8 (#209)
+    path('api/pay-rules/<int:pk>/options/', PRV.PayRuleOptionsView.as_view()),
     path('api/payctl/settings/', PCV.SettingsView.as_view()),                          # v1.62.11 (items 228, 231)
     path('api/payctl/holds/', PCV.HoldsView.as_view()),
     path('api/payctl/holds/<int:pk>/<str:action>/', PCV.HoldView.as_view()),

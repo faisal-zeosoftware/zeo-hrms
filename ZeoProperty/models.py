@@ -1102,3 +1102,265 @@ class PurchaseOrder(models.Model):
 
     def __str__(self):   # v1.73.21 the order number in lists, the inbox and Home (was "PurchaseOrder object (14)")
         return f"{self.number or 'PO'} – {self.description}"[:120]
+
+
+# ================================================================== v1.105.2 – the gaps of the UAE review (gap review of 29 Nov 2026)
+EMIRATES = (('AZ', 'Abu Dhabi'), ('DU', 'Dubai'), ('SH', 'Sharjah'), ('AJ', 'Ajman'), ('UQ', 'Umm Al Quwain'), ('RK', 'Ras Al Khaimah'), ('FU', 'Fujairah'))
+VAT_TREATMENTS = (('', 'From the unit'), ('SR', 'Standard rated 5 %'), ('ZR', 'Zero rated'), ('EX', 'Exempt'), ('OS', 'Out of scope'))
+CHARGE_KINDS_V2 = CHARGE_KINDS + (('government', 'Government fee (passed on)'),)
+ChargeType._meta.get_field('kind').choices = CHARGE_KINDS_V2
+Receipt._meta.get_field('method').choices = PAY_METHODS + (('credit', 'Credit note'), ('online', 'Online payment'), ('deposit', 'Security deposit applied'))
+
+_NEW_FIELDS = {
+    Building: [
+        ('emirate', models.CharField(max_length=2, blank=True, choices=EMIRATES, help_text='Place of supply on the VAT return and the e-invoice')),
+        ('community', models.CharField('community / area', max_length=100, blank=True)),
+        ('rera_project_no', models.CharField('RERA / DLD project no.', max_length=40, blank=True)),
+        ('oa_name', models.CharField('owners association', max_length=120, blank=True)),
+        ('mollak_ref', models.CharField('Mollak / OA reference', max_length=40, blank=True)),
+    ],
+    Unit: [
+        ('vat_use', models.CharField('VAT use', max_length=12, blank=True, choices=(('', 'From the unit type'), ('residential', 'Residential'), ('commercial', 'Commercial'),
+                                                                                     ('serviced', 'Serviced / hotel apartment'), ('land', 'Bare land')))),
+        ('completed_on', models.DateField('building completed on', null=True, blank=True, help_text='First supply of a new residential unit within 3 years: zero rated')),
+        ('title_deed_no', models.CharField('title deed no.', max_length=40, blank=True)),
+        ('oqood_no', models.CharField('Oqood (off-plan registration) no.', max_length=40, blank=True)),
+        ('premise_no', models.CharField('DEWA / utility premise no.', max_length=40, blank=True)),
+        ('holiday_home', models.BooleanField('holiday home (short stays)', default=False)),
+        ('permit_no', models.CharField('holiday home permit no. (DET)', max_length=40, blank=True)),
+        ('permit_expiry', models.DateField('holiday home permit expiry', null=True, blank=True)),
+    ],
+    Party: [
+        ('blacklisted', models.BooleanField('blacklisted', default=False)),
+        ('blacklist_reason', models.CharField(max_length=200, blank=True)),
+        ('screening', models.CharField('screening', max_length=8, blank=True, choices=(('', 'Not screened'), ('pending', 'Pending'), ('clear', 'Clear'), ('flagged', 'Flagged')))),
+        ('screening_ref', models.CharField('screening / credit report ref.', max_length=60, blank=True)),
+        ('screened_on', models.DateField(null=True, blank=True)),
+        ('trn', models.CharField('TRN (VAT registration no.)', max_length=20, blank=True, help_text='On the tax invoice of a VAT-registered tenant or buyer')),
+    ],
+    Agreement: [
+        ('fee_vat', models.BooleanField('VAT on management and leasing fees', default=True)),
+    ],
+    OwnerStatement: [
+        ('fee_vat', models.DecimalField('VAT on the fees', default=0, **MONEY)),
+        ('ledger_ref', models.CharField('Accounting entry', max_length=40, blank=True)),
+    ],
+    Lease: [
+        ('index_rent', models.DecimalField('average market rent (rental index)', null=True, blank=True, **MONEY)),
+        ('allowed_increase', models.DecimalField('allowed increase % (rental index)', null=True, blank=True, max_digits=5, decimal_places=2)),
+        ('terms_notice_on', models.DateField('notice of new terms sent on', null=True, blank=True)),
+        ('eviction_notice_on', models.DateField('eviction notice served on', null=True, blank=True)),
+        ('eviction_reason', models.CharField(max_length=200, blank=True)),
+    ],
+    SaleContract: [
+        ('dld_fee_percent', models.DecimalField('DLD transfer fee %', default=4, max_digits=5, decimal_places=2)),
+        ('dld_fee_by', models.CharField('transfer fee paid by', max_length=6, default='buyer', choices=(('buyer', 'Buyer'), ('seller', 'Seller (us)'), ('split', 'Half each'), ('none', 'Not applicable')))),
+        ('oqood_no', models.CharField('Oqood no.', max_length=40, blank=True)),
+        ('title_deed_no', models.CharField('title deed no.', max_length=40, blank=True)),
+        ('noc_on', models.DateField('developer NOC issued on', null=True, blank=True)),
+        ('mortgage_bank', models.CharField(max_length=80, blank=True)),
+        ('mortgage_amount', models.DecimalField(null=True, blank=True, **MONEY)),
+        ('valuation', models.DecimalField('bank valuation', null=True, blank=True, **MONEY)),
+        ('construction_percent', models.DecimalField('construction completed %', default=0, max_digits=5, decimal_places=2)),
+        ('vat_treatment', models.CharField('VAT', max_length=2, blank=True, choices=VAT_TREATMENTS)),
+    ],
+    Bill: [
+        ('vat_treatment', models.CharField('VAT', max_length=2, blank=True, choices=VAT_TREATMENTS)),
+        ('emirate', models.CharField(max_length=2, blank=True, choices=EMIRATES)),
+        ('ledger_doc_id', models.IntegerField('invoice in Accounting', null=True, blank=True)),
+        ('milestone_percent', models.DecimalField('due at construction %', null=True, blank=True, max_digits=5, decimal_places=2)),
+    ],
+    Receipt: [
+        ('ledger_payment_id', models.IntegerField('receipt in Accounting', null=True, blank=True)),
+    ],
+    Refund: [
+        ('ledger_entry_id', models.IntegerField('entry in Accounting', null=True, blank=True)),
+    ],
+    Commission: [
+        ('ledger_entry_id', models.IntegerField('entry in Accounting', null=True, blank=True)),
+    ],
+    PurchaseOrder: [
+        ('vat_percent', models.DecimalField('VAT %', default=5, max_digits=5, decimal_places=2)),
+        ('vat', models.DecimalField('VAT', default=0, **MONEY)),
+        ('invoice_vat', models.DecimalField("VAT on the vendor's invoice", null=True, blank=True, **MONEY)),
+        ('ledger_doc_id', models.IntegerField('bill in Accounting', null=True, blank=True)),
+        ('purchase_order_id', models.IntegerField('order in Purchase', null=True, blank=True)),
+    ],
+    ServiceChargeBudget: [
+        ('kind', models.CharField(max_length=4, default='cam', choices=(('cam', 'Service charges (CAM)'), ('oa', 'Owners association (jointly owned property)')))),
+        ('rate_sqft', models.DecimalField('rate per sq ft (approved)', null=True, blank=True, max_digits=10, decimal_places=4)),
+        ('sinking_fund_percent', models.DecimalField('reserve (sinking) fund %', default=0, max_digits=5, decimal_places=2)),
+        ('approved_ref', models.CharField('RERA approval ref.', max_length=60, blank=True)),
+    ],
+    PropertySettings: [
+        ('rent_cap_rule', models.CharField('rent increase rule', max_length=6, blank=True, choices=(('', 'None'), ('dubai', 'Dubai rental index (Decree 43 of 2013)')))),
+        ('terms_notice_days', models.PositiveSmallIntegerField('notice before changing the terms at renewal (days)', default=90)),
+        ('eviction_notice_months', models.PositiveSmallIntegerField('eviction notice (months)', default=12)),
+        ('dld_fee_percent', models.DecimalField('DLD transfer fee %', default=4, max_digits=5, decimal_places=2)),
+        ('tourism_fee', models.DecimalField('Tourism Dirham per night and room', default=0, **MONEY)),
+        ('block_blacklisted', models.BooleanField('no new lease or sale for a blacklisted person', default=True)),
+        ('utility_clearance', models.BooleanField('utility final bills cleared before the deposit is refunded', default=True)),
+        ('ledger_posting', models.BooleanField('post to ZEO Accounting automatically', default=True)),
+        ('ledger_bank_journal', models.IntegerField('bank account for receipts and refunds (Accounting)', null=True, blank=True)),
+        ('ledger_accounts', models.JSONField('Accounting accounts of Property', default=dict, blank=True)),
+        ('recognise_monthly', models.BooleanField('rent income month by month (rent received in advance)', default=True)),
+    ],
+}
+for _m, _fs in _NEW_FIELDS.items():
+    for _n, _f in _fs:
+        _m.add_to_class(_n, _f)
+
+
+class RentRecognition(models.Model):
+    """v1.105.2 rent earned in a month (straight line over the lease, rent-free days spread): rent received in advance → rent income."""
+    lease = models.ForeignKey(Lease, on_delete=models.CASCADE, related_name='recognitions')
+    month = models.DateField(help_text='first day of the month')
+    days = models.PositiveSmallIntegerField(default=0)
+    amount = models.DecimalField(**MONEY)
+    entry_id = models.IntegerField('entry in Accounting', null=True, blank=True)
+    entry_number = models.CharField(max_length=30, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ['-month', 'lease_id']
+        unique_together = [('lease', 'month')]
+
+
+class Registration(models.Model):
+    """v1.105.2 government registration of a lease: Ejari (Dubai), Tawtheeq (Abu Dhabi), the municipality attestation (Sharjah, Ajman …)."""
+    branch = models.ForeignKey('OrganisationManager.brnch_mstr', **BR)
+    number = models.CharField(max_length=20, unique=True, blank=True)
+    lease = models.ForeignKey(Lease, on_delete=models.PROTECT, related_name='registrations')
+    kind = models.CharField(max_length=10, default='ejari', choices=(('ejari', 'Ejari (Dubai)'), ('tawtheeq', 'Tawtheeq (Abu Dhabi)'), ('sharjah', 'Sharjah Municipality'),
+                                                                     ('ajman', 'Ajman Municipality'), ('rak', 'Ras Al Khaimah Municipality'), ('other', 'Other')))
+    reg_no = models.CharField('registration no.', max_length=60, blank=True)
+    status = models.CharField(max_length=10, default='draft', choices=(('draft', 'To register'), ('submitted', 'Submitted'), ('registered', 'Registered'),
+                                                                       ('cancelled', 'Cancelled'), ('expired', 'Expired')))
+    submitted_on = models.DateField(null=True, blank=True)
+    registered_on = models.DateField(null=True, blank=True)
+    expires_on = models.DateField(null=True, blank=True)
+    cancelled_on = models.DateField(null=True, blank=True)
+    fee = models.DecimalField(default=0, **MONEY)
+    fee_paid_by = models.CharField(max_length=8, default='tenant', choices=(('tenant', 'Tenant'), ('landlord', 'Landlord'), ('company', 'Company')))
+    fee_bill = models.ForeignKey(Bill, null=True, blank=True, on_delete=models.SET_NULL, related_name='+')
+    note = models.CharField(max_length=200, blank=True)
+
+    class Meta:
+        ordering = ['-id']
+
+
+class LegalCase(models.Model):
+    """v1.105.2 rent disputes (RDC), bounced-cheque cases, eviction notices and other claims."""
+    branch = models.ForeignKey('OrganisationManager.brnch_mstr', **BR)
+    number = models.CharField(max_length=20, unique=True, blank=True)
+    kind = models.CharField(max_length=10, default='rdc', choices=(('rdc', 'Rent dispute (RDC / committee)'), ('cheque', 'Bounced cheque case'), ('eviction', 'Eviction'),
+                                                                   ('recovery', 'Recovery of dues'), ('other', 'Other')))
+    party = models.ForeignKey(Party, on_delete=models.PROTECT, related_name='cases', verbose_name='against')
+    lease = models.ForeignKey(Lease, null=True, blank=True, on_delete=models.SET_NULL, related_name='cases')
+    cheque = models.ForeignKey(Cheque, null=True, blank=True, on_delete=models.SET_NULL, related_name='cases')
+    authority = models.CharField(max_length=80, blank=True, help_text='RDC Dubai, Abu Dhabi Rental Committee, police, court …')
+    case_no = models.CharField('case no.', max_length=60, blank=True)
+    reason = models.CharField(max_length=200, blank=True)
+    notice_served_on = models.DateField('notice served on', null=True, blank=True)
+    notice_effective_on = models.DateField('notice ends on', null=True, blank=True)
+    filed_on = models.DateField(null=True, blank=True)
+    next_hearing = models.DateField(null=True, blank=True)
+    amount_claimed = models.DecimalField(default=0, **MONEY)
+    amount_awarded = models.DecimalField(default=0, **MONEY)
+    costs = models.DecimalField('legal costs', default=0, **MONEY)
+    lawyer = models.CharField(max_length=120, blank=True)
+    status = models.CharField(max_length=10, default='draft', choices=(('draft', 'Draft'), ('notice', 'Notice served'), ('filed', 'Filed'), ('hearing', 'Hearings'),
+                                                                       ('judgment', 'Judgment'), ('execution', 'Execution'), ('closed', 'Closed')))
+    outcome = models.TextField(blank=True)
+
+    class Meta:
+        ordering = ['-id']
+
+
+class UtilityAccount(models.Model):
+    """v1.105.2 the utility accounts of a unit (DEWA, SEWA, ADDC, FEWA, district cooling, gas): who holds them, final bill and clearance at move-out."""
+    branch = models.ForeignKey('OrganisationManager.brnch_mstr', **BR)
+    unit = models.ForeignKey(Unit, on_delete=models.CASCADE, related_name='utility_accounts')
+    provider = models.CharField(max_length=10, default='dewa', choices=(('dewa', 'DEWA'), ('sewa', 'SEWA'), ('addc', 'ADDC / TAQA'), ('aadc', 'AADC'), ('fewa', 'Etihad WE (FEWA)'),
+                                                                        ('empower', 'Empower'), ('emicool', 'Emicool'), ('tabreed', 'Tabreed'), ('gas', 'Gas'), ('other', 'Other')))
+    account_no = models.CharField('account no.', max_length=40)
+    premise_no = models.CharField('premise no.', max_length=40, blank=True)
+    holder = models.CharField(max_length=8, default='tenant', choices=(('tenant', 'Tenant'), ('owner', 'Owner'), ('company', 'Company')))
+    party = models.ForeignKey(Party, null=True, blank=True, on_delete=models.SET_NULL, related_name='utility_accounts', verbose_name='tenant')
+    lease = models.ForeignKey(Lease, null=True, blank=True, on_delete=models.SET_NULL, related_name='utility_accounts')
+    opened_on = models.DateField(null=True, blank=True)
+    closed_on = models.DateField(null=True, blank=True)
+    deposit = models.DecimalField('utility deposit', default=0, **MONEY)
+    final_bill_cleared = models.BooleanField('final bill paid', default=False)
+    clearance_ref = models.CharField('clearance certificate no.', max_length=60, blank=True)
+    status = models.CharField(max_length=8, default='active', choices=(('active', 'Active'), ('closing', 'Final bill asked'), ('closed', 'Closed / cleared')))
+
+    class Meta:
+        ordering = ['unit__unit_no', 'provider']
+
+
+class Booking(models.Model):
+    """v1.105.2 a short stay in a holiday home: nights, nightly rate, cleaning, Tourism Dirham, VAT 5 % – billed to the guest."""
+    branch = models.ForeignKey('OrganisationManager.brnch_mstr', **BR)
+    number = models.CharField(max_length=20, unique=True, blank=True)
+    unit = models.ForeignKey(Unit, on_delete=models.PROTECT, related_name='bookings')
+    party = models.ForeignKey(Party, on_delete=models.PROTECT, related_name='bookings', verbose_name='guest')
+    channel = models.CharField(max_length=10, default='direct', choices=(('direct', 'Direct'), ('airbnb', 'Airbnb'), ('booking', 'Booking.com'), ('expedia', 'Expedia'), ('other', 'Other')))
+    channel_ref = models.CharField('channel booking ref.', max_length=60, blank=True)
+    check_in = models.DateField()
+    check_out = models.DateField()
+    guests = models.PositiveSmallIntegerField(default=1)
+    rooms = models.PositiveSmallIntegerField('bedrooms used', default=1)
+    nightly_rate = models.DecimalField(**MONEY)
+    cleaning_fee = models.DecimalField(default=0, **MONEY)
+    channel_commission = models.DecimalField('channel commission', default=0, **MONEY)
+    nights = models.PositiveSmallIntegerField(default=0)
+    tourism_fee = models.DecimalField('Tourism Dirham', default=0, **MONEY)
+    total = models.DecimalField(default=0, **MONEY)
+    status = models.CharField(max_length=12, default='booked', choices=(('booked', 'Booked'), ('checked_in', 'Checked in'), ('checked_out', 'Checked out'), ('cancelled', 'Cancelled')))
+    bill = models.ForeignKey(Bill, null=True, blank=True, on_delete=models.SET_NULL, related_name='+')
+    note = models.CharField(max_length=200, blank=True)
+
+    class Meta:
+        ordering = ['-check_in', '-id']
+
+
+class Facility(models.Model):
+    """v1.105.2 a shared facility of a building or community that residents book (gym, pool, hall, BBQ, court)."""
+    branch = models.ForeignKey('OrganisationManager.brnch_mstr', **BR)
+    building = models.ForeignKey(Building, on_delete=models.CASCADE, related_name='facilities')
+    name = models.CharField(max_length=100)
+    kind = models.CharField(max_length=8, default='hall', choices=(('gym', 'Gym'), ('pool', 'Pool'), ('hall', 'Party hall'), ('bbq', 'BBQ area'), ('court', 'Sports court'),
+                                                                   ('meeting', 'Meeting room'), ('other', 'Other')))
+    capacity = models.PositiveSmallIntegerField(default=10)
+    opens = models.TimeField(null=True, blank=True)
+    closes = models.TimeField(null=True, blank=True)
+    fee = models.DecimalField('fee per booking', default=0, **MONEY)
+    needs_approval = models.BooleanField(default=False)
+    rules = models.TextField(blank=True)
+    is_active = models.BooleanField(default=True)
+
+    class Meta:
+        ordering = ['building__name', 'name']
+
+    def __str__(self):
+        return f'{self.name} – {self.building.name}'
+
+
+class FacilityBooking(models.Model):
+    branch = models.ForeignKey('OrganisationManager.brnch_mstr', **BR)
+    number = models.CharField(max_length=20, unique=True, blank=True)
+    facility = models.ForeignKey(Facility, on_delete=models.PROTECT, related_name='bookings')
+    party = models.ForeignKey(Party, on_delete=models.PROTECT, related_name='facility_bookings', verbose_name='resident')
+    unit = models.ForeignKey(Unit, null=True, blank=True, on_delete=models.SET_NULL)
+    date = models.DateField('date')
+    time_from = models.TimeField('from')
+    time_to = models.TimeField('to')
+    people = models.PositiveSmallIntegerField(default=1)
+    fee = models.DecimalField(default=0, **MONEY)
+    status = models.CharField(max_length=10, default='requested', choices=(('requested', 'Requested'), ('confirmed', 'Confirmed'), ('cancelled', 'Cancelled'), ('done', 'Used')))
+    bill = models.ForeignKey(Bill, null=True, blank=True, on_delete=models.SET_NULL, related_name='+')
+    note = models.CharField(max_length=200, blank=True)
+
+    class Meta:
+        ordering = ['-date', 'time_from']

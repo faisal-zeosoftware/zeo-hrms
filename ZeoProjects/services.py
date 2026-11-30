@@ -11,7 +11,7 @@ from django.db.models import Q, Sum
 from django.utils import timezone
 
 from . import sla
-from .models import (DONE_STAGES, OPEN_STAGES, PAUSE_STAGES, PRIORITY_ORDER, ZERO, AMCBilling, AMCContract, ChangeRequest,
+from .models import (DONE_STAGES, OPEN_STAGES, PAUSE_STAGES, PRIORITY_ORDER, TICKET_KINDS, ZERO, AMCBilling, AMCContract, ChangeRequest,
                      Contact, Customer, DevRequest, IssueCategory, Milestone, ProjectExpense, ProjectProfile, ProjectsSettings,
                      Sequence, ServiceProduct, SLAPolicy, SLATarget, SupportTeam, Ticket, TicketEvent, TicketFile,
                      TicketMessage, WorkLog)
@@ -709,7 +709,7 @@ def create_ticket(*, subject, description='', user=None, channel='manual', custo
     if contract is not None and customer is not None and contract.customer_id != customer.pk:
         raise ProjectsError('The contract belongs to another customer.', 'contract')
     site, equipment = check_site_equipment(customer, site, equipment)   # v1.67.13 (service)
-    if ticket_kind not in ('request', 'callout', 'visit'):
+    if ticket_kind not in dict(TICKET_KINDS):   # v1.96.0 the site ticket kinds of Job Costing too
         raise ProjectsError('Unknown ticket kind.', 'ticket_kind')
     with transaction.atomic():
         t = Ticket(number=next_number('ticket'), subject=subject[:255], description=description or '', customer=customer,

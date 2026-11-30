@@ -512,7 +512,7 @@ class AssetRequest(models.Model):
             ).first()
 
         if not workflow:
-            workflow = AssetApprovalWorkflow(asset_type=self.asset_type, approval_type="reporting_manager")   # v1.73.19 (item 5): no set-up – the step made at the start (reporting manager) decides; a 'No approval' set-up was saved here, so every later request of the type was approved by itself
+            workflow = AssetApprovalWorkflow(asset_type=self.asset_type, approval_type=__import__('ZeoAdmin.approval_defaults', fromlist=['x']).fallback_kind())   # v1.88.0 (#203) no chain: approved as made in a company with no approval by default (else the reporting manager); v1.73.19 (item 5): no set-up – the step made at the start (reporting manager) decides; a 'No approval' set-up was saved here, so every later request of the type was approved by itself
 
         approval_type = workflow.approval_type
 
@@ -1130,4 +1130,9 @@ class BranchGeoFence(models.Model):
     created_by = models.ForeignKey('UserManagement.CustomUser', on_delete=models.SET_NULL, null=True, related_name='%(class)s_created_by')
 
     def __str__(self):
-        return f"{self.location_name} - {self.branch.branch_name}"
+        # v1.105.5 the branches are many (a many-to-many field): "self.branch.branch_name" failed wherever the geofence was named
+        # (its record panel, print, history, drop-downs)
+        if not self.pk:
+            return self.location_name or ''
+        names = ', '.join(b.branch_name for b in self.branch.all()[:3] if getattr(b, 'branch_name', ''))
+        return f"{self.location_name} - {names}" if names else (self.location_name or '')

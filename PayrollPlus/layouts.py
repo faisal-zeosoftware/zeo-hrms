@@ -59,12 +59,15 @@ CATALOGUE = [
     ('salary_month', 'Salary month (first day)', H, 'date'), ('now', 'File date and time', H, 'datetime'), ('today', 'Today', H, 'date'),
     ('payment_date', 'Payment date of the run', H, 'date'), ('file_ref', 'File reference (unique)', H, 'text'), ('run_name', 'Payroll run', H, 'text'),
     ('currency', 'Currency', H, 'text'),
+    # v1.94.0 (#226) supplier payment runs (Purchase): one row per supplier and currency
+    ('beneficiary', 'Beneficiary (supplier) name', D, 'text'), ('beneficiary_code', 'Supplier number', D, 'text'), ('swift', 'SWIFT / BIC', D, 'text'),
+    ('bills', 'Bills paid (numbers)', D, 'text'), ('value_date', 'Value date', H, 'date'),
     ('const', 'Constant text', 'any', 'text'), ('blank', 'Blank filler', 'any', 'text'),
 ]
 CAT = {c[0]: c for c in CATALOGUE}
 METHODS = ['wps', 'bank_transfer', 'cheque', 'cash', 'other']
 FILE_TYPES = ['delimited', 'fixed', 'csv', 'xlsx', 'pdf']
-SOURCES_ = ['wps', 'ksa', 'payments']
+SOURCES_ = ['wps', 'ksa', 'payments', 'suppliers']   # v1.94.0 (#226) suppliers = a Purchase payment run
 
 
 def _f(src, label='', value=None, **fmt):
@@ -158,6 +161,12 @@ BUILTIN = {
 }
 _notes = [_f(k, k.replace('d_', '× ').replace('050', '50 fils').replace('025', '25 fils'), width=30) for k in
           ('d_1000', 'd_500', 'd_200', 'd_100', 'd_50', 'd_20', 'd_10', 'd_5', 'd_1', 'd_050', 'd_025')]
+BUILTIN['supplier_csv'] = {'code': 'supplier_csv', 'name': 'Supplier payments – bulk transfer CSV (generic)', 'method': 'bank_transfer', 'source': 'suppliers',   # v1.94.0 (#226)
+                           'file_type': 'csv', 'line_end': 'CRLF', 'file_name': 'SUPPLIERS_{file_ref}.csv', 'builtin': True,
+                           'records': [{'kind': 'header', 'name': 'Heading row', 'fields': [_c(x, x) for x in ('Debit account', 'Beneficiary', 'IBAN / account', 'SWIFT', 'Amount', 'Currency', 'Value date', 'Payment details')]},
+                                       {'kind': 'detail', 'name': 'Supplier row', 'fields': [_f('company_account'), _f('beneficiary'), _f('iban'), _f('swift'),
+                                                                                             _f('amount', decimals=2), _f('currency'), _f('value_date', date='%Y-%m-%d'),
+                                                                                             _f('payment_ref', max=140)]}]}
 BUILTIN['cash_sheet_notes'] = dict(BUILTIN['cash_sheet'], code='cash_sheet_notes', name='Cash payment sheet with note count', records=[
     {'kind': 'detail', 'name': 'Employee', 'fields': [_f('seq', 'No.', width=22), _f('emp_code', width=52), _f('name', 'Employee', width=110),
                                                        _f('amount', 'Amount (AED)', decimals=2, thousands=True, width=58)] + _notes +

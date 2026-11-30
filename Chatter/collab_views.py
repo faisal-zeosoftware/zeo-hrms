@@ -222,7 +222,9 @@ class StarsView(APIView):
             return err
         label = str(request.data.get('label') or (str(rec.obj) if rec.obj is not None else ''))[:255]
         on = SO.toggle_star(request.user, rec, label, str(request.data.get('page') or '')[:255])
-        return Response({'starred': on, **SO.lists(request.user)})
+        # v1.105.5 "on" is this record's star; "starred" is the user's starred list (it overwrote the yes / no before – the star of a record
+        # stayed lit after it was taken off while other records were starred)
+        return Response({**SO.lists(request.user), 'on': on})
 
 
 # ------------------------------------------------------------------ tags

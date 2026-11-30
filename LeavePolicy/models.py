@@ -33,6 +33,11 @@ class LeavePolicy(models.Model):
     def __str__(self):
         return self.name
 
+    def save(self, *a, **kw):   # v1.87.0 (#201): one default policy on every save path (screen, loaders, import, API)
+        super().save(*a, **kw)
+        if self.is_default:
+            LeavePolicy.objects.filter(is_default=True).exclude(pk=self.pk).update(is_default=False)
+
 
 class LeavePolicyLine(models.Model):
     ACCRUAL = [('monthly', 'Monthly (earned each month)'), ('yearly', 'Yearly (full days at the start of the leave year)'),
@@ -233,6 +238,9 @@ class LeaveRuleSettings(models.Model):
     nursing_minutes = models.PositiveSmallIntegerField(default=60)
     nursing_months = models.PositiveSmallIntegerField(default=6)
     extension_skips_notice = models.BooleanField(default=True)                                      # item 84
+    # v1.87.0 (#201): when the old settings were moved to the policy lines (LeavePolicy/merge.py) and what HR should check
+    merged_at = models.DateTimeField(null=True, blank=True)
+    merge_report = models.JSONField(default=dict, blank=True)
     updated_at = models.DateTimeField(auto_now=True)
 
     @classmethod
@@ -285,3 +293,67 @@ class LeaveCategory(models.Model):
     class Meta:
         ordering = ['order', 'name']
         permissions = [('manage_leavecategory', 'Set up leave categories')]
+
+
+# ------------------------------------------------------------------ v1.87.0 (#202) leave grants by occasion
+class LeaveOccasion(models.Model):
+    """Days of a leave type given on an occasion (LeavePolicy/occasions.py)."""
+    KINDS = [('birthday', 'Birthday'), ('wedding', 'Wedding'), ('work_anniversary', 'Work anniversary'),
+             ('perfect_attendance', 'Perfect attendance'), ('event', 'Company or national event'), ('custom_date', 'Custom date')]
+    PAY = [('type', 'As the leave type'), ('paid', 'Paid'), ('unpaid', 'Unpaid')]
+    name = models.CharField(max_length=120)
+    kind = models.CharField(max_length=20, choices=KINDS)
+    leave_type_id = models.IntegerField()
+    days = models.FloatField(default=1)
+    pay = models.CharField(max_length=6, choices=PAY, default='type')
+    date_field = models.CharField(max_length=120, blank=True, default='', help_text='dob / joined / confirmed / custom:<employee custom date field>')
+    repeat = models.CharField(max_length=6, default='yearly', choices=[('yearly', 'Every year'), ('once', 'Once, on the date')])
+    event_date = models.DateField(null=True, blank=True)
+    period = models.CharField(max_length=8, default='month', choices=[('month', 'Month'), ('quarter', 'Quarter')])
+    category_ids = models.JSONField(default=list, blank=True)
+    department_ids = models.JSONField(default=list, blank=True)
+    branch_ids = models.JSONField(default=list, blank=True)
+    within = models.CharField(max_length=6, default='none', choices=[('none', 'No limit'), ('month', 'The month of the occasion'), ('days', 'N days')])
+    within_days = models.PositiveIntegerField(null=True, blank=True)
+    once_a_year = models.BooleanField(default=True)
+    needs_approval = models.BooleanField(default=False)
+    notify = models.BooleanField(default=True)
+    starts_on = models.DateField(null=True, blank=True, help_text='no grant for occasions before this date (set when it is made)')
+    active = models.BooleanField(default=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ['name']
+
+
+class LeaveGrant(models.Model):
+    """One grant: an occasion for one employee on one date, or HR's own grant (occasion empty)."""
+    STATUS = [('pending', 'Waiting for approval'), ('approved', 'Credited'), ('rejected', 'Not approved')]
+    occasion = models.ForeignKey(LeaveOccasion, on_delete=models.SET_NULL, null=True, blank=True, related_name='grants')
+    employee_id = models.IntegerField(db_index=True)
+    leave_type_id = models.IntegerField(db_index=True)
+    days = models.FloatField()
+    pay = models.CharField(max_length=6, default='type')
+    occasion_date = models.DateField()
+    status = models.CharField(max_length=10, choices=STATUS, default='approved')
+    expires_on = models.DateField(null=True, blank=True)
+    used = models.FloatField(default=0)
+    lapsed = models.FloatField(default=0)
+    ledger_id = models.IntegerField(null=True, blank=True)
+    reason = models.CharField(max_length=255, blank=True, default='')
+    created_by_id = models.IntegerField(null=True, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    decided_by_id = models.IntegerField(null=True, blank=True)
+    decided_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        ordering = ['-occasion_date', '-id']
+        constraints = [models.UniqueConstraint(fields=['occasion', 'employee_id', 'occasion_date'], name='lp_grant_once_per_occasion_day')]
+
+
+class LeaveGrantUse(models.Model):
+    """the days of an approved leave request taken from a grant"""
+    grant = models.ForeignKey(LeaveGrant, on_delete=models.CASCADE, related_name='uses')
+    request_id = models.IntegerField(db_index=True)
+    days = models.FloatField()

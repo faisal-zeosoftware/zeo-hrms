@@ -253,6 +253,11 @@ def parse(description):
         return None
     name = name[:1].upper() + name[1:]
     body = d[m.end():]
+    # v1.80.6 (#218): "… with a reminder 2 days before the visit date" is a reminder (a daily script), not an approver or a field
+    rem_raw = []
+    for rm in list(re.finditer(r',?\s*(?:\band\s+)?(?:with\s+)?(?:an?\s+)?reminders?\s+(\d{1,3})\s+days?\s+before\s+(?:the\s+)?([\w\s-]{2,40}?)(?=\s*(?:[,.;]|\band\b|\bapproved\b|$))', body, re.I))[::-1]:
+        rem_raw.append((int(rm.group(1)), rm.group(2).strip().lower()))
+        body = body[:rm.start()] + body[rm.end():]
     appr = ''
     am = re.search(r'\b(?:approved|approval|signed off)\s+by\s+(.+?)(?:\.|$)', body, re.I)
     if am:
@@ -302,13 +307,19 @@ def parse(description):
         a = approver(w)
         if a and a not in approvers:
             approvers.append(a)
+    reminders = []
+    for days, words in rem_raw[::-1]:
+        f = next((x for x in fields if x['type'] == 'date' and (x['label'].lower() == words or _key(x['label']) == _key(words))), None) or \
+            next((x for x in fields if x['type'] == 'date' and words in x['label'].lower()), None)
+        if f is not None:
+            reminders.append({'field': f['key'], 'days_before': days})
     prefix = ''.join(x[0] for x in re.findall(r'[A-Za-z]+', name)).upper()[:4] or 'REC'
     if len(prefix) < 2:
         prefix = re.sub(r'[^A-Z]', '', name.upper())[:3] or 'REC'
     who_create = 'hr' if re.search(r'\b(only hr|hr only|hr adds?)\b', d, re.I) else 'all'
     who_view = 'all' if re.search(r'\b(everyone|everybody|all employees) (can|may) see\b', d, re.I) else 'own'
     return {'name': name, 'plural': name + ('s' if not name.endswith('s') else ''), 'prefix': prefix, 'fields': fields, 'approvers': approvers,
-            'who_create': who_create, 'who_view': who_view}
+            'who_create': who_create, 'who_view': who_view, 'reminders': reminders}
 
 
 def blueprint(approvers):

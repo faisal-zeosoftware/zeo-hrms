@@ -388,7 +388,7 @@ class BalanceGridView(APIView):
         q = (g.get('q') or '').strip()
         if q:
             emps = emps.filter(Q(emp_first_name__icontains=q) | Q(emp_last_name__icontains=q) | Q(emp_code__icontains=q))
-        emps = list(emps.order_by('emp_code')[:2000])
+        emps = list(emps.order_by('emp_code')[:20000])   # v1.105.2 (7,000 employees): the register stopped at 2,000 employees without a word
         LT = M('calendars', 'leave_type')
         types = {t.pk: t for t in LT.objects.all()}
         BAL = M('calendars', 'emp_leave_balance')

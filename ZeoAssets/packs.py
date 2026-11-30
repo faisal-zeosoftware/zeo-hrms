@@ -15,8 +15,9 @@ def cat(rows):
 
 
 def import_hr(app, user):
-    from .services import import_all
+    from .services import import_all, fill_category_accounts
     import_all()
+    fill_category_accounts()   # v1.105.6 the categories get the standard chart's accounts when Accounting is there (else when first used)
 
 
 COMMON = [('LAND', 'Land', 'LND', 0, 0), ('BLDG', 'Buildings', 'BLD', 300, 5), ('LHI', 'Leasehold improvements / fit-out', 'FIT', 60, 0),

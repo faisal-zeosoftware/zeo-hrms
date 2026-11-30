@@ -75,6 +75,12 @@ def draft(request, c, conv, question, uploads, lang):
     while Script.objects.filter(key=key).exists():
         key, n = f'{base}_{n}', n + 1
     trig = p.get('trigger') if p.get('trigger') in TRIGGERS else 'manual'
+    # v1.80.6 (#218): "when a CRM lead is created" is a trigger on an app's record – the AI sometimes answers trigger "create" with a
+    # model key and no custom module, and saving then failed with "A script that runs on a record belongs to a custom module"
+    if trig in ('create', 'update') and not str(p.get('module_key') or '').strip() and str(p.get('model_key') or '').strip():
+        trig = 'app_' + trig
+    elif trig in ('app_create', 'app_update') and not str(p.get('model_key') or '').strip() and str(p.get('module_key') or '').strip():
+        trig = trig[4:]
     data = {'name': name, 'key': key, 'description': (sh.restore(str(p.get('description') or '')) + ' – written by Ask ZEO')[:300], 'trigger': trig,
             'module_key': str(p.get('module_key') or '') if trig in ('create', 'update', 'move', 'button') else '',
             'move_key': str(p.get('move_key') or '') if trig == 'move' else '', 'button_label': str(p.get('button_label') or '')[:40] if trig == 'button' else '',
@@ -91,6 +97,10 @@ def draft(request, c, conv, question, uploads, lang):
     # 2) a test run on sample data (rolled back): the newest record of the module for a record script
     from ZeoDeveloper import services as DS
     record, ref = None, ''
+    if trig in ('create', 'update', 'move', 'button') and not data['module_key']:   # v1.80.6: say it now, not when Confirm fails
+        return {'text': tr('The script runs on a record, so it needs the custom module it belongs to. Ask again and name the module '
+                           '(or, for a record of an app such as a CRM lead, say "when a lead is created").', lang=L), 'source': 'check',
+                'intent': 'write_script', 'cards': [{'type': 'code', 'title': name, 'body': code}]}
     if data['module_key']:
         from ZeoFlow.models import CustomModule, CustomRecord
         m = CustomModule.objects.filter(key=data['module_key']).first()
@@ -100,8 +110,23 @@ def draft(request, c, conv, question, uploads, lang):
         rec = CustomRecord.objects.filter(module=m).order_by('-pk').first()
         if rec is not None:
             record, ref = rec, f'{m.key} {rec.number}'
+    app_record = None
+    if data['model_key']:   # v1.80.6: an app trigger is tested on the newest record of that type the user may see
+        try:
+            from ZeoDeveloper.appdata import known, scoped, registry
+            from ZeoDeveloper.api import RunContext
+            from ZeoDeveloper.models import DeveloperSettings
+            mm = known(data['model_key'])
+            if mm is not None:
+                data['model_key'] = registry().model_key(mm)
+                obj = scoped(mm, RunContext(request.user, DS.access_of(request.user), DeveloperSettings.get())).order_by('-pk').first()
+                if obj is not None:
+                    app_record, ref = (data['model_key'], obj), f"{data['model_key']} #{obj.pk}"
+        except Exception:   # noqa: BLE001 – the test then runs without a record
+            app_record = None
     try:
-        run = DS.run_code(code, request.user, trigger='test', record=record, dry_run=True, trigger_info={'event': 'test'}, record_ref=ref)
+        run = DS.run_code(code, request.user, trigger='test', record=record, dry_run=True, trigger_info={'event': 'test'}, record_ref=ref,
+                          app_record=app_record)
         res = DS.run_json(run)
     except DS.DevError as e:
         res = {'status': 'error', 'error': str(e), 'output': '', 'changes': [], 'line': None}

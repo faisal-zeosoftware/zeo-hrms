@@ -883,6 +883,15 @@ class EmpSerializer(serializers.ModelSerializer):
             rep['visa_location'] =instance.visa_location.branch_name
         return rep
     def update(self, instance, validated_data):
+        try:   # v1.80.0 (#210): branch / department / designation / category of an employee with salary or leave only through the change wizard
+            from django.apps import apps as _apps
+            if _apps.is_installed('HRActions') and not self.context.get('change_wizard'):
+                from HRActions.figures import lock_problem
+                _p = lock_problem(instance, validated_data)
+                if _p:
+                    raise serializers.ValidationError(_p)
+        except ImportError:
+            pass
         if 'is_active' not in validated_data:
             validated_data['is_active'] = instance.is_active
         if self._user():
@@ -1849,6 +1858,10 @@ class EmployeeResignationSerializer(serializers.ModelSerializer):
            branch=employee.emp_branch_id 
         ).order_by('-id').first()
 
+        if not workflow and __import__('ZeoAdmin.approval_defaults', fromlist=['x']).fill_missing():   # v1.88.0 (#203) no chain: "No approval" is made, never refused
+            workflow = ResignationApprovalWorkflow.objects.filter(
+               branch=employee.emp_branch_id 
+            ).order_by('-id').first()
         if not workflow:
             raise serializers.ValidationError({
                 "workflow": "Resignation approval workflow is not configured for this branch."

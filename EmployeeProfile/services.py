@@ -320,10 +320,12 @@ def document_fallbacks(emp_ids):
     return out
 
 
-def merged_identity(emp_id, ident=None, fallbacks=None):
+def merged_identity(emp_id, ident=None, fallbacks=None, looked=False):
+    # v1.105.2: looked=True – the caller already read the identity rows of all its employees (the employee list of 7,000
+    # employees without identity details read them again one by one: 7,000 queries, 10 s)
     if isinstance(ident, MergedIdentity):
         return ident
-    if ident is None:
+    if ident is None and not looked:
         ident = identity_for(emp_id)
     fb = fallbacks.get(emp_id) if fallbacks is not None else document_fallbacks([emp_id]).get(emp_id)
     return MergedIdentity(ident, fb)

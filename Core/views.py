@@ -201,19 +201,27 @@ class NationalityBlkupldViewSet(SharedMasterMixin, viewsets.ModelViewSet):   # v
     def bulk_upload(self, request):
         if request.method == 'POST' and request.FILES.get('file'):
             csv_file = request.FILES['file']
-            decoded_file = csv_file.read().decode('utf-8-sig').splitlines()
+            try:   # v1.105.2 an Excel file (not CSV) answered with a server error
+                decoded_file = csv_file.read().decode('utf-8-sig').splitlines()
+            except UnicodeDecodeError:
+                return Response({'error': 'Use a CSV file with the column N_name (one nationality a line).'}, status=status.HTTP_400_BAD_REQUEST)
             reader = csv.DictReader(decoded_file)
-
-            try:
-                for row in reader:
-                    Nationality.objects.create(
-                        N_name=row['N_name'],
-                        
-                    )
-            except Exception as e:
-                return Response({'error': str(e)}, status=status.HTTP_400_BAD_REQUEST)
-
-            return Response({'message': 'Bulk upload successful'}, status=status.HTTP_201_CREATED)
+            if 'N_name' not in (reader.fieldnames or []):
+                return Response({'error': 'The file needs the column N_name.'}, status=status.HTTP_400_BAD_REQUEST)
+            errors, made = [], 0
+            for i, row in enumerate(reader, start=2):   # v1.105.2 each line with what to fix (line 2 = the first row of data)
+                name = (row.get('N_name') or '').strip()
+                if not name:
+                    errors.append({'row': i, 'error': 'N_name is empty'})
+                    continue
+                try:
+                    Nationality.objects.create(N_name=name)
+                    made += 1
+                except Exception as e:   # noqa: BLE001
+                    errors.append({'row': i, 'error': str(e)[:200]})
+            if errors:
+                return Response({'created': made, 'errors': errors}, status=status.HTTP_400_BAD_REQUEST)
+            return Response({'message': 'Bulk upload successful', 'created': made}, status=status.HTTP_201_CREATED)
         else:
             return Response({'error': 'No file found'}, status=status.HTTP_400_BAD_REQUEST)
 

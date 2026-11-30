@@ -157,10 +157,12 @@ def refresh(card=None, asset_id=None):
                    barcode=card.barcode or p.barcode or p.asset_code)
         if p.branch_id:
             upd['branch_id'] = p.branch_id
+            if card.branch_id and p.branch_id != card.branch_id:   # v1.105.6 moved to another branch (custody, transfer): the books follow
+                branch_changed(card, card.branch_id, p.branch_id)
         if p.last_verified_on and (not card.last_audited_on or p.last_verified_on > card.last_audited_on):
             upd['last_audited_on'] = p.last_verified_on
         cost = money(p.purchase_cost)
-        upd['book_value'] = max(cost - money(card.accumulated), ZERO) if card.method != 'none' else cost
+        upd['book_value'] = max(cost + money(card.value_adjust) - money(card.accumulated), ZERO)   # v1.105.6 with revaluations and impairments
     AssetCard.objects.filter(pk=card.pk).update(**upd)
     card.refresh_from_db()
     return card
@@ -324,7 +326,9 @@ def move(card, user, location, note=''):
     if location.pk == card.location_id:
         raise AppError('The asset is already there.', 'location')
     old = card.location
+    old_branch = card.branch_id
     AssetCard.objects.filter(pk=card.pk).update(location=location, plan_x=None, plan_y=None, branch_id=location.branch_id or card.branch_id)
+    branch_changed(card, old_branch, location.branch_id or card.branch_id, user)
     Profile().objects.filter(asset_id=card.hr_asset_id).update(location=location.path()[:150], **({'branch_id': location.branch_id} if location.branch_id else {}))
     S().log_event(card.hr_asset_id, 'moved', f'Moved {old.path() if old else "(no location)"} → {location.path()}' + (f' – {note}' if note else ''), user)
     card.refresh_from_db()
@@ -360,13 +364,35 @@ def months_between(a, b, daily):
 
 def depreciable(card, s):
     return (card.method != 'none' and card.status not in ('cwip', 'disposed') and card.category.capitalise
-            and money(card.purchase_cost) >= money(s.capitalise_threshold) and card.life_months)
+            and money(card.purchase_cost) >= money(s.capitalise_threshold) and (card.life_months or card.method == 'units'))
 
 
-def depreciation_for(card, frm, to, s):
-    """(months, opening, amount, closing) for the period, after what was already posted."""
-    cost = money(card.purchase_cost)
-    residual = min(money(card.residual_value), cost)
+def carrying(card):
+    """v1.105.6 the asset's gross carrying amount: cost + revaluations and impairments"""
+    return money(card.purchase_cost) + money(getattr(card, 'value_adjust', 0) or 0)
+
+
+def nbv(card):
+    """v1.105.6 net book value: cost + revaluations and impairments − accumulated depreciation"""
+    return carrying(card) - money(card.accumulated)
+
+
+def reading_on(card, on):
+    from .models import UsageReading
+    r = UsageReading.objects.filter(card=card, date__lte=on).order_by('-date', '-id').first()
+    return Decimal(r.reading) if r else None
+
+
+def depreciation_for(card, frm, to, s, daily=None, detail=None):
+    """(months, opening, amount, closing) for the period, after what was already posted.
+
+    v1.105.6 prospective, as IAS 16 / IAS 8 ask: the book value at the start of the period (cost + revaluations and impairments −
+    depreciation so far) less the residual value, spread over the life that is LEFT. So a change of useful life, a revaluation, an
+    impairment or an addition changes the depreciation from then on, and the asset ends at its residual value at the end of its life.
+    Units of use: the book value less the residual value × units used in the period ÷ units left (from the meter readings).
+    detail (a dict) gets {'units', 'reading'} for units of use."""
+    cost = carrying(card)
+    residual = min(money(card.residual_value), max(cost, ZERO))
     acc = money(card.accumulated)
     opening = cost - acc
     start = start_of(card, s)
@@ -377,27 +403,83 @@ def depreciation_for(card, frm, to, s):
     a = max(start, card.depreciated_to + timedelta(days=1)) if card.depreciated_to else (start if not acc else max(frm, start))
     if a > to:
         return ZERO, opening, ZERO, opening
-    daily = s.convention == 'daily'
+    if card.method == 'units':
+        total = Decimal(card.total_units or 0)
+        base = Decimal(card.units_done if card.units_done is not None else (card.units_start or 0))
+        now_ = reading_on(card, to)
+        if not total or now_ is None or now_ <= base:
+            return ZERO, opening, ZERO, opening
+        left_units = total - (base - Decimal(card.units_start or 0))
+        used = min(now_ - base, max(left_units, ZERO))
+        amount = (opening - residual) * used / left_units if left_units > 0 else opening - residual
+        amount = money(min(max(amount, ZERO), opening - residual))
+        if detail is not None:
+            detail.update(units=used, reading=base + used)
+        return used, opening, amount, opening - amount
+    conv_daily = s.convention == 'daily'
+    daily = conv_daily if daily is None else daily   # by days for a part of a month (up to a disposal date); the life used so far as the runs count it
     months = months_between(a, to, daily)
-    used_before = months_between(start, a - timedelta(days=1), daily) if a > start else ZERO
-    left_life = max(Decimal(card.life_months) - used_before, ZERO)
-    months = min(months, left_life) if left_life > 0 else ZERO
-    if months <= 0:
-        amount = opening - residual if used_before >= card.life_months else ZERO
-        return months, opening, money(amount), opening - money(amount)
+    used_before = months_between(start, a - timedelta(days=1), conv_daily) if a > start else ZERO
+    left_life = Decimal(card.life_months) - used_before
+    if left_life <= 0:   # past its life: what is left above the residual value goes now
+        amount = money(opening - residual)
+        return months, opening, amount, opening - amount
+    take = min(months, left_life)
     if card.method == 'straight_line':
-        amount = (cost - residual) / Decimal(card.life_months) * months
+        amount = (opening - residual) * take / left_life
     else:
         rate = (Decimal(card.declining_rate) / 100) if card.declining_rate else (Decimal(24) / Decimal(card.life_months))
-        nbv, whole = opening, int(months)
+        nb, whole = opening, int(take)
         for _ in range(whole):
-            nbv -= nbv * rate / 12
-        nbv -= nbv * rate / 12 * (months - whole)
-        amount = opening - nbv
-        if used_before + months >= card.life_months:
+            nb -= nb * rate / 12
+        nb -= nb * rate / 12 * (take - whole)
+        amount = opening - nb
+        if take >= left_life:
             amount = opening - residual
     amount = money(min(max(amount, ZERO), opening - residual))
-    return months, opening, amount, opening - amount
+    return take, opening, amount, opening - amount
+
+
+# ------------------------------------------------------------------ v1.105.6 the accounts of a category (standard chart)
+IT_ = ('IT', 'NET', 'SRV', 'MOB', 'POS', 'CCTV', 'AV', 'DC')
+FURN_ = ('FURN', 'LHI', 'CLASS', 'DISP', 'UNITF', 'BED', 'OFFEQ', 'LIB')
+VEH_ = ('VEH', 'SITEVEH', 'BUS', 'AMB', 'MHE')
+INT_ = ('LIC', 'SW')
+
+
+def account_for(code):
+    c = (code or '').upper()
+    a = '1530' if c in IT_ else '1510' if c in FURN_ else '1520' if c in VEH_ else '1600' if c in INT_ else '1500'
+    return a, '1590', '6600'
+
+
+def fill_category_accounts(cats=None):
+    """categories without accounts get the standard chart's accounts (when Accounting's chart has them); → number filled"""
+    try:
+        GL = djapps.get_model('ZeoLedger', 'GLAccount')
+        codes = set(GL.objects.values_list('code', flat=True))
+    except Exception:   # noqa: BLE001
+        return 0
+    if not codes:
+        return 0
+    n = 0
+    for c in (cats if cats is not None else Category.objects.filter(capitalise=True)):
+        if not c.capitalise:
+            continue
+        a, acc, exp = account_for(c.code)
+        upd = {}
+        if not c.gl_asset and a in codes:
+            upd['gl_asset'] = a
+        if not c.gl_accumulated and acc in codes:
+            upd['gl_accumulated'] = acc
+        if not c.gl_expense and exp in codes:
+            upd['gl_expense'] = exp
+        if upd:
+            Category.objects.filter(pk=c.pk).update(**upd)
+            for k, v in upd.items():
+                setattr(c, k, v)
+            n += 1
+    return n
 
 
 def verify_from_audit(card, user, result, location=None, note=''):
@@ -444,3 +526,98 @@ def audit_counts(audit):
     audit.misplaced, audit.unexpected, audit.damaged = rows.get('misplaced', 0), rows.get('unexpected', 0), rows.get('damaged', 0)
     audit.save(update_fields=['expected', 'found', 'missing', 'misplaced', 'unexpected', 'damaged'])
     return audit
+
+
+# ------------------------------------------------------------------ v1.105.6 the books (Accounting, "Fixed assets in the books")
+def ledger(fn, *a, **kw):
+    """Accounting posts the fixed-asset journals itself when its feature "Fixed assets in the books" is on (None when off / not installed)"""
+    try:
+        from ZeoLedger import group as G, services as LS
+    except Exception:   # noqa: BLE001 – Accounting not installed
+        return None
+    if not G.asset_gl_on():
+        return None
+    try:
+        return getattr(G, fn)(*a, **kw)
+    except LS.LedgerError as ex:
+        raise AppError(f'Accounting: {ex.message}')
+
+
+def gl_on():
+    try:
+        from ZeoLedger import group as G
+        return G.asset_gl_on()
+    except Exception:   # noqa: BLE001
+        return False
+
+
+def branch_changed(card, old_branch, new_branch, user=None):
+    if not old_branch or not new_branch or old_branch == new_branch or not card.in_books or card.status in ('disposed',) or not gl_on():
+        return None
+    c = AssetCard.objects.select_related('category').get(pk=card.pk)
+    if not c.category.capitalise:
+        return None
+    return ledger('post_branch_move', c, old_branch, new_branch, today(), user)
+
+
+@transaction.atomic
+def post_run(o, user=None):
+    """a calculated run posted: each asset's depreciation added (meter of units of use moved on), the journal in the books"""
+    from .models import DepreciationLine
+    from django.utils import timezone as tz
+    fill_category_accounts()
+    for ln in o.lines.select_related('card'):
+        c = AssetCard.objects.select_for_update().get(pk=ln.card_id)
+        if c.depreciated_to and c.depreciated_to >= o.period_from and c.method != 'units':
+            raise AppError(f'{c.code} is already depreciated up to {c.depreciated_to:%d/%m/%Y}. Calculate the run again.')
+        c.accumulated = money(c.accumulated) + ln.amount
+        c.book_value, c.depreciated_to = ln.closing, o.period_to
+        f = ['accumulated', 'book_value', 'depreciated_to']
+        if ln.reading is not None:
+            c.units_done = ln.reading
+            f.append('units_done')
+        c.save(update_fields=f)
+    o.status, o.posted_at, o.posted_by = 'posted', tz.now(), user
+    o.save()
+    return ledger('post_depreciation', o, user)
+
+
+def charge_to(card, on, user=None, why=''):
+    """v1.105.6 the depreciation of the days since the last run, up to a date (a disposal): a one-asset run, posted → the run or None"""
+    from .models import DepreciationLine, DepreciationRun
+    from .app import app
+    s = app.settings()
+    card = AssetCard.objects.select_related('category').get(pk=card.pk)
+    frm = (card.depreciated_to + timedelta(days=1)) if card.depreciated_to else (start_of(card, s) or on)
+    if frm > on:
+        return None
+    det = {}
+    months, opening, amount, closing = depreciation_for(card, frm, on, s, daily=card.method != 'units', detail=det)
+    if amount <= 0:
+        return None
+    r = DepreciationRun.objects.create(number=app.next_number('depreciation', 'DEP'), period_from=frm, period_to=on, posting_date=on, branch_id=None,
+                                       note=(why or f'Up to the disposal date of {card.code}')[:255])
+    DepreciationLine.objects.create(run=r, card=card, category=card.category, months=months, opening=opening, amount=amount, closing=closing,
+                                    gl_expense=card.category.gl_expense, gl_accumulated=card.category.gl_accumulated, units=det.get('units'),
+                                    reading=det.get('reading'))
+    r.assets, r.total = 1, amount
+    r.save()
+    post_run(r, user)
+    app.event('depreciation', r.pk, f'Up to {on:%d/%m/%Y} for {card.code}: {amount:,.2f}', user)
+    return r
+
+
+def before_disposal(asset_id, on, user=None):
+    """v1.105.6 called before a disposal is approved (Asset Management or HR → Assets): an asset kept in the books but whose cost never
+    reached them is refused; the depreciation up to the disposal date is charged when the set-up asks for it → the card or None"""
+    card = AssetCard.objects.filter(hr_asset_id=asset_id).select_related('category').first()
+    if card is None:
+        return None
+    if gl_on() and card.category.capitalise and not card.in_books:
+        raise AppError(f'{card.code} is not in the books yet – use "Post to the books" (or "Already in the books") on the asset first, '
+                       f'so the disposal can take its cost out of the books.')
+    from .app import app
+    if app.settings().dispose_charge == 'to_date' and card.status not in ('cwip',):
+        charge_to(card, on, user)
+        card.refresh_from_db()
+    return card

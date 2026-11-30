@@ -129,6 +129,17 @@ def _run(job, source_id, name, schema, neutralize, user_id):
                 'schema': src.schema_name, 'name': src.name, 'by': user_id}})
             if neutralize:
                 neutralize_company(user_id)
+        try:   # v1.105.6 ZEO Cloud: a copy of a licensed company is a test copy – neutralized, 14 days, then read-only
+            from django.conf import settings as _st
+            if getattr(_st, 'ZEO_CLOUD', False):
+                from ZeoCloud.models import AccountCompany
+                if AccountCompany.objects.filter(company=new).exists():
+                    from ZeoCloud.approvals import mark_test_copy
+                    P.begin('finish', 'Test copy: neutralized, works 14 days')
+                    mark_test_copy(schema, src.name, user_id=user_id)
+                    connection.set_schema_to_public()
+        except Exception:
+            log.exception('test copy')
         from zeo.mailguard import forget
         forget(schema)
         P.finish('done', company_id=new.pk)

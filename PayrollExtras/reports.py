@@ -134,8 +134,10 @@ def r_ctc(run):
     from . import services as S
     emps = _emps(run)
     rows = []
-    for e in emps.values():
-        c = S.ctc(e)
+    with S.cost_preload(list(emps.keys())):   # v1.105.2
+        cs = {k: S.ctc(e) for k, e in emps.items()}
+    for k, e in emps.items():
+        c = cs[k]
         er = sum((Decimal(str(x['month'])) for x in c['employer']), Decimal(0))
         rows.append({**R.emp_cols(e), 'gross': c['gross'], 'employer': float(er), 'month': c['total_month'], 'year': c['total_year'],
                      'actual_gross': c['actual']['gross'], 'payslips': c['actual']['payslips'], **R.src(e)})

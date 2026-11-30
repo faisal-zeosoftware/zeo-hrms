@@ -77,8 +77,17 @@ def plan(branch=None):
         'br_state_id': co.state_id, 'br_country': co.country_id,
         'br_branch_nmbr_1': (cp.phone if cp else '') or '', 'br_branch_mail': (cp.email if cp else '') or '',
     }
+    if not src['br_state_id'] and co.city and co.country_id:
+        # v1.105.4: no state on the company – the emirate / state whose name is the city (Sharjah, Dubai, …)
+        st = M('Core.state_mstr').objects.filter(country_id=co.country_id, state_name__iexact=co.city.strip()).values_list('pk', flat=True).first()
+        if st:
+            src['br_state_id'] = st
     for f, v in src.items():
         if v in (None, ''):
+            # v1.105.4: nothing on the company – a placeholder of the first branch is cleared, never left on screens and prints
+            cur = getattr(b, f, None) if f in ('br_city', 'br_pincode', 'br_branch_nmbr_1', 'br_branch_mail') else None
+            if cur not in (None, '') and _empty(f, cur):
+                out.append(('branch', f, cur, ''))
             continue
         cur = getattr(b, f'{f}_id' if f in ('br_state_id', 'br_country') and not f.endswith('_id') else f, None)
         if f == 'br_country':

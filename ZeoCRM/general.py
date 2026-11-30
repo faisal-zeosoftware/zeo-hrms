@@ -816,7 +816,10 @@ def setup(app, MANAGE, VIEW, can_work, PAGE, SALES):
         from ZeoMasters.models import PaymentTerm, Product
         lines = []
         for it in (o.items or []):
-            p = Product.objects.filter(pk=it.get('product')).first() if it.get('product') else None
+            pid = str(it.get('product') or '').strip()   # v1.104.0 (checklist): a product that is not a record (typed text) is the line's description
+            p = Product.objects.filter(pk=int(pid)).first() if pid.isdigit() else None
+            if p is None and pid and not pid.isdigit() and not it.get('description'):
+                it = {**it, 'description': pid}
             lines.append({'product': p.pk if p else None, 'description': it.get('description') or (p.name if p else ''), 'qty': it.get('qty') or 1,
                           'uom': it.get('uom') or '', 'unit_price': None if p else 0, 'discount_pct': 0, 'tax': None})   # price book / list price and tax of the product
         q = Quotation(number=app.next_number('quotation', 'QT'), opportunity=opp, contact=opp.contact, account=o.account or opp.account, owner=o.owner or opp.owner,

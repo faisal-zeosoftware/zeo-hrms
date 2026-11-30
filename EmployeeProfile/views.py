@@ -352,10 +352,29 @@ class ChangeView(Base):
             for k, f in request.FILES.items():
                 data[k] = f
         action = body.get('action') or None
+        # v1.105.2 the form designer's fields of the row (family, qualifications, job history, document files), sent as 'custom'
+        custom = body.get('custom')
+        if isinstance(custom, str):
+            import json as _json
+            try:
+                custom = _json.loads(custom or '{}')
+            except ValueError:
+                custom = None
+        if isinstance(data, dict):
+            data.pop('custom', None)
+        from . import customrows as CR
+        clean = CR.check(group, custom, rid, request) if isinstance(custom, dict) and action != 'delete' else {}
         if str(body.get('dry_run', '')).lower() in ('1', 'true', 'yes'):
             S.validate_change(emp, group, rid, data, action=action)
             return Response({'valid': True})
-        return Response(S.apply_change(emp, group, rid, data, request.user, action=action))
+        from django.db import transaction as _tx
+        with _tx.atomic():
+            out = S.apply_change(emp, group, rid, data, request.user, action=action)
+            if clean:
+                rec_id = (out.get('id') if isinstance(out, dict) else None) or rid
+                if rec_id:
+                    CR.save(group, int(rec_id), clean)
+        return Response(out)
 
 
 # ------------------------------------------------------------------ employment / probation

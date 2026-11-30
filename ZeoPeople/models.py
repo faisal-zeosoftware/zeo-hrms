@@ -5,6 +5,7 @@ stamped PDF, audit trail), form builder with submissions and approval, surveys (
 (awards, points, wall), employee chat, and 360° reviews with competencies and development plans next to Performance.
 """
 from django.conf import settings
+from ZeoAdmin.approval_defaults import approval_on   # v1.88.0 (#203) approval switches start off in a new company
 from django.db import models
 
 from zeo.appkit.models import AppSettingsBase, EventBase, FileBase, PackItem, SequenceBase
@@ -71,7 +72,7 @@ class BenefitPlan(PackItem):
     claim_limit_year = models.DecimalField('claim limit per year', null=True, blank=True, **MONEY)
     deduction_component = models.CharField('salary component for the employee share', max_length=20, blank=True,
                                            help_text='Deduction component code; made on first enrolment when empty (BEN-<plan code>)')
-    needs_approval = models.BooleanField('enrolment needs the benefits administrator\'s approval', default=True)
+    needs_approval = models.BooleanField('enrolment needs the benefits administrator\'s approval', default=approval_on)
     renewal_date = models.DateField(null=True, blank=True)
     documents_note = models.CharField('documents the employee must give', max_length=200, blank=True)
 

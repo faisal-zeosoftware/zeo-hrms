@@ -87,7 +87,8 @@ def run_due(force=False):
     st = DeveloperSettings.get()
     if not st.developer_mode:
         return {'skipped': 'developer mode is off'}
-    now = timezone.localtime()
+    from zeo.tz import now as _company_now
+    now = _company_now()   # v1.80.6: the company's hour and day (Asia/Dubai …), not the server's UTC clock
     user = S.run_as_user()
     if user is None:
         return {'skipped': 'no company administrator to run as'}

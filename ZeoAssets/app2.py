@@ -30,7 +30,14 @@ R2_STAFF = STAFF + ('ast_maint_planner', 'ast_technician', 'ast_helpdesk', 'ast_
 PRI = 'choice:low=Low|normal=Normal|high=High|urgent=Urgent'
 
 app.settings_fields = tuple(app.settings_fields) + ('handover_work_orders', 'wo_approval_limit', 'labour_rate', 'ticket_prefix', 'mail_enabled',
-                                                   'mail_host', 'mail_port', 'mail_user', 'mail_ssl')
+                                                   'mail_host', 'mail_port', 'mail_user', 'mail_ssl', 'inv_warehouse')
+app.links = tuple(app.links) + (('ZeoInventory', 'Inventory', 'Spare parts whose item keeps stock are issued to work orders from the Inventory '
+                                                             'store chosen in Settings (and returned to it); their cost and stock come from Inventory.'),)
+try:   # v1.101.2 the spare parts store in Inventory
+    from ZeoInventory.models import Warehouse as _Wh
+    app.option('inv-warehouses', lambda: _Wh.objects.filter(is_active=True), lambda x: str(x), ('code', 'name'), _Wh)
+except Exception:   # noqa: BLE001
+    pass
 
 app.option('teams', lambda: Team.objects.filter(is_active=True), lambda x: x.name, ('name', 'code'), Team)
 app.option('activities', lambda: ActivityType.objects.filter(is_active=True), lambda x: x.name, ('name', 'code'), ActivityType)
@@ -134,11 +141,22 @@ def a_wo_checklist(o, request, f):
 
 def a_wo_parts(o, request, f):
     part = f.obj('part', Part, True, 'Part')
-    store = f.obj('store', Location, True, 'Store')
+    store = f.obj('store', Location, not MT.in_inventory(part), 'Store')   # v1.101.2 not needed when the part comes from Inventory
     m = StockMove(kind='issue', part=part, qty=f.n('qty'), from_location=store, work_order=o, card=o.card, branch_id=o.branch_id,
                   note=f'Used on {o.number}', date=MT.today())
     MT.post_move(m, request.user)
     app.event('work_order', o.pk, f'Parts used: {qn(m.qty)} {part.unit} {part.code} {part.name} ({cur()} {m.value})', request.user)
+    return WorkOrder.objects.get(pk=o.pk)
+
+
+def a_wo_return(o, request, f):
+    """v1.101.2 unused parts go back to the store (Inventory or the asset store); the cost comes off the work order"""
+    part = f.obj('part', Part, True, 'Part')
+    store = f.obj('store', Location, not MT.in_inventory(part), 'Store')
+    m = StockMove(kind='return', part=part, qty=f.n('qty'), to_location=store, work_order=o, card=o.card, branch_id=o.branch_id,
+                  note=f'Back from {o.number}', date=MT.today())
+    MT.post_move(m, request.user)
+    app.event('work_order', o.pk, f'Parts returned: {qn(m.qty)} {part.unit} {part.code} {part.name} ({cur()} {m.value})', request.user)
     return WorkOrder.objects.get(pk=o.pk)
 
 
@@ -216,7 +234,10 @@ R(Reg('work_order', WorkOrder, 'Work order', 'Work orders', 'Maintenance',
                Act('checklist', 'Checklist', a_wo_checklist, lambda o, r: bool(o.checklist) and wo_can(('assigned', 'in_progress'), *PLAN)(o, r),
                    fields=(('checklist', 'Done', 'checklist', False),)),
                Act('parts', 'Use parts', a_wo_parts, wo_can(('assigned', 'in_progress', 'on_hold'), *PLAN, *STORE),
-                   fields=(('part', 'Part', 'opt:parts', True), ('qty', 'Quantity', 'decimal', True), ('store', 'From store', 'opt:stores', True))),
+                   fields=(('part', 'Part', 'opt:parts', True), ('qty', 'Quantity', 'decimal', True), ('store', 'From store (empty when the part comes from Inventory)', 'opt:stores', False))),
+               Act('return_parts', 'Return parts', a_wo_return, wo_can(('assigned', 'in_progress', 'on_hold', 'done'), *PLAN, *STORE),
+                   fields=(('part', 'Part', 'opt:parts', True), ('qty', 'Quantity', 'decimal', True),
+                           ('store', 'To store (empty when the part goes back to Inventory)', 'opt:stores', False))),
                Act('hold', 'On hold', a_wo_hold, wo_can(('assigned', 'in_progress'), *PLAN), fields=(('note', 'Why', 'text', True),)),
                Act('done', 'Work done', a_wo_done, wo_can(('in_progress', 'assigned'), *PLAN), style='primary',
                    fields=(('work_note', 'What was done', 'textarea', True), ('labour_hours', 'Labour hours', 'decimal', False),
@@ -423,7 +444,7 @@ def move_saver(o, request, creating, old):
 
 
 R(Reg('stock_move', StockMove, 'Stock movement', 'Stock movements', 'Spare parts',
-      cols=('number', 'date', 'kind', 'part', 'qty', 'from_location', 'to_location', 'value', 'work_order'),
+      cols=('number', 'date', 'kind', 'part', 'qty', 'from_location', 'to_location', 'value', 'work_order', 'inv_doc'),
       form=('date', 'kind', 'part', 'qty', 'from_location', 'to_location', 'unit_cost', 'work_order', 'card', 'reference', 'note'),
       manage=STORE, view=R2_STAFF, search=('number', 'part__code', 'part__name', 'reference', 'note'), filters=('kind', 'part', 'from_location', 'to_location', 'work_order'),
       title='number', subtitle='part', saver=move_saver, edit_when=lambda o: False, files=True, restricted=('unit_cost', 'value'),

@@ -114,7 +114,88 @@ DEFAULTS = [
         N('pj-open-tickets', 'High priority open', 'teal', 'sum:high', icon='priority_high'),
         T('pj-open-tickets', 'Open tickets – summary', 'w'),
         T('pj-response-times', 'Response and resolution times', 'w')]),
+    # v1.105.4 the business apps (each app home's "View dashboard"); the key is the app's address without "zeo-"
+    ('ledger', 'accounting', 'Accounting overview', 'ocean', [
+        N('gl-doc', 'Invoices and bills this year', 'blue', 'count', 'this_year', icon='receipt_long'),
+        N('gl-doc', 'Open balance of invoices and bills (AED)', 'rose', 'sum:balance', icon='account_balance_wallet'),
+        N('gl-payment', 'Receipts and payments this month (AED)', 'teal', 'sum:amount', 'this_month', icon='payments'),
+        N('gl-entry', 'Journal entries this month', 'violet', 'count', 'this_month', icon='menu_book'),
+        G('column', 'gl-doc', 'kind', 'Documents by kind – this year (AED)', 'sum:total', 'this_year'),
+        G('area', 'gl-doc', 'date', 'Invoices and bills by month (AED)', 'sum:total', 'last_12', c='blue'),
+        G('donut', 'gl-payment', 'method', 'Receipts and payments by method', 'sum:amount', 'this_year'),
+        G('progress', 'gl-doc', 'status', 'Documents by status', 'count', 'this_year'),
+        T('gl-cash-position', 'Daily cash position', 'w')]),
+    ('sales', 'sales', 'Sales overview', 'aurora', [
+        N('sal-order', 'Quotations and orders this month', 'violet', 'count', 'this_month', icon='request_quote'),
+        N('sal-order', 'Order value this year (AED)', 'blue', 'sum:total', 'this_year', icon='payments'),
+        N('sal-order', 'Margin this year (AED)', 'teal', 'sum:margin', 'this_year', icon='trending_up'),
+        N('sal-backorders', 'Lines to deliver', 'amber', 'count', icon='local_shipping'),
+        G('area', 'sal-order', 'date', 'Orders by month (AED)', 'sum:total', 'last_12'),
+        G('bar', 'sal-order', 'partner', 'Top customers this year (AED)', 'sum:total', 'this_year', c='violet'),
+        G('donut', 'sal-order', 'status', 'Orders by status', 'count', 'this_year'),
+        G('progress', 'sal-order', 'seller', 'Sales by salesperson this year (AED)', 'sum:total', 'this_year'),
+        T('sal-backorders', 'Backorders')]),
+    ('purchase', 'purchase', 'Purchase overview', 'emerald', [
+        N('pur-order', 'Purchase orders this month', 'teal', 'count', 'this_month', icon='shopping_cart'),
+        N('pur-order', 'Ordered this year (AED)', 'blue', 'sum:total', 'this_year', icon='payments'),
+        N('pur-bill', 'Billed this year (AED)', 'amber', 'sum:total', 'this_year', icon='receipt_long'),
+        N('pur-to-receive', 'Order lines to receive', 'rose', 'count', icon='inventory'),
+        G('area', 'pur-order', 'date', 'Purchase orders by month (AED)', 'sum:total', 'last_12', c='teal'),
+        G('bar', 'pur-order', 'supplier', 'Top suppliers this year (AED)', 'sum:total', 'this_year'),
+        G('donut', 'pur-order', 'status', 'Purchase orders by status', 'count', 'this_year'),
+        T('pur-to-receive', 'Open orders to receive')]),
+    ('inventory', 'inventory', 'Inventory overview', 'emerald', [
+        N('inv-valuation', 'Stock value (AED)', 'teal', 'sum:value', icon='inventory_2'),
+        N('inv-valuation', 'Items in stock', 'blue', 'count', icon='category'),
+        N('inv-reorder', 'Items to reorder', 'rose', 'count', icon='production_quantity_limits'),
+        N('inv-doc', 'Stock documents this month', 'violet', 'count', 'this_month', icon='swap_horiz'),
+        G('donut', 'inv-valuation', 'warehouse', 'Stock value by warehouse (AED)', 'sum:value'),
+        G('bar', 'inv-valuation', 'item', 'Highest stock values (AED)', 'sum:value', c='teal'),
+        G('column', 'inv-doc', 'kind', 'Stock documents by kind – this year', 'count', 'this_year'),
+        T('inv-reorder', 'Reorder list')]),
+    ('manufacturing', 'manufacturing', 'Manufacturing overview', 'midnight', [
+        N('mfg-order', 'Production orders', 'violet', 'count', icon='precision_manufacturing'),
+        N('mfg-wip', 'Work in progress (AED)', 'amber', 'sum:in_wip', icon='pending_actions'),
+        N('mfg-scrap', 'Scrap cost this year (AED)', 'rose', 'sum:cost', 'this_year', icon='delete_sweep'),
+        N('mfg-order', 'Quantity made', 'teal', 'sum:done_qty', icon='done_all'),
+        G('donut', 'mfg-order', 'status', 'Production orders by status'),
+        G('bar', 'mfg-order', 'product', 'Quantity ordered by product', 'sum:qty', c='violet'),
+        G('progress', 'mfg-scrap', 'reason', 'Scrap by reason – this year (AED)', 'sum:cost', 'this_year'),
+        T('mfg-wip', 'Work in progress by order')]),
+    ('garage', 'garage', 'Garage overview', 'sunset', [
+        N('gar-queue', 'Jobs in the workshop', 'amber', 'count', icon='car_repair'),
+        N('gar-job', 'Job cards this month', 'violet', 'count', 'this_month', icon='assignment'),
+        N('gar-job', 'Job value this year (AED)', 'blue', 'sum:total', 'this_year', icon='payments'),
+        N('gar-profit', 'Margin (AED)', 'teal', 'sum:margin', icon='trending_up'),
+        G('donut', 'gar-queue', 'status', 'Jobs by status'),
+        G('column', 'gar-job', 'job_type', 'Job cards by type – this year', 'count', 'this_year'),
+        G('area', 'gar-job', 'date', 'Job value by month (AED)', 'sum:total', 'last_12', c='amber'),
+        T('gar-queue', 'Job queue')]),
+    ('job-costing', 'jobcosting', 'Job Costing overview', 'ocean', [
+        N('jc-job', 'Jobs', 'violet', 'count', icon='engineering'),
+        N('jc-profit', 'Contract value (AED)', 'blue', 'sum:contract', icon='request_quote'),
+        N('jc-profit', 'Cost to date (AED)', 'amber', 'sum:cost', icon='payments'),
+        N('jc-profit', 'Margin (AED)', 'teal', 'sum:margin', icon='trending_up'),
+        G('bar', 'jc-profit', 'job', 'Margin by job (AED)', 'sum:margin', c='teal'),
+        G('donut', 'jc-job', 'status', 'Jobs by status'),
+        G('progress', 'jc-by-category', 'category', 'Cost by category (AED)', 'sum:actual'),
+        T('jc-wip', 'Work in progress (% of completion)')]),
+    ('pos', 'pos', 'POS overview', 'sunset', [
+        N('pos-sale', 'Receipts this month', 'violet', 'count', 'this_month', icon='point_of_sale'),
+        N('pos-sale', 'Sales this month (AED)', 'teal', 'sum:total', 'this_month', icon='payments'),
+        N('pos-store', 'Sales this year (AED)', 'blue', 'sum:total', 'this_year', icon='storefront'),
+        N('pos-store', 'Margin this year (AED)', 'amber', 'sum:margin', 'this_year', icon='trending_up'),
+        G('area', 'pos-sale', 'at', 'Sales by month (AED)', 'sum:total', 'last_12', c='teal'),
+        G('bar', 'pos-store', 'key', 'Sales by store – this year (AED)', 'sum:total', 'this_year'),
+        G('donut', 'pos-payments', 'method', 'Payment mix – this year (AED)', 'sum:amount', 'this_year'),
+        T('pos-item', 'Sales by item', p='this_month')]),
 ]
+# v1.105.4 every place a dashboard can be the default of: Reports › Dashboards (what opens first), the home dashboards and each app's "View dashboard"
+DEFAULT_PLACES = [('start', None, 'Reports › Dashboards (opens first)'), ('company', None, 'Company overview (Home)'), ('hr', 'hrms', 'HR'),
+                  ('payroll', 'payroll', 'Payroll'), ('ledger', 'accounting', 'Accounting'), ('sales', 'sales', 'Sales'), ('purchase', 'purchase', 'Purchase'),
+                  ('inventory', 'inventory', 'Inventory'), ('manufacturing', 'manufacturing', 'Manufacturing'), ('garage', 'garage', 'Garage'),
+                  ('job-costing', 'jobcosting', 'Job Costing'), ('pos', 'pos', 'POS'), ('crm', 'crm', 'CRM'), ('property', 'property', 'Property'),
+                  ('maintenance', 'maintenance', 'Maintenance'), ('assets', 'assets', 'Asset management'), ('hse', 'hse', 'HSE'), ('projects', 'projects', 'Projects')]
 APP_OF_KEY = {k: app for k, app, *_ in DEFAULTS}
 
 
@@ -129,13 +210,18 @@ def _active():
 def plan():
     """[(key, name, theme, cards)] the company should have – only reports that exist, only active apps."""
     act = _active()
+    try:   # v1.105.4 the reports the report centre hides here (an HR report in a company without HR …)
+        from .views import _hidden_reports
+        hidden = _hidden_reports()
+    except Exception:   # noqa: BLE001
+        hidden = set()
     out = []
     for key, app, name, theme, cards in DEFAULTS:
         if app and app not in act:
             continue
         keep = []
         for c in cards:
-            if REPORTS.get(c['report']) is None:
+            if REPORTS.get(c['report']) is None or c['report'] in hidden:
                 continue
             try:
                 from ZeoApps.reports import app_of
@@ -183,9 +269,47 @@ def ensure(owner):
     return made
 
 
-def for_app(app):
-    """The default dashboard of an app (crm, property, …, 'hrms' → HR overview), if the company still has it."""
+def place_key(app):
+    """the key of a place (app home, …) as the screens name it: 'hrms' / 'zeo-hr' → hr, 'zeo-ledger' → ledger"""
+    app = str(app or '')
+    return {'hrms': 'hr', 'zeo-hr': 'hr', 'management': 'company'}.get(app, app[4:] if app.startswith('zeo-') else app)
+
+
+def places():
+    """[{key, label}] the places of the company's active apps a dashboard can be the default of"""
+    act = _active()
+    return [{'key': k, 'label': lab} for k, app, lab in DEFAULT_PLACES if app is None or app in act]
+
+
+def my_defaults(user):
+    """{place: dashboard id} chosen by the user themselves (v1.105.4)"""
+    try:
+        from Chatter.models import UserFlag
+        f = UserFlag.objects.filter(user=user, key='dash-defaults').first()
+        return {str(k): int(v) for k, v in ((f.value or {}) if f else {}).items() if str(v).isdigit()}
+    except Exception:   # noqa: BLE001
+        return {}
+
+
+def set_my_default(user, key, dashboard_id):
+    from Chatter.nav import set_flag
+    cur = my_defaults(user)
+    if dashboard_id:
+        cur[key] = int(dashboard_id)
+    else:
+        cur.pop(key, None)
+    set_flag(user, 'dash-defaults', cur)
+
+
+def for_app(app, user=None):
+    """The default dashboard of a place (crm, property, …, 'hrms' → HR overview): the user's own choice (v1.105.4), else the company's,
+    if it is still there."""
     from .models import CustomDashboard, DashboardDefault
-    key = {'hrms': 'hr', 'zeo-hr': 'hr'}.get(app, app)
+    key = place_key(app)
+    if user is not None:
+        mine = my_defaults(user).get(key)
+        db = CustomDashboard.objects.filter(pk=mine).first() if mine else None
+        if db is not None:
+            return db
     d = DashboardDefault.objects.filter(key=key).first()
     return CustomDashboard.objects.filter(pk=d.dashboard_id).first() if d and d.dashboard_id else None

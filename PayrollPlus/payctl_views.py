@@ -89,7 +89,7 @@ class HoldsView(_B):
         st = request.query_params.get('status')
         if st:
             qs = qs.filter(status=st)
-        hs = list(qs[:2000])
+        hs = list(qs[:20000])   # v1.105.2 the total held counted only the first 2,000
         em = self.emps(h.employee_id for h in hs)
         rows = [PC.hold_row(h, em) for h in hs if self.branch_ok(getattr(em.get(h.employee_id), 'emp_branch_id_id', None))]
         return Response({'rows': rows, 'can_edit': self.can(RUN_WRITE),

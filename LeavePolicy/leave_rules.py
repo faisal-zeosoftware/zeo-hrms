@@ -249,6 +249,13 @@ def document_needed(req, line, days):
     """Item 92: the policy line needs a document – only above N days when the leave type's rule says so."""
     if not line.requires_document:
         return False
+    try:   # v1.87.0 (#201): "only above N days" is on the policy line (one home); the type rule until the old settings are moved
+        from . import more as _m
+        v = _m.of(line).get('document_above_days')
+        if v is not None:
+            return days > float(v) + 1e-9
+    except Exception:   # noqa: BLE001
+        pass
     rule = rule_for(req.leave_type)
     if rule is not None and rule.document_above_days is not None:
         return days > float(rule.document_above_days) + 1e-9

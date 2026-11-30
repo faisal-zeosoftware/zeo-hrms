@@ -864,9 +864,33 @@ def _v112_record_punch(request, employee, kind, auth_method, lat=None, lng=None,
         logging.getLogger(__name__).warning('AttendancePlus punch not recorded', exc_info=True)
 
 
+RECENT_ATTENDANCE_DAYS = 7     # v1.105.2
+RECENT_ATTENDANCE_ROWS = 20000
+
+
+def _recent_only(request, qs):
+    """v1.105.2 (1,000,000 attendance days): the older attendance screens (punching details, manual entry, the attendance and
+    round-off policies, face register, marking) asked for every attendance row of the company and the server ran out of memory.
+    Without a date or an employee in the request, the last RECENT_ATTENDANCE_DAYS days are given (at most RECENT_ATTENDANCE_ROWS rows,
+    the newest)."""
+    q = request.query_params
+    if any(q.get(k) for k in ('date', 'from_date', 'to_date', 'month', 'year', 'employee', 'employee_id', 'date_from', 'date_to', 'all')):
+        return qs
+    from django.utils import timezone as _tz
+    recent = qs.filter(date__gte=_tz.localdate() - timedelta(days=RECENT_ATTENDANCE_DAYS))
+    ids = list(recent.order_by('-date', '-id').values_list('pk', flat=True)[:RECENT_ATTENDANCE_ROWS])   # and at most 20,000 rows
+    return qs.filter(pk__in=ids)
+
+
 class AttendanceViewSet(viewsets.ModelViewSet):
     queryset = Attendance.objects.select_related('employee', 'shift').prefetch_related('logs')   # v1.23.0: was 4 queries per row
     serializer_class = AttendanceSerializer
+
+    def get_queryset(self):
+        qs = super().get_queryset()
+        if getattr(self, 'action', None) == 'list':
+            qs = _recent_only(self.request, qs)
+        return qs
     parser_classes = [viewsets.ModelViewSet.parser_classes[0], MultiPartParser, FormParser] # JSON, MultiPart, Form
     # permission_classes = [AttendancePermission]
     from .utils import validate_employee_geofence
@@ -1439,7 +1463,7 @@ class AttendanceViewSet(viewsets.ModelViewSet):
         from_date = request.query_params.get("from_date")
         to_date = request.query_params.get("to_date")
 
-        qs = Attendance.objects.all().select_related("employee", "shift").prefetch_related("logs")
+        qs = _recent_only(request, Attendance.objects.all().select_related("employee", "shift").prefetch_related("logs"))   # v1.105.2
 
         # ------------------------------------------------------------
         # 1️⃣ IF EMPLOYEE SELECTED → SHOW ONLY THAT EMPLOYEE

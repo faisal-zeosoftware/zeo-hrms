@@ -37,7 +37,17 @@ class Member(BasePermission):
         if sch == 'public':
             self.message = 'Choose a company.'
             return False
-        return bool(u.is_superuser or u.tenants.filter(schema_name=sch).exists())
+        if not (u.is_superuser or u.tenants.filter(schema_name=sch).exists()):
+            return False
+        try:   # v1.105.0 Documents is an app of its own: switched off in Settings › Apps, its screens are closed (the data is kept)
+            from ZeoApps.services import is_active
+            if not is_active('documents'):
+                from Translations.i18n import tr
+                self.message = tr('Documents is not active in this company – an administrator activates it in Settings › Apps.')
+                return False
+        except Exception:   # noqa: BLE001
+            pass
+        return True
 
 
 def refused(fn):
@@ -172,6 +182,8 @@ class Tree(APIView):
             for f in Mo.DocFolder.objects.filter(parent__isnull=True, kind='root', deleted_at__isnull=True).order_by('name'):
                 if f.provider and not S.provider_active(f.provider):
                     continue
+                if not f.provider and _app_off(f.name):   # v1.105.1 an app's folder (Sales, Purchase …) while the app is off
+                    continue
                 if f.name == S.PERSONAL or 'view' in S.folder_rights(f, who) or _visible_below(f, who):
                     out.append(folder_out(f, who))
             order = {S.GENERAL: 0, S.PERSONAL: 1}
@@ -188,6 +200,16 @@ class Tree(APIView):
             if 'view' in S.folder_rights(c, who) or (c.kind == 'root' and _visible_below(c, who)):
                 out.append(folder_out(c, who, counts=c.kind != 'record'))
         return Response({'folders': out})
+
+
+def _app_off(name):
+    from .appfolders import ROOT_APP
+    S._kit_folders()
+    key = ROOT_APP.get(name)
+    if not key:
+        return False
+    from ZeoApps.services import is_active
+    return not is_active(key)
 
 
 def _visible_below(f, who):

@@ -43,6 +43,8 @@ def _view_for(endpoint):
     actions = getattr(func, 'actions', None) or {}
     if cls is None or actions.get('post') != 'create':
         return None, None, path
+    if not hasattr(cls, 'get_serializer'):   # v1.105.2 a plain ViewSet with its own create (asset damages, losses …): the template
+        return None, None, path              # answered with a server error – now "This list cannot be imported" like other such lists
     return func, cls, path
 
 
@@ -78,7 +80,8 @@ def _rights_refusal(request, cls, path, schema, data, factory):
 
 
 def _natural_fields(model):
-    names = {f.name for f in model._meta.concrete_fields}
+    # v1.105.2: only plain fields – a linked record named "name" / "code" (a loan's own link) made the import fail with a server error
+    names = {f.name for f in model._meta.concrete_fields if not f.is_relation}
     keys = [k for k in NATURAL_KEYS if k in names]
     if model._meta.model_name == 'emp_master':
         keys = ['emp_code'] + [k for k in keys if k != 'emp_code']

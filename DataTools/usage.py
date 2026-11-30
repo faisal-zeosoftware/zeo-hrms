@@ -118,21 +118,22 @@ def _not_empty(model, objs):
     return model._base_manager.filter(pk__in=pks).exclude(q).count()
 
 
-def usage(obj):
-    """(n, kinds): the transaction rows that refer to obj (deleted with it, blocking it or losing their link)."""
-    counts = usage_counts(obj)
+def usage(obj, skip=()):
+    """(n, kinds): the transaction rows that refer to obj (deleted with it, blocking it or losing their link).
+    v1.105.3 skip: models that are the record's own parts (the lines of a draft invoice or entry) – they go with it."""
+    counts = usage_counts(obj, skip)
     kinds = sorted(counts, key=lambda k: -counts[k])
     return sum(counts.values()), kinds
 
 
-def usage_counts(obj):
+def usage_counts(obj, skip=()):
     """v1.67.9 (screens): {kind: n} – where obj is used (the rows behind usage())."""
     from django.db import router
     from django.db.models.deletion import Collector, ProtectedError, RestrictedError
     counts = {}
 
     def add(model, n):
-        if n and model is not type(obj) and _is_tx(model):
+        if n and model is not type(obj) and model not in skip and _is_tx(model):
             k = _kind(model)   # v1.67.9 (screens)
             counts[k] = counts.get(k, 0) + n
     if type(obj)._meta.label in OWN_RULES:   # v1.67.10 (regression)

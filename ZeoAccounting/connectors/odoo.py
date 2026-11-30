@@ -245,8 +245,8 @@ class Odoo:
         else:
             acc = {a['code']: a for a in self.accounts()}
             party, vat, other = self._split(batch)
-            partner = self._party(party, 'invoice' if kind != 'bill' else 'vendor bill')
-            sale = kind != 'bill'
+            partner = self._party(party, 'invoice' if kind not in ('bill', 'debit_note') else 'vendor bill')
+            sale = kind not in ('bill', 'debit_note')   # v1.93.0: a debit note = a vendor refund
             missing = sorted({l.account for l, _r in party + vat + other if l.account not in acc})
             if missing:
                 raise ConnectorError(f'Accounts not in Odoo: {", ".join(missing)} – create them or fix the mapping.')
@@ -259,6 +259,8 @@ class Odoo:
             net = lambda l: float(l.credit - l.debit) if sale else float(l.debit - l.credit)
             if kind == 'credit_note':
                 net = lambda l: float(l.debit - l.credit)
+            if kind == 'debit_note':   # v1.93.0 the vendor refund: the purchase lines are credits
+                net = lambda l: float(l.credit - l.debit)
             base = sum(net(l) for l, _r in other)
             vat_amt = sum(abs(float(l.credit - l.debit)) for l, _r in vat)
             tax_ids = []
@@ -280,13 +282,13 @@ class Odoo:
                 if refs:
                     v['analytic_distribution'] = {','.join(refs): 100} if self.mode == 'json2' else {r: 100 for r in refs}
                 lines.append(self._x(v))
-            mtype = {'invoice': 'out_invoice', 'credit_note': 'out_refund', 'bill': 'in_invoice'}[kind]
-            ref = f'ZEO {batch.number} {doc.get("invoice_no") if kind == "bill" else batch.reference}'[:200]
+            mtype = {'invoice': 'out_invoice', 'credit_note': 'out_refund', 'bill': 'in_invoice', 'debit_note': 'in_refund'}[kind]
+            ref = f'ZEO {batch.number} {doc.get("invoice_no") if kind in ("bill", "debit_note") else batch.reference}'[:200]
             ddate = doc.get('date') or (batch.document_date or batch.date).isoformat()   # v1.70.5: invoice date = the document's date
             vals = {'move_type': mtype, 'partner_id': partner, 'invoice_date': ddate, 'date': batch.date.isoformat(),   # 'date' = accounting (posting) date
                     'invoice_date_due': doc.get('due') or ddate, 'ref': ref,
-                    'journal_id': self._journal_of(self.st.purchase_journal_code if kind == 'bill' else self.st.sales_journal_code,
-                                                   'purchase' if kind == 'bill' else 'sale'),
+                    'journal_id': self._journal_of(self.st.purchase_journal_code if not sale else self.st.sales_journal_code,
+                                                   'purchase' if not sale else 'sale'),
                     'invoice_line_ids': lines}
             if 'invoice_origin' in self._fields('account.move'):
                 vals['invoice_origin'] = (doc.get('number') or batch.reference)[:60]
@@ -295,7 +297,8 @@ class Odoo:
         rec = self.call('account.move', 'read', ids=[mid], fields=['name', 'amount_total', 'state'])
         if rec and doc.get('total') and rec[0].get('state') == 'draft' and abs(abs(rec[0].get('amount_total') or 0) - abs(doc['total'])) > 0.05:
             raise ConnectorError(f'Odoo calculated {rec[0].get("amount_total")} but ZEO has {doc["total"]} – check the tax in Odoo (it was left as a draft).')
-        if self.st.post_as == 'posted' and rec and rec[0].get('state') == 'draft':
+        numbered = batch.source in ('sal_invoice', 'pur_bill')   # v1.93.0 a Sales / Purchase document is numbered by Odoo – it is posted
+        if (self.st.post_as == 'posted' or numbered) and rec and rec[0].get('state') == 'draft':
             self.call('account.move', 'action_post', ids=[mid])
             rec = self.call('account.move', 'read', ids=[mid], fields=['name', 'amount_total', 'state'])
         return mid, (rec[0].get('name') if rec else '') or str(mid)

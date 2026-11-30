@@ -135,6 +135,9 @@ TENANT_APPS = [
     'ZeoPurchase',       # v1.78.0 Purchase: requests, RFQs, orders, receipts, bills (three-way match), returns
     'DocCapture',        # v1.79.4 Document capture: enquiries, customer POs, supplier quotes, requests → quotes, orders, RFQs, POs
     'ZeoMfg',            # v1.79.0 Manufacturing: bills of materials, production orders, work centres, planning, costing
+    'ZeoJobCost',        # v1.94.0 Job Costing (the other team's 1.100.0): estimates, jobs, budgets, the job cost ledger, billing, contracts
+    'ZeoPOS',            # v1.94.0 POS: stores, registers, the till (5 layouts, 5 themes, EN / AR), shifts, X / Z, offline, F&B, promotions, loyalty
+    'ZeoGarage',         # v1.83.0 Garage: vehicles, appointments, job cards, inspection, estimates, technicians, parts, insurance, invoices
     'ZeoMaintenance',    # v1.21.0 Maintenance app: work orders, quotes, preventive plans, inspections
     'ZeoPeople',         # v1.36.0 People: benefits, e-signature, forms, surveys, recognition, chat, 360° reviews, development plans
     'ZeoInsights',       # v1.53.0 report builder and dashboard builder
@@ -142,6 +145,7 @@ TENANT_APPS = [
     'ZeoHR',             # v1.48.0 HR operations: disciplinary cases, exit interviews, document renewals, PRO services, asset handovers
     'ZeoAI',             # v1.37.0 AI assistants: payroll auditor, attendance & shifts, recruitment, performance, workforce analytics
     'PayrollExtras',     # v1.68.0 UAE payroll extras: commission, retention bonus, service charge, ILOE, Emiratisation, bulk advances, cost to company
+    'ZeoConnect',        # v1.102.0 Integrations: hand documents to Odoo, Zoho, Business Central, Sage 300 or any REST software, status back, API in
     'ZeoAccounting',     # v1.35.0 accounting integration: Odoo, Zoho Books, Excel / CSV, ZEO API – department / employee posting
     'ZeoAssets',         # v1.33.0 Asset Management app: one register with HR assets, labels, counts, depreciation
     'CountryPack',       # v1.14.0 country packs (captions, features, rules and defaults per company country)
@@ -178,8 +182,7 @@ SESSION_COOKIE_SECURE = True
 MEDIA_URL = '/media/'
 ZEO_MEDIA_LOGIN = env('ZEO_MEDIA_LOGIN', 'true').lower() not in ('0', 'false', 'no', 'off')   # v1.56.1: files need a login
 ZEO_MEDIA_ACCEL = env('ZEO_MEDIA_ACCEL', 'false' if DEBUG else 'true').lower() not in ('0', 'false', 'no', 'off')   # nginx sends the file
-# MEDIA_ROOT = os.path.join(BASE_DIR, 'media/')
-MEDIA_ROOT = '/var/www/zeo-media/'
+MEDIA_ROOT = os.path.join(BASE_DIR, 'media/')
 LOGGING = {
     'version': 1,
     'disable_existing_loggers': False,
@@ -221,6 +224,7 @@ CORS_ALLOW_HEADERS = [
     'x-kiosk-session',   # v1.51.0 self-service on the kiosk
     'x-zeo-idle',        # v1.62.0 seconds since the person last used the app (idle sign-out)
     'x-zeo-device',      # v1.62.0 the phone app's device id (sign-ins bound to the device)
+    'x-zeo-browser',     # v1.86.1 the browser's own id: the e-mail sign-in code only on a new device, network or country
     'content-type',
     'Authorization',  # Add this if you're using authorization headers
 ]
@@ -455,6 +459,7 @@ CELERY_ENABLE_UTC = True  # Ensure UTC is enabled if needed
 CELERY_BEAT_SCHEDULE = {
     'zeoadmin-schedules': {'task': 'ZeoAdmin.tasks.run_schedules', 'schedule': crontab(minute='*/15')},   # v1.52.0 scheduled reports
     'zeoadmin-webhooks': {'task': 'ZeoAdmin.tasks.retry_webhooks', 'schedule': crontab(minute='*/5')},    # v1.52.0 webhook retries
+    'zeoconnect-outbox': {'task': 'ZeoConnect.tasks.outbox', 'schedule': crontab(minute='*/5')},    # v1.102.0 integrations: retries and status back
     'zeoadmin-heartbeat': {'task': 'ZeoAdmin.tasks.heartbeat', 'schedule': crontab(minute='*/5')},        # v1.52.0 health: scheduler heartbeat
     'zeoadmin-daily': {'task': 'ZeoAdmin.tasks.daily', 'schedule': crontab(hour=0, minute=20)},           # v1.52.0 out of office
     'zeoprojects-sla-check': {'task': 'ZeoProjects.tasks.sla_check', 'schedule': crontab(minute='*/15')},   # v1.20.0
@@ -470,6 +475,7 @@ CELERY_BEAT_SCHEDULE = {
     'zeohse-daily': {'task': 'ZeoHSE.tasks.daily', 'schedule': crontab(hour=7, minute=40)},        # v1.21.0 HSE daily jobs
     'zeoapps-daily': {'task': 'ZeoApps.tasks.daily', 'schedule': crontab(hour=7, minute=45)},      # v1.21.0 CRM / Property / Maintenance daily jobs
     'zeoaccounting-hourly': {'task': 'ZeoAccounting.tasks.hourly', 'schedule': crontab(minute=20)},   # v1.35.0 retry failed postings
+    'zeoledger-cbuae-rates': {'task': 'ZeoLedger.tasks.cbuae_rates', 'schedule': crontab(hour=20, minute=20, day_of_week='mon-fri')},   # v1.105.5 Central Bank rates, 18:50 UAE
     'zeoaccounting-month': {'task': 'ZeoAccounting.tasks.month_start', 'schedule': crontab(minute=40, hour=3, day_of_month=1)},   # v1.35.0 month-end provisions
     'zeoassets-frequent': {'task': 'ZeoAssets.tasks.frequent', 'schedule': crontab(minute='*/15')},   # v1.34.0 Asset Management helpdesk SLA, e-mail, Maintenance status
     'zeocloud-daily': {'task': 'ZeoCloud.tasks.daily', 'schedule': crontab(hour=6, minute=50)},   # v1.23.0 ZEO Cloud reminders
@@ -523,16 +529,12 @@ CELERY_IMPORTS = ('EmpManagement.tasks',)
 
 #default email settings
 # Fallback sender (each company can also set its own mail server under Settings → E-mail configuration).
-EMAIL_BACKEND = 'django.core.mail.backends.smtp.EmailBackend'
-
-EMAIL_HOST = env('ZEO_EMAIL_HOST', default='smtp.hostinger.com')
-EMAIL_PORT = int(env('ZEO_EMAIL_PORT', default='465'))
-
+EMAIL_HOST = env('ZEO_EMAIL_HOST', 'smtp.hostinger.com')
+EMAIL_PORT = int(env('ZEO_EMAIL_PORT', '465'))
 EMAIL_USE_SSL = True
-EMAIL_USE_TLS = False
-
-EMAIL_HOST_USER = env('ZEO_EMAIL_USER', default='')
-EMAIL_HOST_PASSWORD = env('ZEO_EMAIL_PASSWORD', default='')
+EMAIL_USE_TLS = env_bool('ZEO_EMAIL_USE_TLS', False)
+EMAIL_HOST_USER = env('ZEO_EMAIL_USER')
+EMAIL_HOST_PASSWORD = env('ZEO_EMAIL_PASSWORD')
 DEFAULT_FROM_EMAIL = env('ZEO_DEFAULT_FROM_EMAIL', EMAIL_HOST_USER or 'ZEO Books <notifications@zeosoftware.com>')   # v1.79.5
 # without a mail account, e-mails are written to the log instead of failing
 ZEO_REAL_EMAIL_BACKEND = env('ZEO_EMAIL_BACKEND', 'django.core.mail.backends.smtp.EmailBackend' if EMAIL_HOST_USER else 'django.core.mail.backends.console.EmailBackend')

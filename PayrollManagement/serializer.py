@@ -225,6 +225,11 @@ class LoanApplicationSerializer(serializers.ModelSerializer):
                 loan_type=loan_type
             ).first()
 
+        if not workflow and __import__('ZeoAdmin.approval_defaults', fromlist=['x']).fill_missing():   # v1.88.0 (#203) no chain: "No approval" is made, never refused
+            workflow = LoanApprovalWorkflow.objects.filter(
+                loan_type=loan_type,
+                branch=branch
+            ).first()
         if not workflow:
             raise serializers.ValidationError({
                 "loan_type": "Approval workflow is not configured for this loan type."
@@ -2016,6 +2021,10 @@ class AdvanceSalaryRequestSerializer(serializers.ModelSerializer):
             branch=employee.emp_branch_id
         ).first()
 
+        if not workflow and __import__('ZeoAdmin.approval_defaults', fromlist=['x']).fill_missing():   # v1.88.0 (#203) no chain: "No approval" is made, never refused
+            workflow = AdvanceApprovalWorkflow.objects.filter(
+                branch=employee.emp_branch_id
+            ).first()
         if not workflow:
             raise serializers.ValidationError({
                 "workflow": "Approval workflow is not configured for this branch."
@@ -2529,6 +2538,10 @@ class AirTicketRequestSerializer(serializers.ModelSerializer):
             branch=branch
         ).first()
 
+        if not workflow and __import__('ZeoAdmin.approval_defaults', fromlist=['x']).fill_missing():   # v1.88.0 (#203) no chain: "No approval" is made, never refused
+            workflow = AirticketApprovalWorkflow.objects.filter(
+                branch=branch
+            ).first()
         if not workflow:
             raise serializers.ValidationError({
                 "branch": "No workflow configured for this branch."

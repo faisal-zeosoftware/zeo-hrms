@@ -310,6 +310,13 @@ class TenantUserListView(BranchUserListMixin, generics.ListAPIView):  # v1.22.0 
                 tenants__schema_name=schema_name,
                 is_active=True)  # Filter for users that are active
             # ).exclude(is_ess=True)
+            if self.request.GET.get('purpose') == 'approver':
+                # v1.86.1 (BUG-007): approvers are the company's own people – the server's support / platform accounts (global
+                # superusers that are members of every company) are left out unless they are an employee here
+                from EmpManagement.models import emp_master
+                from django.db.models import Q
+                emp_users = list(emp_master.objects.filter(users__isnull=False).values_list('users_id', flat=True))
+                qs = qs.filter(Q(is_superuser=False) | Q(pk__in=emp_users))
         return self.scope_users(qs, schema_name)  # v1.22.0 branch rights
 
 from django.contrib.auth import login
@@ -361,6 +368,11 @@ class CompanyViewSet(viewsets.ModelViewSet):
         serializer.is_valid(raise_exception=True)
         apps = request.data.get('apps')
         keys = [a.strip() for a in str(apps).split(',') if a.strip()] if apps else ['hrms', 'payroll', 'projects']
+        sub = str(request.data.get('sub_industry') or '').strip()[:20]   # v1.105.4 the sub-industry (Construction › MEP …) goes with the apps
+        if sub and not any(k.startswith('sub:') for k in keys):
+            keys.append('sub:' + sub)
+        if str(request.data.get('coa') or '').strip() == 'minimal' and not any(k.startswith('coa:') for k in keys):   # v1.105.4 the chart choice
+            keys.append('coa:minimal')
         from .company_jobs import start, status as job_status
         user = request.user if getattr(request.user, 'is_authenticated', False) else None
         # v1.62.1 (user request 2 Nov): "Starting setup" – standard defaults, or the setup of a branch of a company the user administers
@@ -533,10 +545,19 @@ class ValidateCredentialsView(APIView):
         serializer = ValidateCredentialsSerializer(data=request.data, context={"request": request})
         serializer.is_valid(raise_exception=True)
 
-        return Response({
-            "message": "Credentials correct. Now call /send-otp/.",
-            "user_id": serializer.validated_data["user_id"]
-        })
+        out = {"message": "Credentials correct. Now call /send-otp/.", "user_id": serializer.validated_data["user_id"]}
+        try:   # v1.86.1 the e-mail code only on a new device, network (IP address) or country – like Zoho's trusted browsers
+            from ZeoCloud import security as _sec
+            u = CustomUser.objects.get(pk=out["user_id"])
+            why = _sec.signin_risk(u, request)
+            out["otp_needed"] = bool(why)
+            out["otp_why"] = why
+            if not why:
+                _sec.touch_signin(u, request)
+        except Exception:   # noqa: BLE001 – when in doubt the code is asked
+            out["otp_needed"] = True
+            out["otp_why"] = ['device']
+        return Response(out)
 from django.utils import timezone
 from django.core.mail import send_mail
 import random    
@@ -617,6 +638,11 @@ class VerifyOTPView(APIView):
         # Set 2FA Verified
         user.is_2fa_verified = True
         user.save()
+        try:   # v1.86.1 this device, network and country are known now – no code next time from here
+            from ZeoCloud.security import trust_signin
+            trust_signin(user, request)
+        except Exception:
+            pass
 
         # Generate JWT tokens
         refresh = RefreshToken.for_user(user)
@@ -1169,8 +1195,19 @@ class DuplicateCompanyView(APIView):
             clash = company.objects.filter(name__iexact=name).first()
         if clash is not None:
             return Response({'detail': 'A company with this name exists already.', 'name': ['A company with this name exists already.']}, status=400)
+        neutral = bool(request.data.get('neutralize', True))
+        try:   # v1.105.6 ZEO Cloud: the console approves copies (when switched on); a copy is always a neutralized 14-day test copy
+            from ZeoCloud.views import duplicate_request
+            from ZeoCloud.services import cloud_on
+            sent = duplicate_request(u, src, name)
+            if sent is not None:
+                return sent
+            if cloud_on():
+                neutral = True
+        except Exception:
+            pass
         from ZeoApps.duplicate import start
-        job, schema = start(src, name, bool(request.data.get('neutralize', True)), u)
+        job, schema = start(src, name, neutral, u)
         return Response({'job': job, 'schema': schema}, status=202)
 
 

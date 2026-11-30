@@ -59,9 +59,84 @@ def stock_row(part, loc, lock=False):
     return row or Stock.objects.create(part=part, location=loc, qty=0)
 
 
+def inv_store():
+    """v1.101.2: the Inventory warehouse the spare parts come from – None when Inventory is off, not linked or no store is chosen"""
+    from .app import app
+    try:
+        wid = app.settings().inv_warehouse_id
+    except Exception:   # noqa: BLE001
+        return None
+    return wid if wid and linked(app, 'ZeoInventory') else None
+
+
+def in_inventory(part):
+    """the part is stocked in Inventory: its item keeps stock and the Inventory store is set"""
+    return bool(inv_store() and part.item_id and getattr(part.item, 'track_stock', False))
+
+
+def inv_hook(name, **kw):
+    from zeo.appkit.engine import REGISTRY
+    fn = REGISTRY['ZeoInventory'].hooks[name]
+    try:
+        with transaction.atomic():
+            return fn(**kw)
+    except AppError:
+        raise
+    except Exception as e:   # noqa: BLE001 – Inventory's own message on the screen
+        if hasattr(e, 'message'):
+            raise AppError(e.message, getattr(e, 'field', None))
+        raise
+
+
 def refresh_on_hand(part):
-    part.on_hand = Stock.objects.filter(part=part).aggregate(s=Sum('qty'))['s'] or 0
+    if in_inventory(part):
+        part.on_hand = Decimal(str(inv_hook('on_hand', product_id=part.item_id, warehouse_id=inv_store())['on_hand'])).quantize(C2)
+    else:
+        part.on_hand = Stock.objects.filter(part=part).aggregate(s=Sum('qty'))['s'] or 0
     Part.objects.filter(pk=part.pk).update(on_hand=part.on_hand)
+
+
+def post_inventory_move(m, part, qty, user):
+    """v1.101.2: issue to a work order = an Inventory consumption; return = an Inventory return; the cost is Inventory's"""
+    must_kind = {'issue': 'consumption', 'return': 'return_in'}
+    if m.kind not in must_kind:
+        raise AppError(f'{part.code} {part.name} is stocked in Inventory – receive it, move it and count it in Inventory '
+                       f'(here only issues to work orders and returns from them).', 'kind')
+    if m.kind == 'return':
+        if not m.work_order_id:
+            raise AppError('Choose the work order the part comes back from.', 'work_order')
+        net = sum((Decimal(x.qty) if x.kind == 'issue' else -Decimal(x.qty))
+                  for x in StockMove.objects.filter(work_order_id=m.work_order_id, part=part, kind__in=('issue', 'return')))
+        if qty > net:
+            raise AppError(f'Only {qn(net)} {part.unit} of {part.code} were used on this work order.', 'qty')
+        issued = StockMove.objects.filter(work_order_id=m.work_order_id, part=part, kind='issue')
+        q = sum(Decimal(x.qty) for x in issued)
+        m.unit_cost = (sum(Decimal(x.value) for x in issued) / q).quantize(C4) if q else Decimal(part.unit_cost or 0)
+    if not m.date:
+        m.date = today()
+    ref = m.work_order.number if m.work_order_id else (m.reference or 'Asset Management')
+    doc = inv_hook('post_doc', kind=must_kind[m.kind], warehouse_id=inv_store(), date=m.date,
+                   lines=[dict({'product_id': part.item_id, 'qty': qty}, **({'unit_cost': m.unit_cost} if m.kind == 'return' else {}))],
+                   reference=f'{ref} {part.code}'[:60], origin_app='assets', origin_ref=ref[:60], user=user)
+    if m.kind == 'issue':
+        m.value = money(Decimal(str(doc['value'])))
+        m.unit_cost = (m.value / qty).quantize(C4) if qty else ZERO
+        Part.objects.filter(pk=part.pk).update(unit_cost=m.unit_cost)
+    else:
+        m.value = money(qty * Decimal(m.unit_cost))
+    m.inv_doc = doc['number']
+    m.from_location = m.from_location if m.kind == 'issue' else None
+    m.by = user if (user and getattr(user, 'is_authenticated', False)) else None
+    if not m.number:
+        from .app import app
+        m.number = app.next_number('stock_move', 'SM')
+    m.note = (m.note + ' · ' if m.note else '') + f'Inventory {doc["number"]}'
+    m.save()
+    refresh_on_hand(part)
+    if m.work_order_id:
+        wo_costs(m.work_order)
+    low_stock_check(part)
+    return m
 
 
 @transaction.atomic
@@ -71,6 +146,8 @@ def post_move(m, user=None):
     qty = Decimal(m.qty or 0)
     if m.kind != 'adjust' and qty <= 0:
         raise AppError('The quantity must be more than zero.', 'qty')
+    if in_inventory(part):   # v1.101.2 the part's stock is kept in Inventory
+        return post_inventory_move(m, part, qty, user)
     if m.kind in ('receipt', 'return') and not m.to_location_id:
         raise AppError('Choose the store it goes into.', 'to_location')
     if m.kind == 'issue' and not m.from_location_id:

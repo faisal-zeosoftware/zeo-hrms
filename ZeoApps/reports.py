@@ -21,9 +21,9 @@ log = logging.getLogger(__name__)
 PREFIX_APP = {'crm-': 'crm', 'prop-': 'property', 'mnt-': 'maintenance', 'ast-': 'assets', 'ppl-': 'people', 'hse-': 'hse', 'pj-': 'projects', 'inv-': 'inventory',
               # v1.79.3 the reports of Accounting, Sales, Purchase and Manufacturing follow their own app (they were taken as HR reports and refused
               # in a company without HR: "This app is not active in the company")
-              'gl-': 'accounting', 'sal-': 'sales', 'pur-': 'purchase', 'mfg-': 'manufacturing'}
+              'gl-': 'accounting', 'sal-': 'sales', 'pur-': 'purchase', 'mfg-': 'manufacturing', 'gar-': 'garage', 'pos-': 'pos', 'jc-': 'jobcosting'}
 SLUG_PAGE = {'crm': '/main-sidebar/zeo-crm/', 'property': '/main-sidebar/zeo-property/', 'maintenance': '/main-sidebar/zeo-maintenance/', 'assets': '/main-sidebar/zeo-assets/', 'people': '/main-sidebar/zeo-people/', 'hr': '/main-sidebar/zeo-hr/',
-             'hse': '/main-sidebar/zeo-hse/', 'projects': '/main-sidebar/zeo-projects/', 'inventory': '/main-sidebar/zeo-inventory/', 'accounting': '/main-sidebar/zeo-ledger/', 'sales': '/main-sidebar/zeo-sales/', 'purchase': '/main-sidebar/zeo-purchase/', 'manufacturing': '/main-sidebar/zeo-manufacturing/'}
+             'hse': '/main-sidebar/zeo-hse/', 'projects': '/main-sidebar/zeo-projects/', 'inventory': '/main-sidebar/zeo-inventory/', 'accounting': '/main-sidebar/zeo-ledger/', 'sales': '/main-sidebar/zeo-sales/', 'purchase': '/main-sidebar/zeo-purchase/', 'manufacturing': '/main-sidebar/zeo-manufacturing/', 'garage': '/main-sidebar/zeo-garage/', 'pos': '/main-sidebar/zeo-pos/', 'jobcosting': '/main-sidebar/zeo-job-costing/'}
 DATE_FIELDS = ('date', 'occurred_at', 'reported_at', 'scheduled_at', 'due_date', 'start', 'start_date', 'cheque_date', 'created_at', 'requested_at')
 
 
@@ -137,6 +137,13 @@ def register_report(app_key, page_slug, reg, value_fn, ftype_fn, field_of, branc
                 continue
             if getattr(f, 'many_to_one', False) or getattr(f, 'one_to_one', False):
                 fks.append(c)
+                # v1.105.2 (20,000 deliveries): a linked record named with its partner / employee / item ("SO-00012 – Ironpeak …") read that
+                # one row by row – 20,000 extra queries; they are read with the list now
+                try:
+                    subs = {x.name for x in f.related_model._meta.concrete_fields if x.is_relation}
+                    fks += [f'{c}__{x}' for x in ('partner', 'customer', 'supplier', 'employee', 'product') if x in subs]
+                except Exception:   # noqa: BLE001
+                    pass
         qs = qs.select_related(*dict.fromkeys(fks)) if fks else qs
         for obj in qs.iterator(chunk_size=2000):
             r = {'_url': f'{page_slug}r/{reg.kind}/{obj.pk}', '_m': obj._meta.label, '_id': obj.pk}
@@ -176,7 +183,10 @@ def kit_reports():
                                         ('ZeoLedger', 'accounting', 'gl-', 'Accounting'),   # v1.76.0
                                         ('ZeoSales', 'sales', 'sal-', 'Sales'),   # v1.77.0
                                         ('ZeoPurchase', 'purchase', 'pur-', 'Purchase'),   # v1.78.0
-                                        ('ZeoMfg', 'manufacturing', 'mfg-', 'Manufacturing')):   # v1.79.0
+                                        ('ZeoMfg', 'manufacturing', 'mfg-', 'Manufacturing'),   # v1.79.0
+                                        ('ZeoGarage', 'garage', 'gar-', 'Garage'),   # v1.83.0
+                                        ('ZeoPOS', 'pos', 'pos-', 'POS'),   # v1.94.0 (the other team's 1.99.0)
+                                        ('ZeoJobCost', 'jobcosting', 'jc-', 'Job Costing')):   # v1.94.0 (the other team's 1.100.0)
         try:
             importlib.import_module(f'{label}.app')
         except Exception:
@@ -194,7 +204,8 @@ def kit_reports():
             codes = list(dict.fromkeys(a.code(r) for r in tuple(reg.manage) + tuple(reg.view))) or all_roles
             if label == 'ZeoHR':   # v1.48.0: the HR team works here with its employee rights
                 codes += ['change_emp_master', 'view_emp_master']
-            bp = 'branch' if 'branch' in {f.name for f in reg.model._meta.fields} else None
+            from zeo.appkit.engine import branch_link   # v1.105.1 a child register (invoices of orders, lines …): its parent's branch
+            bp = branch_link(reg.model)
             out[f'{prefix}{reg.kind.replace("_", "-")}'] = (
                 f'{reg.plural}', section, f'Every {reg.label.lower()} you may see, with its status and branch. Opens the record.',
                 register_report(key, page, reg, value, ftype, field_of, bp), 'year' if _has_date(reg.model) else None, codes)
@@ -1104,7 +1115,44 @@ def _inventory(a):
         return ([('item', 'Item', 'text'), ('lot', 'Lot', 'text'), ('qty', 'On hand', 'number'), ('value', 'Value', 'number'), ('expiry', 'Expiry', 'date'),
                  ('days', 'Days to expiry', 'number'), ('status', 'Status', 'text')], rows, {'filters': ['status', 'item'], 'no_totals': ('days',)})
 
-    return {'inv-valuation': ('Stock on hand and value', 'Inventory', 'Quantity, unit cost and value per warehouse and item at the end of the period.', valuation, 'month', codes),
+    def group_stock(run):   # v1.84.0 (#142)
+        from ZeoInventory import group as GR
+        on = run.date_to or _zt_today()
+        cols, rows, notes = GR.group_stock(on, getattr(run.request, 'user', None))
+        c = [('code', 'Item code', 'text'), ('item', 'Item', 'text')]
+        for schema, name in cols:
+            from Translations.i18n import tr as _t
+            c += [(f'q_{schema}', _t('{0} – quantity', name), 'number'), (f'v_{schema}', _t('{0} – value', name), 'number')]
+        c += [('qty', 'Group quantity', 'number'), ('value', 'Group value', 'number'), ('unrealised', 'Unrealised inter-company profit', 'number'),
+              ('group_value', 'Consolidated value (group cost)', 'number')]
+        return (c, rows, {'notes': [f'At {on:%d/%m/%Y}, in {S.settings().currency}: the companies of the group linked both ways that you may see ({len(cols)}). '
+                                    'The consolidated value takes out the inter-company profit on stock still held.'] + notes, 'filters': ['item']})
+
+    def intercompany(run):
+        from ZeoInventory import group as GR
+        rows = [{**r, '_url': f'{page}r/doc/{r["id"]}'} for r in GR.ic_transfers(run.date_from, run.date_to)]
+        return ([('number', 'Document', 'text'), ('date', 'Date', 'date'), ('kind', 'Kind', 'text'), ('company', 'Group company', 'text'),
+                 ('other_doc', 'Its document', 'text'), ('status', 'Status', 'text'), ('cost', 'Group cost', 'number'), ('transfer', 'Transfer price', 'number'),
+                 ('markup', 'Inter-company profit', 'number')], rows, {'filters': ['kind', 'company', 'status']})
+
+    def archived(run):
+        from ZeoInventory import group as GR
+        rows = []
+        for r in GR.archived_rows(run.date_from, run.date_to):
+            d_ = r.data
+            rows.append({'archive': r.archive.number, 'date': r.date, 'kind': d_.get('kind'), 'item_id': r.product_id, 'warehouse_id': r.warehouse_id,
+                         'qty': float(d_.get('qty') or 0), 'value': float(d_.get('value') or 0), 'lot': d_.get('lot') or d_.get('serial') or ''})
+        from ZeoMasters.models import Product
+        from ZeoInventory.models import Warehouse
+        pn = dict(Product.objects.filter(pk__in={x['item_id'] for x in rows}).values_list('pk', 'name'))
+        wn = dict(Warehouse.objects.values_list('pk', 'code'))
+        for x in rows:
+            x['item'] = pn.get(x.pop('item_id'), '')
+            x['warehouse'] = wn.get(x.pop('warehouse_id'), '')
+        return ([('archive', 'Archive', 'text'), ('date', 'Date', 'date'), ('kind', 'Movement', 'text'), ('item', 'Item', 'text'), ('warehouse', 'Warehouse', 'text'),
+                 ('lot', 'Lot / serial', 'text'), ('qty', 'Quantity', 'number'), ('value', 'Value', 'number')], rows, {'filters': ['item', 'warehouse', 'kind']})
+
+    _r = {'inv-valuation': ('Stock on hand and value', 'Inventory', 'Quantity, unit cost and value per warehouse and item at the end of the period.', valuation, 'month', codes),
             'inv-ageing': ('Stock ageing', 'Inventory', 'Value of the stock held by the age of its receipt.', ageing, 'month', codes),
             'inv-ledger': ('Stock ledger', 'Inventory', 'Every stock movement in the period with its value.', ledger, 'month', codes),
             'inv-reconciliation': ('Inventory ↔ GL reconciliation', 'Inventory', 'The stock valuation against the inventory accounts in the GL at a date.', reconciliation, 'month', acc),
@@ -1123,7 +1171,13 @@ def _inventory(a):
             'inv-clearing': ('Clearing accounts', 'Inventory', 'Goods received not invoiced, goods in transit, landed cost clearing and accrual, consignment payable: booked by stock, cleared, open.', clearing, 'month', acc),
             'inv-reorder': ('Reorder list', 'Inventory', 'Items at or below their reorder point with the quantity to order, from where, days of cover.', reorder, None, codes),
             'inv-abc': ('ABC analysis', 'Inventory', 'Items by the value used in the last 12 months.', abc, 'month', codes),
-            'inv-lots': ('Lots and expiry', 'Inventory', 'Lots in stock with their expiry date.', lots, 'month', codes)}
+            'inv-lots': ('Lots and expiry', 'Inventory', 'Lots in stock with their expiry date.', lots, 'month', codes),
+            'inv-group-stock': ('Group stock (consolidated)', 'Inventory', 'Stock and value in every company of the group, the unrealised inter-company profit and the consolidated value.', group_stock, 'month', codes),
+            'inv-intercompany': ('Inter-company transfers', 'Inventory', 'Deliveries to and receipts from the companies of the group: group cost, transfer price, profit.', intercompany, 'month', codes),
+            'inv-archived': ('Archived movements', 'Inventory', 'The movements moved to the archive, as they were.', archived, 'month', codes)}
+    from ZeoInventory import wms as _W   # v1.105.3 projected stock / ATP, near expiry, slow and dead stock, pallets, quality checks, customer consignment
+    _r.update(_W.reports(page, codes, acc))
+    return _r
 
 
 def _mfg(a):
@@ -1135,13 +1189,48 @@ def _mfg(a):
 def _purchase(a):
     """v1.78.0 Purchase: by supplier, item, month; to receive; received not billed; mismatches; supplier performance."""
     from ZeoPurchase.reports import purchase_reports
-    return purchase_reports(a, SLUG_PAGE['purchase'])
+    from ZeoPurchase import gaps as _PG   # v1.105.4 late orders, advances, e-invoices received, letters of credit
+    _r = purchase_reports(a, SLUG_PAGE['purchase'])
+    _r.update(_PG.reports(a, SLUG_PAGE['purchase']))
+    return _r
 
 
 def _sales(a):
     """v1.77.0 Sales: by customer, item, salesperson, month; backorders; to invoice; conversion; commissions."""
     from ZeoSales.reports import sales_reports
-    return sales_reports(a, SLUG_PAGE['sales'])
+    from ZeoSales import gaps as _SG   # v1.105.4 quotations about to expire, revisions, samples and gifts
+    _r = sales_reports(a, SLUG_PAGE['sales'])
+    _r.update(_SG.reports(a, SLUG_PAGE['sales']))
+    return _r
+
+
+def _garage(a):
+    """v1.83.0 Garage: job queue, profitability, technician productivity, insurance claims, revenue by service, reminders, parts used."""
+    from ZeoGarage.reports import garage_reports
+    return garage_reports(a, SLUG_PAGE['garage'])
+
+
+def _jobcost(a):
+    """v1.94.0 Job Costing: job cost and profit, by category, budget against actual, work packages, estimated against actual, detail, GL check."""
+    from ZeoJobCost.reports import jc_reports
+    return jc_reports(a, SLUG_PAGE['jobcosting'])
+
+
+def _pos(a):
+    """v1.94.0 POS: sales by day, hour, store, cashier, item and category; payment mix; exceptions; F&B; stores combined."""
+    from ZeoPOS.reports import pos_reports
+    return pos_reports(a, SLUG_PAGE['pos'])
+
+
+def _assets(a):
+    """v1.105.6 Asset Management: the fixed-asset schedule and the depreciation forecast (also in HR's report list)"""
+    from AssetPlus.reports import r_asset_forecast, r_asset_schedule
+    fin = [a.code(r) for r in ('ast_manager', 'ast_finance', 'ast_auditor', 'ast_viewer') if r in dict(a.roles)] or [a.code(r) for r, _ in a.roles]
+    return {'ast-schedule': ('Fixed-asset schedule', 'Asset Management', 'Per category for the period: cost (opening, additions, revaluations, impairments, '
+                             'disposals, closing), accumulated depreciation (opening, charge, disposals, closing) and book value – the note to the '
+                             'financial statements (IAS 16).', r_asset_schedule, 'year', fin),
+            'ast-forecast': ('Depreciation forecast', 'Asset Management', 'Each asset\'s depreciation month by month for the period ahead, on the rules '
+                             'of the runs (book value over the life left), with the book value at the end.', r_asset_forecast, 'year', fin)}
 
 
 def _ledger(a):
@@ -1150,7 +1239,7 @@ def _ledger(a):
     return ledger_reports(a, SLUG_PAGE['accounting'])
 
 
-KIT_EXTRA = {'crm': _crm_more, 'property': _property, 'maintenance': _maintenance, 'people': _people, 'inventory': _inventory, 'accounting': _ledger, 'sales': _sales, 'purchase': _purchase, 'manufacturing': _mfg}
+KIT_EXTRA = {'assets': _assets, 'crm': _crm_more, 'property': _property, 'maintenance': _maintenance, 'people': _people, 'inventory': _inventory, 'accounting': _ledger, 'sales': _sales, 'purchase': _purchase, 'manufacturing': _mfg, 'garage': _garage, 'pos': _pos, 'jobcosting': _jobcost}
 
 
 # ------------------------------------------------------------------ HSE
@@ -1275,4 +1364,14 @@ def all_reports():
             out.update(fn())
         except Exception:
             log.exception('add-on reports %s', fn.__name__)
+    # v1.105.1 every report of the apps keeps to the branches of a branch user (most of them read the whole company before)
+    try:
+        from zeo.appkit.engine import REGISTRY, install_branch_scope, scoped
+        for label in list(REGISTRY):
+            install_branch_scope(label)
+        for k, spec in list(out.items()):
+            if isinstance(spec, tuple) and len(spec) >= 4 and callable(spec[3]) and not getattr(spec[3], '__wrapped__', None):
+                out[k] = spec[:3] + (scoped(spec[3], lambda run: getattr(run, 'branches', None)),) + spec[4:]
+    except Exception:
+        log.exception('report branch scope')
     return out

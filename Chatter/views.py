@@ -29,7 +29,7 @@ import datetime
 import mimetypes
 import re
 
-from django.db import connection
+from django.db import connection, transaction
 from django.db.models import Q
 from django.http import FileResponse, Http404
 from django.urls import resolve, Resolver404
@@ -251,6 +251,91 @@ def _owner(key):
         return None
 
 
+EMP_KEY = 'EmpManagement.emp_master'
+
+
+def emp_own_fields(emp_id, ess=False):
+    """v1.105.2 Settings › Form designer (employee form): its fields as the record panel shows them ('ecf:<name>') and the employee's
+    values. Before, the new employee page (v1.19.0) showed none of them – they could be designed but not filled in."""
+    try:
+        from EmpManagement.models import Emp_CustomField, Emp_CustomFieldValue
+        from DataTools.forms import field_meta
+        from DataTools.fieldrules import visible_on
+    except Exception:   # noqa: BLE001
+        return [], {}
+    meta = field_meta('employee')
+    fields, types = [], {}
+    for c in Emp_CustomField.objects.all():
+        if not (c.emp_custom_field or '').strip():
+            continue   # a definition without a name (old data)
+        m = meta.get(c.emp_custom_field, {})
+        rules = dict(m.get('rules') or {})
+        if m.get('alias_of') or (ess and not visible_on(rules, 'ess')):
+            continue
+        t = c.data_type or 'text'
+        opts = [] if t == 'checkbox' else list(c.dropdown_values or c.radio_values or (c.checkbox_values if t == 'multiselect' else None) or [])
+        if t in ('dropdown', 'radio', 'multiselect') and not opts:
+            t = 'text'   # an old field without options: any text (as the value check)
+        types[c.emp_custom_field] = t
+        fields.append({'id': -c.pk, 'name': 'ecf:' + c.emp_custom_field, 'label': c.emp_custom_field, 'field_type': t, 'options': opts,
+                       'required': bool(m.get('mandatory')), 'section': m.get('section') or '', 'order': m.get('order', c.pk * 10),
+                       'help_text': m.get('help_text') or '', 'placeholder': m.get('placeholder') or '', 'default': rules.get('default') or '',
+                       'rules': rules, 'active': True, 'show_in_list': visible_on(rules, 'list'), 'own': True,
+                       'read_only': bool(ess and rules.get('ess_read_only'))})
+    fields.sort(key=lambda f: (f['order'] or 0, f['label']))
+    vals = {}
+    for v in Emp_CustomFieldValue.objects.filter(emp_master_id=emp_id, emp_custom_field__in=list(types)):
+        t, x = types[v.emp_custom_field], v.field_value
+        if x in (None, ''):
+            continue
+        if t == 'multiselect':
+            x = [i.strip() for i in str(x).split(',') if i.strip()]
+        elif t == 'checkbox':
+            x = str(x).strip().lower() in ('yes', 'true', '1', 'y', 'on')
+        elif t == 'date' and re.match(r'^\d{2}-\d{2}-\d{4}$', str(x)):
+            d_, m_, y_ = str(x).split('-')
+            x = f'{y_}-{m_}-{d_}'
+        vals['ecf:' + v.emp_custom_field] = x
+    return fields, vals
+
+
+def save_emp_own(request, emp_id, values):
+    """v1.105.2 store the employee form designer's values sent by the record panel ({'ecf:<name>': value}); [] or the problems"""
+    from django.core.exceptions import ValidationError as DjVE
+    from EmpManagement.models import Emp_CustomField, Emp_CustomFieldValue
+    from DataTools.forms import field_meta
+    from DataTools.fieldrules import visible_on
+    names = {c.emp_custom_field: c for c in Emp_CustomField.objects.all()}
+    meta, ess = field_meta('employee'), is_ess(request)
+    errors = []
+    with transaction.atomic():
+        for k, v in values.items():
+            name = str(k)[4:]
+            if name not in names:
+                continue
+            if isinstance(v, list):
+                v = ', '.join(str(i) for i in v)
+            elif isinstance(v, bool):
+                v = 'Yes' if v else 'No'
+            rules = (meta.get(name) or {}).get('rules') or {}
+            if ess and (rules.get('ess_read_only') or not visible_on(rules, 'ess')):
+                continue   # kept up to date by HR: an employee's own page never changes it
+            row = Emp_CustomFieldValue.objects.filter(emp_master_id=emp_id, emp_custom_field=name).first() or \
+                Emp_CustomFieldValue(emp_master_id=emp_id, emp_custom_field=name, created_by=request.user)
+            row.field_value = None if v in (None, '') else str(v)
+            try:
+                row.save()
+            except DjVE as e:
+                d = getattr(e, 'message_dict', None) or {'field_value': e.messages}
+                errors += [str(x) for xs in d.values() for x in (xs if isinstance(xs, (list, tuple)) else [xs])]
+            except Exception as e:   # noqa: BLE001  a check of the serializer kind
+                det = getattr(e, 'detail', None)
+                errors.append(' '.join(str(x) for xs in (det.values() if isinstance(det, dict) else [det or e]) for x in (xs if isinstance(xs, (list, tuple)) else [xs])))
+        if errors:
+            transaction.set_rollback(True)
+    return errors
+
+
 class RecordView(APIView):
     permission_classes = [IsAuthenticated]
 
@@ -275,6 +360,7 @@ class RecordView(APIView):
         defs = list(FieldDef.objects.filter(model=rec.key, active=True))
         vals = {v.field_id: v.value for v in FieldValue.objects.filter(field__in=defs, object_id=rec.id)}
         acts = Activity.objects.filter(**q).exclude(state='cancelled').select_related('assigned_to', 'created_by', 'done_by')
+        own_f, own_v = (emp_own_fields(rec.id, is_ess(request)) if rec.key == EMP_KEY else ([], {}))
         return Response({
             'model': rec.key, 'id': rec.id, 'label': str(rec.obj)[:255] if rec.obj is not None else '',
             'history': [log_json(l) for l in RecordLog.objects.filter(**q).select_related('user')[:300]],
@@ -284,6 +370,8 @@ class RecordView(APIView):
             'fields': [def_json(d) for d in defs],
             'values': {d.name: vals.get(d.id) for d in defs},
             'owner': _owner(rec.key),   # v1.16.0: the form's own designer (employee forms, assets), else null
+            'own_fields': own_f,   # v1.105.2 the employee form designer's fields on the employee page ('ecf:<name>')
+            'own_values': own_v,
             'admin': is_admin(request),
             'me': request.user.id,
             # v1.45.0
@@ -676,8 +764,12 @@ class FormLayoutView(APIView):
             blocks.append({'key': str(b['key'])[:200], 'width': str(b.get('width') or '')[:10], 'hidden': bool(b.get('hidden'))})
         sections = [{'before': str(x.get('before') or '')[:200], 'title': str(x.get('title') or '')[:80]}
                     for x in (data.get('sections') or [])[:60] if isinstance(x, dict) and x.get('title')]
+        # v1.105.2 tabs: a tab starts at a field ('before') and has a name; the fields before the first one are on the first tab
+        tabs = [{'before': str(x.get('before') or '')[:200], 'title': str(x.get('title') or '')[:60]}
+                for x in (data.get('tabs') or [])[:20] if isinstance(x, dict) and str(x.get('title') or '').strip() and x.get('before')]
+        first_tab = str(data.get('first_tab') or '')[:60]
         _, model = model_of(request, screen)[0::2] if screen else (None, None)
-        row, _ = FormLayout.objects.update_or_create(screen=screen, defaults={'data': {'blocks': blocks, 'sections': sections},
+        row, _ = FormLayout.objects.update_or_create(screen=screen, defaults={'data': {'blocks': blocks, 'sections': sections, 'tabs': tabs, 'first_tab': first_tab},
                                                                                'model': model_key(model) if model else '', 'updated_by': request.user})
         return Response({'screen': screen, 'layout': row.data, 'can_design': True})
 
@@ -973,6 +1065,8 @@ def _clean_typed(f, v):
         if t == 'file':
             if isinstance(v, dict) and v.get('id'):
                 a = Attachment.objects.filter(pk=v['id']).first()
+                if a is not None and getattr(f, 'model', None) and a.model != f.model:
+                    a = None   # v1.105.2 only a file of this screen's records (not the id of a file of another screen)
                 return ({'id': a.id, 'name': a.name}, None) if a else (None, f'{f.label}: the file was not found.')
             return None, f'{f.label}: upload a file.'
     except (TypeError, ValueError):
@@ -1069,14 +1163,32 @@ def save_values(request, model_label, obj_id, values, partial=True, create=False
     return []
 
 
+def _kit_regs(model):
+    """v1.105.2 the registers of the apps (app kit) that show this record type"""
+    try:
+        from zeo.appkit.engine import REGISTRY
+    except Exception:   # noqa: BLE001
+        return []
+    return [r for a in REGISTRY.values() for r in a.regs.values() if r.model is model]
+
+
 def can_write(request, rec):
     """May the user change this record's extra fields? Admin, add_/change_ rights on the model, or their own record."""
     from AccessControl.access import ctx, emp_path, user_fields
     c = ctx(request)
     if c.admin:
         return True
-    name = rec.model._meta.model_name
-    if {f'change_{name}', f'add_{name}'} & c.codes:
+    regs = _kit_regs(rec.model)
+    if regs:
+        # v1.105.2 a screen of the apps: its own rule – the app's roles, the View / Add / Change ticks, own records, the state
+        # (before, only the Add / Change ticks counted, so a Sales manager could not fill the extra fields of an order they may edit)
+        try:
+            if rec.obj is None:
+                return any(r.can_create(request) for r in regs)
+            return any(r.can_edit(rec.obj, request) for r in regs)
+        except Exception:   # noqa: BLE001
+            return False
+    if c.model_right('change', rec.model) or c.model_right('add', rec.model):   # v1.105.2 with its app (Sales and Purchase "order" …)
         return True
     if rec.obj is None:
         return False
@@ -1122,7 +1234,13 @@ class ValuesView(APIView):
         if not can_write(request, rec):
             return Response({'detail': 'You do not have permission to change this record.'}, status=status.HTTP_403_FORBIDDEN)
         create = str(request.data.get('create')).lower() in ('true', '1')
-        errors = save_values(request, rec.key, rec.id, request.data.get('values') or {},
+        vals_in = dict(request.data.get('values') or {})
+        own = {k: vals_in.pop(k) for k in [k for k in vals_in if str(k).startswith('ecf:')]}
+        if own and rec.key == EMP_KEY:   # v1.105.2 the employee form designer's fields, from the employee page
+            errors = save_emp_own(request, rec.id, own)
+            if errors:
+                return Response({'detail': ' '.join(errors), 'errors': errors}, status=status.HTTP_400_BAD_REQUEST)
+        errors = save_values(request, rec.key, rec.id, vals_in,
                              partial=not (request.data.get('full') or create), create=create, obj=rec.obj)
         if errors:
             return Response({'detail': ' '.join(errors), 'errors': errors}, status=status.HTTP_400_BAD_REQUEST)

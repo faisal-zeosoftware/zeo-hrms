@@ -15,7 +15,7 @@ from django.db import transaction
 from django.db.models import F, Max, Min, Q, Sum
 from django.utils import timezone
 
-from .models import (ACCOUNT_ROLES, ADJ_TYPES, OperationType, DEFAULT_ACCOUNTS, AccountSet, Bin, ClosingJV, PutawayRule, CostApplication, CostLayer, InvSequence, InvSettings, ItemSetting,
+from .models import (ACCOUNT_ROLES, ADJ_TYPES, OperationType, DEFAULT_ACCOUNTS, AccountSet, Bin, ClosingJV, PeriodClose, PutawayRule, CostApplication, CostLayer, InvSequence, InvSettings, ItemSetting,
                      LandedCost, Reservation, StandardCost, StockDoc, StockDocLine, StockMove, StockValue, Warehouse)
 
 Z = Decimal('0')
@@ -176,7 +176,15 @@ def doc_rate(doc, st=None):
 
 
 def fx_rate(cur, on):
-    """the exchange rate from Accounting / Masters when there is one"""
+    """the exchange rate from Accounting / Masters when there is one.
+    v1.101.2 Accounting's daily (spot) rate first: the latest rate of any type was taken (a month-end closing or a month-average rate)"""
+    try:
+        from ZeoLedger import services as LS
+        from ZeoLedger.models import FxRate
+        if FxRate.objects.filter(currency=cur.upper(), rate_type='spot', date__lte=on).exists():
+            return Decimal(LS.fx(cur, on))
+    except Exception:   # noqa: BLE001 – Accounting not installed
+        pass
     for label, model in (('ZeoLedger', 'FxRate'), ('ZeoAccounting', 'ExchangeRate'), ('ZeoMasters', 'ExchangeRate'), ('ZeoMasters', 'CurrencyRate')):
         try:
             M_ = apps.get_model(label, model)
@@ -419,8 +427,9 @@ def validate(doc, st=None):
     if doc.kind == 'transfer':
         if not doc.to_warehouse_id:
             raise InvError('Choose the warehouse to transfer to.', 'to_warehouse')
-        if doc.to_warehouse_id == doc.warehouse_id:
-            raise InvError('Transfer to another warehouse.', 'to_warehouse')
+        if doc.to_warehouse_id == doc.warehouse_id and not all((ln.to_bin_id and ln.to_bin_id != ln.bin_id) or W.repacks(ln) for ln in lines):
+            # v1.96.0 (#249 / #245) a move between bins of one warehouse (pick to the line, put-away, cross-dock) names the bin it goes to
+            raise InvError('Transfer to another warehouse (or name the bin each line goes to).', 'to_warehouse')
     out_need = defaultdict(Decimal)
     if doc.kind == 'adjustment' and st.adj_reason and not doc.reason_id:
         raise InvError('Choose the reason of the adjustment (the set-up asks for one on every adjustment).')
@@ -471,6 +480,7 @@ def validate(doc, st=None):
             out_need[(p.pk, ln.lot if tr == 'lot' else '', ln.serial if tr == 'serial' else '')] += abs(ln.base_qty)
     wh = doc.warehouse
     _TL.warnings = []
+    W.check_containers(doc, lines)   # v1.105.3 a line taken from a pallet: no more than the pallet holds
     for (pid, lot, ser), need in out_need.items():
         p = next(x.product for x in lines if x.product_id == pid)
         pol = neg_policy(p, wh, st)
@@ -577,6 +587,11 @@ def _bins(doc, ln):
     op = doc.operation
     inflow = doc.kind in ('receipt', 'opening', 'return_in') or (doc.kind in ('adjustment', 'count') and (ln.base_qty or 0) > 0)
     changed = []
+    if ln.bin_id is None and doc.kind == 'receipt':   # v1.105.3 the receipt route: the input or quality bin
+        b = W.route_bin(doc, ln)
+        if b is not None:
+            ln.bin = b
+            changed.append('bin')
     if ln.bin_id is None:
         b = op.default_bin if op is not None and op.default_bin_id else None
         if b is None and inflow:
@@ -595,14 +610,15 @@ def _bins(doc, ln):
         ln.save(update_fields=changed)
 
 
-def _move(doc, ln, kind, wh, qty, st, in_cost=None, source=None, lot=None, serial=None, bin_=None, offset=None, owner=None):
+def _move(doc, ln, kind, wh, qty, st, in_cost=None, source=None, lot=None, serial=None, bin_=None, offset=None, owner=None, container=None):
     p = ln.product
     own = owner if owner is not None else (ln.owner if getattr(ln, 'owner_id', None) and kind in ('receipt', 'return_out') else None)
     return StockMove.objects.create(doc=doc, line=ln, date=doc.date, seq=next_seq(), kind=kind, product=p, warehouse=wh, branch_id=wh.branch_id,
                                     bin=bin_, lot=ln.lot if lot is None else lot, serial=ln.serial if serial is None else serial, expiry=ln.expiry,
                                     qty=qty, costing_key=(f'own{own.pk}:{p.pk}' if own is not None else costing_key(p.pk, wh, st)),
                                     in_cost=None if own is not None else in_cost, source_move=source, owner=own,
-                                    offset_role=offset or OFFSET.get(kind, 'adjustment'))
+                                    offset_role=offset or OFFSET.get(kind, 'adjustment'),
+                                    container=container if container is not None else (getattr(ln, 'container', None) if kind != 'transfer_in' else None))
 
 
 def consign_price(partner, product, on):
@@ -653,7 +669,7 @@ def removal_of(product, wh):
     return (s.removal if s and s.removal else '') or wh.removal or 'fefo'
 
 
-def pick_stock(product, wh, qty, lot='', on=None, bin_id=None):
+def pick_stock(product, wh, qty, lot='', on=None, bin_id=None, container_id=None, with_container=False):
     """[(lot, bin_id, qty)] – where a delivery of `qty` is taken from, by the removal strategy (FEFO: earliest expiry, then oldest;
     FIFO: oldest receipt; LIFO: newest); within one lot when `lot` is given"""
     qs = StockMove.objects.filter(product=product, warehouse=wh)
@@ -663,7 +679,11 @@ def pick_stock(product, wh, qty, lot='', on=None, bin_id=None):
         qs = qs.filter(lot=lot)
     if bin_id:
         qs = qs.filter(bin_id=bin_id)
-    rows = [r for r in qs.values('lot', 'bin_id').annotate(q=Sum('qty'), first=Min('date'), last=Max('date'), exp=Min('expiry')) if r['q'] > 0]
+    else:   # v1.105.3 goods in a quarantine or damaged bin (waiting for the quality check) are not picked
+        qs = qs.exclude(bin__kind__in=('quarantine', 'damaged'))
+    if container_id:
+        qs = qs.filter(container_id=container_id)
+    rows = [r for r in qs.values('lot', 'bin_id', 'container_id').annotate(q=Sum('qty'), first=Min('date'), last=Max('date'), exp=Min('expiry')) if r['q'] > 0]
     if not lot:   # v1.75.0 lots not available (quarantine, blocked, expired, recalled) or too short-lived are not taken
         from .models import LotRecord
         bad = set(LotRecord.objects.filter(product=product).exclude(status='available').values_list('lot', flat=True))
@@ -684,8 +704,13 @@ def pick_stock(product, wh, qty, lot='', on=None, bin_id=None):
         if need <= 0:
             break
         take = min(Decimal(r['q']), need)
-        out.append((r['lot'], r['bin_id'], take))
+        out.append((r['lot'], r['bin_id'], r['container_id'], take) if with_container else (r['lot'], r['bin_id'], take))
         need -= take
+    if not with_container:   # the same lot and bin in two pallets: one row
+        merged = {}
+        for lot_, b_, q_ in out:
+            merged[(lot_, b_)] = merged.get((lot_, b_), Z) + q_
+        out = [(k[0], k[1], v) for k, v in merged.items()]
     return out
 
 
@@ -698,21 +723,26 @@ def _allocate_out(doc):
             continue
         tr = tracking_of(ln.product)
         in_bins = StockMove.objects.filter(product=ln.product, warehouse=doc.warehouse, bin__isnull=False).exists()
-        if (tr != 'lot' or ln.lot) and (ln.bin_id or not in_bins):
+        in_pallets = (not ln.container_id and not ln.unpack and not ln.to_container_id   # v1.105.3 stock on pallets: the line says which pallet it is taken from
+                      and StockMove.objects.filter(product=ln.product, warehouse=doc.warehouse, container__isnull=False).exists())
+        if (tr != 'lot' or ln.lot) and (ln.bin_id or not in_bins) and not in_pallets and not (ln.container_id and not ln.lot and tr == 'lot'):
             continue
         qty = abs(Decimal(ln.base_qty))
-        parts = pick_stock(ln.product, doc.warehouse, qty, lot=ln.lot, on=doc.date, bin_id=ln.bin_id)
-        if not parts or sum((p[2] for p in parts), Z) < qty:
+        parts = pick_stock(ln.product, doc.warehouse, qty, lot=ln.lot, on=doc.date, bin_id=ln.bin_id, container_id=ln.container_id, with_container=True)
+        if not parts or sum((p[3] for p in parts), Z) < qty:
             continue   # not enough – the stock check says so
         sign = -1 if doc.kind == 'adjustment' else 1
-        for i, (lot, bin_id, q) in enumerate(parts):
+        for i, (lot, bin_id, cont_id, q) in enumerate(parts):
             if i == 0:
                 ln.lot, ln.bin_id, ln.base_qty = lot or ln.lot, ln.bin_id or bin_id, q * sign
+                ln.container_id = ln.container_id or cont_id
                 ln.qty = rq(q * sign / ln.factor)
-                ln.save(update_fields=['lot', 'bin', 'qty', 'base_qty'])
+                ln.save(update_fields=['lot', 'bin', 'qty', 'base_qty', 'container'])
             else:
                 StockDocLine.objects.create(doc=doc, product=ln.product, uom=ln.uom, factor=ln.factor, qty=rq(q * sign / ln.factor), base_qty=q * sign,
                                             lot=lot or ln.lot, bin_id=ln.bin_id if ln.bin_id and not bin_id else bin_id,
+                                            container_id=ln.container_id if ln.container_id and not cont_id else cont_id,
+                                            to_container=ln.to_container, unpack=ln.unpack,
                                             to_bin=ln.to_bin, expiry=ln.expiry, note=(ln.note or '')[:200] + ' (split by the removal strategy)')
 
 
@@ -722,8 +752,14 @@ def post(doc, user=None):
     if doc.status == 'draft':
         _explode_kits(doc)
         _packing_lines(doc)
+        from . import group as G   # v1.84.0 (#142) a delivery to a group company is an inter-company sale
+        try:
+            G.prepare(doc)
+        except G.GroupError as e:
+            raise InvError(e.message, e.field)
         for ln in doc.lines.select_related('product', 'product__uom', 'uom'):
             line_base(ln, st=st)
+        _fill_lots(doc, st)   # v1.105.3 a return takes the lots / serial numbers of what it returns; a receipt from another app gets a lot number
         _allocate_out(doc)
     lines = validate(doc, st)
     role = doc.reason.account_role if doc.reason_id else None
@@ -734,13 +770,15 @@ def post(doc, user=None):
         p, wh = ln.product, doc.warehouse
         k = doc.kind
         if k in ('receipt', 'opening'):
-            moves.append(_move(doc, ln, k, wh, ln.base_qty, st, in_cost=ln.base_cost, bin_=ln.bin))
+            moves.append(_move(doc, ln, k, wh, ln.base_qty, st, in_cost=ln.base_cost, bin_=ln.bin,
+                               offset='ic_payable' if (k == 'receipt' and doc.ic_link_id) else None))
         elif k == 'return_in':
             src = _source_out(doc, ln)
             moves.append(_move(doc, ln, 'return_in', wh, ln.base_qty, st, in_cost=ln.base_cost, source=src, bin_=ln.bin))
         elif k in ('delivery', 'scrap', 'consumption'):
             moves += _takeover(doc, ln, wh, Decimal(ln.base_qty), st)
-            moves.append(_move(doc, ln, k, wh, -ln.base_qty, st, bin_=ln.bin, offset=role if k != 'delivery' and role else None))
+            moves.append(_move(doc, ln, k, wh, -ln.base_qty, st, bin_=ln.bin,
+                               offset=('ic_cogs' if (k == 'delivery' and doc.ic_link_id) else (role if k != 'delivery' and role else None))))
         elif k == 'return_out':
             src = _source_in(doc, ln)
             moves.append(_move(doc, ln, 'return_out', wh, -ln.base_qty, st, source=src, bin_=ln.bin))
@@ -766,13 +804,16 @@ def post(doc, user=None):
         elif k == 'transfer':
             out = _move(doc, ln, 'transfer_out', wh, -ln.base_qty, st, bin_=ln.bin)
             to = transit_warehouse(wh) if doc.two_step else doc.to_warehouse
-            moves += [out, _move(doc, ln, 'transfer_in', to, ln.base_qty, st, source=out, bin_=ln.to_bin)]
+            moves += [out, _move(doc, ln, 'transfer_in', to, ln.base_qty, st, source=out, bin_=ln.to_bin, container=W.in_container(ln))]
     doc.status, doc.posted_by, doc.posted_at = 'posted', user if (user and getattr(user, 'is_authenticated', False)) else None, timezone.now()
     if doc.kind == 'transfer' and doc.two_step:
         doc.transit_status = 'transit'
     doc.save(update_fields=['status', 'posted_by', 'posted_at', 'transit_status'])
     recost_keys({m.costing_key for m in moves}, st)
     _lot_records(doc, moves)
+    W.after_post(doc, moves, user)   # v1.105.3 containers, quality checks, put-away
+    from . import tracktrace as TT   # v1.101.2 (#130) pharma track and trace events
+    TT.after_post(doc, moves)
     if doc.kind == 'return_in':
         _rma(doc, user)
     keys = set()
@@ -790,6 +831,12 @@ def post(doc, user=None):
     _doc_totals(doc)
     gl_after_post(st, doc=doc)
     _sync_products({m.product_id for m in moves} | {ln.product_id for ln in cost_lines})
+    if doc.ic_link_id:   # v1.84.0 (#142) the group company's receipt / the seller's status
+        from . import group as G
+        try:
+            G.after_post(doc, user)
+        except G.GroupError as e:
+            raise InvError(e.message, e.field)
     return doc
 
 
@@ -854,18 +901,89 @@ def _cost_entry(doc, product, wh, amount, st, lot='', serial='', role=None, note
     return {key}
 
 
-def _source_out(doc, ln):
-    """a customer return takes the cost of the delivery it returns (the original issue cost)"""
+def _source_move(doc, ln, out):
+    """v1.105.3 the move of the returned document this line returns: the same item and, when the line has one, the same lot / serial
+    number (before: the item's first move – a delivery taken from two lots returned everything at the first lot's cost); the take-over of
+    consignment stock is not the document's own movement"""
     if not doc.return_of_id:
         return None
-    return StockMove.objects.filter(doc_id=doc.return_of_id, product=ln.product, qty__lt=0).order_by('seq').first()
+    qs = StockMove.objects.filter(doc_id=doc.return_of_id, product=ln.product, **({'qty__lt': 0} if out else {'qty__gt': 0})).exclude(kind__in=CONSIGN_KINDS)
+    for f in ('serial', 'lot'):
+        v = getattr(ln, f, '')
+        if v:
+            hit = qs.filter(**{f: v}).order_by('seq').first()
+            if hit is not None:
+                return hit
+    return qs.order_by('seq').first()
+
+
+def _source_out(doc, ln):
+    """a customer return takes the cost of the delivery it returns (the original issue cost)"""
+    return _source_move(doc, ln, out=True)
 
 
 def _source_in(doc, ln):
     """a return to the supplier takes the stock of the receipt it returns first"""
-    if not doc.return_of_id:
-        return None
-    return StockMove.objects.filter(doc_id=doc.return_of_id, product=ln.product, qty__gt=0).order_by('seq').first()
+    return _source_move(doc, ln, out=False)
+
+
+INFLOW_DOCS = ('receipt', 'opening', 'return_in', 'dropship')
+
+
+def _returned_before(doc, product, lot, serial):
+    """what earlier posted returns of the same document took back of this item, lot and serial number"""
+    q = StockMove.objects.filter(doc__return_of_id=doc.return_of_id, doc__kind=doc.kind, doc__status='posted', product=product, lot=lot, serial=serial) \
+        .exclude(doc=doc).exclude(kind__in=CONSIGN_KINDS).aggregate(s=Sum('qty'))['s']
+    return abs(Decimal(q or 0))
+
+
+def _fill_lots(doc, st=None):
+    """v1.105.3 lines of lot / serial items that come without the lot or serial number:
+    - a return (customer return, return to the supplier) of a document takes the lots / serial numbers that document moved, oldest first,
+      less what earlier returns took back (the Sales and Purchase returns did not say which lot – they were refused, or a return to the
+      supplier left from another lot by the removal strategy)
+    - a receipt, opening stock or customer return made by another app (Purchase, Manufacturing …) gets the next lot number: the item's
+      prefix, else its code (a Purchase receipt of a lot item was refused: "tracked by lot – enter the lot")"""
+    for ln in list(doc.lines.select_related('product')):
+        tr = tracking_of(ln.product)
+        if tr not in ('lot', 'serial') or (ln.lot if tr == 'lot' else ln.serial):
+            continue
+        if doc.return_of_id and doc.kind in ('return_in', 'return_out'):
+            out = doc.kind == 'return_in'
+            src = StockMove.objects.filter(doc_id=doc.return_of_id, product=ln.product, **({'qty__lt': 0} if out else {'qty__gt': 0})) \
+                .exclude(kind__in=CONSIGN_KINDS).order_by('seq')
+            avail = []
+            for m in src:
+                left = abs(Decimal(m.qty)) - _returned_before(doc, ln.product, m.lot, m.serial) - sum((a[2] for a in avail if (a[0], a[1]) == (m.lot, m.serial)), Z)
+                if left > 0:
+                    avail.append((m.lot, m.serial, left, m.expiry))
+            need = abs(Decimal(ln.base_qty or 0))
+            parts = []
+            for lot, ser, left, exp in avail:
+                if need <= 0:
+                    break
+                t = min(left, need, Decimal(1) if ser else left)
+                parts.append((lot, ser, t, exp))
+                need -= t
+            if not parts:
+                continue
+            for i, (lot, ser, t, exp) in enumerate(parts):
+                if i == 0:
+                    ln.lot, ln.serial, ln.base_qty, ln.qty = lot, ser, t, rq(t / ln.factor)
+                    ln.expiry = ln.expiry or exp
+                    ln.save(update_fields=['lot', 'serial', 'qty', 'base_qty', 'expiry'])
+                else:
+                    StockDocLine.objects.create(doc=doc, product=ln.product, uom=ln.uom, factor=ln.factor, qty=rq(t / ln.factor), base_qty=t, base_cost=ln.base_cost,
+                                                unit_cost=ln.unit_cost, lot=lot, serial=ser, expiry=ln.expiry or exp, bin=ln.bin,
+                                                note=(ln.note or '')[:200] + ' (split by the lots returned)')
+            if need > 0 and tr == 'lot':   # more than the document moved: the rest on the first lot (the stock check decides)
+                ln.base_qty += need
+                ln.qty = rq(ln.base_qty / ln.factor)
+                ln.save(update_fields=['qty', 'base_qty'])
+            continue
+        if tr == 'lot' and doc.origin_app and (doc.kind in INFLOW_DOCS or (doc.kind == 'adjustment' and (ln.base_qty or 0) > 0)):
+            ln.lot = next_lot(ln.product, doc.date) or next_lot(ln.product, doc.date, prefix=ln.product.code or ln.product.number or 'LOT')
+            ln.save(update_fields=['lot'])
 
 
 CONSIGN_KINDS = ('consign_in', 'consign_out')   # the take-over of consignment stock is not the document's own movement
@@ -897,6 +1015,12 @@ def reverse(doc, user=None, on=None):
         raise InvError('Only a posted document can be reversed.')
     on = on or today()
     check_open(on, st)
+    if doc.ic_link_id:   # v1.84.0 (#142)
+        from . import group as G
+        try:
+            G.on_reverse(doc, user, on)
+        except G.GroupError as e:
+            raise InvError(e.message)
     rev = StockDoc.objects.create(branch_id=doc.branch_id, number=f'{doc.number}-R', kind=doc.kind, date=on, document_date=doc.document_date,
                                   warehouse=doc.warehouse, to_warehouse=doc.to_warehouse, partner=doc.partner, reason=doc.reason,
                                   reference=f'Reversal of {doc.number}', status='posted', reversal_of=doc,
@@ -912,6 +1036,13 @@ def reverse(doc, user=None, on=None):
                                       branch_id=m.branch_id, bin=m.bin, lot=m.lot, serial=m.serial, expiry=m.expiry, qty=-m.qty,
                                       costing_key=m.costing_key, in_cost=None, source_move=m, offset_role=m.offset_role)
         keys.add(nm.costing_key)
+        # v1.105.3 a receipt of a standard-cost item: its purchase price variance is taken back too (before: it stayed – the goods received
+        # not invoiced account kept the variance of a receipt that no longer exists)
+        for v in StockValue.objects.filter(move=m, kind='variance'):
+            StockValue.objects.create(move=nm, doc=rev, product=v.product, warehouse=v.warehouse, costing_key=v.costing_key, valuation_date=on,
+                                      seq=next_seq(), kind='variance', amount=-Decimal(v.amount), inventory_account=v.inventory_account,
+                                      offset_role=v.offset_role, offset_account=v.offset_account, in_stock=False,
+                                      gl='none' if st.accounting_mode == 'periodic' else 'pending', note=f'Reversal: {v.note}'[:255])
     extra_p = set()
     for v in StockValue.objects.filter(doc=doc, kind='revaluation'):   # cost adjustments are taken back too
         StockValue.objects.create(move_id=v.move_id, doc=rev, product=v.product, warehouse=v.warehouse, costing_key=v.costing_key, valuation_date=on,
@@ -982,6 +1113,7 @@ def _recost(key, st):
     avg_q, avg_v = Z, Z
     should, apps_rows, last_unit = {}, [], None
     src_cost = {}   # moves of other keys: their booked value
+    took = defaultdict(list)   # v1.105.3 out move -> [application row] (a transfer within the key puts them back)
     for e in events:
         if e[2] == 'v':
             v = e[3]
@@ -999,6 +1131,36 @@ def _recost(key, st):
         m = e[3]
         q = Decimal(m.qty)
         if q > 0:   # inflow
+            if m.source_move_id and m.kind == 'transfer_in' and m.source_move.costing_key == key and took.get(m.source_move_id):
+                # v1.105.3 a transfer within the costing key (company / branch costing, a transit warehouse): the stock never left the
+                # key – it goes back to the layers it was taken from, with their receipt dates and costs (before: one new layer at the
+                # average of what was taken, dated the transfer – FIFO then issued the wrong stock, LIFO took it as the newest, the
+                # landed cost of a receipt counted moved stock as sold and the ageing made it young again)
+                left_q, back_v = q, Z
+                for row in took[m.source_move_id]:
+                    if left_q <= 0:
+                        break
+                    t = min(row[2], left_q)
+                    if t <= 0:
+                        continue
+                    c = row[3] * t / row[2] if row[2] else Z
+                    row[1].left += t
+                    row[2] -= t
+                    row[3] -= c
+                    back_v += c
+                    left_q -= t
+                s = m.source_move
+                sv = should.get(s.pk, Decimal(s.value))
+                unit = abs(sv) / abs(Decimal(s.qty)) if s.qty else Z
+                if left_q > 0:   # more than the layers gave (negative stock at the transfer): a layer at the transfer's unit cost
+                    L = _Layer(None, m.pk, m.age_date or m.date, m.seq, m.lot, m.serial, left_q, unit)
+                    layers.append(L)
+                    by_move[m.pk] = L
+                back_v = q * unit   # the value the transfer out took (average / standard: the item's cost, not the layers')
+                should[m.pk] = q2(back_v)
+                avg_q += q
+                avg_v += back_v
+                continue
             if m.source_move_id:
                 s = m.source_move
                 sv = should.get(s.pk)
@@ -1011,7 +1173,7 @@ def _recost(key, st):
                 unit = Decimal(m.in_cost)
             else:   # an adjustment / count in without a cost: the current cost
                 unit = (avg_v / avg_q) if avg_q > 0 else (last_unit if last_unit is not None else Decimal(product.cost_price or 0))
-            L = _Layer(None, m.pk, m.date, m.seq, m.lot, m.serial, q, unit)
+            L = _Layer(None, m.pk, m.age_date or m.date, m.seq, m.lot, m.serial, q, unit)   # v1.84.0 a brought-forward balance keeps its age
             layers.append(L)
             by_move[m.pk] = L
             should[m.pk] = q2(q * unit)
@@ -1034,7 +1196,7 @@ def _recost(key, st):
                         avg_v -= delta
                     else:
                         L.left -= sq
-                        apps_rows.append((om, L, sq, sq * unit))
+                        apps_rows.append([om, L, sq, sq * unit])
                     left_in -= sq
                     if short - sq > 0:
                         neg_pending[0] = (om, short - sq, uu)
@@ -1044,8 +1206,9 @@ def _recost(key, st):
             need = -q
             cost = Z
             from_source = bool(m.source_move_id and m.source_move_id in by_move and m.kind in ('return_out', 'receipt', 'opening', 'return_in', 'adjustment', 'count', 'transfer_in', 'dropship_out'))
-            if from_source:
-                cands = [by_move[m.source_move_id]] + [L for L in layers if L.move_id != m.source_move_id]
+            if from_source:   # v1.105.3 when its own layer is used up, the rest by the method (LIFO: the newest – it took the oldest)
+                rest_ = [L for L in layers if L.move_id != m.source_move_id]
+                cands = [by_move[m.source_move_id]] + (list(reversed(rest_)) if meth == 'lifo' else rest_)
             elif meth == 'lot':
                 cands = [L for L in layers if L.lot == m.lot]
             elif meth == 'serial':
@@ -1066,7 +1229,9 @@ def _recost(key, st):
                 taken += take
                 c = take * L.unit
                 cost += c
-                apps_rows.append((m, L, take, c))
+                row = [m, L, take, c]
+                apps_rows.append(row)
+                took[m.pk].append(row)
             if from_source and meth in ('average', 'standard'):
                 # a return to the supplier / a reversed receipt leaves at the cost it came in with (the applied entry)
                 src = by_move[m.source_move_id]
@@ -1119,7 +1284,7 @@ def _recost(key, st):
         L.db = x.pk if hasattr(x, 'pk') else x
     CostLayer.objects.filter(costing_key=key).exclude(move_id__in=keep).delete()
     CostApplication.objects.filter(out_move__costing_key=key).delete()
-    CostApplication.objects.bulk_create([CostApplication(out_move=m, layer_id=L.db, qty=t, cost=q2(c), date=m.date) for m, L, t, c in apps_rows if L.db])
+    CostApplication.objects.bulk_create([CostApplication(out_move=m, layer_id=L.db, qty=t, cost=q2(c), date=m.date) for m, L, t, c in apps_rows if L.db and t > 0])
     return changed
 
 
@@ -1170,10 +1335,12 @@ def revalue_standard(product, new_cost, on, user=None, note=''):
 def _value(m, kind, amount, vd, st, note=''):
     inv = account('inventory', m.product, m.warehouse, st)
     off_role = m.offset_role or OFFSET.get(m.kind, 'adjustment')
+    # v1.105.3 periodic: the opening stock is still journaled (Dr Inventory / Cr Opening balance) – it is a balance brought in, not a change of
+    # the period (before: the first closing stock JV booked it as income in "change in inventory")
+    gl = 'none' if st.accounting_mode == 'periodic' and m.kind != 'opening' else 'pending'
     return StockValue.objects.create(move=m, doc_id=m.doc_id, product=m.product, warehouse=m.warehouse, costing_key=m.costing_key, valuation_date=vd,
                                      seq=next_seq(), kind=kind, amount=amount, inventory_account=inv, offset_role=off_role,
-                                     offset_account=account(off_role, m.product, m.warehouse, st),
-                                     gl='none' if st.accounting_mode == 'periodic' else 'pending', note=note[:255])
+                                     offset_account=account(off_role, m.product, m.warehouse, st), gl=gl, note=note[:255])
 
 
 # ------------------------------------------------------------------ landed cost
@@ -1311,9 +1478,9 @@ def post_landed(lc, user=None):
 
 # ------------------------------------------------------------------ journals
 def gl_after_post(st, doc=None, landed=None):
-    if st.accounting_mode == 'periodic' or st.posting_timing != 'immediate':
+    if st.posting_timing != 'immediate' and st.accounting_mode != 'periodic':
         return []
-    return post_to_gl(st)
+    return post_to_gl(st)   # periodic: only the opening stock waits (v1.105.3)
 
 
 def _jb():
@@ -1339,10 +1506,8 @@ def jlines(acc):
 def post_to_gl(st=None, up_to=None, user=None):
     """every cost amount not yet in the GL → one balanced journal per document / landed cost / adjustment day"""
     st = st or settings()
-    if st.accounting_mode == 'periodic':
-        return []
     JB, JL = _jb()
-    qs = StockValue.objects.filter(gl='pending').select_related('doc', 'landed', 'move')
+    qs = StockValue.objects.filter(gl='pending').select_related('doc', 'landed', 'move')   # periodic: only the opening stock (v1.105.3)
     if up_to:
         qs = qs.filter(valuation_date__lte=up_to)
     groups = defaultdict(list)
@@ -1378,9 +1543,10 @@ def post_to_gl(st=None, up_to=None, user=None):
                                   branch_id=rows[0].move.branch_id if rows[0].move_id else None, created_by=user)
             b.number = f'INV-JE-{b.pk:05d}'
             b.save(update_fields=['number'])
+            pj = getattr(rows[0].doc, 'project_id', None) if g[0] == 'D' and rows[0].doc_id else None   # v1.93.0 (#165) the project dimension
             for i, (a, x) in enumerate(sorted(lines, key=lambda t: -t[1])):
                 JL.objects.create(batch=b, seq=i + 1, account=a, base_account=a, label=label[:255], debit=x if x > 0 else Z, credit=-x if x < 0 else Z,
-                                  branch_id=b.branch_id)
+                                  branch_id=b.branch_id, analytics={'project': pj} if pj else {})
             jid = b.pk
             made.append(b.pk)
         StockValue.objects.filter(pk__in=[v.pk for v in rows]).update(gl='posted', journal_id=jid)
@@ -1465,6 +1631,7 @@ def valuation(on=None, group='item', warehouse=None, product=None):
     """stock and value at the cut-off (valuation date up to it) – the same figure as the stock ledger closing, the ageing total and,
     in perpetual mode, the GL inventory accounts (with what is not yet posted)."""
     on = on or today()
+    archived_guard(on, 'the valuation')
     f = {'item': ('product_id',), 'warehouse': ('warehouse_id',), 'item_warehouse': ('product_id', 'warehouse_id'), 'lot': ('product_id', 'lot'),
          'serial': ('product_id', 'serial')}.get(group, ('product_id',))
     agg = defaultdict(lambda: [Z, Z])
@@ -1638,6 +1805,7 @@ def ageing(on=None, buckets=None, product=None):
     """the stock held at the cut-off by the age of its receipt; per item the total is the valuation at the cut-off (FIFO / lot / serial:
     each layer at its cost, average / standard: at the item's cost at the cut-off)."""
     on = on or today()
+    archived_guard(on, 'the ageing')
     st = settings()
     bks = buckets or [int(x) for x in str(st.ageing_buckets or '30,60,90,180').split(',') if x.strip().isdigit()]
     edges = sorted(bks)
@@ -1680,6 +1848,15 @@ LEDGER_KINDS = {'landed': 'Landed cost', 'revaluation': 'Revaluation', 'variance
                 'rounding': 'Rounding', 'closing': 'Closing stock', 'transfer': 'Account set change'}
 
 
+def archived_guard(on, what='this report'):
+    """v1.84.0 (#142) movements up to the archive date are in the archive: reports start after it"""
+    st = settings()
+    if st.archived_to and on is not None and on < st.archived_to:
+        from Translations.i18n import tr as _t
+        raise InvError(_t('Movements up to {0} are archived – {1} starts from {0} (Inventory › Archived movements shows the earlier ones).',
+                          st.archived_to.strftime('%d/%m/%Y'), _t(what)), 'date')
+
+
 def stock_ledger(date_from, date_to, product=None, warehouse=None):
     """opening, every quantity move with its cost, every cost-only entry (landed cost, revaluation, cost adjustment, variance) on its
     valuation date, the running balance and the closing – the closing is the valuation at date_to. With company / branch costing a
@@ -1687,6 +1864,7 @@ def stock_ledger(date_from, date_to, product=None, warehouse=None):
     v1.79.3 read as values, not one object per move (a million moves: minutes and gigabytes before)."""
     from datetime import timedelta
     before = date_from - timedelta(days=1)
+    archived_guard(before, 'the stock ledger')
     mq = StockMove.objects.filter(owner__isnull=True)
     vq = StockValue.objects.filter(in_stock=True)
     if product is not None:
@@ -1778,24 +1956,62 @@ def clearing(on=None, roles=CLEARING_ROLES, detail=True):
         pend = q2(Decimal(dr.filter(gl='pending').aggregate(s=Sum('amount'))['s'] or 0) - Decimal(cr.filter(gl='pending').aggregate(s=Sum('amount'))['s'] or 0))
         docs = []
         if detail:
-            per = defaultdict(lambda: {'amount': Z})
-            for v in list(cr.select_related('doc', 'landed')) + list(dr.select_related('doc', 'landed')):
-                k = ('doc', v.doc_id) if v.doc_id else ('landed', v.landed_id)
-                x = per[k]
-                x['amount'] += -Decimal(v.amount) if v.offset_account == acc else Decimal(v.amount)
-                x['number'] = v.doc.number if v.doc_id else (v.landed.number if v.landed_id else '')
-                x['date'] = v.doc.date if v.doc_id else (v.landed.date if v.landed_id else v.valuation_date)
-                x['partner'] = str(getattr(v.doc, 'partner', '') or '') if v.doc_id else ''
-            docs = [{'kind': k[0], 'id': k[1], 'number': x['number'], 'date': x['date'], 'partner': x['partner'], 'amount': q2(x['amount'])}
-                    for k, x in sorted(per.items(), key=lambda kv: (kv[1]['date'], kv[1]['number'])) if q2(x['amount'])]
+            # v1.105.2 (1,000,000 stock values): summed per document in the database – every value was read into memory and the
+            # report never answered (the server ran out of memory)
+            from django.db.models import Case, When, F, DecimalField, Min
+            amt = {}
+            dmin = {}
+            for qs, sign in ((cr.values('doc_id', 'landed_id').annotate(s=Sum(-F('amount')), d=Min('valuation_date')), None),
+                             (dr.values('doc_id', 'landed_id').annotate(s=Sum(Case(When(offset_account=acc, then=-F('amount')), default=F('amount'),
+                                                                                      output_field=DecimalField(max_digits=20, decimal_places=4))),
+                                                                        d=Min('valuation_date')), None)):
+                for r in qs:
+                    k = ('doc', r['doc_id']) if r['doc_id'] else ('landed', r['landed_id'])
+                    amt[k] = amt.get(k, Z) + Decimal(r['s'] or 0)
+                    dmin[k] = min(dmin[k], r['d']) if k in dmin and dmin[k] and r['d'] else (r['d'] or dmin.get(k))
+            keep = [k for k, v in amt.items() if q2(v)]
+            dids = [k[1] for k in keep if k[0] == 'doc']
+            lids = [k[1] for k in keep if k[0] == 'landed' and k[1]]
+            dinfo = {d.pk: d for d in StockDoc.objects.filter(pk__in=dids).select_related('partner')} if dids else {}
+            linfo = {x.pk: x for x in LandedCost.objects.filter(pk__in=lids)} if lids else {}
+            docs = []
+            for k in keep:
+                o = dinfo.get(k[1]) if k[0] == 'doc' else linfo.get(k[1])
+                docs.append({'kind': k[0], 'id': k[1], 'number': getattr(o, 'number', '') or '', 'date': getattr(o, 'date', None) or dmin.get(k),
+                             'partner': str(getattr(o, 'partner', '') or '') if k[0] == 'doc' else '', 'amount': q2(amt[k])})
+            docs.sort(key=lambda x: (x["date"] or datetime.date.min, x["number"]))
         out.append({'account': acc, 'roles': sorted(accs[acc]), 'label': ', '.join({x[0]: x[1] for x in ACCOUNT_ROLES}.get(r, r) for r in sorted(accs[acc])),
                     'stock_side': side, 'gl': gl, 'unposted': pend, 'cleared': q2(gl - (side - pend)), 'open': q2(side + (gl - (side - pend))), 'docs': docs})
     return {'as_of': on.isoformat(), 'rows': out}
 
 
+def _ledger_on():
+    try:
+        from ZeoApps.services import is_active
+        return bool(is_active('accounting'))
+    except Exception:   # noqa: BLE001
+        return False
+
+
 def gl_balance(acc, on):
+    """the account in the GL at the date. v1.105.3 with Accounting on: the ledger's balance (every entry – supplier bills, debit notes,
+    opening balances and manual journals too) plus the stock journals still waiting in the outbox; before: only the stock journals of the
+    outbox, so the reconciliation, the clearing accounts (GRNI never cleared by the bills) and the periodic closing stock JV (an opening
+    stock entered in Accounting was booked again) did not see the real GL. Without Accounting (a connected or exported GL): the outbox."""
     JB, JL = _jb()
-    agg = JL.objects.filter(account=acc, batch__date__lte=on).exclude(batch__status__in=('cancelled', 'failed', 'draft')).aggregate(d=Sum('debit'), c=Sum('credit'))
+    ob = JL.objects.filter(account=acc, batch__date__lte=on).exclude(batch__status__in=('cancelled', 'failed', 'draft'))
+    if _ledger_on():
+        try:
+            from ZeoLedger.models import GLAccount
+            from ZeoLedger import services as LS
+            a = GLAccount.objects.filter(code=acc).first()
+            led = Decimal(LS.balance(a, date_to=on)) if a is not None else Z
+            ob = ob.exclude(batch__status='posted', batch__connector='ledger')   # imported: in the ledger already
+            agg = ob.aggregate(d=Sum('debit'), c=Sum('credit'))
+            return q2(led + Decimal(agg['d'] or 0) - Decimal(agg['c'] or 0))
+        except LookupError:
+            pass
+    agg = ob.aggregate(d=Sum('debit'), c=Sum('credit'))
     return q2(Decimal(agg['d'] or 0) - Decimal(agg['c'] or 0))
 
 
@@ -1930,6 +2146,11 @@ def daily():
         if on_hand(s.product) < s.min_qty:
             out['below_reorder'] += 1
     out['lots_expired'] = lot_status_daily()
+    try:   # v1.105.3 the storekeepers are told of lots coming close to their expiry
+        out['expiry_warned'] = W.expiry_alerts()
+    except Exception:   # noqa: BLE001
+        import logging
+        logging.getLogger(__name__).exception('expiry alerts')
     return out
 
 
@@ -2363,7 +2584,8 @@ def post_settlement(stl, user=None):
         b.save(update_fields=['number'])
         a1, a2 = account('consign_payable', st=st), account('payable', st=st)
         JL.objects.create(batch=b, seq=1, account=a1, base_account=a1, label=f'{stl.partner} consignment used to {stl.date_to:%d/%m/%Y}'[:255], debit=total, credit=Z)
-        JL.objects.create(batch=b, seq=2, account=a2, base_account=a2, label=f'{stl.partner} {stl.supplier_invoice}'.strip()[:255], debit=Z, credit=total)
+        JL.objects.create(batch=b, seq=2, account=a2, base_account=a2, label=f'{stl.partner} {stl.supplier_invoice}'.strip()[:255], debit=Z, credit=total,
+                          partner_ref=f'partner:{stl.partner_id}')   # v1.101.2 (#130) the supplier on the payable line in the books
         jid = b.pk
     StockMove.objects.filter(pk__in=[r['move'] for r in rows]).update(settlement=stl)
     stl.lines, stl.total, stl.status, stl.journal_id, stl.posted_at = rows, total, 'posted', jid, timezone.now()
@@ -2450,7 +2672,7 @@ def generate_variants(tpl, user=None):
         if P.objects.filter(code__iexact=code).exists():
             raise InvError(f'An item with the code {code} exists already – change the code pattern.')
         p = P(kind=base.kind, code=code, name=tpl.name_pattern.format(name=base.name, values=vlabel, code=base.code)[:200], category=base.category, uom=base.uom,
-              sale_price=base.sale_price, purchase_price=base.purchase_price, cost_price=base.cost_price, tax=base.tax, track_stock=base.track_stock,
+              sale_price=variant_price(base, combo), purchase_price=base.purchase_price, cost_price=base.cost_price, tax=base.tax, track_stock=base.track_stock,
               is_sold=base.is_sold, is_purchased=base.is_purchased, preferred_supplier=base.preferred_supplier)
         ITM.save_item(p)
         Variant.objects.create(template=tpl, product=p, key=key, label=vlabel)
@@ -2461,6 +2683,29 @@ def generate_variants(tpl, user=None):
                                        min_qty=ist.min_qty, reorder_qty=ist.reorder_qty, shelf_life_days=ist.shelf_life_days)
         made.append(p)
     return made, kept
+
+
+def variant_price(base, values):
+    """v1.101.2 (#130) the template's sale price plus the price extras of the variant's values (never below zero)"""
+    if base.sale_price is None:
+        return None
+    return max(Decimal(base.sale_price) + sum((Decimal(v.price_extra or 0) for v in values), Z), Z)
+
+
+@transaction.atomic
+def reprice_variants(tpl, user=None):
+    """v1.101.2 (#130) the sale price of every variant again from the template's price and the value extras; returns the changed ones"""
+    from .models import AttributeValue
+    changed = []
+    for v in tpl.variants.select_related('product'):
+        vals = list(AttributeValue.objects.filter(pk__in=[int(x) for x in v.key.split('-') if x.isdigit()]))
+        new = variant_price(tpl.product, vals)
+        if new is not None and (v.product.sale_price is None or Decimal(v.product.sale_price) != new):
+            old = v.product.sale_price
+            v.product.sale_price = new
+            v.product.save(update_fields=['sale_price'])
+            changed.append((str(v.product), old, new))
+    return changed
 
 
 def variant_matrix(tpl, wh=None):
@@ -2515,10 +2760,11 @@ def grid_into(doc, tpl, grid):
 
 
 # ------------------------------------------------------------------ v1.75.0 lots and serial numbers
-def next_lot(product, on=None):
-    """PREFIX-YYMMDD-001 for an item with a lot / serial prefix"""
+def next_lot(product, on=None, prefix=None):
+    """PREFIX-YYMMDD-001 for an item with a lot / serial prefix (v1.105.3 or the prefix given)"""
     ist = item_setting(product)
-    pre = (ist.lot_prefix if ist is not None else '') or ''
+    pre = prefix or (ist.lot_prefix if ist is not None else '') or ''
+    pre = ''.join(ch for ch in str(pre) if ch.isalnum() or ch in '-_')[:12]
     if not pre:
         return ''
     on = on or today()
@@ -2551,9 +2797,39 @@ def _lot_records(doc, moves):
             if ist is not None and ist.shelf_life_days:
                 exp = m.date + datetime.timedelta(days=ist.shelf_life_days)
                 StockMove.objects.filter(pk=m.pk).update(expiry=exp)
+        wty = None
+        if doc.kind == 'receipt':   # v1.101.2 (#130) the supplier's warranty from the receipt date
+            ist_ = item_setting(m.product)
+            if ist_ is not None and ist_.supplier_warranty_months:
+                wty = add_months(m.date, ist_.supplier_warranty_months)
         if lr is None:
             LotRecord.objects.create(product=m.product, lot=lot, serial=ser, expiry=exp, supplier=doc.partner if doc.kind == 'receipt' else None,
-                                     alert_date=(exp - datetime.timedelta(days=30)) if exp else None)
+                                     alert_date=(exp - datetime.timedelta(days=30)) if exp else None, warranty_until=wty)
+        elif wty and lr.warranty_until is None:
+            LotRecord.objects.filter(pk=lr.pk).update(warranty_until=wty, supplier=lr.supplier or doc.partner)
+        if tr == 'serial' and getattr(doc, 'origin_app', '') == 'manufacturing' and doc.origin_ref:   # v1.101.2 (#130) parent – child serials
+            _fit_components(doc, m)
+
+
+def _fit_components(doc, m):
+    """the first serial number an order makes is the parent of the serial-numbered components that order used (one unit made:
+    its components are fitted in it); a second unit of the same order leaves them to be set by hand"""
+    from .models import LotRecord
+    outs = StockMove.objects.filter(doc__origin_app='manufacturing', doc__origin_ref=doc.origin_ref, qty__gt=0).exclude(serial='')
+    if outs.count() != 1:
+        return
+    par = LotRecord.objects.filter(product=m.product, serial=m.serial, lot='').first()
+    if par is None:
+        return
+    for c in StockMove.objects.filter(doc__origin_app='manufacturing', doc__origin_ref=doc.origin_ref, qty__lt=0).exclude(serial=''):
+        LotRecord.objects.filter(product=c.product, serial=c.serial, lot='', parent__isnull=True).exclude(pk=par.pk).update(parent=par)
+
+
+def add_months(d, n):
+    import calendar as _cal
+    y, m = divmod(d.month - 1 + int(n), 12)
+    y, m = d.year + y, m + 1
+    return d.replace(year=y, month=m, day=min(d.day, _cal.monthrange(y, m)[1]))
 
 
 def lot_status_daily(on=None):
@@ -2569,6 +2845,57 @@ def trace(product, lot='', serial=''):
     qs = qs.filter(serial=serial) if serial else qs.filter(lot=lot)
     return [{'date': m.date, 'document': m.doc.number if m.doc_id else '', 'doc_id': m.doc_id, 'kind': m.kind.replace('_', ' '), 'warehouse': m.warehouse.code,
              'partner': str(m.doc.partner or '') if m.doc_id else '', 'qty': float(m.qty)} for m in qs]
+
+
+def genealogy(product, lot='', serial='', depth=6):
+    """v1.101.2 (#130) the lot genealogy through production: backward – the production orders that made this lot and the component lots
+    they used (and theirs); forward – the orders that used this lot and the lots they made (and theirs). Rows: direction, level, order,
+    item, lot / serial, quantity."""
+    def mf_moves(**kw):
+        return StockMove.objects.filter(doc__origin_app='manufacturing', **kw).select_related('product', 'doc')
+
+    def key(m):
+        return m.serial or m.lot
+
+    out, seen = [], set()
+
+    def back(p, lt, sr, lvl):
+        if lvl > depth:
+            return
+        made = mf_moves(product=p, qty__gt=0, **({'serial': sr} if sr else {'lot': lt}))
+        for ref in sorted({m.doc.origin_ref for m in made if m.doc.origin_ref}):
+            if ('b', ref, p.pk, lt, sr) in seen:
+                continue
+            seen.add(('b', ref, p.pk, lt, sr))
+            comps = {}
+            for m in mf_moves(doc__origin_ref=ref, qty__lt=0).exclude(product=p):
+                k = (m.product_id, m.lot, m.serial)
+                comps.setdefault(k, [m.product, m.lot, m.serial, Z])[3] += -m.qty
+            for cp, clt, csr, q in comps.values():
+                out.append({'direction': 'made from', 'level': lvl, 'order': ref, 'item': str(cp), 'lot': csr or clt, 'qty': float(q)})
+                if clt or csr:
+                    back(cp, clt, csr, lvl + 1)
+
+    def fwd(p, lt, sr, lvl):
+        if lvl > depth:
+            return
+        used = mf_moves(product=p, qty__lt=0, **({'serial': sr} if sr else {'lot': lt}))
+        for ref in sorted({m.doc.origin_ref for m in used if m.doc.origin_ref}):
+            if ('f', ref, p.pk, lt, sr) in seen:
+                continue
+            seen.add(('f', ref, p.pk, lt, sr))
+            outs = {}
+            for m in mf_moves(doc__origin_ref=ref, qty__gt=0).exclude(product=p):
+                k = (m.product_id, m.lot, m.serial)
+                outs.setdefault(k, [m.product, m.lot, m.serial, Z])[3] += m.qty
+            for op, olt, osr, q in outs.values():
+                out.append({'direction': 'used in', 'level': lvl, 'order': ref, 'item': str(op), 'lot': osr or olt, 'qty': float(q)})
+                if olt or osr:
+                    fwd(op, olt, osr, lvl + 1)
+
+    back(product, lot, serial, 1)
+    fwd(product, lot, serial, 1)
+    return out
 
 
 @transaction.atomic
@@ -2810,7 +3137,10 @@ def integrity(on=None):
     lay = defaultdict(lambda: Z)
     for L in CostLayer.objects.all().values('costing_key', 'qty_left'):
         lay[L['costing_key']] += Decimal(L['qty_left'])
-    for key, k in _key_totals(today()).items():
+    # v1.101.2 the layers hold every move, also one dated after today (a delivery entered for next week): they are compared with the
+    # stock after the last move (with today's stock, every item with a forward-dated move was reported as a layer difference)
+    last = StockMove.objects.aggregate(m=Max('date'))['m']
+    for key, k in _key_totals(max(today(), last) if last else today()).items():
         if k['qty'] > 0 and q2(lay.get(key, Z)) != q2(k['qty']):
             out.append({'check': 'Cost layers', 'what': key, 'expected': float(k['qty']), 'found': float(lay.get(key, Z))})
     val = q2(sum((k['value'] for k in tot.values()), Z))
@@ -2821,9 +3151,17 @@ def integrity(on=None):
     for name, v in (('Stock ledger closing', led), ('Ageing total', ag)):
         if q2(v) != val:
             out.append({'check': name, 'what': 'all items', 'expected': float(val), 'found': float(q2(v))})
-    for r in reconciliation(on)['rows']:
+    # v1.105.3 periodic: the GL meets the valuation only at the end of a period whose closing stock JV is posted – compared there (before:
+    # every day between two closing JVs was reported as a difference)
+    st_ = settings()
+    rec_on = on
+    if st_.accounting_mode == 'periodic':
+        last_jv = ClosingJV.objects.filter(status='posted', period_end__lte=on).order_by('-period_end').first()
+        rec_on = last_jv.period_end if last_jv is not None else None
+    for r in (reconciliation(rec_on)['rows'] if rec_on else []):
         if r['difference']:
-            out.append({'check': 'Inventory ↔ GL', 'what': r['account'], 'expected': r['valuation'], 'found': r['gl'] + r['unposted']})
+            out.append({'check': 'Inventory ↔ GL', 'what': r['account'] + (f' at {rec_on:%d/%m/%Y}' if rec_on != on else ''), 'expected': r['valuation'],
+                        'found': r['gl'] + (0 if st_.accounting_mode == 'periodic' else r['unposted'])})
     pend = StockValue.objects.filter(gl='pending', valuation_date__lte=on).count()
     if pend and settings().posting_timing == 'immediate':
         out.append({'check': 'Journals', 'what': f'{pend} cost amounts not posted', 'expected': 0, 'found': pend})
@@ -2856,3 +3194,223 @@ def _rma(doc, user=None):
         post(d, user)
         made.append(d)
     return made
+
+
+
+# ------------------------------------------------------------------ v1.96.0 (#243) scanning on a phone, offline
+SCAN_KINDS = ('receipt', 'delivery', 'count', 'transfer', 'return_in', 'return_out')
+
+
+def scan_catalogue(warehouse=None, since=None):
+    """what a phone keeps to recognise codes offline: the items' barcodes and codes, their packaging barcodes and the bins of the warehouse"""
+    from ZeoMasters.models import Product
+    from .models import Bin
+    qs = Product.objects.filter(is_active=True, track_stock=True)
+    if since:
+        qs = qs.filter(updated_at__gte=since) if hasattr(Product, 'updated_at') else qs
+    items = []
+    for p in qs.select_related('uom').only('pk', 'number', 'code', 'name', 'barcode', 'uom__code')[:50000]:
+        codes = [c for c in {p.barcode, p.code, p.number} if c]
+        items.append({'id': p.pk, 'name': p.name, 'unit': p.uom.code if p.uom_id else '', 'codes': codes})
+    try:
+        from .models import Packaging
+        for pk_ in Packaging.objects.exclude(barcode='').values('product_id', 'barcode', 'qty' if hasattr(Packaging, 'qty') else 'product_id'):
+            for it in items:
+                if it['id'] == pk_['product_id']:
+                    it['codes'].append(pk_['barcode'])
+                    break
+    except Exception:   # noqa: BLE001
+        pass
+    bins = list(Bin.objects.filter(warehouse=warehouse).values_list('code', flat=True)) if warehouse is not None else []
+    return {'items': items, 'bins': bins}
+
+
+def scan_docs(user=None):
+    """the draft documents a storekeeper can scan into from the phone"""
+    from .models import StockDoc
+    return [{'id': d.pk, 'number': d.number or f'Draft {d.pk}', 'kind': d.kind, 'kind_label': d.get_kind_display(), 'warehouse': d.warehouse.code if d.warehouse_id else '',
+             'warehouse_id': d.warehouse_id, 'partner': str(d.partner or ''), 'lines': d.lines.count(), 'date': d.date.isoformat() if d.date else ''}
+            for d in StockDoc.objects.filter(status='draft', kind__in=SCAN_KINDS).select_related('warehouse', 'partner').order_by('-id')[:100]]
+
+
+@transaction.atomic
+def scan_sync(doc, scans, user=None):
+    """the phone's scans of one document, in the order they were made: each added once (by its id) – the result per scan"""
+    from django.utils.dateparse import parse_datetime
+    from .models import Bin, ScanLog
+    out = []
+    bin_ = None
+    for x in scans or []:
+        uid = str(x.get('uid') or '').strip()[:64]
+        if not uid:
+            out.append({'uid': '', 'result': 'error', 'message': 'A scan without its id.'})
+            continue
+        old = ScanLog.objects.filter(uid=uid).first()
+        if old is not None:   # sent before (the phone did not hear the answer): the same answer, nothing added again
+            out.append({'uid': uid, 'result': old.result, 'message': old.message, 'again': True})
+            continue
+        code, bcode = str(x.get('code') or '').strip()[:120], str(x.get('bin') or '').strip()[:40]
+        try:
+            q = Decimal(str(x.get('qty') or 1))
+        except Exception:   # noqa: BLE001
+            q = Decimal(1)
+        log = ScanLog(uid=uid, doc=doc, code=code, qty=q, bin_code=bcode, scanned_at=parse_datetime(str(x.get('at') or '')) if x.get('at') else None, user=user)
+        try:
+            if bcode:
+                bin_ = Bin.objects.filter(warehouse=doc.warehouse, code=bcode).first()
+                if bin_ is None:
+                    raise InvError(f'Bin {bcode} is not in {doc.warehouse}.')
+            r, ln = scan_into(doc, code, q, bin_)
+            if ln is None:
+                bin_ = r['bin']
+                log.message = f'Bin {bin_.code}'
+            else:
+                log.message = f'{ln.product} +{q.normalize():f}'
+        except InvError as e:
+            log.result, log.message = 'error', e.message[:255]
+        log.save()
+        out.append({'uid': uid, 'result': log.result, 'message': log.message})
+    return out
+
+
+# ------------------------------------------------------------------ v1.101.1 undo a posting on the day it was posted
+def _company_day(dt):
+    try:
+        from zeo.tz import local
+        return local(dt).date()
+    except Exception:   # noqa: BLE001
+        return timezone.localdate(dt)
+
+
+def later_moves(doc):
+    """v1.101.1 the stock movements after the document in the costing order (date, then posting): of its items in its warehouses, and of
+    the same costing group (company / branch costing: the item in every warehouse that shares its cost) – those were costed with it"""
+    moves = list(StockMove.objects.filter(doc=doc))
+    if not moves:
+        return []
+    d0 = min(m.date for m in moves)
+    s0 = min(m.seq for m in moves if m.date == d0)
+    same = Q(costing_key__in={m.costing_key for m in moves if m.costing_key})
+    for p, w in {(m.product_id, m.warehouse_id) for m in moves}:
+        same |= Q(product_id=p, warehouse_id=w)
+    return list(StockMove.objects.filter(same).exclude(doc=doc).filter(Q(date__gt=d0) | Q(date=d0, seq__gt=s0))
+                .select_related('doc', 'product', 'warehouse').order_by('-date', '-seq'))
+
+
+def any_day(doc=None):
+    """v1.101.1 a posting of any day may be deleted or reopened – in both methods – once every later transaction of its items in its
+    warehouse is deleted (the other rules of same_day_blockers still apply: its journal not in Accounting yet, the period open …)"""
+    return True
+
+
+def same_day_blockers(doc):
+    """why the posting of `doc` cannot be undone today ([] = it can): posted today (the company's day), made in Inventory itself,
+    nothing posted after it or dated on / after it for the same items in its warehouses, not used by another document, its journal
+    still in the Accounting outbox (not taken into the books), its date not in a closed stock period"""
+    out = []
+    if doc.status != 'posted':
+        return ['Only a posted document can be undone.']
+    # v1.101.1 the periodic method has no journal per document: a posting of any day of an open month can be undone (the month-end
+    # closing journal, checked below, is what Accounting sees); the perpetual method only on the day it was posted
+    if not any_day(doc) and (not doc.posted_at or _company_day(doc.posted_at) != today()):
+        out.append('It was not posted today – reverse it instead.')
+    if doc.origin_app:
+        out.append(f'It was made by {doc.origin_app.title()} ({doc.origin_ref or "its document"}) – undo it there or reverse it.')
+    if doc.reversal_of_id:
+        out.append('It is a reversal – reverse it instead.')
+    if doc.ic_link_id:
+        out.append('It is linked to a group company – reverse it instead.')
+    try:
+        check_open(doc.date)
+    except InvError as e:
+        out.append(e.message)
+    if StockDoc.objects.filter(Q(return_of=doc) | Q(reversal_of=doc) | Q(shipment_of=doc)).exclude(status='cancelled').exists():
+        out.append('It has a return, a reversal or an arrival.')
+    if doc.waves.exists():
+        out.append('It is in a picking wave.')
+    for lbl, f in (('ZeoInventory.CountPlan', 'doc'), ('ZeoInventory.Requisition', 'doc')):
+        try:
+            if apps.get_model(lbl).objects.filter(**{f: doc}).exists():
+                out.append(f'It is the document of a {apps.get_model(lbl)._meta.verbose_name}.')
+        except LookupError:
+            pass
+    if any(doc.pk in (lc.receipts or []) for lc in LandedCost.objects.exclude(status='cancelled')):
+        out.append('A landed cost is charged to it.')
+    for lbl in ('ZeoSales.Delivery', 'ZeoPurchase.Receipt', 'ZeoJobCost.MaterialRequest'):
+        try:
+            if apps.get_model(lbl).objects.filter(stock_doc_id=doc.pk).exists():
+                out.append(f'{apps.get_model(lbl)._meta.verbose_name.capitalize()} uses it – undo it there or reverse it.')
+        except LookupError:
+            pass
+    later = later_moves(doc)
+    if later:   # v1.101.1 the user deletes those first (newest first) – each one is listed with its details
+        if True:
+            seen, rows = set(), []
+            for m in later:
+                key = (m.doc_id, m.product_id, m.warehouse_id)
+                if key in seen:
+                    continue
+                seen.add(key)
+                d_ = m.doc
+                rows.append(f'{d_.number if d_ else "(no document)"} {d_.get_kind_display() if d_ else m.kind} of {m.date:%d/%m/%Y}: '
+                            f'{m.product} {m.qty.normalize():+f} in {m.warehouse.code}'
+                            + (f' (made by {d_.origin_app.title()} {d_.origin_ref})' if d_ is not None and d_.origin_app else ''))
+            ndocs = len({m.doc_id for m in later})
+            out.append(f'{ndocs} transaction(s) came after it for the same items – delete them first, newest first, then this one (or reverse it): '
+                       + '; '.join(rows[:15]) + (f' … and {len(rows) - 15} more' if len(rows) > 15 else '') + '.')
+    # periodic method: no journal per document – the month-end closing stock journal counts it once it is posted
+    if ClosingJV.objects.filter(status='posted', period_end__gte=doc.date).exists():
+        out.append('The closing stock journal of its month is posted already – reverse it instead.')
+    if PeriodClose.objects.filter(status='closed', period_end__gte=doc.date).exists():
+        out.append('Its stock period is closed – reverse it instead.')
+    jids = set(StockValue.objects.filter(doc=doc, journal_id__isnull=False).values_list('journal_id', flat=True))
+    if jids:
+        JB, _ = _jb()
+        if JB.objects.filter(pk__in=jids).exclude(status__in=('ready', 'draft', 'failed')).exists():
+            out.append('Its journal is in Accounting already – reverse it instead.')
+        if StockValue.objects.filter(journal_id__in=jids).exclude(doc=doc).exists():
+            out.append('Its journal also holds other documents – reverse it instead.')
+    return out
+
+
+@transaction.atomic
+def undo_same_day(doc, user=None, reason='', to_draft=False):
+    """v1.101.1 the posting of a document undone on the day it was posted: its stock moves, cost layers and amounts and its journal in the
+    Accounting outbox are removed, the costs of the items are worked out again, and the document stays – cancelled, with the reason –
+    so its number and its history remain. Anything else: reverse it."""
+    doc = StockDoc.objects.select_for_update().get(pk=doc.pk)
+    if not str(reason or '').strip():
+        raise InvError('Write why the posting is undone.', 'reason')
+    why = same_day_blockers(doc)
+    if why:
+        raise InvError(' '.join(why))
+    from . import tracktrace as TT   # v1.101.2 (#130) events not sent yet go with it; sent ones stop it
+    TT.before_undo(doc)
+    moves = list(StockMove.objects.filter(doc=doc))
+    keys = {m.costing_key for m in moves}
+    pids = {m.product_id for m in moves}
+    jids = set(StockValue.objects.filter(doc=doc, journal_id__isnull=False).values_list('journal_id', flat=True))
+    summary = ', '.join(f'{m.product} {m.qty.normalize():f} @ {m.warehouse.code}' for m in moves[:20])
+    StockValue.objects.filter(doc=doc).delete()
+    StockValue.objects.filter(move__in=moves).delete()
+    CostApplication.objects.filter(out_move__in=moves).delete()
+    CostLayer.objects.filter(move__in=moves).delete()
+    StockMove.objects.filter(pk__in=[m.pk for m in moves]).delete()
+    if jids:
+        JB, JL = _jb()
+        JL.objects.filter(batch_id__in=jids).delete()
+        JB.objects.filter(pk__in=jids).delete()
+    doc.status = 'draft' if to_draft else 'cancelled'   # v1.101.1 reopened: the same document, back to draft to correct and post again
+    if to_draft:
+        doc.posted_at, doc.posted_by = None, None
+        doc.save(update_fields=['status', 'posted_at', 'posted_by'])
+    else:
+        doc.save(update_fields=['status'])
+    recost_keys(keys)
+    _sync_products(pids)
+    proposed = ClosingJV.objects.filter(status='proposed', period_end__gte=doc.date).order_by('period_end').first()
+    return {'moves': len(moves), 'journals': len(jids), 'summary': summary,
+            'closing': f'The proposed closing stock journal of {proposed.period_end:%m/%Y} counted it – work it out again before posting it.' if proposed else ''}
+
+
+from . import wms as W   # noqa: E402  v1.105.3

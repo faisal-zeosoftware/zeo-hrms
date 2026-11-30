@@ -11,6 +11,7 @@ reviewed them for the company's real hazards, procedures and legal requirements.
 Existing ZEO tables are not changed (employees, users, branches are referenced by foreign key).
 """
 from django.conf import settings
+from ZeoAdmin.approval_defaults import approval_on   # v1.88.0 (#203) approval switches start off in a new company
 from django.db import models
 
 USER = settings.AUTH_USER_MODEL
@@ -32,7 +33,8 @@ INDUSTRY_FROM_COMPANY = {'CON': 'construction', 'MFG': 'manufacturing', 'HC': 'h
                          # v1.67.27 (HSE scope): the service industries get the nearest new pack
                          'FM': 'facilities', 'HVAC': 'facilities', 'LIFT': 'facilities', 'FIRE': 'facilities', 'POOL': 'facilities', 'MEP': 'construction',
                          'FITOUT': 'construction', 'CLEAN': 'cleaning', 'PEST': 'cleaning', 'TEL': 'telecom', 'CCTV': 'telecom', 'SOLAR': 'utilities',
-                         'WATER': 'utilities', 'KITCH': 'hospitality', 'INDM': 'manufacturing', 'MEDEQ': 'healthcare'}
+                         'WATER': 'utilities', 'KITCH': 'hospitality', 'INDM': 'manufacturing', 'MEDEQ': 'healthcare',
+                         'TRD': 'logistics', 'FNB': 'hospitality', 'AUT': 'manufacturing', 'SRV': 'office'}   # v1.105.4
 
 REVIEW = (('to_review', 'To review'), ('reviewed', 'Reviewed'))
 # HSE roles – permissions on HSESettings, given through the "HSE – …" groups (zeohse_setup --roles)
@@ -204,7 +206,7 @@ class PermitType(PackItem):
     requires_method_statement = models.BooleanField(default=False)
     requires_gas_test = models.BooleanField(default=False)
     requires_isolation = models.BooleanField(default=False)
-    requires_contractor_approval = models.BooleanField(default=True)
+    requires_contractor_approval = models.BooleanField(default=approval_on)
     gas_limits = models.JSONField(default=dict, blank=True, help_text='{"O2": [19.5, 23.5], "LEL": [0, 10], "H2S": [0, 5], "CO": [0, 25]}')
     gas_retest_hours = models.PositiveSmallIntegerField(default=0, help_text='Gas test older than this blocks issue / continuation (0 = not checked)')
     checklist = models.ForeignKey(FormTemplate, null=True, blank=True, on_delete=models.SET_NULL, related_name='permit_types')

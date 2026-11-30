@@ -70,7 +70,7 @@ SERIES = {
             ('ergo', 'Ergonomics assessment', 'ERG'), ('waste', 'Waste record', 'WST'), ('chemical', 'Chemical record', 'CHM'),
             ('claim', 'Claim', 'CLM'), ('hygiene', 'Industrial hygiene', 'IH')],
 }
-KIT_LABEL = {'crm': 'ZeoCRM', 'property': 'ZeoProperty', 'maintenance': 'ZeoMaintenance', 'assets': 'ZeoAssets', 'people': 'ZeoPeople', 'inventory': 'ZeoInventory', 'accounting': 'ZeoLedger', 'sales': 'ZeoSales', 'purchase': 'ZeoPurchase', 'manufacturing': 'ZeoMfg'}
+KIT_LABEL = {'crm': 'ZeoCRM', 'property': 'ZeoProperty', 'maintenance': 'ZeoMaintenance', 'assets': 'ZeoAssets', 'people': 'ZeoPeople', 'inventory': 'ZeoInventory', 'accounting': 'ZeoLedger', 'sales': 'ZeoSales', 'purchase': 'ZeoPurchase', 'manufacturing': 'ZeoMfg', 'garage': 'ZeoGarage', 'pos': 'ZeoPOS', 'jobcosting': 'ZeoJobCost'}
 LABEL_KEY = {v: k for k, v in KIT_LABEL.items()}
 APP_PREFIX = {'projects': 'prj', 'crm': 'crm', 'property': 'prop', 'maintenance': 'mnt', 'assets': 'am', 'people': 'ppl', 'hse': 'hse', 'inventory': 'inv'}
 

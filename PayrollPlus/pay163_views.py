@@ -63,7 +63,7 @@ class RecoveriesView(_V):
         emp = request.query_params.get('employee')
         if str(emp or '').isdigit():
             qs = qs.filter(employee_id=int(emp))
-        rs = list(qs[:2000])
+        rs = list(qs[:20000])   # v1.105.2 the totals counted only the first 2,000
         em = self.emps(r.employee_id for r in rs)
         comps = {c.pk: c for c in M('PayrollManagement', 'SalaryComponent').objects.filter(pk__in={r.component_id for r in rs})}
         rows = [RC.row(r, em, comps, request.user) for r in rs if self.branch_ok(getattr(em.get(r.employee_id), 'emp_branch_id_id', None))]
@@ -156,7 +156,7 @@ class SplitsView(_V):
             qs = qs.filter(employee_id=int(emp))
         if request.query_params.get('active') == '1':
             qs = qs.filter(status='active')
-        ss = list(qs[:3000])
+        ss = list(qs[:20000])   # v1.105.2 the first 3,000 only
         em = self.emps(s.employee_id for s in ss)
         rows = [PS.row(s, em) for s in ss if self.branch_ok(getattr(em.get(s.employee_id), 'emp_branch_id_id', None))]
         out = {'rows': rows, 'can_edit': self.can(SPLIT_WRITE), 'settings': PS.settings(), 'methods': PS.method_choices()}

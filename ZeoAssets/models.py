@@ -6,6 +6,7 @@ with depreciation rules, a location tree with floor plans, QR / barcode / RFID l
 reservations, physical audits, capital work in progress, depreciation runs with journal export, and disposal.
 Links (only while the other app is installed and activated): Maintenance (assets and work orders), Property (units)."""
 from django.conf import settings
+from ZeoAdmin.approval_defaults import approval_on   # v1.88.0 (#203) approval switches start off in a new company
 from django.db import models
 
 from zeo.appkit.models import AppSettingsBase, EventBase, FileBase, PackItem, SequenceBase
@@ -22,7 +23,7 @@ ROLES = (('ast_manager', 'Asset manager'), ('ast_coordinator', 'Asset coordinato
          ('ast_maint_planner', 'Maintenance planner'), ('ast_technician', 'Technician'), ('ast_helpdesk', 'Helpdesk agent'),
          ('ast_storekeeper', 'Spare parts storekeeper'))
 
-DEPRECIATION = (('none', 'No depreciation'), ('straight_line', 'Straight line'), ('declining', 'Declining balance'))
+DEPRECIATION = (('none', 'No depreciation'), ('straight_line', 'Straight line'), ('declining', 'Declining balance'), ('units', 'Units of use (hours, km …)'))   # v1.105.6 units
 CONVENTION = (('full_month', 'Full month in the month it starts'), ('next_month', 'From the next month'), ('daily', 'By days'))
 LABEL_SIZES = (('small', 'Small 50 × 25 mm'), ('medium', 'Medium 70 × 35 mm'), ('large', 'Large 100 × 50 mm'))
 MNT_SYNC = (('none', 'Do not send'), ('critical', 'Critical and high assets'), ('all', 'Every asset'))
@@ -37,7 +38,12 @@ class AssetSettings(AppSettingsBase):
     label_size = models.CharField(max_length=8, choices=LABEL_SIZES, default='medium')
     label_title = models.CharField('label heading', max_length=60, blank=True, help_text='Empty = company name')
     checkout_days = models.PositiveSmallIntegerField('default check-out days', default=7)
-    audit_approval = models.BooleanField('audits need manager approval to close', default=True)
+    audit_approval = models.BooleanField('audits need manager approval to close', default=approval_on)
+    # v1.105.6 a sale part-way through a month: depreciation charged up to the disposal date first ('to_date'), or none after the last run
+    dispose_charge = models.CharField('depreciation in the month of a disposal', max_length=8, default='to_date',
+                                      choices=(('to_date', 'Charge it up to the disposal date'), ('none', 'None after the last run')))
+    sale_tax = models.CharField('VAT code on asset sales (Accounting)', max_length=20, default='SR', blank=True,
+                                help_text='The customer invoice of an asset sold; empty = no VAT')
     maintenance_sync = models.CharField('send assets to Maintenance', max_length=8, choices=MNT_SYNC, default='critical',
                                         help_text='Only while the Maintenance app is active and linked')
     # v1.34.0 release 2
@@ -47,6 +53,10 @@ class AssetSettings(AppSettingsBase):
     wo_approval_limit = models.DecimalField('work orders above this cost need approval', default=5000, **MONEY)
     labour_rate = models.DecimalField('default labour rate per hour', default=0, **MONEY)
     ticket_prefix = models.CharField(max_length=10, default='AHD')
+    inv_warehouse = models.ForeignKey('ZeoInventory.Warehouse', null=True, blank=True, on_delete=models.SET_NULL, related_name='+',
+                                      verbose_name='spare parts store (Inventory)',
+                                      help_text='v1.101.2: when the Inventory app is on and linked, spare parts that have an item which keeps stock are '
+                                                'issued from and returned to this Inventory warehouse; empty = parts keep their own stock here')
     mail_enabled = models.BooleanField('create tickets from e-mail', default=False)
     mail_host = models.CharField('IMAP server', max_length=120, blank=True)
     mail_port = models.PositiveIntegerField('IMAP port', default=993)
@@ -205,7 +215,15 @@ class AssetCard(models.Model):
     residual_value = models.DecimalField('residual value', default=0, **MONEY)
     declining_rate = models.DecimalField('declining rate % per year', max_digits=6, decimal_places=2, null=True, blank=True)
     accumulated = models.DecimalField('accumulated depreciation', default=0, **MONEY)
+    value_adjust = models.DecimalField('revaluations and impairments', default=0, **MONEY,
+                                       help_text='v1.105.6 added to the cost: the book value is cost + this − accumulated depreciation')
     book_value = models.DecimalField('net book value', default=0, **MONEY)
+    in_books = models.BooleanField('cost in the books (Accounting)', default=False,
+                                   help_text='v1.105.6 the cost and opening depreciation are in the ledger (from a supplier bill, or "Post to the books")')
+    total_units = models.DecimalField('units over its life (units of use)', null=True, blank=True, max_digits=14, decimal_places=2)
+    unit_label = models.CharField('unit (hours, km …)', max_length=20, blank=True)
+    units_start = models.DecimalField('meter at start', null=True, blank=True, max_digits=14, decimal_places=2)
+    units_done = models.DecimalField('meter depreciated up to', null=True, blank=True, max_digits=14, decimal_places=2)
     depreciated_to = models.DateField('depreciated up to', null=True, blank=True)
     # links to other apps (plain ids – only while linked)
     mnt_asset_id = models.IntegerField('asset (Maintenance)', null=True, blank=True)
@@ -382,9 +400,47 @@ class DepreciationLine(models.Model):
     closing = models.DecimalField('closing book value', **MONEY)
     gl_expense = models.CharField('debit', max_length=30, blank=True)
     gl_accumulated = models.CharField('credit', max_length=30, blank=True)
+    units = models.DecimalField('units used', null=True, blank=True, max_digits=14, decimal_places=2)   # v1.105.6 units of use
+    reading = models.DecimalField('meter at the end', null=True, blank=True, max_digits=14, decimal_places=2)
 
     class Meta:
         ordering = ['run', 'card__code']
+
+
+class UsageReading(models.Model):
+    """v1.105.6 a meter reading of an asset depreciated by units of use (hours, km …)"""
+    card = models.ForeignKey(AssetCard, on_delete=models.CASCADE, related_name='readings', verbose_name='asset')
+    date = models.DateField()
+    reading = models.DecimalField('meter', max_digits=14, decimal_places=2)
+    note = models.CharField(max_length=200, blank=True)
+
+    class Meta:
+        ordering = ['card', '-date', '-id']
+
+
+class PartDisposal(models.Model):
+    """v1.105.6 part of an asset sold or scrapped: that share of its cost, revaluations and depreciation leaves the books"""
+    number = models.CharField(max_length=30, blank=True, db_index=True)
+    card = models.ForeignKey(AssetCard, on_delete=models.PROTECT, related_name='part_disposals', verbose_name='asset')
+    date = models.DateField()
+    percent = models.DecimalField('share disposed %', max_digits=6, decimal_places=2)
+    method = models.CharField(max_length=10, choices=(('sale', 'Sale'), ('scrap', 'Scrap'), ('write_off', 'Write-off')), default='sale')
+    value = models.DecimalField('sale value', default=0, **MONEY)
+    customer = models.ForeignKey('ZeoMasters.Partner', null=True, blank=True, on_delete=models.SET_NULL, related_name='+')
+    reason = models.CharField(max_length=255)
+    cost_out = models.DecimalField('cost out', default=0, **MONEY)
+    adjust_out = models.DecimalField('revaluations out', default=0, **MONEY)
+    acc_out = models.DecimalField('depreciation out', default=0, **MONEY)
+    gain_loss = models.DecimalField('gain / loss', default=0, **MONEY)
+    entry_id = models.IntegerField('journal (Accounting)', null=True, blank=True)
+    invoice_id = models.IntegerField('invoice (Accounting)', null=True, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ['-date', '-id']
+
+    def __str__(self):
+        return self.number or f'Part disposal {self.pk}'
 
 
 # ====================================================================== v1.34.0 release 2
@@ -630,6 +686,7 @@ class StockMove(models.Model):
     card = models.ForeignKey(AssetCard, null=True, blank=True, on_delete=models.SET_NULL, related_name='+', verbose_name='for asset')
     reference = models.CharField('supplier invoice / reference', max_length=80, blank=True)
     note = models.CharField(max_length=255, blank=True)
+    inv_doc = models.CharField('Inventory document', max_length=30, blank=True)   # v1.101.2 the part was issued / returned in Inventory
     by = models.ForeignKey(USER, null=True, blank=True, on_delete=models.SET_NULL, related_name='+')
     created_at = models.DateTimeField(auto_now_add=True)
 

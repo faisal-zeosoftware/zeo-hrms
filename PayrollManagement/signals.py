@@ -74,7 +74,9 @@ logger = logging.getLogger(__name__)
 # PAYROLL DATE / DAYS CALCULATION
 # ============================================================
 
-def get_payroll_dates_and_days(instance, branch=None, structure=None):
+def get_payroll_dates_and_days(instance, branch=None, structure=None, whole_month=False):
+    # v1.79.8 (#209): whole_month=True – the calendar month with the rule's days basis, the cut-off ignored (the salary period of a rule
+    # whose cut-off only decides the inputs; PayrollPlus.payrules.periods)
     try:   # v1.55.0 a period of a pay calendar (weekly, every two weeks, twice a month) has its own dates
         from PayrollPlus.cycles import period_of as _pp_period
         _p = _pp_period(instance)
@@ -128,7 +130,7 @@ def get_payroll_dates_and_days(instance, branch=None, structure=None):
     # CUSTOM ATTENDANCE CYCLE
     # ========================================================
 
-    if pay_structure.attendance_cycle_type == "CUSTOM":
+    if pay_structure.attendance_cycle_type == "CUSTOM" and not whole_month:
         cutoff_day = (
             pay_structure.cycle_end_day or 26
         )
@@ -201,6 +203,11 @@ def get_payroll_dates_and_days(instance, branch=None, structure=None):
         config_working_days = _work_week(
             pay_structure.working_days or []
         )
+        try:   # v1.80.2 (#217): the working week comes from the weekend calendar (the rule's own days only without one)
+            from PayrollPlus.payrules import work_week as _pp_week
+            config_working_days = _pp_week(branch, pay_structure, start_date)
+        except ImportError:
+            pass
 
         config_working_days = [
             str(day).upper()
@@ -269,6 +276,57 @@ def _dated_structure(ps, on=None):
         return as_of('pay_structure', ps, on)
     except Exception:
         return ps
+
+
+def _periods(instance, branch, structure):
+    """v1.79.8 (#209): (salary_from, salary_to, salary_days, inputs_from, inputs_to) – PayrollPlus.payrules.periods; without it the
+    cut-off window for both (as before)."""
+    try:
+        from PayrollPlus.payrules import periods
+        return periods(instance, branch=branch, structure=structure)
+    except ImportError:
+        a, b, n = get_payroll_dates_and_days(instance, branch=branch, structure=structure)
+        return a, b, n, a, b
+
+
+def _v1798_window(instance, start_date, end_date):
+    """v1.79.8 (#209): the window of the inputs (attendance, leave, overtime, absences, late) of the group being calculated."""
+    w = getattr(instance, '_v1798_inputs', None)
+    return w if w else (start_date, end_date)
+
+
+def last_working_days(employees):
+    """v1.105.2 – last_working_day of many employees with two queries (a report of 7,000 employees asked twice per employee)."""
+    emps = list(employees)
+    ids = [e.pk for e in emps]
+    res, info = {}, {}
+    try:
+        R = apps.get_model("EmpManagement", "EmployeeResignation")
+        for eid, d in R.objects.filter(employee_id__in=ids, status__iexact='approved').exclude(last_working_date__isnull=True)\
+                .order_by('employee_id', '-last_working_date').values_list('employee_id', 'last_working_date'):
+            res.setdefault(eid, d)
+    except Exception:
+        pass
+    try:
+        EI = apps.get_model("EmployeeProfile", "EmploymentInfo")
+        for eid, d, st in EI.objects.filter(employee_id__in=ids).order_by('employee_id', 'pk').values_list('employee_id', 'date_of_leaving', 'status'):
+            info.setdefault(eid, (d, st))
+    except Exception:
+        pass
+    out = {}
+    for e in emps:
+        days = []
+        r = res.get(e.pk)
+        if r:
+            days.append(r)
+        _j = getattr(e, 'emp_joined_date', None)
+        if _j:
+            days = [d for d in days if d >= _j]
+        d, st = info.get(e.pk, (None, None))
+        if d and st in ('on_notice', 'left', 'terminated', 'absconded', 'retired'):
+            days.append(d)
+        out[e.pk] = min(days) if days else None
+    return out
 
 
 def last_working_day(employee):
@@ -536,13 +594,14 @@ def process_payroll_run(instance):
             ps = structure_for(e)
             groups.setdefault(ps.pk if ps else None, (ps, []))[1].append(e.pk)
         for _ps_id, (_ps, _ids) in groups.items():
-            start_date, end_date, total_days = get_payroll_dates_and_days(instance, branch=branch, structure=_ps)
+            start_date, end_date, total_days, _in_a, _in_b = _periods(instance, branch, _ps)
+            instance._v1798_inputs = (_in_a, _in_b)   # v1.79.8 (#209)
             employees_qs = employees_all.filter(pk__in=_ids)
             from .perf import payroll_cache as _pc
             with _pc():
                 process_payroll(instance, employees_qs, start_date, end_date, total_days)
             processed_any = True
-            _store_window(instance, {(start_date, end_date)})
+            _store_window(instance, {(_in_a, _in_b)})
         continue
 
         employee_count = employees_qs.count()
@@ -639,6 +698,14 @@ def sync_employee_components_on_employee_change(sender, instance, action, pk_set
     Keep EmployeeSalaryStructure rows in sync when employees are
     added to or removed from a SalaryStructure.
     """
+    if kwargs.get('reverse'):   # v1.79.9 (#208): from the employee's side (emp.assigned_salary_structures.add / remove) – it crashed before
+        if action in ("post_add", "post_remove") and pk_set:
+            for st in SalaryStructure.objects.filter(pk__in=pk_set):
+                sync_employee_components_on_employee_change(sender, st, action, {instance.pk})
+        elif action == "pre_clear":
+            for st in SalaryStructure.objects.filter(employees=instance):
+                sync_employee_components_on_employee_change(sender, st, "post_remove", {instance.pk})
+        return
     if action == "post_add":
         components = instance.components.all()
         for emp_id in pk_set:
@@ -1126,6 +1193,13 @@ def _get_formula_variables(employee, start_date=None, end_date=None):
         variables["expense_reimbursement_amount"] = expense_reimbursement_amount(employee, start_date, end_date)
     except Exception:
         variables["expense_reimbursement_amount"] = Decimal("0.00")
+
+    # v1.89.0 (#199): approved sales commission statements of the employee not paid yet (component formula: sales_commission_amount)
+    try:
+        from ZeoSales.commission import sales_commission_amount
+        variables["sales_commission_amount"] = sales_commission_amount(employee, start_date, end_date)
+    except Exception:
+        variables["sales_commission_amount"] = Decimal("0.00")
 
     # v1.12.0: asset damage / loss recovery instalments due (component formula: asset_recovery_amount)
     try:
@@ -2204,10 +2278,11 @@ def _process_payroll(
             # FORMULA VARIABLES
             # =================================================
 
+            _ia, _ib = _v1798_window(instance, start_date, end_date)   # v1.79.8 (#209)
             variables = get_formula_variables(
                 employee,
-                start_date,
-                end_date
+                _ia,
+                _ib
             )
 
         except Exception as e:
@@ -2230,7 +2305,7 @@ def _process_payroll(
             AttendanceCalendar.objects
             .filter(
                 employee=employee,
-                date__range=(start_date, end_date)
+                date__range=_v1798_window(instance, start_date, end_date)   # v1.79.8 (#209)
             )
             .aggregate(
                 total=Sum("unpaid_fraction")
@@ -2316,7 +2391,7 @@ def _process_payroll(
             AttendanceCalendar.objects
             .filter(
                 employee=employee,
-                date__range=(start_date, end_date),
+                date__range=_v1798_window(instance, start_date, end_date),   # v1.79.8 (#209)
                 status="Leave"
             )
             .values("leave_type")
@@ -2342,7 +2417,7 @@ def _process_payroll(
                 AttendanceCalendar.objects
                 .filter(
                     employee=employee,
-                    date__range=(start_date, end_date),
+                    date__range=_v1798_window(instance, start_date, end_date),   # v1.79.8 (#209)
                     status="Leave",
                     leave_type_id=leave_type_id
                 )
@@ -3204,16 +3279,26 @@ def calculate_run(instance, employees_qs, batch=0):
         structs[ps.pk if ps else None] = ps
         by_group.setdefault((e.emp_branch_id_id, ps.pk if ps else None), []).append(e.pk)
     windows = set()
+    if not getattr(instance, 'payment_date', None):   # v1.79.8 (#209): the run's payment date from the payroll rule (same or next month)
+        try:
+            from PayrollPlus.payrules import pay_date as _v1798_pd
+            _pds = {_v1798_pd(instance, structs.get(k)) for k in {g[1] for g in by_group}}
+            if len(_pds) == 1 and None not in _pds:
+                instance.payment_date = _pds.pop()
+                type(instance).objects.filter(pk=instance.pk).update(payment_date=instance.payment_date)
+        except Exception:   # noqa: BLE001 – never stops the run
+            logger.debug('payment date not set', exc_info=True)
     from .perf import payroll_cache   # v1.16.0 (D15): shift plan / rules / calendars read once for the whole run
     with payroll_cache():
         for (br_id, ps_id), ids in by_group.items():
             try:
-                start_date, end_date, total_days = get_payroll_dates_and_days(instance, branch=Branch.objects.filter(pk=br_id).first() if br_id else None,
-                                                                              structure=structs.get(ps_id))
+                start_date, end_date, total_days, _in_a, _in_b = _periods(instance, Branch.objects.filter(pk=br_id).first() if br_id else None,
+                                                                          structs.get(ps_id))
             except Exception as e:
                 logger.exception(f"Invalid date for PayrollRun {getattr(instance,'id', None)} in m2m handler: {e}")
                 return
-            windows.add((start_date, end_date))
+            instance._v1798_inputs = (_in_a, _in_b)   # v1.79.8 (#209): leave / overtime / absences from the cut-off window
+            windows.add((_in_a, _in_b))
             # v1.73.7: no day paid twice, none missed after a payroll-rule change (PayrollExtras/paid.py) – each employee's
             # window starts after the days already paid to them in other runs; nothing left = left out of the run (noted)
             try:
@@ -3224,7 +3309,15 @@ def calculate_run(instance, employees_qs, batch=0):
                 _calc_part(instance, employees_qs, ids, start_date, end_date, total_days, batch)
                 continue
             by_win = {}
+            try:   # v1.79.9 (#208): an employee on two salary templates is left out (noted) until one is kept
+                from PayrollExtras.templates import doubles as _v1799_doubles
+                _v1799_two = {e.pk: n for e, n in _v1799_doubles()}
+            except Exception:   # noqa: BLE001
+                _v1799_two = {}
             for e in employees_qs.filter(pk__in=ids):
+                if e.pk in _v1799_two:
+                    _paid.skip(instance, e, 'Two salary templates (' + ', '.join(_v1799_two[e.pk]) + ') – keep one first')
+                    continue
                 ws, we, why = _paid.window(e, instance, start_date, end_date)
                 if ws is None:
                     _paid.skip(instance, e, why)
@@ -3480,6 +3573,11 @@ def restore_consumed_items(payslip):
     try:   # v1.67.15 (C10): expense reports the payslip reimbursed are reimbursable again
         from ExpenseManagement.services import give_back_payslip as _v16715_exp_back
         out["expense_ids"] = _v16715_exp_back(payslip)
+    except (ImportError, LookupError):
+        pass
+    try:   # v1.89.0 (#199): commission statements the payslip paid are payable again
+        from ZeoSales.commission import give_back_payslip as _v1890_comm_back
+        out["commissions"] = _v1890_comm_back(payslip)
     except (ImportError, LookupError):
         pass
     if used.get("advances"):

@@ -8,3 +8,4 @@ class ZeoLedgerConfig(AppConfig):
 
     def ready(self):
         from . import app  # noqa: F401
+        from . import signals  # noqa: F401   v1.83.1.3

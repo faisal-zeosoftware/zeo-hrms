@@ -309,12 +309,12 @@ class EssGuard(permissions.BasePermission):
                     return True
                 return self._group_ok(group)
             if label in READ_ONLY_MODELS and action in VERBS:
-                if f'{verb}_{name}' in c.codes:
+                if c.model_right(verb, model):
                     return True
                 self.message = tr('You cannot change {0} records – HR or payroll keeps them.', model._meta.verbose_name)
                 return False
             if label in MODEL_GROUP and action in VERBS:
-                if f'{verb}_{name}' in c.codes:
+                if c.model_right(verb, model):
                     return True
                 return self._group_ok(MODEL_GROUP[label])
             if name == 'emp_master' and action in ('update', 'partial_update'):

@@ -78,7 +78,9 @@ def branch_ids(request):
         return None
     if c.admin:   # v1.73.0 (one branch filter): an administrator who narrowed the top-bar branches sees those branches
         return list(c.pick) if getattr(c, 'pick', None) else None
-    return list(c.branches or [])
+    # v1.105.1 a back-office login with no branch row and no employee record works in every branch its rights allow (as Settings ›
+    # Branch permissions says, and as the HR screens did): before, the apps' screens showed it only the records without a branch
+    return None if c.branches is None else list(c.branches)
 
 
 def has_branch(model):
@@ -87,6 +89,119 @@ def has_branch(model):
         return f.related_model.__name__ == 'brnch_mstr'
     except Exception:
         return False
+
+
+_BLINK = {}
+_BLINK_SKIP = ('OrganisationManager', 'EmpManagement', 'UserManagement', 'ZeoMasters')
+
+
+def branch_link(model, depth=2):
+    """v1.105.1 a record without a branch of its own belongs to the branch of the record it cannot exist without (an invoice of a
+    sales order, a line of a stock document, a sale of a POS register of a store): the path to that branch ('order__branch'),
+    following required links only, up to two steps; None when there is none. Before, such registers showed every branch."""
+    key = (model, depth)
+    if key in _BLINK:
+        return _BLINK[key]
+    out = None
+    if has_branch(model):
+        out = 'branch'
+    elif depth > 0:
+        for f in model._meta.concrete_fields:
+            rm = getattr(f, 'related_model', None)
+            if isinstance(f, (M.ForeignKey, M.OneToOneField)) and not f.null and rm is not None and rm is not model \
+                    and rm._meta.app_label not in _BLINK_SKIP:
+                sub = branch_link(rm, depth - 1)
+                if sub:
+                    out = f'{f.name}__{sub}'
+                    break
+    _BLINK[key] = out
+    return out
+
+
+def branch_of(obj):
+    """v1.105.1 the branch id of a record by branch_link (its own, or its parent's)"""
+    path = branch_link(type(obj))
+    if not path:
+        return None
+    cur = obj
+    for part in path.split('__')[:-1]:
+        cur = getattr(cur, part, None)
+        if cur is None:
+            return None
+    return getattr(cur, 'branch_id', None)
+
+
+# ------------------------------------------------------------------ v1.105.1 reports and dashboards of a branch user
+import contextvars as _cv   # noqa: E402
+SCOPE_BRANCHES = _cv.ContextVar('zeo_scope_branches', default=None)
+_SCOPED_LABELS = set()
+
+
+def install_branch_scope(label):
+    """While a report or a dashboard of an app runs for a user limited to some branches (SCOPE_BRANCHES set), every query of the app's
+    records keeps to those branches (and the records shared by every branch) – the reports were written for the whole company and
+    most of them did not filter by branch. Outside a report nothing changes."""
+    if label in _SCOPED_LABELS:
+        return
+    _SCOPED_LABELS.add(label)
+    from django.apps import apps as _apps
+    import types
+    try:
+        cfg = _apps.get_app_config(label)
+    except LookupError:
+        return
+    for model in cfg.get_models():
+        path = branch_link(model)
+        if not path:
+            continue
+        for mgr in model._meta.managers:
+            orig = mgr.get_queryset
+
+            def get_queryset(self, _orig=orig, _model=model, _path=path):
+                qs = _orig()
+                b = SCOPE_BRANCHES.get()
+                if b is not None:
+                    qs = qs.filter(branch_q(_model, b, _path))
+                return qs
+            mgr.get_queryset = types.MethodType(get_queryset, mgr)
+
+
+def scoped(fn, branches_of):
+    """fn(x) run with SCOPE_BRANCHES = branches_of(x) (None: every branch – nothing changes)"""
+    def run_(x, *a, **k):
+        b = branches_of(x)
+        if b is None:
+            return fn(x, *a, **k)
+        tok = SCOPE_BRANCHES.set(list(b))
+        try:
+            return fn(x, *a, **k)
+        finally:
+            SCOPE_BRANCHES.reset(tok)
+    run_.__name__ = getattr(fn, '__name__', 'report')
+    run_.__wrapped__ = fn
+    return run_
+
+
+def in_locations(qs, request):
+    """v1.105.1 Settings › Organisation › Location-level control on the apps' screens too (before, only the HR screens): a user with
+    User location access sees the records of their locations (no-op when the control is off)"""
+    if request is None:
+        return qs
+    try:
+        from OrgStructure.location import filter_qs
+        return filter_qs(request, qs, qs.model)
+    except Exception:   # noqa: BLE001
+        return qs
+
+
+def location_save_ok(request, model, creating):
+    try:
+        from OrgStructure.location import save_ok
+        data = getattr(request, 'data', None)
+        ok, msg = save_ok(request, model, data if isinstance(data, dict) else {}, 'add' if creating else 'change')
+        return ok, msg
+    except Exception:   # noqa: BLE001
+        return True, ''
 
 
 def branch_q(model, branches, path='branch'):
@@ -99,7 +214,9 @@ def in_branches(qs, request, path='branch'):
     On a dashboard (request._zeo_dash_branch) also the Branch picked on the dashboard."""
     model = qs.model
     if path == 'branch' and not has_branch(model):
-        return qs
+        path = branch_link(model)   # v1.105.1 the branch of the record it belongs to
+        if not path:
+            return qs
     pick = getattr(request, '_zeo_dash_branch', None) if request is not None else None
     if pick:
         # v1.38.0: a branch picked on the dashboard shows that branch plus the shared rows (no branch) – the same
@@ -316,7 +433,10 @@ class In:
             if required:
                 raise AppError(f'{label or k.replace("_", " ").capitalize()} is required.', k)
             return None
-        r = parse_date(str(v)[:10])
+        try:
+            r = parse_date(str(v)[:10])
+        except ValueError:   # v1.101.2 a date that does not exist (30/02): a message, not a server error
+            r = None
         if r is None:
             raise AppError(f'{label or k} is not a valid date.', k)
         return r
@@ -327,9 +447,15 @@ class In:
             if required:
                 raise AppError(f'{label or k} is required.', k)
             return None
-        r = parse_datetime(str(v))
+        try:
+            r = parse_datetime(str(v))
+        except ValueError:   # v1.101.2
+            r = None
         if r is None:
-            dd = parse_date(str(v)[:10])
+            try:
+                dd = parse_date(str(v)[:10])
+            except ValueError:
+                dd = None
             if dd is None:
                 raise AppError(f'{label or k} is not a valid date and time.', k)
             r = datetime.combine(dd, datetime.min.time())
@@ -357,9 +483,10 @@ class In:
         v = self.s(k)
         if not v:
             return default
-        if v not in dict(choices):
+        key = next((c for c in dict(choices) if str(c) == v), None)   # v1.105.4 a number choice comes as text
+        if key is None:
             raise AppError(f'"{v}" is not a valid {k.replace("_", " ")}.', k)
-        return v
+        return key
 
     def emp(self, k):
         pk = self.i(k)
@@ -772,7 +899,15 @@ class App:
             path('api/r/<str:kind>/<int:pk>/files/', V.RegisterFileView.as_view(app=a)),
             path('api/r/<str:kind>/bulk/', V.RegisterBulkView.as_view(app=a)),                     # v1.45.0 mass actions
             path('api/r/<str:kind>/<int:pk>/duplicate/', V.RegisterDuplicateView.as_view(app=a)),  # v1.45.0 Duplicate
-        ]
+        ] + self._doc_urls()
+
+    def _doc_urls(self):
+        """v1.86.0 (#222) the row bar of documents with rows and – for apps that ask for it – the printed document"""
+        from . import docrows as DR
+        out = [path('api/rows/<str:kind>/<int:pk>/', DR.rows_view_class().as_view(app=self))]
+        if getattr(self, 'doc_pdf', False):
+            out.append(path('api/r/<str:kind>/<int:pk>/pdf/', DR.pdf_view_class().as_view(app=self)))
+        return out
 
 
 def company_industry():
@@ -790,8 +925,18 @@ def company_industry():
 
 # ------------------------------------------------------------------ registers
 class Act:
-    def __init__(self, name, label, run, allowed=None, fields=(), style='', confirm=''):
+    """A workflow action. v1.82.0: many=True – an action on several selected rows of the list that runs ONCE with all of them
+    (run(objs, request, f): merge quotations, deliver or invoice together); shown=fn(request) – offered at all (a set-up switch);
+    rows=fn(obj) – the starting rows of a "qtylines" field (ordered / done / left / quantity now per line)."""
+    def __init__(self, name, label, run, allowed=None, fields=(), style='', confirm='', many=False, shown=None, rows=None):
         self.name, self.label, self.run, self.allowed, self.fields, self.style, self.confirm = name, label, run, allowed, fields, style, confirm
+        self.many, self.shown, self.rows = many, shown, rows
+
+    def offered(self, request):
+        try:
+            return self.shown is None or bool(self.shown(request))
+        except Exception:   # noqa: BLE001
+            return False
 
 
 def st(*s):
@@ -828,11 +973,25 @@ class Reg:
     def manages(self, request):
         return self.app.is_admin(request) or self.app.any(request, *self.manage)
 
+    def model_right(self, request, verb):
+        """v1.105.1 the screen's own right ticked in Settings › Permission groups (view / add / change / delete of this record type, e.g.
+        "Sales order – view"): before, only the app's roles counted and these ticks did nothing (an empty list)."""
+        c = ctx(request)
+        if not c or c.admin:
+            return bool(c and c.admin)
+        m = self.model._meta
+        return f'{m.app_label}.{verb}_{m.model_name}' in (getattr(c, 'qcodes', None) or ())
+
     def views_all(self, request):
-        return self.manages(request) or self.app.any(request, *self.view)
+        return self.manages(request) or self.app.any(request, *self.view) or self.model_right(request, 'view')
 
     def can_create(self, request):
-        return self.create == 'all' or self.manages(request) or (self.create not in ('manage', 'all', 'none') and self.app.any(request, *self.create))
+        return self.create == 'all' or self.manages(request) or (self.create not in ('manage', 'all', 'none') and self.app.any(request, *self.create)) \
+            or (self.create != 'none' and self.model_right(request, 'add'))
+
+    def can_delete(self, request):
+        """v1.105.1 the register allows deleting and the user manages it or has its delete right"""
+        return bool(getattr(self, 'deletable', False)) and (self.manages(request) or self.model_right(request, 'delete'))
 
     def can_open(self, request):
         if getattr(self.app, 'features', None):   # v1.75.0 a screen of a feature switched off is not shown
@@ -848,6 +1007,7 @@ class Reg:
         if self.scope_fn:
             qs = self.scope_fn(qs, request)
         qs = in_branches(qs, request)          # v1.22.0: only the user's branches (and records shared by every branch)
+        qs = in_locations(qs, request)         # v1.105.1 and, with location-level control, only the user's locations
         if self.views_all(request):
             return qs
         me = self.app.my_emp(request)
@@ -872,7 +1032,7 @@ class Reg:
     def can_edit(self, obj, request):
         if self.edit_when and not self.edit_when(obj):
             return False
-        return self.manages(request) or (self.is_own(obj, request) and (self.create == 'all' or self.own_edit))
+        return self.manages(request) or self.model_right(request, 'change') or (self.is_own(obj, request) and (self.create == 'all' or self.own_edit))
 
     def show_restricted(self, request, obj=None):
         return self.manages(request) if self.can_restricted is None else self.can_restricted(request, obj)
@@ -934,8 +1094,8 @@ def dyn_meta(df):
         label = f'{label} ({df["unit"]})'
     m = {'name': DYN + df['code'], 'label': label, 'type': t, 'help': df.get('help') or '', 'restricted': False,
          'required': bool(df.get('required')), 'readonly': False, 'dyn': True, 'section': df.get('section') or '', 'when': df.get('when') or []}
-    if t == 'choice':
-        m['choices'] = [{'value': c, 'label': c} for c in (df.get('choices') or [])]
+    if t == 'choice':   # v1.83.1 a choice may be a (value, label) pair – e.g. a dimension value code with its name
+        m['choices'] = [{'value': c[0], 'label': c[1]} if isinstance(c, (list, tuple)) else {'value': c, 'label': c} for c in (df.get('choices') or [])]
     if df.get('type') == 'money':
         m['money'] = True
     if t == 'text':
@@ -971,7 +1131,7 @@ def dyn_value(df, raw, name):
         return dd.isoformat()
     s = str(raw).strip()
     if t == 'choice':
-        ch = [str(c) for c in (df.get('choices') or [])]
+        ch = [str(c[0] if isinstance(c, (list, tuple)) else c) for c in (df.get('choices') or [])]
         if ch and s not in ch:
             raise AppError(f'"{s}" is not a valid {label.lower()}.', name)
         return s
@@ -1173,7 +1333,7 @@ def value(r, obj, name, hide=False):
         pk = getattr(obj, name)
         return pk, (link_label(r.links[name], pk) if pk else '')
     t = ftype(f)
-    if hide and name in r.restricted:
+    if hide and name in (hide if isinstance(hide, (set, frozenset)) else r.restricted):   # v1.105.2 a set: the fields hidden from this user
         return None, '(restricted)'
     if t == 'm2m':
         xs = list(getattr(obj, name).all()) if obj.pk else []
@@ -1184,11 +1344,27 @@ def value(r, obj, name, hide=False):
     v = getattr(obj, name)
     if t == 'choice':
         return v, str(dict(f.choices).get(v, v or ''))
+    if isinstance(f, M.FileField):   # v1.101.0 a file field: its link and name (an empty one crashed the record page)
+        if not v:
+            return None, ''
+        try:
+            url = v.url
+        except Exception:   # noqa: BLE001
+            url = ''
+        return url or v.name, str(v.name).rsplit('/', 1)[-1]
     if isinstance(v, Decimal):
         return float(v), None
     if isinstance(v, (date, datetime)):
         return v.isoformat(), None
     return v, None
+
+
+def _reader_arabic():
+    try:
+        from Translations.i18n import current_lang
+        return str(current_lang() or '').startswith('ar')
+    except Exception:
+        return False
 
 
 def tr_cell(value):
@@ -1218,8 +1394,25 @@ def tr_cell(value):
     return value
 
 
+def fa_sets(r, request):
+    """v1.105.2 Settings › Field access: (hidden, read-only) fields of this register for this user."""
+    try:
+        from AccessControl.fieldaccess import for_model
+        return for_model(r.model, request)
+    except Exception:   # noqa: BLE001
+        return frozenset(), frozenset()
+
+
+def hidden_set(r, request, obj=None):
+    """The fields whose values this user does not get: the register's restricted fields (not a manager) and the Field access rules."""
+    fa = fa_sets(r, request)[0]
+    base = set(r.restricted) if (r.restricted and not r.show_restricted(request, obj)) else set()
+    return frozenset(base | set(fa))
+
+
 def ser(r, obj, request, cols=None):
-    hide = not r.show_restricted(request, obj)
+    hide = hidden_set(r, request, obj)
+    listing = cols is None   # a list row (the record form passes its fields and keeps the stored values)
     out = {'id': obj.pk, 'kind': r.kind}
     dm = dyn_map(r, request) if getattr(r, 'dyn', None) else {}
     if cols is None and dm:   # v1.67.27: the dynamic fields shown as list columns
@@ -1248,6 +1441,14 @@ def ser(r, obj, request, cols=None):
         out['_subtitle'] = sl if sl is not None else (str(sv) if sv is not None else '')
     else:
         out['_subtitle'] = ''
+    lc = getattr(r, 'local_cols', None)   # v1.83.1.4: {field: its Arabic field} – the Arabic name shown to Arabic readers when it is filled
+    if lc and listing and _reader_arabic():
+        for n, alt in lc.items():
+            av = getattr(obj, alt, '') or ''
+            if av and n in out:
+                out[n] = av
+            if av and n == r.subtitle:
+                out['_subtitle'] = av
     if hasattr(obj, 'status') and 'status' not in out:
         out['status'] = obj.status
     if hasattr(obj, 'get_status_display'):
@@ -1260,7 +1461,8 @@ def ser(r, obj, request, cols=None):
 
 def detail(r, obj, request):
     out = ser(r, obj, request, tuple(dict.fromkeys(r.cols + r.form + r.info)) + tuple(dyn_map(r, request)))
-    out['info'] = [fmeta(r, n) for n in r.info if not r.link_off(n)]
+    _fh = fa_sets(r, request)[0]
+    out['info'] = [fmeta(r, n) for n in r.info if not r.link_off(n) and n not in _fh]
     out['can_edit'] = r.can_edit(obj, request)
     if r.pdf:   # v1.40.0 printed document
         out['pdf'] = r.pdf
@@ -1295,12 +1497,17 @@ def detail(r, obj, request):
                 shown.append(rr)
             out['tables'].append({'name': n, 'label': label_of(field_of(r.model, n)), 'columns': fmeta(r, n)['columns'], 'rows': shown})
     out['actions'] = [{'name': a.name, 'label': a.label, 'style': a.style, 'confirm': a.confirm,
-                       'fields': [{'name': n, 'label': l, 'type': t, 'required': req} for n, l, t, req in a.fields]}
-                      for a in r.actions if action_ok(r, a, obj, request)]
+                       'fields': [dict({'name': n, 'label': l, 'type': t, 'required': req}, **({'rows': jsonable(a.rows(obj))} if t == 'qtylines' and a.rows else {}))
+                                  for n, l, t, req in a.fields]}
+                      for a in r.actions if not getattr(a, 'many', False) and a.offered(request) and action_ok(r, a, obj, request)]
     out['children'] = []
     for label, ck, fk in r.children:
         cr = r.app.regs[ck]
         if not cr.can_open(request) and not r.manages(request):
+            continue
+        from . import docrows as DR
+        if DR.has_rows(cr.model):   # v1.86.0 (#222) document rows: every row in its place, sections, optional rows, margins
+            out['children'].append(dict({'label': label, 'kind': ck, 'fk': fk}, **DR.child_payload(r, cr, fk, obj, request, ser)))
             continue
         qs = cr.model.objects.filter(**{fk: obj})
         if not r.manages(request):
@@ -1310,7 +1517,7 @@ def detail(r, obj, request):
                                 'can_add': (cr.can_create(request) or r.can_edit(obj, request)) and cr.create != 'none'})
     out['history'] = r.app.history(r.kind, obj.pk)
     out['files'] = r.app.files(r.kind, obj.pk) if r.files else []
-    out['restricted_hidden'] = not r.show_restricted(request, obj) and bool(r.restricted)
+    out['restricted_hidden'] = (not r.show_restricted(request, obj) and bool(r.restricted)) or bool(_fh)
     if r.extra:
         out.update(r.extra(obj, request))
     return jsonable(out)
@@ -1320,6 +1527,25 @@ import re as _re
 _NONNEG = _re.compile(r'(cost|rate|charge|price|fee|deposit|rent|budget|estimate|hours|qty|quantity|area|capacity|duration|salary|wage|discount|target|number of|users|companies|branches|weeks|percent|limit|stock|reorder|bedroom|bathroom|parking|valuation|commission|tariff|amount|paid|residual|score|minimum|action level|based on|share|%)', _re.I)
 _SIGNED = _re.compile(r'(adjust|stock_move|journal|credit_note|credit note|reversal|variance|difference|balance|change|delta|correction|offset|temperature|latitude|longitude|growth|margin|profit)', _re.I)
 
+
+
+def _time_of(v, label, n):
+    """a time typed on a form: 09:30, 9.30, 9:30:00, 930, 9, 9am, 2:30 pm (v1.104.1)"""
+    import re as _re
+    from datetime import time as _tm
+    v = (v or '').strip().lower().replace('.', ':')
+    if not v:
+        return None
+    m = _re.fullmatch(r'(\d{1,2})(?::?(\d{2}))?(?::(\d{2}))?\s*(am|pm)?', v)
+    if m:
+        h, mi, se, ap = int(m.group(1)), int(m.group(2) or 0), int(m.group(3) or 0), m.group(4)
+        if ap == 'pm' and h < 12:
+            h += 12
+        if ap == 'am' and h == 12:
+            h = 0
+        if h < 24 and mi < 60 and se < 60:
+            return _tm(h, mi, se)
+    raise AppError(f'{label}: give the time as HH:MM, e.g. 09:30 or 14:00.', n)
 
 def _num_ok(fld, n, v, kind=''):
     """v1.67.19 (field check): a number below 0 in a 0-or-more field (or outside the field's own limits) is said in words –
@@ -1344,9 +1570,22 @@ def _num_ok(fld, n, v, kind=''):
 
 def assign(r, obj, f, request, creating):
     hide = not r.show_restricted(request, obj)
+    fa_hide, fa_read = fa_sets(r, request)   # v1.105.2 Settings › Field access
     m2m = {}
     for n in r.form:
-        if n not in f.d or (hide and n in r.restricted) or n in r.readonly:
+        if n not in f.d or (hide and n in r.restricted) or n in r.readonly or n in fa_hide:
+            continue
+        if n in fa_read:
+            if not creating:
+                try:
+                    from AccessControl.fieldaccess import _same
+                    cur = getattr(obj, n)
+                    if not _same(cur, f.d.get(n)):
+                        raise AppError(f'{label_of(field_of(r.model, n))} cannot be changed by you.', n)
+                except AppError:
+                    raise
+                except Exception:   # noqa: BLE001
+                    pass
             continue
         fld = field_of(r.model, n)
         if not creating and r.child_of == n:
@@ -1365,9 +1604,12 @@ def assign(r, obj, f, request, creating):
             m2m[n] = f.ids(n)
         elif t == 'choice':
             v = f.s(n)
-            if v and v not in dict(fld.choices):
-                raise AppError(f'"{v}" is not a valid {label_of(fld).lower()}.', n)
-            setattr(obj, n, v if v else (fld.default if fld.default is not M.NOT_PROVIDED else ''))
+            if v:   # v1.105.4 (wizard check): a number choice (receipt paper 80 / 58 mm …) came as text and was refused – "80" ≠ 80
+                key = next((c for c in dict(fld.choices) if str(c) == v), None)
+                if key is None:
+                    raise AppError(f'"{v}" is not a valid {label_of(fld).lower()}.', n)
+                v = key
+            setattr(obj, n, v if v not in ('', None) else (fld.default if fld.default is not M.NOT_PROVIDED else ''))
         elif t == 'bool':
             setattr(obj, n, f.b(n))
         elif t == 'bool3':
@@ -1386,7 +1628,27 @@ def assign(r, obj, f, request, creating):
             setattr(obj, n, f.dtm(n))
         elif t == 'json':
             v = f.j(n)
+            if v is not None and len((getattr(r, 'tables', None) or {}).get(n) or ()) > 1 and (not isinstance(v, list) or any(not isinstance(x, dict) for x in v)):   # one-column tables keep plain values
+                raise AppError(f'{label_of(fld)}: give the rows of the table.', n)   # v1.104.0 (checklist): a table holds rows
+            if isinstance(v, list) and n in (getattr(r, 'tables', None) or {}):   # v1.104.0 (checklist): a list column holds a chosen record
+                for c in r.tables[n]:
+                    if len(c) > 2 and c[2] == 'opt':
+                        for row in v:
+                            x = row.get(c[0]) if isinstance(row, dict) else None
+                            if x not in (None, '') and not str(x).strip().isdigit():
+                                raise AppError(f'{c[1]}: choose one from the list ("{str(x)[:40]}" is not one of them).', n)
+                    elif len(c) > 2 and c[2] in ('int', 'number', 'decimal', 'money', 'percent'):
+                        for row in v:
+                            x = row.get(c[0]) if isinstance(row, dict) else None
+                            if x in (None, '') or isinstance(x, (int, float)):
+                                continue
+                            try:
+                                Decimal(str(x).replace(',', '').strip())
+                            except Exception:   # noqa: BLE001
+                                raise AppError(f'{c[1]} must be a number ("{str(x)[:40]}").', n)
             setattr(obj, n, v if v is not None else (fld.default() if callable(fld.default) else {}))
+        elif isinstance(fld, M.TimeField):   # v1.104.1 (checklist): 09:30, 9.30, 930, 9am, 2:30 pm – otherwise a clear message
+            setattr(obj, n, _time_of(f.s(n), label_of(fld), n))
         else:
             setattr(obj, n, f.s(n)[:fld.max_length] if getattr(fld, 'max_length', None) else f.s(n))
     if getattr(r, 'dyn', None):   # v1.67.27 dynamic fields: only those the form sent change
@@ -1444,19 +1706,39 @@ def save(r, obj, f, request, creating):
                 obj.review_status = 'reviewed'   # made by the company itself
         if has_branch(r.model):                # v1.22.0
             if creating and not obj.branch_id:
-                obj.branch_id = derive_branch(obj) or default_branch(request)
+                obj.branch_id = derive_branch(obj) or default_branch(request, strict=True)
+                if not obj.branch_id and request is not None:
+                    if must_choose_branch(r, request):
+                        # v1.105.1 a user of several branches: the record is not put in the first of them without asking
+                        raise AppError('Choose the branch.', 'branch')
+                    obj.branch_id = default_branch(request)
             b = branch_ids(request)
             if b is not None and obj.branch_id and obj.branch_id not in b and (creating or obj.branch_id != getattr(old, 'branch_id', None)):
                 raise AppError('Choose one of your branches.', 'branch', status=403)
+        if request is not None:                # v1.105.1 location-level control: only the user's locations
+            ok_, msg_ = location_save_ok(request, r.model, creating)
+            if not ok_:
+                raise AppError(msg_, status=403)
+        if not has_branch(r.model) and branch_link(r.model):   # v1.105.1 a line / child record: its parent must be in one of the user's branches
+            b = branch_ids(request)
+            pb = branch_of(obj)
+            if b is not None and pb and pb not in b:
+                raise AppError('This belongs to a branch you do not work in.', status=403)
         validate(r, obj)
         if getattr(r, 'dyn', None):   # v1.67.27
             if r.dyn_prepare:
                 r.dyn_prepare(obj, request, creating)
             dyn_prune(r, obj, request)
             dyn_validate(r, obj, request)
-        if r.check:
+        plain_row = getattr(obj, 'row_type', 'item') != 'item'   # v1.86.0 (#222) a section, note or text row: no item checks
+        if plain_row:
+            from . import docrows as DR
+            if r.edit_when and not r.edit_when(obj):
+                raise AppError('The rows of this document are not changed any more.', status=409)
+            DR.normalise(obj)
+        if r.check and not plain_row:
             r.check(obj, request, old)
-        if r.saver:
+        if r.saver and not plain_row:
             res = r.saver(obj, request, creating, old)
             obj = res if isinstance(res, r.model) else obj
         else:
@@ -1487,8 +1769,10 @@ def save(r, obj, f, request, creating):
     return obj
 
 
-def default_branch(request):
-    """New records: the user's only branch, or the branch of their employee record (None when it is open)."""
+def default_branch(request, strict=False):
+    """New records: the user's only branch, or the branch of their employee record (None when it is open).
+    strict (v1.105.1, the app screens): a user of several branches whose employee branch is not one of them gets None – they choose;
+    otherwise (code that must have a branch) the first of their branches, as before."""
     b = branch_ids(request)
     if b and len(b) == 1:
         return b[0]
@@ -1497,7 +1781,18 @@ def default_branch(request):
     eb = getattr(e, 'emp_branch_id_id', None) if e is not None else None
     if eb and (b is None or eb in b):
         return eb
+    if strict:
+        return None
     return b[0] if b else None
+
+
+def must_choose_branch(r, request):
+    """v1.105.1 a new record of a user limited to several branches, with the Branch field on the form: they must choose one"""
+    try:
+        b = branch_ids(request)
+    except Exception:   # noqa: BLE001
+        return False
+    return bool(b) and len(b) > 1 and 'branch' in tuple(r.form) and not r.link_off('branch')
 
 
 def action_ok(r, a, obj, request):

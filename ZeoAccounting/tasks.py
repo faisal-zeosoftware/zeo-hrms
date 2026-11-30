@@ -18,7 +18,16 @@ def _each(fn, off=None):
 @shared_task
 def hourly():
     from .services import retry_failed
-    return _each(retry_failed)
+
+    def one():
+        n = retry_failed()
+        try:   # v1.101.2 (#231) the bank host-to-host channels: new statements and payment status files
+            from ZeoLedger.h2h import fetch_all
+            fetch_all()
+        except Exception:   # noqa: BLE001 – a company without Accounting or a bank that cannot be reached
+            pass
+        return n
+    return _each(one)
 
 
 @shared_task

@@ -1,13 +1,16 @@
 """v1.73.15 – demo data from the command line (the same job as Create company › "Do you want demo data?").
 
-    python manage.py make_demo_data --level simple                    10 demo companies (7 countries, 10 industries), 1 month
+    python manage.py make_demo_data --level simple                    14 demo companies (7 countries, 14 industries), 1 month
     python manage.py make_demo_data --level heavy                     the same, 6 months
     python manage.py make_demo_data --level simple --industry HC --country QA     one industry in one country
+    python manage.py make_demo_data --level simple --industry RET:pharmacy        v1.105.4 one type of business (industry:type)
+    python manage.py make_demo_data --level heavy --from 2025-10 --to 2026-03      v1.101.0 a fixed period of full months
     python manage.py make_demo_data --refresh [--level heavy]         the demo companies again with fresh dates
     python manage.py make_demo_data --remove                          delete every demo company (only companies marked as demo)
     python manage.py make_demo_data --list                            the demo companies on this server
 
-Industries: CON FM PM OG RET HC MFG FIN EDU IT. Countries: AE SA QA OM BH KW IN.
+Industries: CON FM PM OG RET HC MFG FIN EDU IT AUT FNB TRD SRV (v1.101.0 automotive – Garage, food and beverage – POS; v1.105.4 trading,
+services and the types of business of ZeoApps.starter.SUBS, e.g. TRD:food, CON:mep, SRV:HVAC). Countries: AE SA QA OM BH KW IN.
 """
 import argparse
 import time
@@ -20,7 +23,7 @@ def argparse_hidden():
 
 
 class Command(BaseCommand):
-    help = 'Make, refresh, list or remove the demo companies (7 countries, 10 industries).'
+    help = 'Make, refresh, list or remove the demo companies (7 countries, 12 industries).'
     requires_system_checks = []   # the job starts one process per company: no system checks each time
 
     def add_arguments(self, p):
@@ -31,6 +34,10 @@ class Command(BaseCommand):
         p.add_argument('--refresh', action='store_true')
         p.add_argument('--remove', action='store_true')
         p.add_argument('--list', action='store_true')
+        p.add_argument('--from', dest='period_from', default='', help='v1.101.0 first month of a fixed period (YYYY-MM)')
+        p.add_argument('--to', dest='period_to', default='', help='v1.101.0 last month of a fixed period (YYYY-MM)')
+        p.add_argument('--all-apps', action='store_true', help='v1.105.0 every app on in the demo company (Manufacturing, Job Costing, POS and Garage too)')
+        p.add_argument('--apps', default='', help='v1.105.0 demo data of these apps only (keys, comma-separated, e.g. accounting,sales)')
         # used by the demo job itself: one company in its own process
         p.add_argument('--one-company', default='', help=argparse_hidden())
         p.add_argument('--job', default='', help=argparse_hidden())
@@ -66,7 +73,16 @@ class Command(BaseCommand):
             if not o['level']:
                 raise CommandError('Give --level simple or --level heavy.')
             scope = 'one' if o['industry'] else 'all'
-            job = J.start(o['level'], user, scope=scope, industry=o['industry'].upper(), country=o['country'].upper(), run_now=True)
+            period = None
+            if o.get('period_from') or o.get('period_to'):
+                from DataTools.demo_data import months_between
+                try:
+                    months_between(o['period_from'], o['period_to'])
+                except (ValueError, TypeError):
+                    raise CommandError('Give --from and --to as YYYY-MM (at most 24 months).')
+                period = (o['period_from'], o['period_to'])
+            job = J.start(o['level'], user, scope=scope, industry=o['industry'].upper(), country=o['country'].upper(), run_now=True, period=period,
+                          all_apps=bool(o.get('all_apps')), only=[a.strip().lower() for a in (o.get('apps') or '').split(',') if a.strip()] or None)
         st = J.status(job) or {}
         for c in st.get('companies', []):
             self.stdout.write(f"{c['state']:7} {c['name']:45} {c['country']} – {c['industry']}: {c.get('rows', 0)} rows, "

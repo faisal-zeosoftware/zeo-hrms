@@ -20,7 +20,7 @@ app = App(
     label='ZeoCRM', slug='zeo-crm', title='CRM', settings_model=CRMSettings, sequence_model=CRMSequence, event_model=CRMEvent,
     file_model=CRMFile, roles=ROLES, role_prefix='crm_', manager_role='crm_manager', packs=PACKS,
     pack_labels={k: v['label'] for k, v in PACKS.items()}, pack_descriptions={k: v['description'] for k, v in PACKS.items()},
-    industry_from_company={'PM': 'property_management', 'CON': 'construction', 'OG': 'oil_gas', 'HC': 'healthcare', 'EDU': 'education', 'MFG': 'manufacturing', 'RET': 'retail', 'IT': 'it', 'FIN': 'finance'} | SERVICE_FROM_COMPANY,   # v1.38.0; v1.67.14 the 16 service industries
+    industry_from_company={'PM': 'property_management', 'CON': 'construction', 'OG': 'oil_gas', 'HC': 'healthcare', 'EDU': 'education', 'MFG': 'manufacturing', 'RET': 'retail', 'IT': 'it', 'FIN': 'finance', 'FNB': 'hospitality', 'SRV': 'professional'} | SERVICE_FROM_COMPANY,   # v1.38.0; v1.67.14 the 16 service industries; v1.105.4
     pack_models={'source': (Source, 'code'), 'pipeline': (Pipeline, 'code'), 'stage': (Stage, 'code'), 'lost_reason': (LostReason, 'code'),
                  'score_rule': (LeadScoreRule, 'name')},
     links=(('ZeoProperty', 'Property', 'Pick Property units on opportunities, viewings and offers; reserve the unit from a won deal; '
@@ -723,3 +723,75 @@ from . import ai as _ai  # noqa: E402   v1.67.30 release 4 (CRM AI)
 AI = _ai.setup(app, MANAGE, VIEW, can_work, PAGE)
 from . import industry as _industry  # noqa: E402
 INDUSTRY = _industry.setup(app, MANAGE, VIEW)
+
+
+# ------------------------------------------------------------------ v1.101.2 Settings › Features: a simple start (keep this block last)
+# A new company sees leads, contacts, accounts, opportunities and activities with the pipeline, stages, sources and lost reasons. Everything
+# else is a feature switched on in Settings › Features; a company that already uses one keeps it (records in it). The property features
+# (viewings, offers, listings) are standard for the property-management industry pack.
+from zeo.appkit.features import Feature as _F, filled as _filled, regs_used as _used   # noqa: E402
+
+_M = {k: app.regs[k].model for k in ('lead', 'opportunity', 'contact', 'account', 'activity')}
+app.features = [
+    _F('quotes', 'Quotations and sales orders', 'Selling', 'Quotations with lines, templates and PDF, and sales orders – with the products, units, tax codes, '
+       'payment terms and price books they use.', regs=('quotation', 'sales_order', 'quotation_template', 'product', 'product_category', 'uom', 'tax_code',
+                                                       'payment_term', 'term_line', 'price_book', 'price_item'),
+       in_use=_used(app, 'quotation', 'sales_order')),
+    _F('property', 'Property deals', 'Selling', 'Viewings, offers and listings; the unit, budget and bedrooms on leads and opportunities.',
+       regs=('viewing', 'offer', 'listing'), fields={'lead': ('interest_kind', 'unit_id', 'budget_max', 'bedrooms'), 'opportunity': ('unit_id', 'listing', 'budget_max', 'bedrooms'),
+                                                    'contact': ('property_party_id',)},
+       in_use=_used(app, 'viewing', 'offer', 'listing')),
+    _F('territories', 'Territories, lead scoring and assignment', 'Pipeline', 'Territories with their managers, score rules that rate the leads, '
+       'rules that give new leads to the right owner.', regs=('territory', 'score_rule', 'assignment_rule'),
+       fields={'lead': ('territory',), 'opportunity': ('territory',), 'contact': ('territory',)},
+       in_use=_used(app, 'territory', 'assignment_rule')),
+    _F('marketing', 'Campaigns and marketing', 'Marketing', 'Campaigns with budget and results, segments, e-mail / SMS / WhatsApp sends, message templates, '
+       'opt-outs.', regs=('campaign', 'segment', 'campaign_send', 'campaign_recipient', 'message_template'),
+       fields={'lead': ('campaign', 'email_opt_out', 'sms_opt_out', 'whatsapp_opt_out'), 'opportunity': ('campaign',),
+               'contact': ('email_opt_out', 'sms_opt_out', 'whatsapp_opt_out')},
+       in_use=_used(app, 'campaign', 'segment', 'campaign_send')),
+    _F('competitors', 'Competitors', 'Pipeline', 'Competitors and their prices; who you compete with on each opportunity.', regs=('competitor',),
+       fields={'opportunity': ('competitors', 'competitor_note')}, in_use=_used(app, 'competitor')),
+    _F('deal_plan', 'Deal planning', 'Pipeline', 'Decision makers, strategy and technical requirements of an opportunity (complex B2B sales).',
+       fields={'opportunity': ('decision_makers', 'strategy', 'technical_requirements')},
+       in_use=_filled(_M['opportunity'], 'decision_makers', 'strategy', 'technical_requirements')),
+    _F('account_terms', 'Billing terms on accounts', 'Customers', 'Payment term, price book, currency and credit limit of an account; legal name and licence.',
+       fields={'account': ('payment_term', 'price_book', 'currency', 'credit_limit', 'legal_name', 'licence_no')},
+       in_use=_filled(_M['account'], 'payment_term', 'price_book', 'credit_limit', 'legal_name', 'licence_no')),
+    _F('calls', 'Calls and recurring activities', 'Activities', 'Call direction, number, duration and recording; activities that repeat.',
+       fields={'activity': ('direction', 'phone', 'duration_sec', 'recording_url', 'repeat', 'repeat_until')},
+       in_use=_filled(_M['activity'], 'phone', 'duration_sec', 'recording_url', 'repeat_until')),
+    _F('targets', 'Targets and commissions', 'Selling', 'Sales targets per owner and territory; commission plans and commissions.',
+       regs=('target', 'commission_plan', 'commission'), in_use=_used(app, 'target', 'commission_plan', 'commission')),
+    _F('enquiries', 'Enquiries and lead capture', 'Pipeline', 'Enquiries from the website, portals and forms (lead connectors) before they become leads.',
+       regs=('enquiry', 'lead_connector'), in_use=_used(app, 'enquiry', 'lead_connector')),
+    _F('inbox', 'Conversations and e-mail inbox', 'Activities', 'WhatsApp and e-mail conversations with the customer; inboxes read into CRM.',
+       regs=('conversation', 'conversation_message', 'mail_inbox'), in_use=_used(app, 'conversation', 'mail_inbox')),
+    _F('customer_care', 'Customer onboarding, contracts and complaints', 'Customers', 'Onboarding checklists, contracts and documents, complaints, '
+       'customer sites and profiles.', regs=('onboarding', 'onboarding_template', 'contract', 'document', 'complaint', 'customer_site', 'customer_profile'),
+       in_use=_used(app, 'onboarding', 'contract', 'document', 'complaint', 'customer_site', 'customer_profile')),
+    _F('ai', 'AI suggestions', 'Activities', 'Suggested next steps, replies and lead scores.', regs=('ai_suggestion',), in_use=_used(app, 'ai_suggestion')),
+    _F('industry_setup', 'Industry fields and reports set-up', 'Set-up', 'Change the fields and reports of the industry pack. The pack\'s fields are on the '
+       'forms either way.', regs=('industry_field', 'industry_report'), in_use=lambda: 0),
+]
+app.presets = {'b2b': ('B2B sales', ('quotes', 'territories', 'competitors', 'deal_plan', 'account_terms', 'targets', 'calls')),
+               'property': ('Property brokerage', ('property', 'enquiries', 'marketing', 'inbox', 'calls')),
+               'marketing': ('Marketing and lead capture', ('marketing', 'enquiries', 'inbox', 'territories')),
+               'all': ('Everything', tuple(f.key for f in app.features))}
+
+
+def _crm_standard():
+    return {'property'} if (app.settings().industry or '') == 'property_management' else set()
+
+
+app.standard_features = _crm_standard
+
+# ------------------------------------------------------------------ v1.105.3 guided workflows (the status moved only by typing it in the form)
+from zeo.appkit.flows import step as _st, steps as _steps   # noqa: E402
+_steps(app, 'listing', [
+    _st('reserve', 'Reserved', 'reserved', ('available',), style='primary'),
+    _st('let', 'Let', 'let', ('available', 'reserved')),
+    _st('sold', 'Sold', 'sold', ('available', 'reserved')),
+    _st('withdraw', 'Withdraw', 'withdrawn', ('available', 'reserved'), style='danger'),
+    _st('available', 'Available again', 'available', ('reserved', 'let', 'withdrawn')),
+])

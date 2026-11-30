@@ -31,6 +31,24 @@
    "hint": "Bills of materials, production orders, work centres, planning, costs"
   },
   {
+   "key": "garage",
+   "label": "Garage",
+   "icon": "car_repair",
+   "hint": "Appointments, job cards, inspection, estimates, technicians, parts, insurance, delivery"
+  },
+  {
+   "key": "pos",
+   "label": "POS",
+   "icon": "point_of_sale",
+   "hint": "The till, shifts and Z reports, receipts, returns, gift cards, restaurant tables and kitchen, promotions, loyalty"
+  },
+  {
+   "key": "jobcosting",
+   "label": "Job Costing",
+   "icon": "request_quote",
+   "hint": "Estimates, jobs, budgets, job cost, billing, retention, contracts"
+  },
+  {
    "key": "projects",
    "label": "Projects",
    "icon": "account_tree",
@@ -65,6 +83,12 @@
    "label": "HSE",
    "icon": "health_and_safety",
    "hint": "Risk, permits, incidents, inspections, CAPA"
+  },
+  {
+   "key": "documents",
+   "label": "Documents",
+   "icon": "folder_copy",
+   "hint": "Folders, versions, approvals, expiry, correspondence, e-signature"
   },
   {
    "key": "hrms",
@@ -252,7 +276,7 @@
          "link": "/main-sidebar/documents",
          "hint": "Your folder, documents sent to you, your own folders",
          "perms": [],
-         "country": ""
+         "country": "app:documents"
         },
         {
          "label": "My letters",
@@ -459,8 +483,12 @@
          "label": "Document Center",
          "link": "/main-sidebar/documents",
          "hint": "Every document in one folder tree – employees, projects, partners, your own folders",
-         "perms": [],
-         "country": ""
+         "perms": [
+          "view_emp_master",
+          "view_emp_documents",
+          "add_emp_documents"
+         ],
+         "country": "app:documents"
         },
         {
          "label": "Probation ending",
@@ -621,6 +649,15 @@
       {
        "title": "Setup",
        "items": [
+        {
+         "label": "HR setup wizard",
+         "link": "/main-sidebar/settings/setup-guide",
+         "hint": "HR and payroll step by step to the first payroll – asked when HR is opened until it is finished",
+         "perms": [
+          "zeo_company_admin"
+         ],
+         "country": ""
+        },
         {
          "label": "Departments",
          "link": "/main-sidebar/sub-sidebar/department-master",
@@ -1348,9 +1385,9 @@
        "title": "Setup",
        "items": [
         {
-         "label": "Leave setup",
+         "label": "Leave types",
          "link": "/main-sidebar/leave-options/leave-setup",
-         "hint": "One page per leave type: basics, days by policy, who & when, special rules – and Check my setup",
+         "hint": "One page per leave type: basics and category, days by policy, who & when, special rules – and Check my setup",
          "perms": [
           "view_leave_type",
           "view_leavepolicy"
@@ -1358,19 +1395,9 @@
          "country": ""
         },
         {
-         "label": "Leave grants",
-         "link": "/main-sidebar/leave-options/leave-grants",
-         "hint": "Give extra days with a reason; service anniversary credits",
-         "perms": [
-          "view_leavepolicy",
-          "change_emp_leave_balance"
-         ],
-         "country": "feat:hrms.adv_leave"
-        },
-        {
-         "label": "Leave policies (UAE)",
+         "label": "Leave policies",
          "link": "/main-sidebar/leave-options/leave-policies",
-         "hint": "Employee-wise leave policies, accrual and leave year end",
+         "hint": "Employee-wise leave policies, every rule on the policy line, company leave rules, accrual and leave year end",
          "perms": [
           "view_leave_type",
           "view_leavepolicy"
@@ -1378,7 +1405,7 @@
          "country": ""
         },
         {
-         "label": "Leave conflicts",
+         "label": "Leave conflicts & blackouts",
          "link": "/main-sidebar/leave-options/leave-conflicts",
          "hint": "Same role away, department staffing, blackout periods",
          "perms": [
@@ -1388,31 +1415,12 @@
          "country": "feat:hrms.adv_leave"
         },
         {
-         "label": "Leave rules",
-         "link": "/main-sidebar/leave-options/leave-rules",
-         "hint": "Birth date, sandwich rule, projected balance, leave salary in advance, eligibility, nursing breaks, notice period",
+         "label": "Leave grants",
+         "link": "/main-sidebar/leave-options/leave-grants",
+         "hint": "Give extra days with a reason; service anniversary credits",
          "perms": [
-          "view_leave_type",
-          "view_leavepolicy"
-         ],
-         "country": "feat:hrms.adv_leave"
-        },
-        {
-         "label": "Leave types",
-         "link": "/main-sidebar/leave-options/leave-master",
-         "hint": "",
-         "perms": [
-          "view_leave_type"
-         ],
-         "country": ""
-        },
-        {
-         "label": "Leave categories",
-         "link": "/main-sidebar/leave-options/leave-categories",
-         "hint": "Annual, sick … and your own – leave reports by category",
-         "perms": [
-          "view_leave_type",
-          "view_leavepolicy"
+          "view_leavepolicy",
+          "change_emp_leave_balance"
          ],
          "country": "feat:hrms.adv_leave"
         },
@@ -1759,21 +1767,22 @@
           "add_payrollrun"
          ],
          "country": "feat:hrms.adv_payroll"
-        },
-        {
-         "label": "Payroll rules",
-         "link": "/main-sidebar/salary-options/pay-structure",
-         "hint": "Working days, salary days, cycle, payday, overtime – per branch / category (pay structure)",
-         "perms": [
-          "view_paystructure"
-         ],
-         "country": "feat:hrms.adv_payroll"
         }
        ]
       },
       {
        "title": "Setup",
        "items": [
+        {
+         "label": "Payroll rules",
+         "link": "/main-sidebar/salary-options/pay-structure",
+         "hint": "Per group: cut-off for leave and overtime, salary for the whole month, pay date, salary days",
+         "perms": [
+          "view_paystructure",
+          "change_paystructure"
+         ],
+         "country": ""
+        },
         {
          "label": "Payroll categories",
          "link": "/main-sidebar/salary-options/payroll-categories",
@@ -1786,9 +1795,9 @@
          "country": ""
         },
         {
-         "label": "Salary items",
+         "label": "Salary components",
          "link": "/main-sidebar/salary-options/salary",
-         "hint": "Basic, allowances, deductions (salary components)",
+         "hint": "Basic, allowances, deductions – the lines of a payslip",
          "perms": [
           "view_salarycomponent"
          ],
@@ -1797,11 +1806,21 @@
         {
          "label": "Salary templates",
          "link": "/main-sidebar/salary-options/salary-structure",
-         "hint": "Which items a group gets, with default amounts (salary structures)",
+         "hint": "The salary components a group gets, with defaults – amount, % of Basic, % of the total, balance",
          "perms": [
           "view_salarycomponent"
          ],
          "country": ""
+        },
+        {
+         "label": "Statutory schemes",
+         "link": "/main-sidebar/salary-options/statutory-schemes",
+         "hint": "Social security, PF, ESI, tax of the company country",
+         "perms": [
+          "view_salarycomponent",
+          "change_payrollplussettings"
+         ],
+         "country": "feat:hrms.statutory"
         },
         {
          "label": "Approval levels",
@@ -1850,16 +1869,6 @@
           "change_payrollrun"
          ],
          "country": "feat:hrms.adv_payroll"
-        },
-        {
-         "label": "Statutory schemes",
-         "link": "/main-sidebar/salary-options/statutory-schemes",
-         "hint": "Social security, PF, ESI, tax of the company country",
-         "perms": [
-          "view_salarycomponent",
-          "change_payrollplussettings"
-         ],
-         "country": "feat:hrms.statutory"
         },
         {
          "label": "Legal rates",
@@ -2543,21 +2552,21 @@
          "link": "/main-sidebar/zeo-people/r/benefit_plan",
          "hint": "Medical, life, allowances, wellness",
          "perms": [],
-         "country": ""
+         "country": "feat:people.benefits"
         },
         {
          "label": "Enrolments",
          "link": "/main-sidebar/zeo-people/r/enrolment",
          "hint": "Who is in which plan",
          "perms": [],
-         "country": ""
+         "country": "feat:people.benefits"
         },
         {
          "label": "Claims",
          "link": "/main-sidebar/zeo-people/r/claim",
          "hint": "Reimbursements – approve, pay in payroll",
          "perms": [],
-         "country": ""
+         "country": "feat:people.benefits"
         },
         {
          "label": "Insurer member file",
@@ -2579,21 +2588,21 @@
          "link": "/main-sidebar/zeo-people/r/survey",
          "hint": "Engagement, pulse, onboarding, exit, eNPS",
          "perms": [],
-         "country": ""
+         "country": "feat:people.surveys"
         },
         {
          "label": "Recognitions",
          "link": "/main-sidebar/zeo-people/r/recognition",
          "hint": "All recognitions, approvals",
          "perms": [],
-         "country": ""
+         "country": "feat:people.recognition"
         },
         {
          "label": "Rewards",
          "link": "/main-sidebar/zeo-people/r/reward",
          "hint": "Points redeemed",
          "perms": [],
-         "country": ""
+         "country": "feat:people.recognition"
         }
        ]
       },
@@ -2612,14 +2621,14 @@
          "link": "/main-sidebar/zeo-people/r/form_submission",
          "hint": "Approve, see what was sent",
          "perms": [],
-         "country": ""
+         "country": "feat:people.forms"
         },
         {
          "label": "Signatures",
          "link": "/main-sidebar/zeo-people/r/sign_request",
          "hint": "Letters, offers, policies to sign",
          "perms": [],
-         "country": ""
+         "country": "feat:people.esign"
         }
        ]
       },
@@ -2638,14 +2647,14 @@
          "link": "/main-sidebar/zeo-people/r/okr",
          "hint": "Every objective – new, activate, close",
          "perms": [],
-         "country": ""
+         "country": "feat:people.goals"
         },
         {
          "label": "Key results",
          "link": "/main-sidebar/zeo-people/r/key_result",
          "hint": "Check in: the current value and confidence",
          "perms": [],
-         "country": ""
+         "country": "feat:people.goals"
         }
        ]
       },
@@ -2657,14 +2666,14 @@
          "link": "/main-sidebar/zeo-people/r/review_360",
          "hint": "Self, manager, peers, reports",
          "perms": [],
-         "country": ""
+         "country": "feat:people.reviews"
         },
         {
          "label": "Development plans",
          "link": "/main-sidebar/zeo-people/r/development_plan",
          "hint": "Actions, mentor, progress",
          "perms": [],
-         "country": ""
+         "country": "feat:people.reviews"
         }
        ]
       },
@@ -2687,7 +2696,7 @@
          "perms": [
           "ppl_manager"
          ],
-         "country": ""
+         "country": "feat:people.recognition"
         },
         {
          "label": "Competencies",
@@ -2697,7 +2706,7 @@
           "ppl_manager",
           "ppl_hr"
          ],
-         "country": ""
+         "country": "feat:people.reviews"
         },
         {
          "label": "Form templates",
@@ -2707,7 +2716,7 @@
           "ppl_manager",
           "ppl_hr"
          ],
-         "country": ""
+         "country": "feat:people.forms"
         }
        ]
       }
@@ -4655,6 +4664,43 @@
      "country": "",
      "sections": [
       {
+       "title": "Overview",
+       "items": [
+        {
+         "label": "Reports home",
+         "link": "/main-sidebar/report-options/home/projects",
+         "hint": "Every report of the app by section – search, favourites and recently run",
+         "perms": [
+          "view_ticket",
+          "work_ticket",
+          "assign_ticket",
+          "view_amccontract",
+          "view_project",
+          "view_projectprofile",
+          "view_projectfinance",
+          "view_timesheet"
+         ],
+         "country": ""
+        },
+        {
+         "label": "Dashboards",
+         "link": "/main-sidebar/report-options/dashboards/projects",
+         "hint": "Dashboards made of report cards – design your own and make it the default",
+         "perms": [
+          "view_ticket",
+          "work_ticket",
+          "assign_ticket",
+          "view_amccontract",
+          "view_project",
+          "view_projectprofile",
+          "view_projectfinance",
+          "view_timesheet"
+         ],
+         "country": ""
+        }
+       ]
+      },
+      {
        "title": "Support",
        "items": [
         {
@@ -5116,7 +5162,7 @@
           "crm_service",
           "crm_leadgen"
          ],
-         "country": ""
+         "country": "feat:crm.inbox"
         },
         {
          "label": "AI suggestions",
@@ -5134,7 +5180,7 @@
           "crm_service",
           "crm_leadgen"
          ],
-         "country": ""
+         "country": "feat:crm.ai"
         },
         {
          "label": "Enquiries",
@@ -5152,7 +5198,7 @@
           "crm_service",
           "crm_leadgen"
          ],
-         "country": ""
+         "country": "feat:crm.enquiries"
         },
         {
          "label": "Opportunities",
@@ -5188,7 +5234,7 @@
           "crm_service",
           "crm_leadgen"
          ],
-         "country": ""
+         "country": "feat:crm.quotes"
         },
         {
          "label": "Sales orders",
@@ -5206,7 +5252,7 @@
           "crm_service",
           "crm_leadgen"
          ],
-         "country": ""
+         "country": "feat:crm.quotes"
         },
         {
          "label": "Activities",
@@ -5242,7 +5288,7 @@
           "crm_service",
           "crm_leadgen"
          ],
-         "country": ""
+         "country": "feat:crm.targets"
         },
         {
          "label": "Commissions",
@@ -5260,7 +5306,40 @@
           "crm_service",
           "crm_leadgen"
          ],
-         "country": ""
+         "country": "feat:crm.targets"
+        },
+        {
+         "label": "Commission statements",
+         "link": "/main-sidebar/zeo-sales/r/comm_statement",
+         "hint": "",
+         "perms": [
+          "sal_manager"
+         ],
+         "country": "feat:sales.commissions"
+        },
+        {
+         "label": "Warranties",
+         "link": "/main-sidebar/zeo-sales/r/warranty",
+         "hint": "",
+         "perms": [
+          "sal_manager",
+          "sal_user",
+          "sal_billing",
+          "sal_viewer"
+         ],
+         "country": "feat:sales.warranty"
+        },
+        {
+         "label": "Payment reminders",
+         "link": "/main-sidebar/zeo-sales/r/dunning",
+         "hint": "",
+         "perms": [
+          "sal_manager",
+          "sal_user",
+          "sal_billing",
+          "sal_viewer"
+         ],
+         "country": "feat:sales.dunning"
         }
        ]
       },
@@ -5319,7 +5398,7 @@
           "crm_service",
           "crm_leadgen"
          ],
-         "country": ""
+         "country": "feat:crm.customer_care"
         },
         {
          "label": "Customer sites and addresses",
@@ -5337,7 +5416,7 @@
           "crm_service",
           "crm_leadgen"
          ],
-         "country": ""
+         "country": "feat:crm.customer_care"
         },
         {
          "label": "Customer onboarding",
@@ -5355,7 +5434,7 @@
           "crm_service",
           "crm_leadgen"
          ],
-         "country": ""
+         "country": "feat:crm.customer_care"
         },
         {
          "label": "Contracts",
@@ -5373,7 +5452,7 @@
           "crm_service",
           "crm_leadgen"
          ],
-         "country": ""
+         "country": "feat:crm.customer_care"
         },
         {
          "label": "Complaints",
@@ -5391,7 +5470,7 @@
           "crm_service",
           "crm_leadgen"
          ],
-         "country": ""
+         "country": "feat:crm.customer_care"
         },
         {
          "label": "Documents",
@@ -5409,7 +5488,7 @@
           "crm_service",
           "crm_leadgen"
          ],
-         "country": ""
+         "country": "feat:crm.customer_care"
         },
         {
          "label": "Business partners",
@@ -5474,7 +5553,7 @@
           "crm_service",
           "crm_leadgen"
          ],
-         "country": ""
+         "country": "feat:crm.property"
         },
         {
          "label": "Offers",
@@ -5492,7 +5571,7 @@
           "crm_service",
           "crm_leadgen"
          ],
-         "country": ""
+         "country": "feat:crm.property"
         },
         {
          "label": "Listings",
@@ -5510,7 +5589,7 @@
           "crm_service",
           "crm_leadgen"
          ],
-         "country": ""
+         "country": "feat:crm.property"
         }
        ]
       }
@@ -5542,7 +5621,7 @@
           "crm_service",
           "crm_leadgen"
          ],
-         "country": ""
+         "country": "feat:crm.marketing"
         },
         {
          "label": "Segments",
@@ -5560,7 +5639,7 @@
           "crm_service",
           "crm_leadgen"
          ],
-         "country": ""
+         "country": "feat:crm.marketing"
         },
         {
          "label": "Campaign sends",
@@ -5578,7 +5657,7 @@
           "crm_service",
           "crm_leadgen"
          ],
-         "country": ""
+         "country": "feat:crm.marketing"
         },
         {
          "label": "Message templates",
@@ -5596,7 +5675,7 @@
           "crm_service",
           "crm_leadgen"
          ],
-         "country": ""
+         "country": "feat:crm.marketing"
         }
        ]
       },
@@ -5612,7 +5691,7 @@
           "crm_director",
           "crm_marketing"
          ],
-         "country": ""
+         "country": "feat:crm.enquiries"
         },
         {
          "label": "E-mail inboxes",
@@ -5622,7 +5701,7 @@
           "crm_manager",
           "crm_director"
          ],
-         "country": ""
+         "country": "feat:crm.inbox"
         }
        ]
       },
@@ -5749,7 +5828,7 @@
           "crm_service",
           "crm_leadgen"
          ],
-         "country": ""
+         "country": "feat:crm.quotes"
         },
         {
          "label": "Item master",
@@ -5787,7 +5866,7 @@
           "crm_service",
           "crm_leadgen"
          ],
-         "country": ""
+         "country": "feat:crm.quotes"
         },
         {
          "label": "Price books",
@@ -5805,7 +5884,7 @@
           "crm_service",
           "crm_leadgen"
          ],
-         "country": ""
+         "country": "feat:crm.quotes"
         },
         {
          "label": "Units of measure",
@@ -5823,7 +5902,7 @@
           "crm_service",
           "crm_leadgen"
          ],
-         "country": ""
+         "country": "feat:crm.quotes"
         }
        ]
       },
@@ -5846,7 +5925,7 @@
           "crm_service",
           "crm_leadgen"
          ],
-         "country": ""
+         "country": "feat:crm.quotes"
         },
         {
          "label": "Payment terms",
@@ -5864,7 +5943,7 @@
           "crm_service",
           "crm_leadgen"
          ],
-         "country": ""
+         "country": "feat:crm.quotes"
         }
        ]
       }
@@ -5877,6 +5956,47 @@
      "perms": [],
      "country": "",
      "sections": [
+      {
+       "title": "Overview",
+       "items": [
+        {
+         "label": "Reports home",
+         "link": "/main-sidebar/report-options/home/crm",
+         "hint": "Every report of the app by section – search, favourites and recently run",
+         "perms": [
+          "crm_manager",
+          "crm_team_lead",
+          "crm_agent",
+          "crm_viewer",
+          "crm_director",
+          "crm_presales",
+          "crm_marketing",
+          "crm_account",
+          "crm_service",
+          "crm_leadgen"
+         ],
+         "country": ""
+        },
+        {
+         "label": "Dashboards",
+         "link": "/main-sidebar/report-options/dashboards/crm",
+         "hint": "Dashboards made of report cards – design your own and make it the default",
+         "perms": [
+          "crm_manager",
+          "crm_team_lead",
+          "crm_agent",
+          "crm_viewer",
+          "crm_director",
+          "crm_presales",
+          "crm_marketing",
+          "crm_account",
+          "crm_service",
+          "crm_leadgen"
+         ],
+         "country": ""
+        }
+       ]
+      },
       {
        "title": "Analysis",
        "items": [
@@ -6807,7 +6927,7 @@
          "perms": [
           "crm_manager"
          ],
-         "country": ""
+         "country": "feat:crm.industry_setup"
         },
         {
          "label": "Quotation templates",
@@ -6816,7 +6936,7 @@
          "perms": [
           "crm_manager"
          ],
-         "country": ""
+         "country": "feat:crm.quotes"
         },
         {
          "label": "Onboarding checklists",
@@ -6825,7 +6945,7 @@
          "perms": [
           "crm_manager"
          ],
-         "country": ""
+         "country": "feat:crm.customer_care"
         },
         {
          "label": "Commission plans",
@@ -6835,7 +6955,7 @@
           "crm_manager",
           "crm_director"
          ],
-         "country": ""
+         "country": "feat:crm.targets"
         },
         {
          "label": "Industry reports",
@@ -6844,7 +6964,7 @@
          "perms": [
           "crm_manager"
          ],
-         "country": ""
+         "country": "feat:crm.industry_setup"
         },
         {
          "label": "Campaigns",
@@ -6854,7 +6974,7 @@
           "crm_manager",
           "crm_team_lead"
          ],
-         "country": ""
+         "country": "feat:crm.marketing"
         },
         {
          "label": "Competitors",
@@ -6864,7 +6984,7 @@
           "crm_manager",
           "crm_team_lead"
          ],
-         "country": ""
+         "country": "feat:crm.competitors"
         }
        ]
       },
@@ -6878,7 +6998,7 @@
          "perms": [
           "crm_manager"
          ],
-         "country": ""
+         "country": "feat:crm.territories"
         },
         {
          "label": "Assignment rules",
@@ -6887,7 +7007,7 @@
          "perms": [
           "crm_manager"
          ],
-         "country": ""
+         "country": "feat:crm.territories"
         },
         {
          "label": "Territories",
@@ -6896,7 +7016,7 @@
          "perms": [
           "crm_manager"
          ],
-         "country": ""
+         "country": "feat:crm.territories"
         },
         {
          "label": "CRM setup",
@@ -6995,7 +7115,7 @@
           "prop_commission",
           "prop_viewer"
          ],
-         "country": ""
+         "country": "feat:property.projects"
         },
         {
          "label": "Buildings",
@@ -7040,7 +7160,7 @@
           "prop_commission",
           "prop_viewer"
          ],
-         "country": ""
+         "country": "feat:property.owners"
         },
         {
          "label": "Management agreements",
@@ -7055,7 +7175,7 @@
           "prop_commission",
           "prop_viewer"
          ],
-         "country": ""
+         "country": "feat:property.owners"
         }
        ]
       },
@@ -7075,7 +7195,7 @@
           "prop_commission",
           "prop_viewer"
          ],
-         "country": ""
+         "country": "feat:property.documents"
         },
         {
          "label": "Meters",
@@ -7090,7 +7210,7 @@
           "prop_commission",
           "prop_viewer"
          ],
-         "country": ""
+         "country": "feat:property.utilities"
         },
         {
          "label": "Keys and access cards",
@@ -7105,7 +7225,7 @@
           "prop_commission",
           "prop_viewer"
          ],
-         "country": ""
+         "country": "feat:property.inspections"
         },
         {
          "label": "Vendors",
@@ -7120,7 +7240,7 @@
           "prop_commission",
           "prop_viewer"
          ],
-         "country": ""
+         "country": "feat:property.vendors"
         }
        ]
       }
@@ -7203,7 +7323,7 @@
           "prop_commission",
           "prop_viewer"
          ],
-         "country": ""
+         "country": "feat:property.sales"
         },
         {
          "label": "Waiting list",
@@ -7218,7 +7338,7 @@
           "prop_commission",
           "prop_viewer"
          ],
-         "country": ""
+         "country": "feat:property.sales"
         },
         {
          "label": "Reservations",
@@ -7233,7 +7353,7 @@
           "prop_commission",
           "prop_viewer"
          ],
-         "country": ""
+         "country": "feat:property.sales"
         },
         {
          "label": "Leases",
@@ -7263,7 +7383,7 @@
           "prop_commission",
           "prop_viewer"
          ],
-         "country": ""
+         "country": "feat:property.sales"
         },
         {
          "label": "Inspections",
@@ -7278,7 +7398,7 @@
           "prop_commission",
           "prop_viewer"
          ],
-         "country": ""
+         "country": "feat:property.inspections"
         },
         {
          "label": "Move-outs",
@@ -7313,7 +7433,7 @@
           "prop_commission",
           "prop_viewer"
          ],
-         "country": ""
+         "country": "feat:property.portal"
         },
         {
          "label": "Announcements",
@@ -7328,7 +7448,7 @@
           "prop_commission",
           "prop_viewer"
          ],
-         "country": ""
+         "country": "feat:property.portal"
         }
        ]
       }
@@ -7394,7 +7514,7 @@
           "prop_finance",
           "prop_viewer"
          ],
-         "country": ""
+         "country": "feat:property.finance_plus"
         },
         {
          "label": "Refunds",
@@ -7420,7 +7540,7 @@
           "prop_finance",
           "prop_viewer"
          ],
-         "country": ""
+         "country": "feat:property.finance_plus"
         },
         {
          "label": "Recurring charges",
@@ -7431,7 +7551,7 @@
           "prop_finance",
           "prop_viewer"
          ],
-         "country": ""
+         "country": "feat:property.finance_plus"
         },
         {
          "label": "Service charge budgets",
@@ -7442,7 +7562,7 @@
           "prop_finance",
           "prop_viewer"
          ],
-         "country": ""
+         "country": "feat:property.service_charges"
         },
         {
          "label": "Meter readings",
@@ -7453,7 +7573,7 @@
           "prop_finance",
           "prop_viewer"
          ],
-         "country": ""
+         "country": "feat:property.utilities"
         },
         {
          "label": "Purchase orders",
@@ -7464,7 +7584,7 @@
           "prop_finance",
           "prop_viewer"
          ],
-         "country": ""
+         "country": "feat:property.vendors"
         },
         {
          "label": "Commissions",
@@ -7477,7 +7597,7 @@
           "prop_leasing",
           "prop_sales"
          ],
-         "country": ""
+         "country": "feat:property.commissions"
         },
         {
          "label": "Owner statements",
@@ -7488,7 +7608,7 @@
           "prop_finance",
           "prop_viewer"
          ],
-         "country": ""
+         "country": "feat:property.owners"
         }
        ]
       }
@@ -7501,6 +7621,41 @@
      "perms": [],
      "country": "",
      "sections": [
+      {
+       "title": "Overview",
+       "items": [
+        {
+         "label": "Reports home",
+         "link": "/main-sidebar/report-options/home/property",
+         "hint": "Every report of the app by section – search, favourites and recently run",
+         "perms": [
+          "prop_manager",
+          "prop_leasing",
+          "prop_sales",
+          "prop_contracts",
+          "prop_finance",
+          "prop_commission",
+          "prop_viewer"
+         ],
+         "country": ""
+        },
+        {
+         "label": "Dashboards",
+         "link": "/main-sidebar/report-options/dashboards/property",
+         "hint": "Dashboards made of report cards – design your own and make it the default",
+         "perms": [
+          "prop_manager",
+          "prop_leasing",
+          "prop_sales",
+          "prop_contracts",
+          "prop_finance",
+          "prop_commission",
+          "prop_viewer"
+         ],
+         "country": ""
+        }
+       ]
+      },
       {
        "title": "Analysis",
        "items": [
@@ -7856,7 +8011,7 @@
          "perms": [
           "prop_manager"
          ],
-         "country": ""
+         "country": "feat:property.inspections"
         },
         {
          "label": "Document templates",
@@ -7865,7 +8020,7 @@
          "perms": [
           "prop_manager"
          ],
-         "country": ""
+         "country": "feat:property.documents"
         },
         {
          "label": "Message templates",
@@ -7874,7 +8029,7 @@
          "perms": [
           "prop_manager"
          ],
-         "country": ""
+         "country": "feat:property.documents"
         },
         {
          "label": "Commission rules",
@@ -7883,7 +8038,7 @@
          "perms": [
           "prop_manager"
          ],
-         "country": ""
+         "country": "feat:property.commissions"
         },
         {
          "label": "External brokers",
@@ -7892,7 +8047,7 @@
          "perms": [
           "prop_manager"
          ],
-         "country": ""
+         "country": "feat:property.commissions"
         },
         {
          "label": "Property setup",
@@ -7987,7 +8142,7 @@
           "mnt_technician",
           "mnt_viewer"
          ],
-         "country": ""
+         "country": "feat:maintenance.inspections"
         }
        ]
       }
@@ -8090,6 +8245,35 @@
      "perms": [],
      "country": "",
      "sections": [
+      {
+       "title": "Overview",
+       "items": [
+        {
+         "label": "Reports home",
+         "link": "/main-sidebar/report-options/home/maintenance",
+         "hint": "Every report of the app by section – search, favourites and recently run",
+         "perms": [
+          "mnt_manager",
+          "mnt_coordinator",
+          "mnt_technician",
+          "mnt_viewer"
+         ],
+         "country": ""
+        },
+        {
+         "label": "Dashboards",
+         "link": "/main-sidebar/report-options/dashboards/maintenance",
+         "hint": "Dashboards made of report cards – design your own and make it the default",
+         "perms": [
+          "mnt_manager",
+          "mnt_coordinator",
+          "mnt_technician",
+          "mnt_viewer"
+         ],
+         "country": ""
+        }
+       ]
+      },
       {
        "title": "Analysis",
        "items": [
@@ -8200,7 +8384,7 @@
          "perms": [
           "mnt_manager"
          ],
-         "country": ""
+         "country": "feat:maintenance.inspections"
         },
         {
          "label": "Maintenance setup",
@@ -8393,7 +8577,7 @@
           "inv_accountant",
           "inv_viewer"
          ],
-         "country": ""
+         "country": "feat:inventory.reservations"
         }
        ]
       },
@@ -8447,6 +8631,18 @@
           "inv_viewer"
          ],
          "country": "feat:inventory.lots"
+        },
+        {
+         "label": "Track and trace events",
+         "link": "/main-sidebar/zeo-inventory/r/trace",
+         "hint": "Pharma: Tatmeen (UAE), SFDA (Saudi Arabia)",
+         "perms": [
+          "inv_manager",
+          "inv_storekeeper",
+          "inv_accountant",
+          "inv_viewer"
+         ],
+         "country": "feat:inventory.lots"
         }
        ]
       }
@@ -8472,7 +8668,7 @@
           "inv_accountant",
           "inv_viewer"
          ],
-         "country": ""
+         "country": "feat:inventory.landed"
         },
         {
          "label": "Period close",
@@ -8482,7 +8678,7 @@
           "inv_manager",
           "inv_accountant"
          ],
-         "country": ""
+         "country": "feat:inventory.period_close"
         },
         {
          "label": "Closing stock JV",
@@ -8535,6 +8731,35 @@
      "perms": [],
      "country": "",
      "sections": [
+      {
+       "title": "Overview",
+       "items": [
+        {
+         "label": "Reports home",
+         "link": "/main-sidebar/report-options/home/inventory",
+         "hint": "Every report of the app by section – search, favourites and recently run",
+         "perms": [
+          "inv_manager",
+          "inv_storekeeper",
+          "inv_accountant",
+          "inv_viewer"
+         ],
+         "country": ""
+        },
+        {
+         "label": "Dashboards",
+         "link": "/main-sidebar/report-options/dashboards/inventory",
+         "hint": "Dashboards made of report cards – design your own and make it the default",
+         "perms": [
+          "inv_manager",
+          "inv_storekeeper",
+          "inv_accountant",
+          "inv_viewer"
+         ],
+         "country": ""
+        }
+       ]
+      },
       {
        "title": "Value and ledger",
        "items": [
@@ -9013,7 +9238,7 @@
           "inv_accountant",
           "inv_viewer"
          ],
-         "country": ""
+         "country": "feat:inventory.tags"
         }
        ]
       },
@@ -9028,7 +9253,7 @@
           "inv_manager",
           "inv_accountant"
          ],
-         "country": ""
+         "country": "feat:inventory.account_sets"
         },
         {
          "label": "Category accounts",
@@ -9038,7 +9263,7 @@
           "inv_manager",
           "inv_accountant"
          ],
-         "country": ""
+         "country": "feat:inventory.account_sets"
         },
         {
          "label": "Reasons",
@@ -9171,7 +9396,18 @@
          "country": ""
         },
         {
-         "label": "Shop floor",
+         "label": "Shop floor screen",
+         "link": "/main-sidebar/zeo-manufacturing/shop-floor",
+         "hint": "Operators sign in with a PIN; start, pause and finish operations, do their steps (v1.97.0)",
+         "perms": [
+          "mfg_manager",
+          "mfg_planner",
+          "mfg_operator"
+         ],
+         "country": "feat:manufacturing.shopfloor"
+        },
+        {
+         "label": "Shop floor entries",
          "link": "/main-sidebar/zeo-manufacturing/r/movement",
          "hint": "Materials issued, time, output, scrap, closing",
          "perms": [
@@ -9181,6 +9417,18 @@
           "mfg_viewer"
          ],
          "country": ""
+        },
+        {
+         "label": "Time logs",
+         "link": "/main-sidebar/zeo-manufacturing/r/timelog",
+         "hint": "",
+         "perms": [
+          "mfg_manager",
+          "mfg_planner",
+          "mfg_operator",
+          "mfg_viewer"
+         ],
+         "country": "feat:manufacturing.people"
         },
         {
          "label": "Planning",
@@ -9193,6 +9441,78 @@
           "mfg_viewer"
          ],
          "country": "feat:manufacturing.planning"
+        },
+        {
+         "label": "Planner workbench",
+         "link": "/main-sidebar/zeo-manufacturing/r/proposal?status=proposed",
+         "hint": "",
+         "perms": [
+          "mfg_manager",
+          "mfg_planner",
+          "mfg_operator",
+          "mfg_viewer"
+         ],
+         "country": "feat:manufacturing.mrp"
+        },
+        {
+         "label": "MRP runs",
+         "link": "/main-sidebar/zeo-manufacturing/r/mrprun",
+         "hint": "",
+         "perms": [
+          "mfg_manager",
+          "mfg_planner",
+          "mfg_operator",
+          "mfg_viewer"
+         ],
+         "country": "feat:manufacturing.mrp"
+        },
+        {
+         "label": "MRP messages",
+         "link": "/main-sidebar/zeo-manufacturing/r/mrpmsg",
+         "hint": "",
+         "perms": [
+          "mfg_manager",
+          "mfg_planner",
+          "mfg_operator",
+          "mfg_viewer"
+         ],
+         "country": "feat:manufacturing.mrp"
+        },
+        {
+         "label": "Forecasts",
+         "link": "/main-sidebar/zeo-manufacturing/r/forecast",
+         "hint": "",
+         "perms": [
+          "mfg_manager",
+          "mfg_planner",
+          "mfg_operator",
+          "mfg_viewer"
+         ],
+         "country": "feat:manufacturing.mrp"
+        },
+        {
+         "label": "Master production schedule",
+         "link": "/main-sidebar/zeo-manufacturing/r/mps",
+         "hint": "",
+         "perms": [
+          "mfg_manager",
+          "mfg_planner",
+          "mfg_operator",
+          "mfg_viewer"
+         ],
+         "country": "feat:manufacturing.mps"
+        },
+        {
+         "label": "Planning policies",
+         "link": "/main-sidebar/zeo-manufacturing/r/itemplan",
+         "hint": "",
+         "perms": [
+          "mfg_manager",
+          "mfg_planner",
+          "mfg_operator",
+          "mfg_viewer"
+         ],
+         "country": "feat:manufacturing.mrp"
         }
        ]
       },
@@ -9224,6 +9544,99 @@
          "country": "feat:manufacturing.routing"
         },
         {
+         "label": "Machines",
+         "link": "/main-sidebar/zeo-manufacturing/r/machine",
+         "hint": "",
+         "perms": [
+          "mfg_manager",
+          "mfg_planner",
+          "mfg_operator",
+          "mfg_viewer"
+         ],
+         "country": "feat:manufacturing.machines"
+        },
+        {
+         "label": "Machine downtime",
+         "link": "/main-sidebar/zeo-manufacturing/r/downtime",
+         "hint": "",
+         "perms": [
+          "mfg_manager",
+          "mfg_planner",
+          "mfg_operator",
+          "mfg_viewer"
+         ],
+         "country": "feat:manufacturing.machines"
+        },
+        {
+         "label": "Qualified operators",
+         "link": "/main-sidebar/zeo-manufacturing/r/operator",
+         "hint": "",
+         "perms": [
+          "mfg_manager",
+          "mfg_planner",
+          "mfg_operator",
+          "mfg_viewer"
+         ],
+         "country": "feat:manufacturing.operators"
+        },
+        {
+         "label": "Tools and moulds",
+         "link": "/main-sidebar/zeo-manufacturing/r/tool",
+         "hint": "",
+         "perms": [
+          "mfg_manager",
+          "mfg_planner",
+          "mfg_operator",
+          "mfg_viewer"
+         ],
+         "country": "feat:manufacturing.tools"
+        },
+        {
+         "label": "Engineering changes",
+         "link": "/main-sidebar/zeo-manufacturing/r/eco",
+         "hint": "",
+         "perms": [
+          "mfg_manager",
+          "mfg_planner",
+          "mfg_operator",
+          "mfg_viewer"
+         ],
+         "country": "feat:manufacturing.eco"
+        },
+        {
+         "label": "Work centre time off",
+         "link": "/main-sidebar/zeo-manufacturing/r/timeoff",
+         "hint": "",
+         "perms": [
+          "mfg_manager",
+          "mfg_planner",
+          "mfg_operator",
+          "mfg_viewer"
+         ],
+         "country": "feat:manufacturing.wc_calendar"
+        },
+        {
+         "label": "Capacity per item",
+         "link": "/main-sidebar/zeo-manufacturing/r/wccap",
+         "hint": "",
+         "perms": [
+          "mfg_manager",
+          "mfg_planner",
+          "mfg_operator",
+          "mfg_viewer"
+         ],
+         "country": "feat:manufacturing.wc_calendar"
+        },
+        {
+         "label": "Shop floor operators",
+         "link": "/main-sidebar/zeo-manufacturing/r/shopop",
+         "hint": "Who signs in on the shop floor screen, their PIN",
+         "perms": [
+          "mfg_manager"
+         ],
+         "country": "feat:manufacturing.shopfloor"
+        },
+        {
          "label": "Items",
          "link": "/main-sidebar/zeo-masters/r/item",
          "hint": "",
@@ -9242,6 +9655,214 @@
      ]
     },
     {
+     "key": "mf-quality",
+     "label": "Quality",
+     "link": "",
+     "perms": [],
+     "country": "",
+     "sections": [
+      {
+       "title": "Quality",
+       "items": [
+        {
+         "label": "Inspection plans",
+         "link": "/main-sidebar/zeo-manufacturing/r/qplan",
+         "hint": "Quality control points: what is checked at receipt, at the operations, at the output; how often; blocking",
+         "perms": [
+          "mfg_manager",
+          "mfg_planner",
+          "mfg_operator",
+          "mfg_viewer"
+         ],
+         "country": "feat:manufacturing.quality"
+        },
+        {
+         "label": "Inspections",
+         "link": "/main-sidebar/zeo-manufacturing/r/inspection",
+         "hint": "",
+         "perms": [
+          "mfg_manager",
+          "mfg_planner",
+          "mfg_operator",
+          "mfg_viewer"
+         ],
+         "country": "feat:manufacturing.quality"
+        },
+        {
+         "label": "Inspections to do",
+         "link": "/main-sidebar/zeo-manufacturing/r/inspection?result=open",
+         "hint": "",
+         "perms": [
+          "mfg_manager",
+          "mfg_planner",
+          "mfg_operator",
+          "mfg_viewer"
+         ],
+         "country": "feat:manufacturing.quality"
+        },
+        {
+         "label": "Quality alerts",
+         "link": "/main-sidebar/zeo-manufacturing/r/qalert",
+         "hint": "",
+         "perms": [
+          "mfg_manager",
+          "mfg_planner",
+          "mfg_operator",
+          "mfg_viewer"
+         ],
+         "country": "feat:manufacturing.quality_points"
+        },
+        {
+         "label": "Non-conformances",
+         "link": "/main-sidebar/zeo-manufacturing/r/ncr",
+         "hint": "",
+         "perms": [
+          "mfg_manager",
+          "mfg_planner",
+          "mfg_operator",
+          "mfg_viewer"
+         ],
+         "country": "feat:manufacturing.quality"
+        },
+        {
+         "label": "Step results",
+         "link": "/main-sidebar/zeo-manufacturing/r/stepresult",
+         "hint": "What the operators recorded at the steps, with photos",
+         "perms": [
+          "mfg_manager",
+          "mfg_planner",
+          "mfg_operator",
+          "mfg_viewer"
+         ],
+         "country": "feat:manufacturing.shopfloor"
+        },
+        {
+         "label": "Quality teams",
+         "link": "/main-sidebar/zeo-manufacturing/r/qteam",
+         "hint": "",
+         "perms": [
+          "mfg_manager",
+          "mfg_planner",
+          "mfg_operator",
+          "mfg_viewer"
+         ],
+         "country": "feat:manufacturing.quality_points"
+        },
+        {
+         "label": "Retained samples",
+         "link": "/main-sidebar/zeo-manufacturing/r/sample",
+         "hint": "",
+         "perms": [
+          "mfg_manager",
+          "mfg_planner",
+          "mfg_operator",
+          "mfg_viewer"
+         ],
+         "country": "feat:manufacturing.quality"
+        }
+       ]
+      }
+     ]
+    },
+    {
+     "key": "mf-planning",
+     "label": "Resource planning",
+     "link": "",
+     "perms": [],
+     "country": "",
+     "sections": [
+      {
+       "title": "Resource planning",
+       "items": [
+        {
+         "label": "Planning (Gantt)",
+         "link": "/main-sidebar/zeo-manufacturing/planning",
+         "hint": "By employee, role or project; assign open shifts, publish",
+         "perms": [
+          "mfg_manager",
+          "mfg_planner",
+          "mfg_operator",
+          "mfg_viewer"
+         ],
+         "country": "feat:manufacturing.resource_planning"
+        },
+        {
+         "label": "Shifts",
+         "link": "/main-sidebar/zeo-manufacturing/r/slot",
+         "hint": "",
+         "perms": [
+          "mfg_manager",
+          "mfg_planner",
+          "mfg_operator",
+          "mfg_viewer"
+         ],
+         "country": "feat:manufacturing.resource_planning"
+        },
+        {
+         "label": "Open shifts",
+         "link": "/main-sidebar/zeo-manufacturing/r/slot?resource=",
+         "hint": "",
+         "perms": [
+          "mfg_manager",
+          "mfg_planner",
+          "mfg_operator",
+          "mfg_viewer"
+         ],
+         "country": "feat:manufacturing.resource_planning"
+        },
+        {
+         "label": "Project needs",
+         "link": "/main-sidebar/zeo-manufacturing/r/planneed",
+         "hint": "Hours of a role a project needs between dates",
+         "perms": [
+          "mfg_manager",
+          "mfg_planner",
+          "mfg_operator",
+          "mfg_viewer"
+         ],
+         "country": "feat:manufacturing.resource_planning"
+        },
+        {
+         "label": "Resources",
+         "link": "/main-sidebar/zeo-manufacturing/r/planres",
+         "hint": "People and equipment, their roles and weekly hours",
+         "perms": [
+          "mfg_manager",
+          "mfg_planner",
+          "mfg_operator",
+          "mfg_viewer"
+         ],
+         "country": "feat:manufacturing.resource_planning"
+        },
+        {
+         "label": "Roles",
+         "link": "/main-sidebar/zeo-manufacturing/r/planrole",
+         "hint": "",
+         "perms": [
+          "mfg_manager",
+          "mfg_planner",
+          "mfg_operator",
+          "mfg_viewer"
+         ],
+         "country": "feat:manufacturing.resource_planning"
+        },
+        {
+         "label": "Services to plan",
+         "link": "/main-sidebar/zeo-manufacturing/r/planservice",
+         "hint": "Items sold that need hours of a role",
+         "perms": [
+          "mfg_manager",
+          "mfg_planner",
+          "mfg_operator",
+          "mfg_viewer"
+         ],
+         "country": "feat:manufacturing.resource_planning"
+        }
+       ]
+      }
+     ]
+    },
+    {
      "key": "mf-reports",
      "label": "Reports",
      "link": "",
@@ -9249,8 +9870,133 @@
      "country": "",
      "sections": [
       {
+       "title": "Overview",
+       "items": [
+        {
+         "label": "Reports home",
+         "link": "/main-sidebar/report-options/home/manufacturing",
+         "hint": "Every report of the app by section – search, favourites and recently run",
+         "perms": [
+          "mfg_manager",
+          "mfg_planner",
+          "mfg_operator",
+          "mfg_viewer"
+         ],
+         "country": ""
+        },
+        {
+         "label": "Dashboards",
+         "link": "/main-sidebar/report-options/dashboards/manufacturing",
+         "hint": "Dashboards made of report cards – design your own and make it the default",
+         "perms": [
+          "mfg_manager",
+          "mfg_planner",
+          "mfg_operator",
+          "mfg_viewer"
+         ],
+         "country": ""
+        }
+       ]
+      },
+      {
        "title": "Manufacturing",
        "items": [
+        {
+         "label": "Component allocation",
+         "link": "/main-sidebar/report-options/r/mfg-allocation",
+         "hint": "",
+         "perms": [
+          "mfg_manager",
+          "mfg_planner",
+          "mfg_operator",
+          "mfg_viewer"
+         ],
+         "country": ""
+        },
+        {
+         "label": "Machine reliability (MTBF / MTTR)",
+         "link": "/main-sidebar/report-options/r/mfg-reliability",
+         "hint": "",
+         "perms": [
+          "mfg_manager",
+          "mfg_planner",
+          "mfg_operator",
+          "mfg_viewer"
+         ],
+         "country": ""
+        },
+        {
+         "label": "Work centre calendar",
+         "link": "/main-sidebar/report-options/r/mfg-calendar",
+         "hint": "",
+         "perms": [
+          "mfg_manager",
+          "mfg_planner",
+          "mfg_operator",
+          "mfg_viewer"
+         ],
+         "country": ""
+        },
+        {
+         "label": "Quality alerts",
+         "link": "/main-sidebar/report-options/r/mfg-alerts",
+         "hint": "",
+         "perms": [
+          "mfg_manager",
+          "mfg_planner",
+          "mfg_operator",
+          "mfg_viewer"
+         ],
+         "country": ""
+        },
+        {
+         "label": "Inspections and non-conformances",
+         "link": "/main-sidebar/report-options/r/mfg-quality",
+         "hint": "",
+         "perms": [
+          "mfg_manager",
+          "mfg_planner",
+          "mfg_operator",
+          "mfg_viewer"
+         ],
+         "country": ""
+        },
+        {
+         "label": "Shop floor steps",
+         "link": "/main-sidebar/report-options/r/mfg-steps",
+         "hint": "",
+         "perms": [
+          "mfg_manager",
+          "mfg_planner",
+          "mfg_operator",
+          "mfg_viewer"
+         ],
+         "country": ""
+        },
+        {
+         "label": "Planned against attendance",
+         "link": "/main-sidebar/report-options/r/mfg-planned-actual",
+         "hint": "",
+         "perms": [
+          "mfg_manager",
+          "mfg_planner",
+          "mfg_operator",
+          "mfg_viewer"
+         ],
+         "country": ""
+        },
+        {
+         "label": "Planning by role",
+         "link": "/main-sidebar/report-options/r/mfg-plan-roles",
+         "hint": "",
+         "perms": [
+          "mfg_manager",
+          "mfg_planner",
+          "mfg_operator",
+          "mfg_viewer"
+         ],
+         "country": ""
+        },
         {
          "label": "Production by item",
          "link": "/main-sidebar/report-options/r/mfg-by-item",
@@ -9319,6 +10065,126 @@
           "mfg_viewer"
          ],
          "country": ""
+        },
+        {
+         "label": "MRP planned orders",
+         "link": "/main-sidebar/report-options/r/mfg-mrp",
+         "hint": "",
+         "perms": [
+          "mfg_manager",
+          "mfg_planner",
+          "mfg_operator",
+          "mfg_viewer"
+         ],
+         "country": "feat:manufacturing.mrp"
+        },
+        {
+         "label": "Capacity planning",
+         "link": "/main-sidebar/report-options/r/mfg-capacity",
+         "hint": "",
+         "perms": [
+          "mfg_manager",
+          "mfg_planner",
+          "mfg_operator",
+          "mfg_viewer"
+         ],
+         "country": ""
+        },
+        {
+         "label": "Shop floor schedule (Gantt)",
+         "link": "/main-sidebar/report-options/r/mfg-schedule",
+         "hint": "",
+         "perms": [
+          "mfg_manager",
+          "mfg_planner",
+          "mfg_operator",
+          "mfg_viewer"
+         ],
+         "country": "feat:manufacturing.schedule"
+        },
+        {
+         "label": "Master production schedule",
+         "link": "/main-sidebar/report-options/r/mfg-mps",
+         "hint": "",
+         "perms": [
+          "mfg_manager",
+          "mfg_planner",
+          "mfg_operator",
+          "mfg_viewer"
+         ],
+         "country": "feat:manufacturing.mps"
+        },
+        {
+         "label": "Sales and operations plan",
+         "link": "/main-sidebar/report-options/r/mfg-sop",
+         "hint": "",
+         "perms": [
+          "mfg_manager",
+          "mfg_planner",
+          "mfg_operator",
+          "mfg_viewer"
+         ],
+         "country": ""
+        },
+        {
+         "label": "Multi-level bill",
+         "link": "/main-sidebar/report-options/r/mfg-bom-tree",
+         "hint": "",
+         "perms": [
+          "mfg_manager",
+          "mfg_planner",
+          "mfg_operator",
+          "mfg_viewer"
+         ],
+         "country": ""
+        },
+        {
+         "label": "Where used",
+         "link": "/main-sidebar/report-options/r/mfg-where-used",
+         "hint": "",
+         "perms": [
+          "mfg_manager",
+          "mfg_planner",
+          "mfg_operator",
+          "mfg_viewer"
+         ],
+         "country": ""
+        },
+        {
+         "label": "Co-product cost split",
+         "link": "/main-sidebar/report-options/r/mfg-coproducts",
+         "hint": "",
+         "perms": [
+          "mfg_manager",
+          "mfg_planner",
+          "mfg_operator",
+          "mfg_viewer"
+         ],
+         "country": "feat:manufacturing.co_products"
+        },
+        {
+         "label": "Overall equipment effectiveness (OEE)",
+         "link": "/main-sidebar/report-options/r/mfg-oee",
+         "hint": "",
+         "perms": [
+          "mfg_manager",
+          "mfg_planner",
+          "mfg_operator",
+          "mfg_viewer"
+         ],
+         "country": "feat:manufacturing.machines"
+        },
+        {
+         "label": "Tool life",
+         "link": "/main-sidebar/report-options/r/mfg-tools",
+         "hint": "",
+         "perms": [
+          "mfg_manager",
+          "mfg_planner",
+          "mfg_operator",
+          "mfg_viewer"
+         ],
+         "country": "feat:manufacturing.tools"
         }
        ]
       }
@@ -9420,6 +10286,45 @@
          "country": "feat:purchase.rfq"
         },
         {
+         "label": "Sealed tenders",
+         "link": "/main-sidebar/zeo-purchase/r/tender",
+         "hint": "",
+         "perms": [
+          "pur_manager",
+          "pur_buyer",
+          "pur_requester",
+          "pur_ap",
+          "pur_viewer"
+         ],
+         "country": "feat:purchase.tenders"
+        },
+        {
+         "label": "Supplier agreements",
+         "link": "/main-sidebar/zeo-purchase/r/suppagreement",
+         "hint": "",
+         "perms": [
+          "pur_manager",
+          "pur_buyer",
+          "pur_requester",
+          "pur_ap",
+          "pur_viewer"
+         ],
+         "country": "feat:purchase.agreements"
+        },
+        {
+         "label": "Supplier onboarding",
+         "link": "/main-sidebar/zeo-purchase/r/supplierprofile",
+         "hint": "",
+         "perms": [
+          "pur_manager",
+          "pur_buyer",
+          "pur_requester",
+          "pur_ap",
+          "pur_viewer"
+         ],
+         "country": "feat:purchase.onboarding"
+        },
+        {
          "label": "Purchase orders",
          "link": "/main-sidebar/zeo-purchase/r/order",
          "hint": "",
@@ -9513,6 +10418,32 @@
          "country": ""
         },
         {
+         "label": "Shipping notices",
+         "link": "/main-sidebar/zeo-purchase/r/asn",
+         "hint": "",
+         "perms": [
+          "pur_manager",
+          "pur_buyer",
+          "pur_requester",
+          "pur_ap",
+          "pur_viewer"
+         ],
+         "country": "feat:purchase.asn"
+        },
+        {
+         "label": "Import shipments",
+         "link": "/main-sidebar/zeo-purchase/r/shipment",
+         "hint": "",
+         "perms": [
+          "pur_manager",
+          "pur_buyer",
+          "pur_requester",
+          "pur_ap",
+          "pur_viewer"
+         ],
+         "country": "feat:purchase.shipments"
+        },
+        {
          "label": "Supplier bills",
          "link": "/main-sidebar/zeo-purchase/r/bill",
          "hint": "",
@@ -9524,6 +10455,19 @@
           "pur_viewer"
          ],
          "country": ""
+        },
+        {
+         "label": "Payment runs",
+         "link": "/main-sidebar/zeo-purchase/r/payrun",
+         "hint": "",
+         "perms": [
+          "pur_manager",
+          "pur_buyer",
+          "pur_requester",
+          "pur_ap",
+          "pur_viewer"
+         ],
+         "country": "feat:purchase.payment_runs"
         },
         {
          "label": "Supplier returns",
@@ -9549,6 +10493,37 @@
      "perms": [],
      "country": "",
      "sections": [
+      {
+       "title": "Overview",
+       "items": [
+        {
+         "label": "Reports home",
+         "link": "/main-sidebar/report-options/home/purchase",
+         "hint": "Every report of the app by section – search, favourites and recently run",
+         "perms": [
+          "pur_manager",
+          "pur_buyer",
+          "pur_requester",
+          "pur_ap",
+          "pur_viewer"
+         ],
+         "country": ""
+        },
+        {
+         "label": "Dashboards",
+         "link": "/main-sidebar/report-options/dashboards/purchase",
+         "hint": "Dashboards made of report cards – design your own and make it the default",
+         "perms": [
+          "pur_manager",
+          "pur_buyer",
+          "pur_requester",
+          "pur_ap",
+          "pur_viewer"
+         ],
+         "country": ""
+        }
+       ]
+      },
       {
        "title": "Purchase",
        "items": [
@@ -9638,6 +10613,123 @@
           "pur_viewer"
          ],
          "country": ""
+        },
+        {
+         "label": "Spend analysis",
+         "link": "/main-sidebar/report-options/r/pur-spend",
+         "hint": "",
+         "perms": [
+          "pur_manager",
+          "pur_buyer",
+          "pur_requester",
+          "pur_ap",
+          "pur_viewer"
+         ],
+         "country": ""
+        },
+        {
+         "label": "Supplier scorecard",
+         "link": "/main-sidebar/report-options/r/pur-scorecard",
+         "hint": "",
+         "perms": [
+          "pur_manager",
+          "pur_buyer",
+          "pur_requester",
+          "pur_ap",
+          "pur_viewer"
+         ],
+         "country": ""
+        },
+        {
+         "label": "Received not billed against the ledger",
+         "link": "/main-sidebar/report-options/r/pur-grni-tie",
+         "hint": "",
+         "perms": [
+          "pur_manager",
+          "pur_buyer",
+          "pur_requester",
+          "pur_ap",
+          "pur_viewer"
+         ],
+         "country": ""
+        },
+        {
+         "label": "Import shipments",
+         "link": "/main-sidebar/report-options/r/pur-shipments",
+         "hint": "",
+         "perms": [
+          "pur_manager",
+          "pur_buyer",
+          "pur_requester",
+          "pur_ap",
+          "pur_viewer"
+         ],
+         "country": "feat:purchase.shipments"
+        },
+        {
+         "label": "Bills on hold or disputed",
+         "link": "/main-sidebar/report-options/r/pur-held-bills",
+         "hint": "",
+         "perms": [
+          "pur_manager",
+          "pur_buyer",
+          "pur_requester",
+          "pur_ap",
+          "pur_viewer"
+         ],
+         "country": "feat:purchase.bill_control"
+        },
+        {
+         "label": "Supplier documents expiring",
+         "link": "/main-sidebar/report-options/r/pur-supplier-docs",
+         "hint": "",
+         "perms": [
+          "pur_manager",
+          "pur_buyer",
+          "pur_requester",
+          "pur_ap",
+          "pur_viewer"
+         ],
+         "country": "feat:purchase.onboarding"
+        },
+        {
+         "label": "Supplier agreements",
+         "link": "/main-sidebar/report-options/r/pur-agreements",
+         "hint": "",
+         "perms": [
+          "pur_manager",
+          "pur_buyer",
+          "pur_requester",
+          "pur_ap",
+          "pur_viewer"
+         ],
+         "country": "feat:purchase.agreements"
+        },
+        {
+         "label": "Order amendments",
+         "link": "/main-sidebar/report-options/r/pur-amendments",
+         "hint": "",
+         "perms": [
+          "pur_manager",
+          "pur_buyer",
+          "pur_requester",
+          "pur_ap",
+          "pur_viewer"
+         ],
+         "country": "feat:purchase.amendments"
+        },
+        {
+         "label": "Tenders",
+         "link": "/main-sidebar/report-options/r/pur-tenders",
+         "hint": "",
+         "perms": [
+          "pur_manager",
+          "pur_buyer",
+          "pur_requester",
+          "pur_ap",
+          "pur_viewer"
+         ],
+         "country": "feat:purchase.tenders"
         }
        ]
       }
@@ -9665,6 +10757,15 @@
           "pur_viewer"
          ],
          "country": "feat:purchase.supplier_prices"
+        },
+        {
+         "label": "Approval matrix",
+         "link": "/main-sidebar/zeo-purchase/r/approvalrule",
+         "hint": "",
+         "perms": [
+          "pur_manager"
+         ],
+         "country": "feat:purchase.approval_matrix"
         },
         {
          "label": "Upload a supplier price list",
@@ -9718,6 +10819,2971 @@
          "hint": "Bill policy, match tolerances, approval amounts, default warehouse",
          "perms": [
           "pur_manager"
+         ],
+         "country": ""
+        }
+       ]
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "title": "POS",
+   "suite": "pos",
+   "apps": [
+    {
+     "key": "po-home",
+     "label": "POS home",
+     "link": "",
+     "perms": [],
+     "country": "",
+     "sections": [
+      {
+       "title": "Overview",
+       "items": [
+        {
+         "label": "POS dashboard",
+         "link": "/main-sidebar/zeo-pos/home",
+         "hint": "Sales today, receipts, average bill, open shifts, shifts to post, registers not synced, alerts",
+         "perms": [],
+         "country": ""
+        },
+        {
+         "label": "Open the till",
+         "link": "/main-sidebar/zeo-pos/till",
+         "hint": "Full screen – five layouts and five themes, English and Arabic, works offline",
+         "perms": [
+          "pos_manager",
+          "pos_supervisor",
+          "pos_cashier"
+         ],
+         "country": ""
+        },
+        {
+         "label": "Kitchen screen",
+         "link": "/main-sidebar/zeo-pos/kds",
+         "hint": "The tickets of a kitchen station (restaurant)",
+         "perms": [
+          "pos_manager",
+          "pos_supervisor",
+          "pos_cashier",
+          "pos_viewer"
+         ],
+         "country": "feat:pos.restaurant"
+        },
+        {
+         "label": "Store handheld",
+         "link": "/main-sidebar/zeo-pos/handheld",
+         "hint": "Stock counts, receiving transfers and price checks on a phone or handheld",
+         "perms": [
+          "pos_manager",
+          "pos_supervisor",
+          "pos_cashier",
+          "pos_viewer"
+         ],
+         "country": "feat:pos.handheld"
+        },
+        {
+         "label": "Drive-through lane",
+         "link": "/main-sidebar/zeo-pos/drive",
+         "hint": "The cars with their orders and waiting times: ordering, pay window, pickup window",
+         "perms": [
+          "pos_manager",
+          "pos_supervisor",
+          "pos_cashier",
+          "pos_viewer"
+         ],
+         "country": "feat:pos.drive"
+        }
+       ]
+      }
+     ]
+    },
+    {
+     "key": "po-selling",
+     "label": "Selling",
+     "link": "",
+     "perms": [],
+     "country": "",
+     "sections": [
+      {
+       "title": "The counter",
+       "items": [
+        {
+         "label": "Receipts",
+         "link": "/main-sidebar/zeo-pos/r/sale",
+         "hint": "Every sale and return of every register",
+         "perms": [
+          "pos_manager",
+          "pos_supervisor",
+          "pos_cashier",
+          "pos_viewer"
+         ],
+         "country": ""
+        },
+        {
+         "label": "Returns",
+         "link": "/main-sidebar/zeo-pos/r/sale?kind=return",
+         "hint": "",
+         "perms": [
+          "pos_manager",
+          "pos_supervisor",
+          "pos_cashier",
+          "pos_viewer"
+         ],
+         "country": ""
+        },
+        {
+         "label": "Parked bills and layaways",
+         "link": "/main-sidebar/zeo-pos/r/sale?status=parked",
+         "hint": "",
+         "perms": [
+          "pos_manager",
+          "pos_supervisor",
+          "pos_cashier",
+          "pos_viewer"
+         ],
+         "country": ""
+        },
+        {
+         "label": "Customer orders",
+         "link": "/main-sidebar/zeo-pos/r/sale?status=order",
+         "hint": "Deliver later, ship from the warehouse, click and collect",
+         "perms": [
+          "pos_manager",
+          "pos_supervisor",
+          "pos_cashier",
+          "pos_viewer"
+         ],
+         "country": ""
+        },
+        {
+         "label": "Shifts (X / Z)",
+         "link": "/main-sidebar/zeo-pos/r/shift",
+         "hint": "Float, paid in and out, the cash count, posting to Accounting",
+         "perms": [
+          "pos_manager",
+          "pos_supervisor",
+          "pos_cashier",
+          "pos_viewer"
+         ],
+         "country": ""
+        },
+        {
+         "label": "Shifts to post",
+         "link": "/main-sidebar/zeo-pos/r/shift?status=closed",
+         "hint": "",
+         "perms": [
+          "pos_manager"
+         ],
+         "country": ""
+        },
+        {
+         "label": "Gift cards and store credit",
+         "link": "/main-sidebar/zeo-pos/r/giftcard",
+         "hint": "",
+         "perms": [
+          "pos_manager",
+          "pos_supervisor",
+          "pos_cashier",
+          "pos_viewer"
+         ],
+         "country": "feat:pos.giftcards"
+        },
+        {
+         "label": "Tax invoice requests",
+         "link": "/main-sidebar/zeo-pos/r/invoicerequest",
+         "hint": "Asked by customers from the QR code on the receipt",
+         "perms": [
+          "pos_manager",
+          "pos_supervisor",
+          "pos_cashier",
+          "pos_viewer"
+         ],
+         "country": "feat:pos.invoice_qr"
+        },
+        {
+         "label": "Customers",
+         "link": "/main-sidebar/zeo-masters/r/partner",
+         "hint": "",
+         "perms": [
+          "pos_manager",
+          "pos_supervisor",
+          "pos_cashier",
+          "pos_viewer",
+          "mst_manager",
+          "mst_viewer"
+         ],
+         "country": ""
+        }
+       ]
+      },
+      {
+       "title": "Counter services",
+       "items": [
+        {
+         "label": "Repairs",
+         "link": "/main-sidebar/zeo-pos/r/repair",
+         "hint": "Items left at the counter for repair: slip, estimate, status, deposit, collection",
+         "perms": [
+          "pos_manager",
+          "pos_supervisor",
+          "pos_cashier",
+          "pos_viewer"
+         ],
+         "country": "feat:pos.repairs"
+        },
+        {
+         "label": "Events and tickets",
+         "link": "/main-sidebar/zeo-pos/r/ticketevent",
+         "hint": "Tickets sold at the till, checked once at the door",
+         "perms": [
+          "pos_manager",
+          "pos_supervisor",
+          "pos_cashier",
+          "pos_viewer"
+         ],
+         "country": "feat:pos.tickets"
+        },
+        {
+         "label": "Extended warranties",
+         "link": "/main-sidebar/zeo-pos/r/warrantyplan",
+         "hint": "Plans sold with serial-numbered items",
+         "perms": [
+          "pos_manager",
+          "pos_supervisor",
+          "pos_cashier",
+          "pos_viewer"
+         ],
+         "country": "feat:pos.warranty"
+        },
+        {
+         "label": "Alerts (unusual activity)",
+         "link": "/main-sidebar/zeo-pos/r/posalert",
+         "hint": "Voids, drawer openings, lines taken off, refunds, discounts, closings above the limit",
+         "perms": [
+          "pos_manager"
+         ],
+         "country": "feat:pos.alerts"
+        },
+        {
+         "label": "Customer display pictures",
+         "link": "/main-sidebar/zeo-pos/r/displayslide",
+         "hint": "Offers and the brand on the customer screen while no bill is open",
+         "perms": [
+          "pos_manager",
+          "pos_supervisor",
+          "pos_cashier",
+          "pos_viewer"
+         ],
+         "country": "feat:pos.display"
+        }
+       ]
+      },
+      {
+       "title": "Store stock",
+       "items": [
+        {
+         "label": "Store items (levels, markdowns)",
+         "link": "/main-sidebar/zeo-pos/r/storeitem",
+         "hint": "",
+         "perms": [
+          "pos_manager",
+          "pos_supervisor",
+          "pos_cashier",
+          "pos_viewer"
+         ],
+         "country": "feat:pos.store_stock"
+        },
+        {
+         "label": "Stock requests",
+         "link": "/main-sidebar/zeo-pos/r/replenish",
+         "hint": "",
+         "perms": [
+          "pos_manager",
+          "pos_supervisor",
+          "pos_cashier",
+          "pos_viewer"
+         ],
+         "country": "feat:pos.store_stock"
+        },
+        {
+         "label": "Barcode labels",
+         "link": "/main-sidebar/zeo-pos/labels",
+         "hint": "Shelf and product labels – chosen items, a goods receipt or price changes; label printers by WiFi or Bluetooth",
+         "perms": [
+          "pos_manager",
+          "pos_supervisor",
+          "pos_cashier",
+          "pos_viewer"
+         ],
+         "country": ""
+        },
+        {
+         "label": "Wastage",
+         "link": "/main-sidebar/zeo-pos/r/wastage",
+         "hint": "",
+         "perms": [
+          "pos_manager",
+          "pos_supervisor",
+          "pos_cashier",
+          "pos_viewer"
+         ],
+         "country": "feat:pos.restaurant"
+        },
+        {
+         "label": "Stock counts and transfers (Inventory)",
+         "link": "/main-sidebar/zeo-inventory/r/doc",
+         "hint": "",
+         "perms": [
+          "inv_manager",
+          "inv_storekeeper",
+          "inv_viewer"
+         ],
+         "country": ""
+        }
+       ]
+      }
+     ]
+    },
+    {
+     "key": "po-restaurant",
+     "label": "Restaurant",
+     "link": "",
+     "perms": [],
+     "country": "",
+     "sections": [
+      {
+       "title": "Food and beverage",
+       "items": [
+        {
+         "label": "Floors and tables",
+         "link": "/main-sidebar/zeo-pos/r/floor",
+         "hint": "",
+         "perms": [
+          "pos_manager",
+          "pos_supervisor",
+          "pos_cashier",
+          "pos_viewer"
+         ],
+         "country": "feat:pos.restaurant"
+        },
+        {
+         "label": "Kitchen stations (KOT and KDS)",
+         "link": "/main-sidebar/zeo-pos/r/station",
+         "hint": "Category-wise routing: each station its categories, KOT printer and kitchen screen",
+         "perms": [
+          "pos_manager",
+          "pos_supervisor",
+          "pos_cashier",
+          "pos_viewer"
+         ],
+         "country": "feat:pos.restaurant"
+        },
+        {
+         "label": "Kitchen tickets",
+         "link": "/main-sidebar/zeo-pos/r/ticket",
+         "hint": "",
+         "perms": [
+          "pos_manager",
+          "pos_supervisor",
+          "pos_cashier",
+          "pos_viewer"
+         ],
+         "country": "feat:pos.restaurant"
+        },
+        {
+         "label": "Modifiers",
+         "link": "/main-sidebar/zeo-pos/r/modifier",
+         "hint": "",
+         "perms": [
+          "pos_manager",
+          "pos_supervisor",
+          "pos_cashier",
+          "pos_viewer"
+         ],
+         "country": "feat:pos.restaurant"
+        },
+        {
+         "label": "Combos",
+         "link": "/main-sidebar/zeo-pos/r/combo",
+         "hint": "",
+         "perms": [
+          "pos_manager",
+          "pos_supervisor",
+          "pos_cashier",
+          "pos_viewer"
+         ],
+         "country": "feat:pos.restaurant"
+        },
+        {
+         "label": "Drivers",
+         "link": "/main-sidebar/zeo-pos/r/driver",
+         "hint": "",
+         "perms": [
+          "pos_manager",
+          "pos_supervisor",
+          "pos_cashier",
+          "pos_viewer"
+         ],
+         "country": "feat:pos.restaurant"
+        },
+        {
+         "label": "Reservations and waitlist",
+         "link": "/main-sidebar/zeo-pos/r/reservation",
+         "hint": "",
+         "perms": [
+          "pos_manager",
+          "pos_supervisor",
+          "pos_cashier",
+          "pos_viewer"
+         ],
+         "country": "feat:pos.reservations"
+        },
+        {
+         "label": "Menus by time of day",
+         "link": "/main-sidebar/zeo-pos/r/menuschedule",
+         "hint": "",
+         "perms": [
+          "pos_manager",
+          "pos_supervisor",
+          "pos_cashier",
+          "pos_viewer"
+         ],
+         "country": "feat:pos.kitchen_plus"
+        },
+        {
+         "label": "Brands (one kitchen)",
+         "link": "/main-sidebar/zeo-pos/r/brand",
+         "hint": "",
+         "perms": [
+          "pos_manager",
+          "pos_supervisor",
+          "pos_cashier",
+          "pos_viewer"
+         ],
+         "country": "feat:pos.brands"
+        },
+        {
+         "label": "Calories and allergens",
+         "link": "/main-sidebar/zeo-pos/r/menuinfo",
+         "hint": "",
+         "perms": [
+          "pos_manager",
+          "pos_supervisor",
+          "pos_cashier",
+          "pos_viewer"
+         ],
+         "country": "feat:pos.online"
+        },
+        {
+         "label": "Recipes (bills of materials)",
+         "link": "/main-sidebar/zeo-manufacturing/r/bom",
+         "hint": "",
+         "perms": [
+          "mfg_manager",
+          "mfg_planner",
+          "mfg_viewer"
+         ],
+         "country": "feat:pos.restaurant"
+        }
+       ]
+      }
+     ]
+    },
+    {
+     "key": "po-growth",
+     "label": "Growth",
+     "link": "",
+     "perms": [],
+     "country": "",
+     "sections": [
+      {
+       "title": "Customers and stores",
+       "items": [
+        {
+         "label": "Promotions",
+         "link": "/main-sidebar/zeo-pos/r/promotion",
+         "hint": "Mix and match, buy X get Y, bundles, happy hour, coupons",
+         "perms": [
+          "pos_manager",
+          "pos_supervisor",
+          "pos_cashier",
+          "pos_viewer"
+         ],
+         "country": "feat:pos.promotions"
+        },
+        {
+         "label": "Loyalty members",
+         "link": "/main-sidebar/zeo-pos/r/member",
+         "hint": "",
+         "perms": [
+          "pos_manager",
+          "pos_supervisor",
+          "pos_cashier",
+          "pos_viewer"
+         ],
+         "country": "feat:pos.loyalty"
+        },
+        {
+         "label": "Loyalty tiers",
+         "link": "/main-sidebar/zeo-pos/r/tier",
+         "hint": "",
+         "perms": [
+          "pos_manager",
+          "pos_supervisor",
+          "pos_cashier",
+          "pos_viewer"
+         ],
+         "country": "feat:pos.loyalty"
+        },
+        {
+         "label": "Vouchers",
+         "link": "/main-sidebar/zeo-pos/r/voucher",
+         "hint": "",
+         "perms": [
+          "pos_manager",
+          "pos_supervisor",
+          "pos_cashier",
+          "pos_viewer"
+         ],
+         "country": "feat:pos.loyalty"
+        },
+        {
+         "label": "Customer feedback",
+         "link": "/main-sidebar/zeo-pos/r/feedback",
+         "hint": "",
+         "perms": [
+          "pos_manager",
+          "pos_supervisor",
+          "pos_cashier",
+          "pos_viewer"
+         ],
+         "country": "feat:pos.loyalty"
+        },
+        {
+         "label": "Store groups and franchises",
+         "link": "/main-sidebar/zeo-pos/r/group",
+         "hint": "",
+         "perms": [
+          "pos_manager"
+         ],
+         "country": "feat:pos.multistore"
+        },
+        {
+         "label": "Providers (integrations)",
+         "link": "/main-sidebar/zeo-pos/r/provider",
+         "hint": "Card terminals, Tabby, Tamara, delivery apps, Shopify, WooCommerce – off until confirmed",
+         "perms": [
+          "pos_manager"
+         ],
+         "country": "feat:pos.providers"
+        }
+       ]
+      }
+     ]
+    },
+    {
+     "key": "po-staff",
+     "label": "Staff",
+     "link": "",
+     "perms": [],
+     "country": "",
+     "sections": [
+      {
+       "title": "Cashiers",
+       "items": [
+        {
+         "label": "Cashiers and PINs",
+         "link": "/main-sidebar/zeo-pos/r/cashier",
+         "hint": "",
+         "perms": [
+          "pos_manager",
+          "pos_supervisor"
+         ],
+         "country": ""
+        },
+        {
+         "label": "Commission (Payroll)",
+         "link": "/main-sidebar/zeo-pos/r/commission",
+         "hint": "",
+         "perms": [
+          "pos_manager"
+         ],
+         "country": "feat:pos.commission"
+        }
+       ]
+      }
+     ]
+    },
+    {
+     "key": "po-reports",
+     "label": "Reports",
+     "link": "",
+     "perms": [],
+     "country": "",
+     "sections": [
+      {
+       "title": "Overview",
+       "items": [
+        {
+         "label": "Reports home",
+         "link": "/main-sidebar/report-options/home/pos",
+         "hint": "Every report of the app by section – search, favourites and recently run",
+         "perms": [
+          "pos_manager",
+          "pos_supervisor",
+          "pos_cashier",
+          "pos_viewer"
+         ],
+         "country": ""
+        },
+        {
+         "label": "Dashboards",
+         "link": "/main-sidebar/report-options/dashboards/pos",
+         "hint": "Dashboards made of report cards – design your own and make it the default",
+         "perms": [
+          "pos_manager",
+          "pos_supervisor",
+          "pos_cashier",
+          "pos_viewer"
+         ],
+         "country": ""
+        }
+       ]
+      },
+      {
+       "title": "POS",
+       "items": [
+        {
+         "label": "Sales by day",
+         "link": "/main-sidebar/report-options/r/pos-day",
+         "hint": "",
+         "perms": [
+          "pos_manager",
+          "pos_supervisor",
+          "pos_cashier",
+          "pos_viewer"
+         ],
+         "country": ""
+        },
+        {
+         "label": "Sales by hour",
+         "link": "/main-sidebar/report-options/r/pos-hour",
+         "hint": "",
+         "perms": [
+          "pos_manager",
+          "pos_supervisor",
+          "pos_cashier",
+          "pos_viewer"
+         ],
+         "country": ""
+        },
+        {
+         "label": "Sales by store",
+         "link": "/main-sidebar/report-options/r/pos-store",
+         "hint": "",
+         "perms": [
+          "pos_manager",
+          "pos_supervisor",
+          "pos_cashier",
+          "pos_viewer"
+         ],
+         "country": ""
+        },
+        {
+         "label": "Sales by cashier",
+         "link": "/main-sidebar/report-options/r/pos-cashier",
+         "hint": "",
+         "perms": [
+          "pos_manager",
+          "pos_supervisor"
+         ],
+         "country": ""
+        },
+        {
+         "label": "Sales by item",
+         "link": "/main-sidebar/report-options/r/pos-item",
+         "hint": "",
+         "perms": [
+          "pos_manager",
+          "pos_supervisor",
+          "pos_cashier",
+          "pos_viewer"
+         ],
+         "country": ""
+        },
+        {
+         "label": "Sales by category",
+         "link": "/main-sidebar/report-options/r/pos-category",
+         "hint": "",
+         "perms": [
+          "pos_manager",
+          "pos_supervisor",
+          "pos_cashier",
+          "pos_viewer"
+         ],
+         "country": ""
+        },
+        {
+         "label": "Payment mix",
+         "link": "/main-sidebar/report-options/r/pos-payments",
+         "hint": "",
+         "perms": [
+          "pos_manager",
+          "pos_supervisor"
+         ],
+         "country": ""
+        },
+        {
+         "label": "Voids, no-sales and approvals",
+         "link": "/main-sidebar/report-options/r/pos-exceptions",
+         "hint": "",
+         "perms": [
+          "pos_manager",
+          "pos_supervisor"
+         ],
+         "country": ""
+        },
+        {
+         "label": "Returns",
+         "link": "/main-sidebar/report-options/r/pos-returns",
+         "hint": "",
+         "perms": [
+          "pos_manager",
+          "pos_supervisor"
+         ],
+         "country": ""
+        },
+        {
+         "label": "Z reports and cash",
+         "link": "/main-sidebar/report-options/r/pos-z",
+         "hint": "",
+         "perms": [
+          "pos_manager",
+          "pos_supervisor"
+         ],
+         "country": ""
+        },
+        {
+         "label": "Gift card liability",
+         "link": "/main-sidebar/report-options/r/pos-giftcards",
+         "hint": "",
+         "perms": [
+          "pos_manager",
+          "pos_supervisor"
+         ],
+         "country": "feat:pos.giftcards"
+        },
+        {
+         "label": "Table turnover",
+         "link": "/main-sidebar/report-options/r/pos-tables",
+         "hint": "",
+         "perms": [
+          "pos_manager",
+          "pos_supervisor",
+          "pos_cashier",
+          "pos_viewer"
+         ],
+         "country": "feat:pos.restaurant"
+        },
+        {
+         "label": "Kitchen times",
+         "link": "/main-sidebar/report-options/r/pos-kitchen",
+         "hint": "",
+         "perms": [
+          "pos_manager",
+          "pos_supervisor",
+          "pos_cashier",
+          "pos_viewer"
+         ],
+         "country": "feat:pos.restaurant"
+        },
+        {
+         "label": "Menu engineering",
+         "link": "/main-sidebar/report-options/r/pos-menu",
+         "hint": "",
+         "perms": [
+          "pos_manager",
+          "pos_supervisor"
+         ],
+         "country": "feat:pos.restaurant"
+        },
+        {
+         "label": "Stores combined",
+         "link": "/main-sidebar/report-options/r/pos-stores",
+         "hint": "",
+         "perms": [
+          "pos_manager",
+          "pos_supervisor"
+         ],
+         "country": "feat:pos.multistore"
+        },
+        {
+         "label": "Loyalty members",
+         "link": "/main-sidebar/report-options/r/pos-loyalty",
+         "hint": "",
+         "perms": [
+          "pos_manager",
+          "pos_supervisor"
+         ],
+         "country": "feat:pos.loyalty"
+        },
+        {
+         "label": "Product mix",
+         "link": "/main-sidebar/report-options/r/pos-mix",
+         "hint": "",
+         "perms": [
+          "pos_manager",
+          "pos_supervisor"
+         ],
+         "country": ""
+        },
+        {
+         "label": "Forecast reorder",
+         "link": "/main-sidebar/report-options/r/pos-forecast",
+         "hint": "",
+         "perms": [
+          "pos_manager",
+          "pos_supervisor"
+         ],
+         "country": "feat:pos.forecast"
+        },
+        {
+         "label": "Sales by brand",
+         "link": "/main-sidebar/report-options/r/pos-brands",
+         "hint": "",
+         "perms": [
+          "pos_manager",
+          "pos_supervisor"
+         ],
+         "country": "feat:pos.brands"
+        },
+        {
+         "label": "Answers to the prompts",
+         "link": "/main-sidebar/report-options/r/pos-answers",
+         "hint": "",
+         "perms": [
+          "pos_manager",
+          "pos_supervisor"
+         ],
+         "country": "feat:pos.prompts"
+        }
+       ]
+      }
+     ]
+    },
+    {
+     "key": "po-setup",
+     "label": "Setup",
+     "link": "",
+     "perms": [],
+     "country": "",
+     "sections": [
+      {
+       "title": "Stores",
+       "items": [
+        {
+         "label": "Stores",
+         "link": "/main-sidebar/zeo-pos/r/store",
+         "hint": "Warehouse, price list, emirate, till cash and safe in Accounting",
+         "perms": [
+          "pos_manager",
+          "pos_supervisor",
+          "pos_cashier",
+          "pos_viewer"
+         ],
+         "country": ""
+        },
+        {
+         "label": "Registers",
+         "link": "/main-sidebar/zeo-pos/r/register",
+         "hint": "Layout, theme, receipt series, printer, drawer, scanner, scale, card terminal",
+         "perms": [
+          "pos_manager",
+          "pos_supervisor",
+          "pos_cashier",
+          "pos_viewer"
+         ],
+         "country": ""
+        },
+        {
+         "label": "Payment methods",
+         "link": "/main-sidebar/zeo-pos/r/method",
+         "hint": "",
+         "perms": [
+          "pos_manager",
+          "pos_supervisor",
+          "pos_cashier",
+          "pos_viewer"
+         ],
+         "country": ""
+        },
+        {
+         "label": "POS categories",
+         "link": "/main-sidebar/zeo-pos/r/poscategory",
+         "hint": "How the till, menus and kitchen group items – separate from item categories",
+         "perms": [
+          "pos_manager",
+          "pos_supervisor",
+          "pos_cashier",
+          "pos_viewer"
+         ],
+         "country": ""
+        },
+        {
+         "label": "Order types",
+         "link": "/main-sidebar/zeo-pos/r/ordertype",
+         "hint": "Dine-in, takeaway, delivery, members – own price lists, service charge, pickup times",
+         "perms": [
+          "pos_manager",
+          "pos_supervisor",
+          "pos_cashier",
+          "pos_viewer"
+         ],
+         "country": "feat:pos.order_types"
+        },
+        {
+         "label": "Till button pages",
+         "link": "/main-sidebar/zeo-pos/r/quickkey",
+         "hint": "",
+         "perms": [
+          "pos_manager",
+          "pos_supervisor",
+          "pos_cashier",
+          "pos_viewer"
+         ],
+         "country": "feat:pos.till_pages"
+        },
+        {
+         "label": "Prompts",
+         "link": "/main-sidebar/zeo-pos/r/prompt",
+         "hint": "Questions at the till: survey, reference, ID, age check",
+         "perms": [
+          "pos_manager",
+          "pos_supervisor",
+          "pos_cashier",
+          "pos_viewer"
+         ],
+         "country": "feat:pos.prompts"
+        },
+        {
+         "label": "Reasons",
+         "link": "/main-sidebar/zeo-pos/r/reason",
+         "hint": "Discounts, returns, voids, paid in and out",
+         "perms": [
+          "pos_manager",
+          "pos_supervisor",
+          "pos_cashier",
+          "pos_viewer"
+         ],
+         "country": ""
+        },
+        {
+         "label": "Uploads from registers",
+         "link": "/main-sidebar/zeo-pos/r/batch",
+         "hint": "",
+         "perms": [
+          "pos_manager"
+         ],
+         "country": ""
+        },
+        {
+         "label": "Items",
+         "link": "/main-sidebar/zeo-masters/r/item",
+         "hint": "",
+         "perms": [
+          "pos_manager",
+          "pos_supervisor",
+          "pos_cashier",
+          "pos_viewer",
+          "mst_manager",
+          "mst_viewer"
+         ],
+         "country": ""
+        },
+        {
+         "label": "Features",
+         "link": "/main-sidebar/zeo-pos/setup/features",
+         "hint": "The basics of your industry are on; switch on the rest (restaurant extras, promotions, loyalty, kiosk, order types…)",
+         "perms": [
+          "pos_manager"
+         ],
+         "country": ""
+        },
+        {
+         "label": "POS setup",
+         "link": "/main-sidebar/zeo-pos/setup",
+         "hint": "VAT, receipts, discounts and approvals, returns, blind close, offline limits, alerts, accounts",
+         "perms": [
+          "pos_manager"
+         ],
+         "country": ""
+        }
+       ]
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "title": "Job Costing",
+   "suite": "jobcosting",
+   "apps": [
+    {
+     "key": "jc-home",
+     "label": "Job Costing home",
+     "link": "",
+     "perms": [],
+     "country": "",
+     "sections": [
+      {
+       "title": "Overview",
+       "items": [
+        {
+         "label": "Job Costing dashboard",
+         "link": "/main-sidebar/zeo-job-costing/home",
+         "hint": "Active jobs, contract, billed, cost, committed, forecast margin, jobs at risk",
+         "perms": [],
+         "country": ""
+        }
+       ]
+      }
+     ]
+    },
+    {
+     "key": "jc-jobs",
+     "label": "Jobs",
+     "link": "",
+     "perms": [],
+     "country": "",
+     "sections": [
+      {
+       "title": "Estimating",
+       "items": [
+        {
+         "label": "Estimates",
+         "link": "/main-sidebar/zeo-job-costing/r/estimate",
+         "hint": "Lines with cost lines, price parts, markup and margin",
+         "perms": [
+          "jc_manager",
+          "jc_estimator",
+          "jc_site",
+          "jc_accounts",
+          "jc_viewer"
+         ],
+         "country": ""
+        }
+       ]
+      },
+      {
+       "title": "Jobs",
+       "items": [
+        {
+         "label": "Jobs",
+         "link": "/main-sidebar/zeo-job-costing/r/job",
+         "hint": "Every job with its budget, cost, commitments and margin",
+         "perms": [
+          "jc_manager",
+          "jc_estimator",
+          "jc_site",
+          "jc_accounts",
+          "jc_viewer"
+         ],
+         "country": ""
+        },
+        {
+         "label": "Contracts",
+         "link": "/main-sidebar/zeo-job-costing/r/contract",
+         "hint": "",
+         "perms": [
+          "jc_manager",
+          "jc_estimator",
+          "jc_site",
+          "jc_accounts",
+          "jc_viewer"
+         ],
+         "country": "feat:job-costing.contracts"
+        },
+        {
+         "label": "Work packages",
+         "link": "/main-sidebar/zeo-job-costing/r/package",
+         "hint": "",
+         "perms": [
+          "jc_manager",
+          "jc_estimator",
+          "jc_site",
+          "jc_accounts",
+          "jc_viewer"
+         ],
+         "country": ""
+        },
+        {
+         "label": "Budgets",
+         "link": "/main-sidebar/zeo-job-costing/r/budget",
+         "hint": "",
+         "perms": [
+          "jc_manager",
+          "jc_estimator",
+          "jc_site",
+          "jc_accounts",
+          "jc_viewer"
+         ],
+         "country": ""
+        },
+        {
+         "label": "Budget transfers",
+         "link": "/main-sidebar/zeo-job-costing/r/transfer",
+         "hint": "",
+         "perms": [
+          "jc_manager",
+          "jc_estimator",
+          "jc_site",
+          "jc_accounts",
+          "jc_viewer"
+         ],
+         "country": "feat:job-costing.budget_transfers"
+        },
+        {
+         "label": "Cost entries",
+         "link": "/main-sidebar/zeo-job-costing/r/entry",
+         "hint": "The job cost ledger",
+         "perms": [
+          "jc_manager",
+          "jc_estimator",
+          "jc_site",
+          "jc_accounts",
+          "jc_viewer"
+         ],
+         "country": ""
+        },
+        {
+         "label": "Re-tags",
+         "link": "/main-sidebar/zeo-job-costing/r/retag",
+         "hint": "",
+         "perms": [
+          "jc_manager",
+          "jc_accounts"
+         ],
+         "country": ""
+        }
+       ]
+      },
+      {
+       "title": "Site",
+       "items": [
+        {
+         "label": "Site material requests",
+         "link": "/main-sidebar/zeo-job-costing/r/mreq",
+         "hint": "Site asks, the store issues to the job, the rest goes to Purchase",
+         "perms": [
+          "jc_manager",
+          "jc_estimator",
+          "jc_site",
+          "jc_accounts",
+          "jc_viewer"
+         ],
+         "country": "feat:job-costing.site_requests"
+        },
+        {
+         "label": "Production for jobs",
+         "link": "/main-sidebar/zeo-job-costing/r/production",
+         "hint": "Make lines of the quotation as production orders for the job",
+         "perms": [
+          "jc_manager",
+          "jc_estimator",
+          "jc_site",
+          "jc_accounts",
+          "jc_viewer"
+         ],
+         "country": "feat:job-costing.made_to_order"
+        },
+        {
+         "label": "Task quantities",
+         "link": "/main-sidebar/zeo-job-costing/r/taskqty",
+         "hint": "Planned and done quantities of tasks, rolled up to work package progress",
+         "perms": [
+          "jc_manager",
+          "jc_estimator",
+          "jc_site",
+          "jc_accounts",
+          "jc_viewer"
+         ],
+         "country": "feat:job-costing.task_progress"
+        },
+        {
+         "label": "Delays",
+         "link": "/main-sidebar/zeo-job-costing/r/delay",
+         "hint": "",
+         "perms": [
+          "jc_manager",
+          "jc_estimator",
+          "jc_site",
+          "jc_accounts",
+          "jc_viewer"
+         ],
+         "country": "feat:job-costing.task_progress"
+        }
+       ]
+      },
+      {
+       "title": "Billing and revenue",
+       "items": [
+        {
+         "label": "Progress claims",
+         "link": "/main-sidebar/zeo-job-costing/r/claim",
+         "hint": "Progress, unit price and cost-plus claims to a tax invoice",
+         "perms": [
+          "jc_manager",
+          "jc_estimator",
+          "jc_site",
+          "jc_accounts",
+          "jc_viewer"
+         ],
+         "country": "feat:job-costing.billing_methods"
+        },
+        {
+         "label": "Billing lines",
+         "link": "/main-sidebar/zeo-job-costing/r/billline",
+         "hint": "",
+         "perms": [
+          "jc_manager",
+          "jc_estimator",
+          "jc_site",
+          "jc_accounts",
+          "jc_viewer"
+         ],
+         "country": "feat:job-costing.billing_methods"
+        },
+        {
+         "label": "Retention",
+         "link": "/main-sidebar/zeo-job-costing/r/retention",
+         "hint": "Held on each claim, released against an invoice",
+         "perms": [
+          "jc_manager",
+          "jc_estimator",
+          "jc_site",
+          "jc_accounts",
+          "jc_viewer"
+         ],
+         "country": "feat:job-costing.retention"
+        },
+        {
+         "label": "Retention release schedule",
+         "link": "/main-sidebar/zeo-job-costing/r/retstage",
+         "hint": "Stages such as 50 % at completion, 50 % after the defects period",
+         "perms": [
+          "jc_manager",
+          "jc_estimator",
+          "jc_site",
+          "jc_accounts",
+          "jc_viewer"
+         ],
+         "country": "feat:job-costing.retention_stages"
+        },
+        {
+         "label": "Revenue (% of completion)",
+         "link": "/main-sidebar/zeo-job-costing/r/revenue",
+         "hint": "Simulate, post and reverse; over and under billing; loss provision",
+         "perms": [
+          "jc_manager",
+          "jc_accounts"
+         ],
+         "country": "feat:job-costing.poc_revenue"
+        },
+        {
+         "label": "Job cash flow",
+         "link": "/main-sidebar/zeo-job-costing/r/cashplan",
+         "hint": "Money in and out by month, sent to the cash forecast",
+         "perms": [
+          "jc_manager",
+          "jc_estimator",
+          "jc_site",
+          "jc_accounts",
+          "jc_viewer"
+         ],
+         "country": "feat:job-costing.job_cash_flow"
+        }
+       ]
+      },
+      {
+       "title": "Labour cost",
+       "items": [
+        {
+         "label": "Employee costs",
+         "link": "/main-sidebar/zeo-job-costing/r/empcost",
+         "hint": "Visa, insurance, medical … spread over the months they cover",
+         "perms": [
+          "jc_manager",
+          "jc_accounts"
+         ],
+         "country": "feat:job-costing.loaded_labour"
+        },
+        {
+         "label": "Payroll true-up",
+         "link": "/main-sidebar/zeo-job-costing/r/trueup",
+         "hint": "Approved payroll to the jobs by timesheet hours",
+         "perms": [
+          "jc_manager",
+          "jc_accounts"
+         ],
+         "country": "feat:job-costing.loaded_labour"
+        }
+       ]
+      },
+      {
+       "title": "Contract",
+       "items": [
+        {
+         "label": "Variations",
+         "link": "/main-sidebar/zeo-job-costing/r/variation",
+         "hint": "Customer and subcontract variations – price, cost budget and time",
+         "perms": [
+          "jc_manager",
+          "jc_estimator",
+          "jc_site",
+          "jc_accounts",
+          "jc_viewer"
+         ],
+         "country": "feat:job-costing.variations"
+        },
+        {
+         "label": "Advance payments",
+         "link": "/main-sidebar/zeo-job-costing/r/advance",
+         "hint": "",
+         "perms": [
+          "jc_manager",
+          "jc_accounts"
+         ],
+         "country": "feat:job-costing.advances"
+        },
+        {
+         "label": "Price adjustment",
+         "link": "/main-sidebar/zeo-job-costing/r/pricebase",
+         "hint": "Base and market rates of materials with a threshold",
+         "perms": [
+          "jc_manager",
+          "jc_accounts"
+         ],
+         "country": "feat:job-costing.price_adjustment"
+        },
+        {
+         "label": "Bank guarantees",
+         "link": "/main-sidebar/zeo-job-costing/r/guarantee",
+         "hint": "",
+         "perms": [
+          "jc_manager",
+          "jc_estimator",
+          "jc_site",
+          "jc_accounts",
+          "jc_viewer"
+         ],
+         "country": "feat:job-costing.guarantees"
+        }
+       ]
+      },
+      {
+       "title": "Subcontracts",
+       "items": [
+        {
+         "label": "Subcontractor bids",
+         "link": "/main-sidebar/zeo-job-costing/r/subbid",
+         "hint": "",
+         "perms": [
+          "jc_manager",
+          "jc_estimator",
+          "jc_site",
+          "jc_accounts",
+          "jc_viewer"
+         ],
+         "country": "feat:job-costing.subcontracts"
+        },
+        {
+         "label": "Subcontracts",
+         "link": "/main-sidebar/zeo-job-costing/r/subcontract",
+         "hint": "",
+         "perms": [
+          "jc_manager",
+          "jc_estimator",
+          "jc_site",
+          "jc_accounts",
+          "jc_viewer"
+         ],
+         "country": "feat:job-costing.subcontracts"
+        },
+        {
+         "label": "Subcontractor certificates",
+         "link": "/main-sidebar/zeo-job-costing/r/subcert",
+         "hint": "Certified work less retention, advance and back-charges → the supplier bill",
+         "perms": [
+          "jc_manager",
+          "jc_estimator",
+          "jc_site",
+          "jc_accounts",
+          "jc_viewer"
+         ],
+         "country": "feat:job-costing.subcontracts"
+        },
+        {
+         "label": "Back-charges",
+         "link": "/main-sidebar/zeo-job-costing/r/backcharge",
+         "hint": "",
+         "perms": [
+          "jc_manager",
+          "jc_estimator",
+          "jc_site",
+          "jc_accounts",
+          "jc_viewer"
+         ],
+         "country": "feat:job-costing.subcontracts"
+        }
+       ]
+      },
+      {
+       "title": "Control",
+       "items": [
+        {
+         "label": "Forecasts at completion",
+         "link": "/main-sidebar/zeo-job-costing/r/forecast",
+         "hint": "",
+         "perms": [
+          "jc_manager",
+          "jc_estimator",
+          "jc_site",
+          "jc_accounts",
+          "jc_viewer"
+         ],
+         "country": "feat:job-costing.forecast_ev"
+        },
+        {
+         "label": "Earned value",
+         "link": "/main-sidebar/zeo-job-costing/r/evsnap",
+         "hint": "",
+         "perms": [
+          "jc_manager",
+          "jc_estimator",
+          "jc_site",
+          "jc_accounts",
+          "jc_viewer"
+         ],
+         "country": "feat:job-costing.forecast_ev"
+        },
+        {
+         "label": "Site queries, snags and defects",
+         "link": "/main-sidebar/zeo-job-costing/r/siteticket",
+         "hint": "RFIs with the answer due date, snags, defects – Projects tickets of the job",
+         "perms": [
+          "jc_manager",
+          "jc_estimator",
+          "jc_site",
+          "jc_accounts",
+          "jc_viewer"
+         ],
+         "country": "feat:job-costing.site_tickets"
+        }
+       ]
+      },
+      {
+       "title": "Labour on site",
+       "items": [
+        {
+         "label": "Crews",
+         "link": "/main-sidebar/zeo-job-costing/r/crew",
+         "hint": "Crews with their foreman, site kiosk and competencies",
+         "perms": [
+          "jc_manager",
+          "jc_estimator",
+          "jc_site",
+          "jc_accounts",
+          "jc_viewer"
+         ],
+         "country": "feat:job-costing.site_sheets"
+        },
+        {
+         "label": "Daily site sheets",
+         "link": "/main-sidebar/zeo-job-costing/r/sitesheet",
+         "hint": "Filled from the site kiosk punches: normal, overtime, idle",
+         "perms": [
+          "jc_manager",
+          "jc_estimator",
+          "jc_site",
+          "jc_accounts",
+          "jc_viewer"
+         ],
+         "country": "feat:job-costing.site_sheets"
+        },
+        {
+         "label": "Labour rates",
+         "link": "/main-sidebar/zeo-job-costing/r/labourrate",
+         "hint": "",
+         "perms": [
+          "jc_manager",
+          "jc_accounts"
+         ],
+         "country": "feat:job-costing.labour_rates"
+        },
+        {
+         "label": "Camp and transport",
+         "link": "/main-sidebar/zeo-job-costing/r/shared",
+         "hint": "Spread over the jobs by man-days",
+         "perms": [
+          "jc_manager",
+          "jc_accounts"
+         ],
+         "country": "feat:job-costing.shared_costs"
+        },
+        {
+         "label": "Job cost by unit",
+         "link": "/main-sidebar/zeo-job-costing/r/unitalloc",
+         "hint": "",
+         "perms": [
+          "jc_manager",
+          "jc_accounts"
+         ],
+         "country": "feat:job-costing.unit_costing"
+        }
+       ]
+      },
+      {
+       "title": "Building blocks",
+       "items": [
+        {
+         "label": "Retainers",
+         "link": "/main-sidebar/zeo-job-costing/r/retainer",
+         "hint": "A fixed fee every month or quarter with included hours",
+         "perms": [
+          "jc_manager",
+          "jc_accounts"
+         ],
+         "country": "feat:job-costing.retainers"
+        },
+        {
+         "label": "Pass-through charges",
+         "link": "/main-sidebar/zeo-job-costing/r/passthrough",
+         "hint": "",
+         "perms": [
+          "jc_manager",
+          "jc_accounts"
+         ],
+         "country": "feat:job-costing.pass_through"
+        },
+        {
+         "label": "Resource deployment",
+         "link": "/main-sidebar/zeo-job-costing/r/deployment",
+         "hint": "",
+         "perms": [
+          "jc_manager",
+          "jc_estimator",
+          "jc_site",
+          "jc_accounts",
+          "jc_viewer"
+         ],
+         "country": "feat:job-costing.deployment"
+        },
+        {
+         "label": "Cost accruals",
+         "link": "/main-sidebar/zeo-job-costing/r/accrual",
+         "hint": "",
+         "perms": [
+          "jc_manager",
+          "jc_accounts"
+         ],
+         "country": "feat:job-costing.accruals"
+        },
+        {
+         "label": "Bookings",
+         "link": "/main-sidebar/zeo-job-costing/r/booking",
+         "hint": "Cranes, pumps, rooms – no double booking",
+         "perms": [
+          "jc_manager",
+          "jc_estimator",
+          "jc_site",
+          "jc_accounts",
+          "jc_viewer"
+         ],
+         "country": "feat:job-costing.bookings"
+        },
+        {
+         "label": "Funding sources",
+         "link": "/main-sidebar/zeo-job-costing/r/funding",
+         "hint": "",
+         "perms": [
+          "jc_manager",
+          "jc_accounts"
+         ],
+         "country": "feat:job-costing.funding"
+        },
+        {
+         "label": "Agency labour",
+         "link": "/main-sidebar/zeo-job-costing/r/agency",
+         "hint": "Manpower suppliers' invoices matched to the site sheets",
+         "perms": [
+          "jc_manager",
+          "jc_accounts"
+         ],
+         "country": "feat:job-costing.agency_labour"
+        },
+        {
+         "label": "Manpower plan",
+         "link": "/main-sidebar/zeo-job-costing/r/manpower",
+         "hint": "",
+         "perms": [
+          "jc_manager",
+          "jc_estimator",
+          "jc_site",
+          "jc_accounts",
+          "jc_viewer"
+         ],
+         "country": "feat:job-costing.manpower_plan"
+        }
+       ]
+      },
+      {
+       "title": "Approvals, customers and plans",
+       "items": [
+        {
+         "label": "Approvals",
+         "link": "/main-sidebar/zeo-job-costing/r/approval",
+         "hint": "Estimates, revisions and site material requests waiting for their level",
+         "perms": [
+          "jc_manager",
+          "jc_estimator",
+          "jc_site",
+          "jc_accounts",
+          "jc_viewer"
+         ],
+         "country": "feat:job-costing.approvals"
+        },
+        {
+         "label": "Approval levels",
+         "link": "/main-sidebar/zeo-job-costing/r/applevel",
+         "hint": "Levels by users or role, from an amount, with escalation",
+         "perms": [
+          "jc_manager",
+          "jc_estimator",
+          "jc_site",
+          "jc_accounts",
+          "jc_viewer"
+         ],
+         "country": "feat:job-costing.approvals"
+        },
+        {
+         "label": "Customers of the job",
+         "link": "/main-sidebar/zeo-job-costing/r/jobcustomer",
+         "hint": "Other customers billed on a job",
+         "perms": [
+          "jc_manager",
+          "jc_estimator",
+          "jc_site",
+          "jc_accounts",
+          "jc_viewer"
+         ],
+         "country": "feat:job-costing.several_customers"
+        },
+        {
+         "label": "Monthly budget",
+         "link": "/main-sidebar/zeo-job-costing/r/budgetmonth",
+         "hint": "",
+         "perms": [
+          "jc_manager",
+          "jc_estimator",
+          "jc_site",
+          "jc_accounts",
+          "jc_viewer"
+         ],
+         "country": "feat:job-costing.monthly_budget"
+        },
+        {
+         "label": "Plan templates",
+         "link": "/main-sidebar/zeo-job-costing/r/plan",
+         "hint": "The tasks of a job by industry, with hold points and permits",
+         "perms": [
+          "jc_manager",
+          "jc_estimator",
+          "jc_site",
+          "jc_accounts",
+          "jc_viewer"
+         ],
+         "country": "feat:job-costing.plan_templates"
+        }
+       ]
+      }
+     ]
+    },
+    {
+     "key": "jc-reports",
+     "label": "Reports",
+     "link": "",
+     "perms": [],
+     "country": "",
+     "sections": [
+      {
+       "title": "Overview",
+       "items": [
+        {
+         "label": "Reports home",
+         "link": "/main-sidebar/report-options/home/jobcosting",
+         "hint": "Every report of the app by section – search, favourites and recently run",
+         "perms": [
+          "jc_manager",
+          "jc_estimator",
+          "jc_site",
+          "jc_accounts",
+          "jc_viewer"
+         ],
+         "country": ""
+        },
+        {
+         "label": "Dashboards",
+         "link": "/main-sidebar/report-options/dashboards/jobcosting",
+         "hint": "Dashboards made of report cards – design your own and make it the default",
+         "perms": [
+          "jc_manager",
+          "jc_estimator",
+          "jc_site",
+          "jc_accounts",
+          "jc_viewer"
+         ],
+         "country": ""
+        }
+       ]
+      },
+      {
+       "title": "Job Costing",
+       "items": [
+        {
+         "label": "Job cost and profit",
+         "link": "/main-sidebar/report-options/r/jc-profit",
+         "hint": "",
+         "perms": [
+          "jc_manager",
+          "jc_estimator",
+          "jc_site",
+          "jc_accounts",
+          "jc_viewer"
+         ],
+         "country": ""
+        },
+        {
+         "label": "Cost by type and category",
+         "link": "/main-sidebar/report-options/r/jc-by-category",
+         "hint": "",
+         "perms": [
+          "jc_manager",
+          "jc_estimator",
+          "jc_site",
+          "jc_accounts",
+          "jc_viewer"
+         ],
+         "country": ""
+        },
+        {
+         "label": "Budget against actual",
+         "link": "/main-sidebar/report-options/r/jc-budget",
+         "hint": "",
+         "perms": [
+          "jc_manager",
+          "jc_estimator",
+          "jc_site",
+          "jc_accounts",
+          "jc_viewer"
+         ],
+         "country": ""
+        },
+        {
+         "label": "Work package profitability",
+         "link": "/main-sidebar/report-options/r/jc-packages",
+         "hint": "",
+         "perms": [
+          "jc_manager",
+          "jc_estimator",
+          "jc_site",
+          "jc_accounts",
+          "jc_viewer"
+         ],
+         "country": ""
+        },
+        {
+         "label": "Estimated against actual",
+         "link": "/main-sidebar/report-options/r/jc-est-actual",
+         "hint": "",
+         "perms": [
+          "jc_manager",
+          "jc_estimator",
+          "jc_site",
+          "jc_accounts",
+          "jc_viewer"
+         ],
+         "country": ""
+        },
+        {
+         "label": "Job cost detail",
+         "link": "/main-sidebar/report-options/r/jc-detail",
+         "hint": "",
+         "perms": [
+          "jc_manager",
+          "jc_estimator",
+          "jc_site",
+          "jc_accounts",
+          "jc_viewer"
+         ],
+         "country": ""
+        },
+        {
+         "label": "Job against the general ledger",
+         "link": "/main-sidebar/report-options/r/jc-glcheck",
+         "hint": "",
+         "perms": [
+          "jc_manager",
+          "jc_accounts"
+         ],
+         "country": ""
+        },
+        {
+         "label": "Billing and retention",
+         "link": "/main-sidebar/report-options/r/jc-billing",
+         "hint": "",
+         "perms": [
+          "jc_manager",
+          "jc_estimator",
+          "jc_site",
+          "jc_accounts",
+          "jc_viewer"
+         ],
+         "country": "feat:job-costing.billing_methods"
+        },
+        {
+         "label": "Over and under billing (WIP)",
+         "link": "/main-sidebar/report-options/r/jc-wip",
+         "hint": "",
+         "perms": [
+          "jc_manager",
+          "jc_accounts"
+         ],
+         "country": "feat:job-costing.poc_revenue"
+        },
+        {
+         "label": "Job cash flow",
+         "link": "/main-sidebar/report-options/r/jc-cash",
+         "hint": "",
+         "perms": [
+          "jc_manager",
+          "jc_estimator",
+          "jc_site",
+          "jc_accounts",
+          "jc_viewer"
+         ],
+         "country": "feat:job-costing.job_cash_flow"
+        },
+        {
+         "label": "Labour cost and true-up",
+         "link": "/main-sidebar/report-options/r/jc-labour",
+         "hint": "",
+         "perms": [
+          "jc_manager",
+          "jc_accounts"
+         ],
+         "country": "feat:job-costing.loaded_labour"
+        },
+        {
+         "label": "Variations register",
+         "link": "/main-sidebar/report-options/r/jc-variations",
+         "hint": "",
+         "perms": [
+          "jc_manager",
+          "jc_estimator",
+          "jc_site",
+          "jc_accounts",
+          "jc_viewer"
+         ],
+         "country": "feat:job-costing.variations"
+        },
+        {
+         "label": "Subcontract ledger",
+         "link": "/main-sidebar/report-options/r/jc-subcontracts",
+         "hint": "",
+         "perms": [
+          "jc_manager",
+          "jc_estimator",
+          "jc_site",
+          "jc_accounts",
+          "jc_viewer"
+         ],
+         "country": "feat:job-costing.subcontracts"
+        },
+        {
+         "label": "Forecast and earned value",
+         "link": "/main-sidebar/report-options/r/jc-forecast",
+         "hint": "",
+         "perms": [
+          "jc_manager",
+          "jc_estimator",
+          "jc_site",
+          "jc_accounts",
+          "jc_viewer"
+         ],
+         "country": "feat:job-costing.forecast_ev"
+        },
+        {
+         "label": "Bank guarantees",
+         "link": "/main-sidebar/report-options/r/jc-guarantees",
+         "hint": "",
+         "perms": [
+          "jc_manager",
+          "jc_accounts"
+         ],
+         "country": "feat:job-costing.guarantees"
+        },
+        {
+         "label": "Site queries, snags and defects",
+         "link": "/main-sidebar/report-options/r/jc-tickets",
+         "hint": "",
+         "perms": [
+          "jc_manager",
+          "jc_estimator",
+          "jc_site",
+          "jc_accounts",
+          "jc_viewer"
+         ],
+         "country": "feat:job-costing.site_tickets"
+        },
+        {
+         "label": "Foreign-currency contracts",
+         "link": "/main-sidebar/report-options/r/jc-fx",
+         "hint": "",
+         "perms": [
+          "jc_manager",
+          "jc_accounts"
+         ],
+         "country": "feat:job-costing.foreign_currency"
+        },
+        {
+         "label": "Site labour",
+         "link": "/main-sidebar/report-options/r/jc-site-labour",
+         "hint": "",
+         "perms": [
+          "jc_manager",
+          "jc_estimator",
+          "jc_site",
+          "jc_accounts",
+          "jc_viewer"
+         ],
+         "country": "feat:job-costing.site_sheets"
+        },
+        {
+         "label": "Camp and transport by job",
+         "link": "/main-sidebar/report-options/r/jc-shared",
+         "hint": "",
+         "perms": [
+          "jc_manager",
+          "jc_accounts"
+         ],
+         "country": "feat:job-costing.shared_costs"
+        },
+        {
+         "label": "Job cost by unit",
+         "link": "/main-sidebar/report-options/r/jc-units",
+         "hint": "",
+         "perms": [
+          "jc_manager",
+          "jc_accounts"
+         ],
+         "country": "feat:job-costing.unit_costing"
+        },
+        {
+         "label": "Manpower plan against actual",
+         "link": "/main-sidebar/report-options/r/jc-manpower",
+         "hint": "",
+         "perms": [
+          "jc_manager",
+          "jc_estimator",
+          "jc_site",
+          "jc_accounts",
+          "jc_viewer"
+         ],
+         "country": "feat:job-costing.manpower_plan"
+        },
+        {
+         "label": "Resource deployment",
+         "link": "/main-sidebar/report-options/r/jc-deployment",
+         "hint": "",
+         "perms": [
+          "jc_manager",
+          "jc_estimator",
+          "jc_site",
+          "jc_accounts",
+          "jc_viewer"
+         ],
+         "country": "feat:job-costing.deployment"
+        },
+        {
+         "label": "Job funding",
+         "link": "/main-sidebar/report-options/r/jc-funding",
+         "hint": "",
+         "perms": [
+          "jc_manager",
+          "jc_accounts"
+         ],
+         "country": "feat:job-costing.funding"
+        },
+        {
+         "label": "Agency labour matching",
+         "link": "/main-sidebar/report-options/r/jc-agency",
+         "hint": "",
+         "perms": [
+          "jc_manager",
+          "jc_accounts"
+         ],
+         "country": "feat:job-costing.agency_labour"
+        },
+        {
+         "label": "Customer statement (job-wise)",
+         "link": "/main-sidebar/report-options/r/jc-cust-statement",
+         "hint": "",
+         "perms": [
+          "jc_manager",
+          "jc_accounts"
+         ],
+         "country": ""
+        },
+        {
+         "label": "Supplier statement (job-wise)",
+         "link": "/main-sidebar/report-options/r/jc-supp-statement",
+         "hint": "",
+         "perms": [
+          "jc_manager",
+          "jc_accounts"
+         ],
+         "country": ""
+        },
+        {
+         "label": "Customer open items (job-wise)",
+         "link": "/main-sidebar/report-options/r/jc-cust-open",
+         "hint": "",
+         "perms": [
+          "jc_manager",
+          "jc_accounts"
+         ],
+         "country": ""
+        },
+        {
+         "label": "Supplier open items (job-wise)",
+         "link": "/main-sidebar/report-options/r/jc-supp-open",
+         "hint": "",
+         "perms": [
+          "jc_manager",
+          "jc_accounts"
+         ],
+         "country": ""
+        },
+        {
+         "label": "Job outstanding incl. retention",
+         "link": "/main-sidebar/report-options/r/jc-outstanding",
+         "hint": "",
+         "perms": [
+          "jc_manager",
+          "jc_accounts"
+         ],
+         "country": ""
+        },
+        {
+         "label": "Retention outstanding",
+         "link": "/main-sidebar/report-options/r/jc-retention-out",
+         "hint": "",
+         "perms": [
+          "jc_manager",
+          "jc_accounts"
+         ],
+         "country": ""
+        },
+        {
+         "label": "Retention release schedule",
+         "link": "/main-sidebar/report-options/r/jc-retention-stages",
+         "hint": "",
+         "perms": [
+          "jc_manager",
+          "jc_accounts"
+         ],
+         "country": ""
+        },
+        {
+         "label": "TDS on claims and subcontractor bills (India)",
+         "link": "/main-sidebar/report-options/r/jc-tds",
+         "hint": "",
+         "perms": [
+          "jc_manager",
+          "jc_accounts"
+         ],
+         "country": ""
+        },
+        {
+         "label": "Supplier balance (job-wise)",
+         "link": "/main-sidebar/report-options/r/jc-supp-balance",
+         "hint": "",
+         "perms": [
+          "jc_manager",
+          "jc_accounts"
+         ],
+         "country": ""
+        },
+        {
+         "label": "Revenue register",
+         "link": "/main-sidebar/report-options/r/jc-revenue-register",
+         "hint": "",
+         "perms": [
+          "jc_manager",
+          "jc_accounts"
+         ],
+         "country": ""
+        },
+        {
+         "label": "Sales register / quotations",
+         "link": "/main-sidebar/report-options/r/jc-sales-register",
+         "hint": "",
+         "perms": [
+          "jc_manager",
+          "jc_estimator",
+          "jc_site",
+          "jc_accounts",
+          "jc_viewer"
+         ],
+         "country": ""
+        },
+        {
+         "label": "Purchase register (job-wise)",
+         "link": "/main-sidebar/report-options/r/jc-purchase-register",
+         "hint": "",
+         "perms": [
+          "jc_manager",
+          "jc_estimator",
+          "jc_site",
+          "jc_accounts",
+          "jc_viewer"
+         ],
+         "country": ""
+        },
+        {
+         "label": "Job profit and loss",
+         "link": "/main-sidebar/report-options/r/jc-pnl",
+         "hint": "",
+         "perms": [
+          "jc_manager",
+          "jc_accounts"
+         ],
+         "country": ""
+        },
+        {
+         "label": "Contract summary",
+         "link": "/main-sidebar/report-options/r/jc-contract-summary",
+         "hint": "",
+         "perms": [
+          "jc_manager",
+          "jc_accounts"
+         ],
+         "country": ""
+        },
+        {
+         "label": "Revenue by revenue type",
+         "link": "/main-sidebar/report-options/r/jc-revenue-type",
+         "hint": "",
+         "perms": [
+          "jc_manager",
+          "jc_accounts"
+         ],
+         "country": ""
+        },
+        {
+         "label": "Estimated against actual – item-wise",
+         "link": "/main-sidebar/report-options/r/jc-est-item",
+         "hint": "",
+         "perms": [
+          "jc_manager",
+          "jc_estimator",
+          "jc_site",
+          "jc_accounts",
+          "jc_viewer"
+         ],
+         "country": ""
+        },
+        {
+         "label": "Billing status by billing method",
+         "link": "/main-sidebar/report-options/r/jc-billing-status",
+         "hint": "",
+         "perms": [
+          "jc_manager",
+          "jc_accounts"
+         ],
+         "country": ""
+        },
+        {
+         "label": "Materials issued to jobs",
+         "link": "/main-sidebar/report-options/r/jc-materials",
+         "hint": "",
+         "perms": [
+          "jc_manager",
+          "jc_estimator",
+          "jc_site",
+          "jc_accounts",
+          "jc_viewer"
+         ],
+         "country": ""
+        },
+        {
+         "label": "Material purchase against usage",
+         "link": "/main-sidebar/report-options/r/jc-purchase-usage",
+         "hint": "",
+         "perms": [
+          "jc_manager",
+          "jc_estimator",
+          "jc_site",
+          "jc_accounts",
+          "jc_viewer"
+         ],
+         "country": ""
+        },
+        {
+         "label": "Production orders (job-wise)",
+         "link": "/main-sidebar/report-options/r/jc-mo",
+         "hint": "",
+         "perms": [
+          "jc_manager",
+          "jc_estimator",
+          "jc_site",
+          "jc_accounts",
+          "jc_viewer"
+         ],
+         "country": ""
+        },
+        {
+         "label": "Finished items with raw materials",
+         "link": "/main-sidebar/report-options/r/jc-finished-rm",
+         "hint": "",
+         "perms": [
+          "jc_manager",
+          "jc_estimator",
+          "jc_site",
+          "jc_accounts",
+          "jc_viewer"
+         ],
+         "country": ""
+        },
+        {
+         "label": "Labour and overtime",
+         "link": "/main-sidebar/report-options/r/jc-labour-ot",
+         "hint": "",
+         "perms": [
+          "jc_manager",
+          "jc_accounts"
+         ],
+         "country": ""
+        },
+        {
+         "label": "Item price history",
+         "link": "/main-sidebar/report-options/r/jc-price-history",
+         "hint": "",
+         "perms": [
+          "jc_manager",
+          "jc_estimator",
+          "jc_site",
+          "jc_accounts",
+          "jc_viewer"
+         ],
+         "country": "feat:job-costing.price_history"
+        },
+        {
+         "label": "Monthly budget against actual",
+         "link": "/main-sidebar/report-options/r/jc-monthly-budget",
+         "hint": "",
+         "perms": [
+          "jc_manager",
+          "jc_estimator",
+          "jc_site",
+          "jc_accounts",
+          "jc_viewer"
+         ],
+         "country": "feat:job-costing.monthly_budget"
+        },
+        {
+         "label": "Cost by product category (tree)",
+         "link": "/main-sidebar/report-options/r/jc-product-categ",
+         "hint": "",
+         "perms": [
+          "jc_manager",
+          "jc_accounts"
+         ],
+         "country": ""
+        }
+       ]
+      }
+     ]
+    },
+    {
+     "key": "jc-setup",
+     "label": "Setup",
+     "link": "",
+     "perms": [],
+     "country": "",
+     "sections": [
+      {
+       "title": "Cost structure",
+       "items": [
+        {
+         "label": "Cost types",
+         "link": "/main-sidebar/zeo-job-costing/r/costtype",
+         "hint": "",
+         "perms": [
+          "jc_manager",
+          "jc_estimator",
+          "jc_site",
+          "jc_accounts",
+          "jc_viewer"
+         ],
+         "country": ""
+        },
+        {
+         "label": "Cost categories",
+         "link": "/main-sidebar/zeo-job-costing/r/category",
+         "hint": "",
+         "perms": [
+          "jc_manager",
+          "jc_estimator",
+          "jc_site",
+          "jc_accounts",
+          "jc_viewer"
+         ],
+         "country": ""
+        },
+        {
+         "label": "Contract types",
+         "link": "/main-sidebar/zeo-job-costing/r/contracttype",
+         "hint": "",
+         "perms": [
+          "jc_manager",
+          "jc_estimator",
+          "jc_site",
+          "jc_accounts",
+          "jc_viewer"
+         ],
+         "country": "feat:job-costing.contracts"
+        },
+        {
+         "label": "Job types",
+         "link": "/main-sidebar/zeo-job-costing/r/jobtype",
+         "hint": "",
+         "perms": [
+          "jc_manager",
+          "jc_estimator",
+          "jc_site",
+          "jc_accounts",
+          "jc_viewer"
+         ],
+         "country": ""
+        },
+        {
+         "label": "Line layouts",
+         "link": "/main-sidebar/zeo-job-costing/r/layout",
+         "hint": "Price parts and information columns of estimate lines",
+         "perms": [
+          "jc_manager",
+          "jc_estimator",
+          "jc_site",
+          "jc_accounts",
+          "jc_viewer"
+         ],
+         "country": "feat:job-costing.line_columns"
+        },
+        {
+         "label": "Customers and subcontractors",
+         "link": "/main-sidebar/zeo-job-costing/r/partnerjob",
+         "hint": "",
+         "perms": [
+          "jc_manager",
+          "jc_estimator",
+          "jc_site",
+          "jc_accounts",
+          "jc_viewer"
+         ],
+         "country": ""
+        },
+        {
+         "label": "Item cost categories",
+         "link": "/main-sidebar/zeo-job-costing/r/itemcost",
+         "hint": "",
+         "perms": [
+          "jc_manager",
+          "jc_estimator",
+          "jc_site",
+          "jc_accounts",
+          "jc_viewer"
+         ],
+         "country": ""
+        },
+        {
+         "label": "Quantity formulas",
+         "link": "/main-sidebar/zeo-job-costing/r/formula",
+         "hint": "2×(L+W)×H … for estimate lines",
+         "perms": [
+          "jc_manager",
+          "jc_estimator",
+          "jc_site",
+          "jc_accounts",
+          "jc_viewer"
+         ],
+         "country": "feat:job-costing.formulas"
+        },
+        {
+         "label": "Features",
+         "link": "/main-sidebar/zeo-job-costing/setup/features",
+         "hint": "Budget control, line columns, retention, billing methods, contract management …",
+         "perms": [
+          "jc_manager"
+         ],
+         "country": ""
+        },
+        {
+         "label": "Job Costing setup",
+         "link": "/main-sidebar/zeo-job-costing/setup",
+         "hint": "Job numbers, budget control, accounts, cost lock date",
+         "perms": [
+          "jc_manager"
+         ],
+         "country": ""
+        }
+       ]
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "title": "Garage",
+   "suite": "garage",
+   "apps": [
+    {
+     "key": "gr-home",
+     "label": "Garage home",
+     "link": "",
+     "perms": [],
+     "country": "",
+     "sections": [
+      {
+       "title": "Overview",
+       "items": [
+        {
+         "label": "Workshop dashboard",
+         "link": "/main-sidebar/zeo-garage/home",
+         "hint": "Vehicles in the workshop, approvals, parts, ready for pickup, late, revenue, technicians on the clock",
+         "perms": [],
+         "country": ""
+        }
+       ]
+      }
+     ]
+    },
+    {
+     "key": "gr-workshop",
+     "label": "Workshop",
+     "link": "",
+     "perms": [],
+     "country": "",
+     "sections": [
+      {
+       "title": "Front desk",
+       "items": [
+        {
+         "label": "Appointments",
+         "link": "/main-sidebar/zeo-garage/r/appointment",
+         "hint": "Phone, WhatsApp, online and reminder bookings",
+         "perms": [
+          "gar_manager",
+          "gar_advisor",
+          "gar_technician",
+          "gar_parts",
+          "gar_viewer"
+         ],
+         "country": ""
+        },
+        {
+         "label": "Job cards",
+         "link": "/main-sidebar/zeo-garage/r/job",
+         "hint": "The job queue – list or board",
+         "perms": [
+          "gar_manager",
+          "gar_advisor",
+          "gar_technician",
+          "gar_parts",
+          "gar_viewer"
+         ],
+         "country": ""
+        },
+        {
+         "label": "Waiting for approval",
+         "link": "/main-sidebar/zeo-garage/r/job?status=approval",
+         "hint": "",
+         "perms": [
+          "gar_manager",
+          "gar_advisor"
+         ],
+         "country": ""
+        },
+        {
+         "label": "Ready for pickup",
+         "link": "/main-sidebar/zeo-garage/r/job?status=ready",
+         "hint": "",
+         "perms": [
+          "gar_manager",
+          "gar_advisor",
+          "gar_technician",
+          "gar_parts",
+          "gar_viewer"
+         ],
+         "country": ""
+        },
+        {
+         "label": "Vehicles",
+         "link": "/main-sidebar/zeo-garage/r/vehicle",
+         "hint": "Every vehicle with its service history",
+         "perms": [
+          "gar_manager",
+          "gar_advisor",
+          "gar_technician",
+          "gar_parts",
+          "gar_viewer"
+         ],
+         "country": ""
+        },
+        {
+         "label": "Customers",
+         "link": "/main-sidebar/zeo-masters/r/partner",
+         "hint": "",
+         "perms": [
+          "gar_manager",
+          "gar_advisor",
+          "gar_technician",
+          "gar_parts",
+          "gar_viewer",
+          "mst_manager",
+          "mst_viewer"
+         ],
+         "country": ""
+        }
+       ]
+      },
+      {
+       "title": "Shop floor",
+       "items": [
+        {
+         "label": "Inspections",
+         "link": "/main-sidebar/zeo-garage/r/inspection",
+         "hint": "",
+         "perms": [
+          "gar_manager",
+          "gar_advisor",
+          "gar_technician",
+          "gar_parts",
+          "gar_viewer"
+         ],
+         "country": "feat:garage.inspection"
+        },
+        {
+         "label": "Work in progress",
+         "link": "/main-sidebar/zeo-garage/r/job?status=in_progress",
+         "hint": "",
+         "perms": [
+          "gar_manager",
+          "gar_advisor",
+          "gar_technician",
+          "gar_parts",
+          "gar_viewer"
+         ],
+         "country": ""
+        },
+        {
+         "label": "Waiting for parts",
+         "link": "/main-sidebar/zeo-garage/r/job?status=parts",
+         "hint": "",
+         "perms": [
+          "gar_manager",
+          "gar_advisor",
+          "gar_technician",
+          "gar_parts",
+          "gar_viewer"
+         ],
+         "country": ""
+        },
+        {
+         "label": "Technician time",
+         "link": "/main-sidebar/zeo-garage/r/time",
+         "hint": "",
+         "perms": [
+          "gar_manager",
+          "gar_advisor",
+          "gar_technician",
+          "gar_parts",
+          "gar_viewer"
+         ],
+         "country": "feat:garage.clock"
+        }
+       ]
+      },
+      {
+       "title": "Customers",
+       "items": [
+        {
+         "label": "Service reminders",
+         "link": "/main-sidebar/zeo-garage/r/reminder",
+         "hint": "",
+         "perms": [
+          "gar_manager",
+          "gar_advisor",
+          "gar_technician",
+          "gar_parts",
+          "gar_viewer"
+         ],
+         "country": "feat:garage.reminders"
+        },
+        {
+         "label": "Messages (WhatsApp / SMS)",
+         "link": "/main-sidebar/zeo-garage/r/message",
+         "hint": "",
+         "perms": [
+          "gar_manager",
+          "gar_advisor",
+          "gar_technician",
+          "gar_parts",
+          "gar_viewer"
+         ],
+         "country": ""
+        }
+       ]
+      }
+     ]
+    },
+    {
+     "key": "gr-reports",
+     "label": "Reports",
+     "link": "",
+     "perms": [],
+     "country": "",
+     "sections": [
+      {
+       "title": "Overview",
+       "items": [
+        {
+         "label": "Reports home",
+         "link": "/main-sidebar/report-options/home/garage",
+         "hint": "Every report of the app by section – search, favourites and recently run",
+         "perms": [
+          "gar_manager",
+          "gar_advisor",
+          "gar_technician",
+          "gar_parts",
+          "gar_viewer"
+         ],
+         "country": ""
+        },
+        {
+         "label": "Dashboards",
+         "link": "/main-sidebar/report-options/dashboards/garage",
+         "hint": "Dashboards made of report cards – design your own and make it the default",
+         "perms": [
+          "gar_manager",
+          "gar_advisor",
+          "gar_technician",
+          "gar_parts",
+          "gar_viewer"
+         ],
+         "country": ""
+        }
+       ]
+      },
+      {
+       "title": "Garage",
+       "items": [
+        {
+         "label": "Job queue",
+         "link": "/main-sidebar/report-options/r/gar-queue",
+         "hint": "",
+         "perms": [
+          "gar_manager",
+          "gar_advisor",
+          "gar_technician",
+          "gar_parts",
+          "gar_viewer"
+         ],
+         "country": ""
+        },
+        {
+         "label": "Job profitability",
+         "link": "/main-sidebar/report-options/r/gar-profit",
+         "hint": "",
+         "perms": [
+          "gar_manager"
+         ],
+         "country": ""
+        },
+        {
+         "label": "Technician productivity",
+         "link": "/main-sidebar/report-options/r/gar-technicians",
+         "hint": "",
+         "perms": [
+          "gar_manager"
+         ],
+         "country": ""
+        },
+        {
+         "label": "Insurance claims",
+         "link": "/main-sidebar/report-options/r/gar-insurance",
+         "hint": "",
+         "perms": [
+          "gar_manager",
+          "gar_advisor",
+          "gar_technician",
+          "gar_parts",
+          "gar_viewer"
+         ],
+         "country": "feat:garage.insurance"
+        },
+        {
+         "label": "Revenue by job type",
+         "link": "/main-sidebar/report-options/r/gar-by-type",
+         "hint": "",
+         "perms": [
+          "gar_manager",
+          "gar_advisor",
+          "gar_technician",
+          "gar_parts",
+          "gar_viewer"
+         ],
+         "country": ""
+        },
+        {
+         "label": "Revenue by labour operation",
+         "link": "/main-sidebar/report-options/r/gar-by-operation",
+         "hint": "",
+         "perms": [
+          "gar_manager",
+          "gar_advisor",
+          "gar_technician",
+          "gar_parts",
+          "gar_viewer"
+         ],
+         "country": ""
+        },
+        {
+         "label": "Parts used on jobs",
+         "link": "/main-sidebar/report-options/r/gar-parts",
+         "hint": "",
+         "perms": [
+          "gar_manager",
+          "gar_advisor",
+          "gar_technician",
+          "gar_parts",
+          "gar_viewer"
+         ],
+         "country": ""
+        },
+        {
+         "label": "Service reminders due",
+         "link": "/main-sidebar/report-options/r/gar-reminders",
+         "hint": "",
+         "perms": [
+          "gar_manager",
+          "gar_advisor",
+          "gar_technician",
+          "gar_parts",
+          "gar_viewer"
+         ],
+         "country": ""
+        },
+        {
+         "label": "Customer feedback",
+         "link": "/main-sidebar/report-options/r/gar-feedback",
+         "hint": "",
+         "perms": [
+          "gar_manager",
+          "gar_advisor",
+          "gar_technician",
+          "gar_parts",
+          "gar_viewer"
+         ],
+         "country": ""
+        }
+       ]
+      }
+     ]
+    },
+    {
+     "key": "gr-setup",
+     "label": "Setup",
+     "link": "",
+     "perms": [],
+     "country": "",
+     "sections": [
+      {
+       "title": "Workshop",
+       "items": [
+        {
+         "label": "Technicians",
+         "link": "/main-sidebar/zeo-garage/r/technician",
+         "hint": "",
+         "perms": [
+          "gar_manager",
+          "gar_advisor",
+          "gar_technician",
+          "gar_parts",
+          "gar_viewer"
+         ],
+         "country": ""
+        },
+        {
+         "label": "Bays",
+         "link": "/main-sidebar/zeo-garage/r/bay",
+         "hint": "",
+         "perms": [
+          "gar_manager",
+          "gar_advisor",
+          "gar_technician",
+          "gar_parts",
+          "gar_viewer"
+         ],
+         "country": ""
+        },
+        {
+         "label": "Labour operations",
+         "link": "/main-sidebar/zeo-garage/r/service",
+         "hint": "Flat-rate hours, usual parts, concern words",
+         "perms": [
+          "gar_manager",
+          "gar_advisor",
+          "gar_technician",
+          "gar_parts",
+          "gar_viewer"
+         ],
+         "country": ""
+        },
+        {
+         "label": "Service packages",
+         "link": "/main-sidebar/zeo-garage/r/package",
+         "hint": "",
+         "perms": [
+          "gar_manager",
+          "gar_advisor",
+          "gar_technician",
+          "gar_parts",
+          "gar_viewer"
+         ],
+         "country": "feat:garage.packages"
+        },
+        {
+         "label": "Fleet contracts",
+         "link": "/main-sidebar/zeo-garage/r/fleet",
+         "hint": "",
+         "perms": [
+          "gar_manager",
+          "gar_advisor",
+          "gar_technician",
+          "gar_parts",
+          "gar_viewer"
+         ],
+         "country": "feat:garage.fleet"
+        },
+        {
+         "label": "Checklists",
+         "link": "/main-sidebar/zeo-garage/r/checklist",
+         "hint": "",
+         "perms": [
+          "gar_manager",
+          "gar_advisor",
+          "gar_technician",
+          "gar_parts",
+          "gar_viewer"
+         ],
+         "country": "feat:garage.inspection"
+        },
+        {
+         "label": "Fault codes (DTC)",
+         "link": "/main-sidebar/zeo-garage/r/fault",
+         "hint": "",
+         "perms": [
+          "gar_manager",
+          "gar_advisor",
+          "gar_technician",
+          "gar_parts",
+          "gar_viewer"
+         ],
+         "country": "feat:garage.diagnostics"
+        },
+        {
+         "label": "Makes and models",
+         "link": "/main-sidebar/zeo-garage/r/brand",
+         "hint": "",
+         "perms": [
+          "gar_manager",
+          "gar_advisor",
+          "gar_technician",
+          "gar_parts",
+          "gar_viewer"
+         ],
+         "country": ""
+        },
+        {
+         "label": "Skills",
+         "link": "/main-sidebar/zeo-garage/r/skill",
+         "hint": "",
+         "perms": [
+          "gar_manager",
+          "gar_advisor",
+          "gar_technician",
+          "gar_parts",
+          "gar_viewer"
+         ],
+         "country": ""
+        },
+        {
+         "label": "Message texts",
+         "link": "/main-sidebar/zeo-garage/r/template",
+         "hint": "",
+         "perms": [
+          "gar_manager",
+          "gar_advisor",
+          "gar_technician",
+          "gar_parts",
+          "gar_viewer"
+         ],
+         "country": ""
+        },
+        {
+         "label": "Parts (items)",
+         "link": "/main-sidebar/zeo-masters/r/item",
+         "hint": "",
+         "perms": [
+          "gar_manager",
+          "gar_advisor",
+          "gar_technician",
+          "gar_parts",
+          "gar_viewer",
+          "mst_manager",
+          "mst_viewer"
+         ],
+         "country": ""
+        },
+        {
+         "label": "Features",
+         "link": "/main-sidebar/zeo-garage/setup/features",
+         "hint": "",
+         "perms": [
+          "gar_manager"
+         ],
+         "country": ""
+        },
+        {
+         "label": "Garage setup",
+         "link": "/main-sidebar/zeo-garage/setup",
+         "hint": "Labour rate, parts store, approvals, invoicing, reminders, WhatsApp, review link",
+         "perms": [
+          "gar_manager"
          ],
          "country": ""
         }
@@ -9837,6 +13903,42 @@
          "country": "feat:sales.credit"
         },
         {
+         "label": "Price agreements",
+         "link": "/main-sidebar/zeo-sales/r/agreement",
+         "hint": "",
+         "perms": [
+          "sal_manager",
+          "sal_user",
+          "sal_billing",
+          "sal_viewer"
+         ],
+         "country": "feat:sales.agreements"
+        },
+        {
+         "label": "Blanket orders",
+         "link": "/main-sidebar/zeo-sales/r/order?kind=blanket",
+         "hint": "",
+         "perms": [
+          "sal_manager",
+          "sal_user",
+          "sal_billing",
+          "sal_viewer"
+         ],
+         "country": "feat:sales.blanket"
+        },
+        {
+         "label": "Orders on hold",
+         "link": "/main-sidebar/report-options/r/sal-holds",
+         "hint": "",
+         "perms": [
+          "sal_manager",
+          "sal_user",
+          "sal_billing",
+          "sal_viewer"
+         ],
+         "country": "feat:sales.holds"
+        },
+        {
          "label": "Customers",
          "link": "/main-sidebar/zeo-masters/r/partner",
          "hint": "",
@@ -9866,6 +13968,18 @@
           "sal_viewer"
          ],
          "country": ""
+        },
+        {
+         "label": "Pro-forma invoices",
+         "link": "/main-sidebar/zeo-sales/r/proforma",
+         "hint": "",
+         "perms": [
+          "sal_manager",
+          "sal_user",
+          "sal_billing",
+          "sal_viewer"
+         ],
+         "country": "feat:sales.proforma"
         },
         {
          "label": "Sales invoices",
@@ -9914,6 +14028,35 @@
      "perms": [],
      "country": "",
      "sections": [
+      {
+       "title": "Overview",
+       "items": [
+        {
+         "label": "Reports home",
+         "link": "/main-sidebar/report-options/home/sales",
+         "hint": "Every report of the app by section – search, favourites and recently run",
+         "perms": [
+          "sal_manager",
+          "sal_user",
+          "sal_billing",
+          "sal_viewer"
+         ],
+         "country": ""
+        },
+        {
+         "label": "Dashboards",
+         "link": "/main-sidebar/report-options/dashboards/sales",
+         "hint": "Dashboards made of report cards – design your own and make it the default",
+         "perms": [
+          "sal_manager",
+          "sal_user",
+          "sal_billing",
+          "sal_viewer"
+         ],
+         "country": ""
+        }
+       ]
+      },
       {
        "title": "Sales",
        "items": [
@@ -10009,6 +14152,180 @@
           "sal_manager"
          ],
          "country": "feat:sales.commissions"
+        },
+        {
+         "label": "Commission statements",
+         "link": "/main-sidebar/zeo-sales/r/comm_statement",
+         "hint": "",
+         "perms": [
+          "sal_manager"
+         ],
+         "country": "feat:sales.commission_plans"
+        },
+        {
+         "label": "Warranties",
+         "link": "/main-sidebar/report-options/r/sal-warranties",
+         "hint": "",
+         "perms": [
+          "sal_manager",
+          "sal_user",
+          "sal_billing",
+          "sal_viewer"
+         ],
+         "country": "feat:sales.warranty"
+        },
+        {
+         "label": "Sales KPIs",
+         "link": "/main-sidebar/report-options/r/sal-kpis",
+         "hint": "",
+         "perms": [
+          "sal_manager",
+          "sal_user",
+          "sal_billing",
+          "sal_viewer"
+         ],
+         "country": "feat:sales.kpis"
+        },
+        {
+         "label": "Billing milestones",
+         "link": "/main-sidebar/report-options/r/sal-milestones",
+         "hint": "",
+         "perms": [
+          "sal_manager",
+          "sal_user",
+          "sal_billing",
+          "sal_viewer"
+         ],
+         "country": "feat:sales.milestones"
+        },
+        {
+         "label": "Retentions",
+         "link": "/main-sidebar/report-options/r/sal-retentions",
+         "hint": "",
+         "perms": [
+          "sal_manager",
+          "sal_user",
+          "sal_billing",
+          "sal_viewer"
+         ],
+         "country": "feat:sales.retentions"
+        },
+        {
+         "label": "Recurring invoices",
+         "link": "/main-sidebar/report-options/r/sal-recurring",
+         "hint": "",
+         "perms": [
+          "sal_manager",
+          "sal_user",
+          "sal_billing",
+          "sal_viewer"
+         ],
+         "country": "feat:sales.recurring"
+        },
+        {
+         "label": "Payment reminders",
+         "link": "/main-sidebar/report-options/r/sal-dunning",
+         "hint": "",
+         "perms": [
+          "sal_manager",
+          "sal_user",
+          "sal_billing",
+          "sal_viewer"
+         ],
+         "country": "feat:sales.dunning"
+        },
+        {
+         "label": "Delivery schedule",
+         "link": "/main-sidebar/report-options/r/sal-schedule",
+         "hint": "",
+         "perms": [
+          "sal_manager",
+          "sal_user",
+          "sal_billing",
+          "sal_viewer"
+         ],
+         "country": "feat:sales.schedules"
+        },
+        {
+         "label": "Available to promise",
+         "link": "/main-sidebar/report-options/r/sal-atp",
+         "hint": "",
+         "perms": [
+          "sal_manager",
+          "sal_user",
+          "sal_billing",
+          "sal_viewer"
+         ],
+         "country": "feat:sales.atp"
+        },
+        {
+         "label": "Shipments",
+         "link": "/main-sidebar/report-options/r/sal-shipments",
+         "hint": "",
+         "perms": [
+          "sal_manager",
+          "sal_user",
+          "sal_billing",
+          "sal_viewer"
+         ],
+         "country": ""
+        },
+        {
+         "label": "Consignment stock at customers",
+         "link": "/main-sidebar/report-options/r/sal-consignment",
+         "hint": "",
+         "perms": [
+          "sal_manager",
+          "sal_user",
+          "sal_billing",
+          "sal_viewer"
+         ],
+         "country": "feat:sales.consignment"
+        },
+        {
+         "label": "Price agreements",
+         "link": "/main-sidebar/report-options/r/sal-agreements",
+         "hint": "",
+         "perms": [
+          "sal_manager",
+          "sal_user",
+          "sal_billing",
+          "sal_viewer"
+         ],
+         "country": "feat:sales.agreements"
+        },
+        {
+         "label": "Blanket orders",
+         "link": "/main-sidebar/report-options/r/sal-blankets",
+         "hint": "",
+         "perms": [
+          "sal_manager",
+          "sal_user",
+          "sal_billing",
+          "sal_viewer"
+         ],
+         "country": "feat:sales.blanket"
+        },
+        {
+         "label": "Price history",
+         "link": "/main-sidebar/report-options/r/sal-price-history",
+         "hint": "",
+         "perms": [
+          "sal_manager",
+          "sal_user",
+          "sal_billing",
+          "sal_viewer"
+         ],
+         "country": "feat:sales.price_history"
+        },
+        {
+         "label": "Margin simulation",
+         "link": "/main-sidebar/report-options/r/sal-margin-sim",
+         "hint": "",
+         "perms": [
+          "sal_manager"
+         ],
+         "country": "feat:sales.price_history"
         }
        ]
       }
@@ -10037,6 +14354,99 @@
          "country": "feat:sales.price_rules"
         },
         {
+         "label": "Commission plans",
+         "link": "/main-sidebar/zeo-sales/r/commission_plan",
+         "hint": "",
+         "perms": [
+          "sal_manager"
+         ],
+         "country": "feat:sales.commissions"
+        },
+        {
+         "label": "Item warranties",
+         "link": "/main-sidebar/zeo-sales/r/itemwarranty",
+         "hint": "",
+         "perms": [
+          "sal_manager",
+          "sal_user",
+          "sal_billing",
+          "sal_viewer"
+         ],
+         "country": "feat:sales.warranty"
+        },
+        {
+         "label": "Dunning levels",
+         "link": "/main-sidebar/zeo-sales/r/dunninglevel",
+         "hint": "",
+         "perms": [
+          "sal_manager",
+          "sal_user",
+          "sal_billing",
+          "sal_viewer"
+         ],
+         "country": "feat:sales.dunning"
+        },
+        {
+         "label": "Carriers",
+         "link": "/main-sidebar/zeo-sales/r/carrier",
+         "hint": "",
+         "perms": [
+          "sal_manager",
+          "sal_user",
+          "sal_billing",
+          "sal_viewer"
+         ],
+         "country": "feat:sales.carriers"
+        },
+        {
+         "label": "Order types and templates",
+         "link": "/main-sidebar/zeo-sales/r/otype",
+         "hint": "",
+         "perms": [
+          "sal_manager",
+          "sal_user",
+          "sal_billing",
+          "sal_viewer"
+         ],
+         "country": "feat:sales.order_types"
+        },
+        {
+         "label": "Customers' item codes",
+         "link": "/main-sidebar/zeo-sales/r/custitem",
+         "hint": "",
+         "perms": [
+          "sal_manager",
+          "sal_user",
+          "sal_billing",
+          "sal_viewer"
+         ],
+         "country": "feat:sales.customer_codes"
+        },
+        {
+         "label": "Hold reasons",
+         "link": "/main-sidebar/zeo-sales/r/holdreason",
+         "hint": "",
+         "perms": [
+          "sal_manager",
+          "sal_user",
+          "sal_billing",
+          "sal_viewer"
+         ],
+         "country": "feat:sales.holds"
+        },
+        {
+         "label": "Price changes",
+         "link": "/main-sidebar/zeo-sales/r/pricechange",
+         "hint": "",
+         "perms": [
+          "sal_manager",
+          "sal_user",
+          "sal_billing",
+          "sal_viewer"
+         ],
+         "country": "feat:sales.price_history"
+        },
+        {
          "label": "Price books",
          "link": "/main-sidebar/zeo-sales/r/price_book",
          "hint": "The shared price lists of Masters",
@@ -10046,7 +14456,7 @@
           "sal_billing",
           "sal_viewer"
          ],
-         "country": ""
+         "country": "feat:sales.price_books"
         },
         {
          "label": "Payment terms",
@@ -10387,6 +14797,253 @@
           "gl_accountant"
          ],
          "country": ""
+        },
+        {
+         "label": "Banking home",
+         "link": "/main-sidebar/report-options/r/gl-banking",
+         "hint": "",
+         "perms": [
+          "gl_manager",
+          "gl_accountant"
+         ],
+         "country": "feat:accounting.bank_rec"
+        },
+        {
+         "label": "Bank reconciliation statement",
+         "link": "/main-sidebar/report-options/r/gl-bank-rec-at",
+         "hint": "",
+         "perms": [
+          "gl_manager",
+          "gl_accountant"
+         ],
+         "country": "feat:accounting.bank_rec"
+        },
+        {
+         "label": "Bank and cash book",
+         "link": "/main-sidebar/report-options/r/gl-bank-book",
+         "hint": "",
+         "perms": [
+          "gl_manager",
+          "gl_accountant"
+         ],
+         "country": ""
+        },
+        {
+         "label": "Daily cash position",
+         "link": "/main-sidebar/report-options/r/gl-cash-position",
+         "hint": "",
+         "perms": [
+          "gl_manager",
+          "gl_accountant"
+         ],
+         "country": ""
+        },
+        {
+         "label": "PDC deposit slips",
+         "link": "/main-sidebar/zeo-ledger/r/deposit",
+         "hint": "",
+         "perms": [
+          "gl_manager",
+          "gl_accountant"
+         ],
+         "country": "feat:accounting.pdc_slips"
+        },
+        {
+         "label": "Post-dated cheques register",
+         "link": "/main-sidebar/report-options/r/gl-pdc-register",
+         "hint": "",
+         "perms": [
+          "gl_manager",
+          "gl_accountant"
+         ],
+         "country": "feat:accounting.pdc"
+        },
+        {
+         "label": "Returned cheques",
+         "link": "/main-sidebar/report-options/r/gl-bounced",
+         "hint": "",
+         "perms": [
+          "gl_manager",
+          "gl_accountant"
+         ],
+         "country": "feat:accounting.pdc"
+        },
+        {
+         "label": "Cheque register",
+         "link": "/main-sidebar/report-options/r/gl-cheque-register",
+         "hint": "",
+         "perms": [
+          "gl_manager",
+          "gl_accountant"
+         ],
+         "country": "feat:accounting.bank_accounts"
+        },
+        {
+         "label": "Petty cash top-ups",
+         "link": "/main-sidebar/zeo-ledger/r/topup",
+         "hint": "",
+         "perms": [
+          "gl_manager",
+          "gl_accountant",
+          "gl_ar",
+          "gl_ap",
+          "gl_viewer"
+         ],
+         "country": "feat:accounting.petty_cash"
+        },
+        {
+         "label": "Cash counts",
+         "link": "/main-sidebar/zeo-ledger/r/cashcount",
+         "hint": "",
+         "perms": [
+          "gl_manager",
+          "gl_accountant"
+         ],
+         "country": "feat:accounting.petty_cash"
+        },
+        {
+         "label": "Card and gateway settlements",
+         "link": "/main-sidebar/zeo-ledger/r/settlement",
+         "hint": "",
+         "perms": [
+          "gl_manager",
+          "gl_accountant"
+         ],
+         "country": "feat:accounting.card_settlements"
+        },
+        {
+         "label": "IBAN changes",
+         "link": "/main-sidebar/zeo-ledger/r/ibanchange",
+         "hint": "",
+         "perms": [
+          "gl_manager",
+          "gl_accountant"
+         ],
+         "country": "feat:accounting.bank_accounts"
+        },
+        {
+         "label": "Cash forecast",
+         "link": "/main-sidebar/report-options/r/gl-cash-forecast",
+         "hint": "",
+         "perms": [
+          "gl_manager",
+          "gl_accountant",
+          "gl_ar",
+          "gl_ap",
+          "gl_viewer"
+         ],
+         "country": "feat:accounting.cash_forecast"
+        },
+        {
+         "label": "Cash forecast items",
+         "link": "/main-sidebar/report-options/r/gl-cash-forecast-items",
+         "hint": "",
+         "perms": [
+          "gl_manager",
+          "gl_accountant",
+          "gl_ar",
+          "gl_ap",
+          "gl_viewer"
+         ],
+         "country": "feat:accounting.cash_forecast"
+        },
+        {
+         "label": "Cash forecasts",
+         "link": "/main-sidebar/zeo-ledger/r/cashforecast",
+         "hint": "",
+         "perms": [
+          "gl_manager",
+          "gl_accountant",
+          "gl_ar",
+          "gl_ap",
+          "gl_viewer"
+         ],
+         "country": "feat:accounting.cash_forecast"
+        },
+        {
+         "label": "Forecast entries",
+         "link": "/main-sidebar/zeo-ledger/r/fcentry",
+         "hint": "",
+         "perms": [
+          "gl_manager",
+          "gl_accountant"
+         ],
+         "country": "feat:accounting.cash_forecast"
+        },
+        {
+         "label": "Loans",
+         "link": "/main-sidebar/zeo-ledger/r/loan",
+         "hint": "",
+         "perms": [
+          "gl_manager",
+          "gl_accountant",
+          "gl_ar",
+          "gl_ap",
+          "gl_viewer"
+         ],
+         "country": "feat:accounting.loans"
+        },
+        {
+         "label": "Loan maturity",
+         "link": "/main-sidebar/report-options/r/gl-loan-maturity",
+         "hint": "",
+         "perms": [
+          "gl_manager",
+          "gl_accountant",
+          "gl_ar",
+          "gl_ap",
+          "gl_viewer"
+         ],
+         "country": "feat:accounting.loans"
+        },
+        {
+         "label": "Loans against the ledger",
+         "link": "/main-sidebar/report-options/r/gl-loan-tie",
+         "hint": "",
+         "perms": [
+          "gl_manager",
+          "gl_accountant"
+         ],
+         "country": "feat:accounting.loans"
+        },
+        {
+         "label": "Fixed deposits",
+         "link": "/main-sidebar/zeo-ledger/r/deposit_fd",
+         "hint": "",
+         "perms": [
+          "gl_manager",
+          "gl_accountant",
+          "gl_ar",
+          "gl_ap",
+          "gl_viewer"
+         ],
+         "country": "feat:accounting.fixed_deposits"
+        },
+        {
+         "label": "Bank facilities",
+         "link": "/main-sidebar/zeo-ledger/r/facility",
+         "hint": "",
+         "perms": [
+          "gl_manager",
+          "gl_accountant",
+          "gl_ar",
+          "gl_ap",
+          "gl_viewer"
+         ],
+         "country": "feat:accounting.facilities"
+        },
+        {
+         "label": "Letters of credit and guarantee",
+         "link": "/main-sidebar/zeo-ledger/r/lclg",
+         "hint": "",
+         "perms": [
+          "gl_manager",
+          "gl_accountant",
+          "gl_ar",
+          "gl_ap",
+          "gl_viewer"
+         ],
+         "country": "feat:accounting.facilities"
         }
        ]
       }
@@ -10434,6 +15091,105 @@
           "gl_accountant"
          ],
          "country": ""
+        },
+        {
+         "label": "Allocations",
+         "link": "/main-sidebar/zeo-ledger/r/allocrule",
+         "hint": "",
+         "perms": [
+          "gl_manager",
+          "gl_accountant"
+         ],
+         "country": "feat:accounting.allocations"
+        },
+        {
+         "label": "Journal templates",
+         "link": "/main-sidebar/zeo-ledger/r/jtemplate",
+         "hint": "",
+         "perms": [
+          "gl_manager",
+          "gl_accountant"
+         ],
+         "country": "feat:accounting.journal_templates"
+        },
+        {
+         "label": "Prepayments and accruals",
+         "link": "/main-sidebar/zeo-ledger/r/schedule",
+         "hint": "",
+         "perms": [
+          "gl_manager",
+          "gl_accountant"
+         ],
+         "country": "feat:accounting.schedules"
+        },
+        {
+         "label": "Netting",
+         "link": "/main-sidebar/zeo-ledger/r/netting",
+         "hint": "",
+         "perms": [
+          "gl_manager",
+          "gl_accountant"
+         ],
+         "country": "feat:accounting.netting"
+        },
+        {
+         "label": "Write-offs",
+         "link": "/main-sidebar/zeo-ledger/r/writeoff",
+         "hint": "",
+         "perms": [
+          "gl_manager",
+          "gl_accountant"
+         ],
+         "country": "feat:accounting.writeoffs"
+        },
+        {
+         "label": "Month-end checklist",
+         "link": "/main-sidebar/zeo-ledger/r/closetask",
+         "hint": "",
+         "perms": [
+          "gl_manager",
+          "gl_accountant"
+         ],
+         "country": "feat:accounting.close_checklist"
+        },
+        {
+         "label": "Asset revaluations",
+         "link": "/main-sidebar/zeo-ledger/r/assetreval",
+         "hint": "",
+         "perms": [
+          "gl_manager",
+          "gl_accountant"
+         ],
+         "country": "feat:accounting.asset_gl"
+        },
+        {
+         "label": "Inter-company charges",
+         "link": "/main-sidebar/zeo-ledger/r/iccharge",
+         "hint": "",
+         "perms": [
+          "gl_manager",
+          "gl_accountant"
+         ],
+         "country": "feat:accounting.intercompany"
+        },
+        {
+         "label": "Leases (IFRS 16)",
+         "link": "/main-sidebar/zeo-ledger/r/lease",
+         "hint": "",
+         "perms": [
+          "gl_manager",
+          "gl_accountant"
+         ],
+         "country": "feat:accounting.leases"
+        },
+        {
+         "label": "Expected credit loss (IFRS 9)",
+         "link": "/main-sidebar/zeo-ledger/r/ecl",
+         "hint": "",
+         "perms": [
+          "gl_manager"
+         ],
+         "country": "feat:accounting.ecl"
         }
        ]
       },
@@ -10471,6 +15227,37 @@
      "perms": [],
      "country": "",
      "sections": [
+      {
+       "title": "Overview",
+       "items": [
+        {
+         "label": "Reports home",
+         "link": "/main-sidebar/report-options/home/accounting",
+         "hint": "Every report of the app by section – search, favourites and recently run",
+         "perms": [
+          "gl_manager",
+          "gl_accountant",
+          "gl_ar",
+          "gl_viewer",
+          "gl_ap"
+         ],
+         "country": ""
+        },
+        {
+         "label": "Dashboards",
+         "link": "/main-sidebar/report-options/dashboards/accounting",
+         "hint": "Dashboards made of report cards – design your own and make it the default",
+         "perms": [
+          "gl_manager",
+          "gl_accountant",
+          "gl_ar",
+          "gl_viewer",
+          "gl_ap"
+         ],
+         "country": ""
+        }
+       ]
+      },
       {
        "title": "Financial statements",
        "items": [
@@ -10751,6 +15538,198 @@
           "gl_viewer"
          ],
          "country": ""
+        },
+        {
+         "label": "Exchange revaluation",
+         "link": "/main-sidebar/report-options/r/gl-revaluation",
+         "hint": "",
+         "perms": [
+          "gl_manager",
+          "gl_accountant"
+         ],
+         "country": "feat:accounting.multi_currency"
+        },
+        {
+         "label": "Ageing in both currencies",
+         "link": "/main-sidebar/report-options/r/gl-ageing-fx",
+         "hint": "",
+         "perms": [
+          "gl_manager",
+          "gl_accountant",
+          "gl_ar",
+          "gl_ap",
+          "gl_viewer"
+         ],
+         "country": "feat:accounting.currencies"
+        },
+        {
+         "label": "Trial balance in the reporting currency",
+         "link": "/main-sidebar/report-options/r/gl-tb-reporting",
+         "hint": "",
+         "perms": [
+          "gl_manager",
+          "gl_accountant",
+          "gl_ar",
+          "gl_ap",
+          "gl_viewer"
+         ],
+         "country": "feat:accounting.currencies"
+        },
+        {
+         "label": "Profit and loss by dimension",
+         "link": "/main-sidebar/report-options/r/gl-pl-dimension",
+         "hint": "",
+         "perms": [
+          "gl_manager",
+          "gl_accountant",
+          "gl_ar",
+          "gl_ap",
+          "gl_viewer"
+         ],
+         "country": "feat:accounting.dimensions"
+        },
+        {
+         "label": "Report by hierarchy",
+         "link": "/main-sidebar/report-options/r/gl-hierarchy",
+         "hint": "",
+         "perms": [
+          "gl_manager",
+          "gl_accountant",
+          "gl_ar",
+          "gl_ap",
+          "gl_viewer"
+         ],
+         "country": "feat:accounting.hierarchies"
+        },
+        {
+         "label": "Trial balance with audit adjustments",
+         "link": "/main-sidebar/report-options/r/gl-tb-audit",
+         "hint": "",
+         "perms": [
+          "gl_manager",
+          "gl_accountant",
+          "gl_ar",
+          "gl_ap",
+          "gl_viewer"
+         ],
+         "country": "feat:accounting.audit_period"
+        },
+        {
+         "label": "Statement of changes in equity",
+         "link": "/main-sidebar/report-options/r/gl-equity",
+         "hint": "",
+         "perms": [
+          "gl_manager",
+          "gl_accountant",
+          "gl_ar",
+          "gl_ap",
+          "gl_viewer"
+         ],
+         "country": ""
+        },
+        {
+         "label": "Budget against actual and commitments",
+         "link": "/main-sidebar/report-options/r/gl-budget-control",
+         "hint": "",
+         "perms": [
+          "gl_manager",
+          "gl_accountant",
+          "gl_ar",
+          "gl_ap",
+          "gl_viewer"
+         ],
+         "country": "feat:accounting.budget_versions"
+        },
+        {
+         "label": "Fixed asset register against the ledger",
+         "link": "/main-sidebar/report-options/r/gl-asset-tie",
+         "hint": "",
+         "perms": [
+          "gl_manager",
+          "gl_accountant",
+          "gl_ar",
+          "gl_ap",
+          "gl_viewer"
+         ],
+         "country": "feat:accounting.asset_gl"
+        },
+        {
+         "label": "Inter-company balances",
+         "link": "/main-sidebar/report-options/r/gl-ic-balances",
+         "hint": "",
+         "perms": [
+          "gl_manager",
+          "gl_accountant",
+          "gl_ar",
+          "gl_ap",
+          "gl_viewer"
+         ],
+         "country": "feat:accounting.intercompany"
+        },
+        {
+         "label": "Consolidated trial balance",
+         "link": "/main-sidebar/report-options/r/gl-consolidation",
+         "hint": "",
+         "perms": [
+          "gl_manager",
+          "gl_accountant",
+          "gl_ar",
+          "gl_ap",
+          "gl_viewer"
+         ],
+         "country": "feat:accounting.consolidation"
+        },
+        {
+         "label": "Trial balance by book",
+         "link": "/main-sidebar/report-options/r/gl-tb-book",
+         "hint": "",
+         "perms": [
+          "gl_manager",
+          "gl_accountant",
+          "gl_ar",
+          "gl_ap",
+          "gl_viewer"
+         ],
+         "country": "feat:accounting.parallel_books"
+        },
+        {
+         "label": "Balance confirmations",
+         "link": "/main-sidebar/report-options/r/gl-confirmations",
+         "hint": "",
+         "perms": [
+          "gl_manager",
+          "gl_accountant",
+          "gl_ar",
+          "gl_ap",
+          "gl_viewer"
+         ],
+         "country": ""
+        },
+        {
+         "label": "Financial statements pack",
+         "link": "/main-sidebar/report-options/r/gl-statements-pack",
+         "hint": "",
+         "perms": [
+          "gl_manager",
+          "gl_accountant",
+          "gl_ar",
+          "gl_ap",
+          "gl_viewer"
+         ],
+         "country": "feat:accounting.statement_notes"
+        },
+        {
+         "label": "Lease liabilities",
+         "link": "/main-sidebar/report-options/r/gl-lease-maturity",
+         "hint": "",
+         "perms": [
+          "gl_manager",
+          "gl_accountant",
+          "gl_ar",
+          "gl_ap",
+          "gl_viewer"
+         ],
+         "country": "feat:accounting.leases"
         }
        ]
       },
@@ -10768,7 +15747,7 @@
           "gl_ap",
           "gl_viewer"
          ],
-         "country": ""
+         "country": "feat:accounting.report_designer"
         }
        ]
       },
@@ -10856,6 +15835,19 @@
          "country": ""
         },
         {
+         "label": "Bank connections",
+         "link": "/main-sidebar/zeo-ledger/r/channel",
+         "hint": "Host-to-host with your bank; Open Finance",
+         "perms": [
+          "gl_manager",
+          "gl_accountant",
+          "gl_ar",
+          "gl_ap",
+          "gl_viewer"
+         ],
+         "country": "feat:accounting.bank_channels"
+        },
+        {
          "label": "Taxes (VAT)",
          "link": "/main-sidebar/zeo-ledger/r/tax",
          "hint": "",
@@ -10901,7 +15893,7 @@
          "perms": [
           "gl_manager"
          ],
-         "country": ""
+         "country": "feat:accounting.report_designer"
         },
         {
          "label": "Exchange rates",
@@ -10915,6 +15907,32 @@
           "gl_viewer"
          ],
          "country": "feat:accounting.multi_currency"
+        },
+        {
+         "label": "Currencies",
+         "link": "/main-sidebar/zeo-ledger/r/currency",
+         "hint": "",
+         "perms": [
+          "gl_manager",
+          "gl_accountant",
+          "gl_ar",
+          "gl_ap",
+          "gl_viewer"
+         ],
+         "country": "feat:accounting.currencies"
+        },
+        {
+         "label": "Customers' and suppliers' currencies",
+         "link": "/main-sidebar/zeo-ledger/r/partnercur",
+         "hint": "",
+         "perms": [
+          "gl_manager",
+          "gl_accountant",
+          "gl_ar",
+          "gl_ap",
+          "gl_viewer"
+         ],
+         "country": "feat:accounting.currencies"
         },
         {
          "label": "Financial years and periods",
@@ -10937,7 +15955,129 @@
           "gl_manager",
           "gl_accountant"
          ],
-         "country": ""
+         "country": "feat:accounting.period_locks"
+        },
+        {
+         "label": "Dimensions",
+         "link": "/main-sidebar/zeo-ledger/r/dimtype",
+         "hint": "",
+         "perms": [
+          "gl_manager",
+          "gl_accountant",
+          "gl_ar",
+          "gl_ap",
+          "gl_viewer"
+         ],
+         "country": "feat:accounting.dimensions"
+        },
+        {
+         "label": "Dimension values",
+         "link": "/main-sidebar/zeo-ledger/r/dimvalue",
+         "hint": "",
+         "perms": [
+          "gl_manager",
+          "gl_accountant",
+          "gl_ar",
+          "gl_ap",
+          "gl_viewer"
+         ],
+         "country": "feat:accounting.dimensions"
+        },
+        {
+         "label": "Cross-validation rules",
+         "link": "/main-sidebar/zeo-ledger/r/dimcheck",
+         "hint": "",
+         "perms": [
+          "gl_manager",
+          "gl_accountant"
+         ],
+         "country": "feat:accounting.dimensions"
+        },
+        {
+         "label": "Reporting hierarchies",
+         "link": "/main-sidebar/zeo-ledger/r/hierarchy",
+         "hint": "",
+         "perms": [
+          "gl_manager",
+          "gl_accountant",
+          "gl_ar",
+          "gl_ap",
+          "gl_viewer"
+         ],
+         "country": "feat:accounting.hierarchies"
+        },
+        {
+         "label": "Statistical accounts",
+         "link": "/main-sidebar/zeo-ledger/r/statacc",
+         "hint": "",
+         "perms": [
+          "gl_manager",
+          "gl_accountant"
+         ],
+         "country": "feat:accounting.allocations"
+        },
+        {
+         "label": "Budget versions",
+         "link": "/main-sidebar/zeo-ledger/r/budgetv",
+         "hint": "",
+         "perms": [
+          "gl_manager",
+          "gl_accountant",
+          "gl_ar",
+          "gl_ap",
+          "gl_viewer"
+         ],
+         "country": "feat:accounting.budget_versions"
+        },
+        {
+         "label": "Inter-company companies",
+         "link": "/main-sidebar/zeo-ledger/r/iclink",
+         "hint": "",
+         "perms": [
+          "gl_manager"
+         ],
+         "country": "feat:accounting.intercompany"
+        },
+        {
+         "label": "Consolidation groups",
+         "link": "/main-sidebar/zeo-ledger/r/consgroup",
+         "hint": "",
+         "perms": [
+          "gl_manager"
+         ],
+         "country": "feat:accounting.consolidation"
+        },
+        {
+         "label": "Opening balances",
+         "link": "/main-sidebar/zeo-ledger/r/opening",
+         "hint": "",
+         "perms": [
+          "gl_manager"
+         ],
+         "country": "feat:accounting.opening_import"
+        },
+        {
+         "label": "Banks",
+         "link": "/main-sidebar/zeo-ledger/r/bank",
+         "hint": "",
+         "perms": [
+          "gl_manager",
+          "gl_accountant",
+          "gl_ar",
+          "gl_ap",
+          "gl_viewer"
+         ],
+         "country": "feat:accounting.bank_accounts"
+        },
+        {
+         "label": "Bank rules",
+         "link": "/main-sidebar/zeo-ledger/r/bankrule",
+         "hint": "",
+         "perms": [
+          "gl_manager",
+          "gl_accountant"
+         ],
+         "country": "feat:accounting.bank_import"
         },
         {
          "label": "Features",
@@ -11024,7 +16164,7 @@
          "link": "/main-sidebar/zeo-assets/r/reservation",
          "hint": "Bookings of pool assets",
          "perms": [],
-         "country": ""
+         "country": "feat:assets.reservations"
         },
         {
          "label": "Movements",
@@ -11077,7 +16217,7 @@
           "ast_technician",
           "ast_viewer"
          ],
-         "country": ""
+         "country": "feat:assets.maintenance"
         },
         {
          "label": "Maintenance calendar",
@@ -11090,7 +16230,7 @@
           "ast_technician",
           "ast_viewer"
          ],
-         "country": ""
+         "country": "feat:assets.maintenance"
         },
         {
          "label": "Maintenance plans",
@@ -11103,7 +16243,7 @@
           "ast_technician",
           "ast_viewer"
          ],
-         "country": ""
+         "country": "feat:assets.maintenance"
         }
        ]
       }
@@ -11124,7 +16264,7 @@
          "link": "/main-sidebar/zeo-assets/r/ticket",
          "hint": "Breakdowns, complaints, incidents with SLA",
          "perms": [],
-         "country": ""
+         "country": "feat:assets.helpdesk"
         }
        ]
       }
@@ -11153,7 +16293,7 @@
           "ast_viewer",
           "ast_finance"
          ],
-         "country": ""
+         "country": "feat:assets.spare_parts"
         },
         {
          "label": "Item master",
@@ -11238,7 +16378,7 @@
           "ast_viewer",
           "ast_finance"
          ],
-         "country": ""
+         "country": "feat:assets.spare_parts"
         },
         {
          "label": "Part requests",
@@ -11253,7 +16393,7 @@
           "ast_viewer",
           "ast_finance"
          ],
-         "country": ""
+         "country": "feat:assets.spare_parts"
         },
         {
          "label": "Stock counts",
@@ -11268,7 +16408,7 @@
           "ast_viewer",
           "ast_finance"
          ],
-         "country": ""
+         "country": "feat:assets.spare_parts"
         }
        ]
       }
@@ -11340,6 +16480,30 @@
           "ast_viewer",
           "ast_auditor"
          ],
+         "country": "feat:assets.capital_costs"
+        },
+        {
+         "label": "Part disposals",
+         "link": "/main-sidebar/zeo-assets/r/part_disposal",
+         "hint": "Part of an asset sold or scrapped",
+         "perms": [
+          "ast_manager",
+          "ast_finance",
+          "ast_viewer",
+          "ast_auditor"
+         ],
+         "country": ""
+        },
+        {
+         "label": "Meter readings",
+         "link": "/main-sidebar/zeo-assets/r/reading",
+         "hint": "Hours and km of assets depreciated by use",
+         "perms": [
+          "ast_manager",
+          "ast_finance",
+          "ast_viewer",
+          "ast_auditor"
+         ],
          "country": ""
         }
        ]
@@ -11353,6 +16517,45 @@
      "perms": [],
      "country": "",
      "sections": [
+      {
+       "title": "Overview",
+       "items": [
+        {
+         "label": "Reports home",
+         "link": "/main-sidebar/report-options/home/assets",
+         "hint": "Every report of the app by section – search, favourites and recently run",
+         "perms": [
+          "ast_manager",
+          "ast_coordinator",
+          "ast_finance",
+          "ast_auditor",
+          "ast_viewer",
+          "ast_maint_planner",
+          "ast_technician",
+          "ast_helpdesk",
+          "ast_storekeeper"
+         ],
+         "country": ""
+        },
+        {
+         "label": "Dashboards",
+         "link": "/main-sidebar/report-options/dashboards/assets",
+         "hint": "Dashboards made of report cards – design your own and make it the default",
+         "perms": [
+          "ast_manager",
+          "ast_coordinator",
+          "ast_finance",
+          "ast_auditor",
+          "ast_viewer",
+          "ast_maint_planner",
+          "ast_technician",
+          "ast_helpdesk",
+          "ast_storekeeper"
+         ],
+         "country": ""
+        }
+       ]
+      },
       {
        "title": "Registers",
        "items": [
@@ -11412,6 +16615,30 @@
          "label": "Depreciation runs",
          "link": "/main-sidebar/report-options/r/ast-depreciation",
          "hint": "",
+         "perms": [
+          "ast_manager",
+          "ast_finance",
+          "ast_viewer",
+          "ast_auditor"
+         ],
+         "country": ""
+        },
+        {
+         "label": "Fixed-asset schedule",
+         "link": "/main-sidebar/report-options/r/ast-schedule",
+         "hint": "Cost, depreciation and book value by category – the note to the accounts",
+         "perms": [
+          "ast_manager",
+          "ast_finance",
+          "ast_viewer",
+          "ast_auditor"
+         ],
+         "country": ""
+        },
+        {
+         "label": "Depreciation forecast",
+         "link": "/main-sidebar/report-options/r/ast-forecast",
+         "hint": "Month by month for the period ahead",
          "perms": [
           "ast_manager",
           "ast_finance",
@@ -11523,7 +16750,7 @@
           "ast_maint_planner",
           "ast_helpdesk"
          ],
-         "country": ""
+         "country": "feat:assets.helpdesk|maintenance"
         },
         {
          "label": "Activity types",
@@ -11533,7 +16760,7 @@
           "ast_manager",
           "ast_maint_planner"
          ],
-         "country": ""
+         "country": "feat:assets.maintenance"
         },
         {
          "label": "SLA rules",
@@ -11543,7 +16770,7 @@
           "ast_manager",
           "ast_helpdesk"
          ],
-         "country": ""
+         "country": "feat:assets.helpdesk"
         },
         {
          "label": "Import and mailbox",
@@ -11588,6 +16815,131 @@
           "view_workflow",
           "change_workflow",
           "view_flowtemplate"
+         ],
+         "country": ""
+        }
+       ]
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "title": "Documents",
+   "suite": "documents",
+   "apps": [
+    {
+     "key": "dc-docs",
+     "label": "Documents",
+     "link": "",
+     "perms": [],
+     "country": "",
+     "sections": [
+      {
+       "title": "Documents",
+       "items": [
+        {
+         "label": "Folders",
+         "link": "/main-sidebar/documents",
+         "hint": "Every document in one folder tree – your own folders and those of employees, projects, partners … when those apps are on",
+         "perms": [],
+         "country": ""
+        },
+        {
+         "label": "Search",
+         "link": "/main-sidebar/documents/search",
+         "hint": "By number, title, category, content and the fields of a document",
+         "perms": [],
+         "country": ""
+        },
+        {
+         "label": "Waiting for me",
+         "link": "/main-sidebar/documents/inbox",
+         "hint": "Documents to review, approve or sign, and documents sent to you",
+         "perms": [],
+         "country": ""
+        },
+        {
+         "label": "Expiry and renewal",
+         "link": "/main-sidebar/documents/expiry",
+         "hint": "Documents expiring, with their reminders",
+         "perms": [],
+         "country": ""
+        },
+        {
+         "label": "Correspondence",
+         "link": "/main-sidebar/documents/corr",
+         "hint": "Incoming and outgoing letters with their registers",
+         "perms": [],
+         "country": ""
+        },
+        {
+         "label": "Checklists",
+         "link": "/main-sidebar/documents/checklists",
+         "hint": "The documents each employee, project or site must have",
+         "perms": [],
+         "country": ""
+        },
+        {
+         "label": "Upload links",
+         "link": "/main-sidebar/documents/requests",
+         "hint": "Ask someone outside the company to upload a document",
+         "perms": [],
+         "country": ""
+        },
+        {
+         "label": "Templates",
+         "link": "/main-sidebar/documents/templates",
+         "hint": "Letters and documents made from a template",
+         "perms": [],
+         "country": ""
+        },
+        {
+         "label": "Signatures",
+         "link": "/main-sidebar/documents/signatures",
+         "hint": "Documents sent for e-signature",
+         "perms": [],
+         "country": ""
+        },
+        {
+         "label": "Trash",
+         "link": "/main-sidebar/documents/trash",
+         "hint": "",
+         "perms": [],
+         "country": ""
+        }
+       ]
+      },
+      {
+       "title": "Overview",
+       "items": [
+        {
+         "label": "Overview",
+         "link": "/main-sidebar/documents/overview",
+         "hint": "Documents by category, status and expiry",
+         "perms": [],
+         "country": ""
+        }
+       ]
+      },
+      {
+       "title": "Setup",
+       "items": [
+        {
+         "label": "Settings",
+         "link": "/main-sidebar/documents/settings",
+         "hint": "Categories, numbering, workflows, fields, industry packs",
+         "perms": [
+          "manage_dms"
+         ],
+         "country": ""
+        },
+        {
+         "label": "Retention",
+         "link": "/main-sidebar/documents/retention",
+         "hint": "Reviews, legal holds, archive and disposal registers",
+         "perms": [
+          "manage_dms"
          ],
          "country": ""
         }
@@ -12256,6 +17608,55 @@
      "country": "",
      "sections": [
       {
+       "title": "Overview",
+       "items": [
+        {
+         "label": "Reports home",
+         "link": "/main-sidebar/report-options/home/hse",
+         "hint": "Every report of the app by section – search, favourites and recently run",
+         "perms": [
+          "hse_manager",
+          "hse_officer",
+          "hse_site_manager",
+          "hse_permit_issuer",
+          "hse_area_authority",
+          "hse_gas_tester",
+          "hse_supervisor",
+          "hse_occ_health",
+          "hse_quality_manager",
+          "hse_env_officer",
+          "hse_infection_control",
+          "hse_auditor",
+          "hse_moc_coordinator",
+          "hse_senior_mgmt"
+         ],
+         "country": ""
+        },
+        {
+         "label": "Dashboards",
+         "link": "/main-sidebar/report-options/dashboards/hse",
+         "hint": "Dashboards made of report cards – design your own and make it the default",
+         "perms": [
+          "hse_manager",
+          "hse_officer",
+          "hse_site_manager",
+          "hse_permit_issuer",
+          "hse_area_authority",
+          "hse_gas_tester",
+          "hse_supervisor",
+          "hse_occ_health",
+          "hse_quality_manager",
+          "hse_env_officer",
+          "hse_infection_control",
+          "hse_auditor",
+          "hse_moc_coordinator",
+          "hse_senior_mgmt"
+         ],
+         "country": ""
+        }
+       ]
+      },
+      {
        "title": "Performance",
        "items": [
         {
@@ -12683,6 +18084,15 @@
          "country": ""
         },
         {
+         "label": "Field access",
+         "link": "/main-sidebar/settings/field-access",
+         "hint": "Hide a field, or show it read only, for chosen users or roles – any screen of any app",
+         "perms": [
+          "*admin"
+         ],
+         "country": ""
+        },
+        {
          "label": "AI settings",
          "link": "/main-sidebar/settings/ai-settings",
          "hint": "Built-in (free) or an external AI for Ask ZEO and documents",
@@ -12990,13 +18400,22 @@
        "title": "Administration",
        "items": [
         {
-         "label": "Setup guide",
-         "link": "/main-sidebar/settings/setup-guide",
-         "hint": "A new company step by step to the first payroll – readiness check",
+         "label": "Setup of the apps",
+         "link": "/main-sidebar/settings/app-setup",
+         "hint": "The setup wizard of every app in order – what is finished, what is still open",
          "perms": [
           "zeo_company_admin"
          ],
-         "country": "app:hrms"
+         "country": ""
+        },
+        {
+         "label": "Integrations",
+         "link": "/main-sidebar/settings/integrations",
+         "hint": "Hand documents to Odoo, Zoho, Business Central, Sage or any software – status comes back",
+         "perms": [
+          "zeo_company_admin"
+         ],
+         "country": ""
         },
         {
          "label": "API keys and webhooks",
@@ -13020,6 +18439,15 @@
          "label": "Import history",
          "link": "/main-sidebar/settings/import-history",
          "hint": "Every import from a file – undo an import",
+         "perms": [
+          "zeo_company_admin"
+         ],
+         "country": ""
+        },
+        {
+         "label": "Export data",
+         "link": "/main-sidebar/zeo-masters/r/data_export",
+         "hint": "All the company’s history from a date to today, as Excel or CSV files another software can import",
          "perms": [
           "zeo_company_admin"
          ],
@@ -13083,6 +18511,16 @@
          "label": "Log and history retention",
          "link": "/main-sidebar/settings/history-retention",
          "hint": "How long logs and history are kept – preview, Clean now, nightly job, archive",
+         "perms": [
+          "zeo_company_admin",
+          "clean_history"
+         ],
+         "country": ""
+        },
+        {
+         "label": "Archive and delete",
+         "link": "/main-sidebar/settings/archive",
+         "hint": "Archive old paid documents, closed orders, payroll, punches, expired documents and logs – Excel and files in a ZIP, restore, delete later",
          "perms": [
           "zeo_company_admin",
           "clean_history"

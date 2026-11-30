@@ -183,7 +183,7 @@ INDUSTRIES = {
         ('Cleaner', 'Soft Services', WORKER, 1800, 1, 3, 'ot'), ('HSE officer', 'HSE', OFFICE, 11000, 0, 1, 'head'),
         ('Helpdesk coordinator', 'Operations', OFFICE, 6500, 1, 1, ''), ('Accountant', 'Finance', OFFICE, 10000, 1, 1, 'head fin'),
         ('HR executive', 'Human Resources', OFFICE, 8500, 1, 1, 'head')]},
-    'PM': {'title': 'Property management', 'apps': ['property', 'crm', 'maintenance', 'assets'], 'roles': [
+    'PM': {'title': 'Property management', 'apps': ['property', 'crm', 'maintenance', 'assets', 'hse'], 'roles': [
         ('Leasing manager', 'Leasing', OFFICE, 28000, 1, 1, 'head'), ('Leasing executive', 'Leasing', OFFICE, 9000, 1, 2, 'sales'),
         ('Property manager', 'Property Operations', OFFICE, 22000, 1, 1, 'head'), ('Property coordinator', 'Property Operations', OFFICE, 8000, 1, 2, ''),
         ('Building technician', 'Property Operations', WORKER, 3500, 1, 3, 'ot'), ('Security guard', 'Property Operations', WORKER, 2500, 0, 2, 'ot'),
@@ -195,7 +195,7 @@ INDUSTRIES = {
         ('Mechanical technician', 'Maintenance', WORKER, 8000, 1, 2, 'head ot'), ('HSE officer', 'HSE', OFFICE, 18000, 1, 2, 'head'),
         ('Storekeeper', 'Logistics & Warehouse', WORKER, 6000, 0, 1, 'head'), ('Driver', 'Logistics & Warehouse', WORKER, 4000, 1, 2, 'ot'),
         ('Accountant', 'Finance', OFFICE, 14000, 1, 1, 'head fin'), ('HR officer', 'Human Resources', OFFICE, 13000, 1, 1, 'head')]},
-    'RET': {'title': 'Retail', 'apps': ['crm', 'assets', 'maintenance'], 'roles': [
+    'RET': {'title': 'Retail', 'apps': ['crm', 'assets', 'maintenance', 'hse'], 'roles': [
         ('Retail operations manager', 'Store Operations', OFFICE, 30000, 1, 1, 'head'), ('Store manager', 'Store Operations', OFFICE, 12000, 1, 2, ''),
         ('Sales associate', 'Sales', WORKER, 4000, 2, 5, 'sales ot'), ('Sales manager', 'Sales', OFFICE, 16000, 0, 1, 'head'),
         ('Cashier', 'Store Operations', WORKER, 3500, 1, 3, 'ot'), ('Merchandiser', 'Merchandising', OFFICE, 6000, 1, 2, 'head'),
@@ -213,27 +213,50 @@ INDUSTRIES = {
         ('Maintenance technician', 'Maintenance', WORKER, 5500, 1, 2, 'head ot'), ('Storekeeper', 'Logistics & Warehouse', WORKER, 5000, 0, 1, 'head'),
         ('Forklift operator', 'Logistics & Warehouse', WORKER, 3200, 0, 1, 'ot'), ('Accountant', 'Finance', OFFICE, 12000, 1, 1, 'head fin'),
         ('HR officer', 'Human Resources', OFFICE, 11000, 1, 1, 'head')]},
-    'FIN': {'title': 'Finance', 'apps': ['crm', 'assets', 'projects'], 'roles': [
+    'FIN': {'title': 'Finance', 'apps': ['crm', 'assets', 'projects', 'hse'], 'roles': [
         ('Credit manager', 'Credit', OFFICE, 42000, 1, 1, 'head'), ('Credit analyst', 'Credit', OFFICE, 16000, 1, 3, ''),
         ('Operations officer', 'Operations', OFFICE, 11000, 1, 3, 'head'), ('Compliance officer', 'Compliance', OFFICE, 22000, 1, 1, 'head'),
         ('Relationship manager', 'Sales', OFFICE, 20000, 1, 3, 'sales'), ('Sales manager', 'Sales', OFFICE, 30000, 0, 1, 'head'),
         ('Customer service officer', 'Customer Service', OFFICE, 8000, 1, 2, 'head'), ('Financial controller', 'Finance', OFFICE, 35000, 1, 1, 'head fin'),
         ('Accountant', 'Finance', OFFICE, 12000, 0, 1, ''), ('HR manager', 'Human Resources', OFFICE, 24000, 1, 1, 'head')]},
-    'EDU': {'title': 'Education', 'apps': ['crm', 'assets', 'maintenance'], 'roles': [
+    'EDU': {'title': 'Education', 'apps': ['crm', 'assets', 'maintenance', 'hse'], 'roles': [
         ('Head of primary', 'Academic', OFFICE, 26000, 1, 1, 'head'), ('Head of secondary', 'Academic', OFFICE, 27000, 0, 1, ''),
         ('Teacher', 'Academic', OFFICE, 12000, 3, 8, ''), ('Teaching assistant', 'Academic', OFFICE, 5000, 0, 2, ''),
         ('Admissions officer', 'Student Services', OFFICE, 9000, 1, 1, 'head'), ('School nurse', 'Student Services', WORKER, 9000, 0, 1, ''),
         ('Librarian', 'Student Services', OFFICE, 8000, 0, 1, ''), ('Bus driver', 'Transport', WORKER, 3500, 1, 2, 'head ot'),
         ('Accountant', 'Finance', OFFICE, 11000, 1, 1, 'head fin'), ('HR officer', 'Human Resources', OFFICE, 10000, 1, 1, 'head')]},
-    'IT': {'title': 'IT and software', 'apps': ['projects', 'crm', 'assets'], 'roles': [
+    'IT': {'title': 'IT and software', 'apps': ['projects', 'crm', 'assets', 'hse'], 'roles': [
         ('Engineering manager', 'Engineering', OFFICE, 32000, 1, 1, 'head'), ('Senior software engineer', 'Engineering', OFFICE, 20000, 1, 3, ''),
         ('Software engineer', 'Engineering', OFFICE, 12000, 2, 4, ''), ('QA engineer', 'Quality Assurance', OFFICE, 10000, 1, 2, 'head'),
         ('DevOps engineer', 'Cloud Operations', OFFICE, 16000, 1, 2, 'head'), ('Product manager', 'Product', OFFICE, 24000, 0, 1, 'head'),
         ('UI / UX designer', 'Product', OFFICE, 12000, 0, 1, ''), ('Sales manager', 'Sales', OFFICE, 22000, 1, 1, 'head sales'),
         ('Accountant', 'Finance', OFFICE, 10000, 1, 1, 'head fin'), ('HR executive', 'Human Resources', OFFICE, 9000, 1, 1, 'head')]},
+    # v1.101.0 the industries of the Garage and POS apps
+    'AUT': {'title': 'Automotive service', 'apps': ['crm', 'assets', 'maintenance', 'hse'], 'roles': [
+        ('Workshop manager', 'Workshop', OFFICE, 22000, 1, 1, 'head'), ('Service advisor', 'Front Office', OFFICE, 8000, 1, 2, 'head sales'),
+        ('Master technician', 'Workshop', WORKER, 7500, 1, 2, 'ot'), ('Technician', 'Workshop', WORKER, 4200, 2, 4, 'ot'),
+        ('Parts storekeeper', 'Logistics & Warehouse', WORKER, 4500, 1, 1, 'head'), ('Car washer', 'Workshop', WORKER, 1800, 0, 2, 'ot'),
+        ('Accountant', 'Finance', OFFICE, 10000, 1, 1, 'head fin'), ('HR executive', 'Human Resources', OFFICE, 8500, 1, 1, 'head')]},
+    'FNB': {'title': 'Food and beverage', 'apps': ['crm', 'assets', 'maintenance', 'hse'], 'roles': [
+        ('Restaurant manager', 'Restaurant Operations', OFFICE, 16000, 1, 1, 'head'), ('Head chef', 'Kitchen', WORKER, 12000, 1, 1, 'head ot'),
+        ('Cook', 'Kitchen', WORKER, 4500, 2, 4, 'ot'), ('Waiter', 'Service', WORKER, 3000, 2, 5, 'ot'), ('Cashier', 'Service', WORKER, 3500, 1, 2, 'head ot'),
+        ('Delivery driver', 'Logistics & Warehouse', WORKER, 2800, 0, 2, 'ot'), ('Accountant', 'Finance', OFFICE, 10000, 1, 1, 'head fin'),
+        ('HR officer', 'Human Resources', OFFICE, 9000, 1, 1, 'head')]},
+    # v1.105.4 the industries of the new-company form that had no demo: trading and distribution, services and consulting
+    'TRD': {'title': 'Trading and distribution', 'apps': ['crm', 'assets', 'maintenance', 'hse'], 'roles': [
+        ('General manager', 'Management', OFFICE, 30000, 1, 1, 'head'), ('Sales manager', 'Sales', OFFICE, 18000, 1, 1, 'head'),
+        ('Sales executive', 'Sales', OFFICE, 7000, 1, 3, 'sales'), ('Purchase officer', 'Procurement', OFFICE, 9000, 1, 1, 'head'),
+        ('Storekeeper', 'Logistics & Warehouse', WORKER, 4500, 1, 1, 'head ot'), ('Warehouse helper', 'Logistics & Warehouse', WORKER, 1800, 1, 3, 'ot'),
+        ('Delivery driver', 'Logistics & Warehouse', WORKER, 2800, 1, 2, 'ot'), ('Accountant', 'Finance', OFFICE, 10000, 1, 1, 'head fin'),
+        ('HR executive', 'Human Resources', OFFICE, 8500, 0, 1, 'head')]},
+    'SRV': {'title': 'Services and consulting', 'apps': ['projects', 'crm', 'assets', 'maintenance', 'hse'], 'roles': [
+        ('Managing director', 'Management', OFFICE, 38000, 1, 1, 'head'), ('Service manager', 'Operations', OFFICE, 20000, 1, 1, 'head'),
+        ('Consultant', 'Operations', OFFICE, 14000, 1, 3, ''), ('Technician', 'Technical Services', WORKER, 4000, 2, 4, 'ot'),
+        ('Service coordinator', 'Operations', OFFICE, 7000, 1, 1, ''), ('Business development manager', 'Sales', OFFICE, 16000, 1, 1, 'head sales'),
+        ('Accountant', 'Finance', OFFICE, 10000, 1, 1, 'head fin'), ('HR executive', 'Human Resources', OFFICE, 8500, 0, 1, 'head')]},
 }
 
-# the 10 demo companies: (key, country, industry, name, code (3 letters), branch cities)
+# the demo companies: (key, country, industry, name, code (3 letters), branch cities)
 PLAN = [
     ('ae_con', 'AE', 'CON', 'Falcon Ridge Contracting LLC (Demo)', 'FRC', ['Dubai', 'Sharjah']),
     ('ae_fm', 'AE', 'FM', 'Oasis Facility Services LLC (Demo)', 'OFS', ['Abu Dhabi', 'Dubai']),
@@ -245,22 +268,46 @@ PLAN = [
     ('bh_fin', 'BH', 'FIN', 'Dilmun Harbour Finance BSC (Demo)', 'DHF', ['Manama']),
     ('kw_edu', 'KW', 'EDU', 'Bayan Learning Academy (Demo)', 'BLA', ['Salmiya', 'Kuwait City']),
     ('in_it', 'IN', 'IT', 'Kaveri Cloudworks Pvt Ltd (Demo)', 'KCW', ['Bengaluru', 'Pune']),
+    ('ae_aut', 'AE', 'AUT', 'Al Safa Auto Care LLC (Demo)', 'SAC', ['Dubai', 'Sharjah']),             # v1.101.0 Garage
+    ('kw_fnb', 'KW', 'FNB', 'Zaatar and Saj Restaurants WLL (Demo)', 'ZSR', ['Kuwait City', 'Salmiya']),   # v1.101.0 POS (food)
+    ('ae_trd', 'AE', 'TRD', 'Gulf Horizon Trading LLC (Demo)', 'GHT', ['Dubai', 'Sharjah']),         # v1.105.4 trading
+    ('bh_srv', 'BH', 'SRV', 'Pearl Advisory Services WLL (Demo)', 'PAS', ['Manama']),                # v1.105.4 services
 ]
+# v1.101.0 the industries the company master had no code for were saved as "Other"; v1.105.4 the master has them (AUT, FNB, TRD, SRV)
+COMPANY_INDUSTRY = {}
 BY_KEY = {p[0]: p for p in PLAN}
 
 # "One industry": the demo company of an industry in any of the 7 countries (the plan's company when it is that pair)
 ONE_NAME = {'CON': 'Summit Build Contracting', 'FM': 'Clearview Facility Services', 'PM': 'Keystone Property Management',
             'OG': 'Dunefield Energy Services', 'RET': 'Souq Lane Retail', 'HC': 'Crescent Care Clinic', 'MFG': 'Ironpeak Industries',
-            'FIN': 'Tidewater Finance', 'EDU': 'Horizon Learning Academy', 'IT': 'Brightbyte Software'}
+            'FIN': 'Tidewater Finance', 'EDU': 'Horizon Learning Academy', 'IT': 'Brightbyte Software',
+            'AUT': 'Speedline Auto Service', 'FNB': 'Olive Tree Kitchen', 'TRD': 'Horizon Gate Trading', 'SRV': 'Keystone Advisory Services'}
 LEGAL = {'AE': 'LLC', 'SA': 'Co.', 'QA': 'WLL', 'OM': 'LLC', 'BH': 'WLL', 'KW': 'WLL', 'IN': 'Pvt Ltd'}
-ONE_CODE = {'CON': 'SB', 'FM': 'CV', 'PM': 'KP', 'OG': 'DE', 'RET': 'SL', 'HC': 'CC', 'MFG': 'IP', 'FIN': 'TF', 'EDU': 'HL', 'IT': 'BB'}
+ONE_CODE = {'CON': 'SB', 'FM': 'CV', 'PM': 'KP', 'OG': 'DE', 'RET': 'SL', 'HC': 'CC', 'MFG': 'IP', 'FIN': 'TF', 'EDU': 'HL', 'IT': 'BB', 'AUT': 'SA', 'FNB': 'OT', 'TRD': 'HG', 'SRV': 'KA'}
 
 
-def spec_for(cc, ind):
-    """(key, country, industry, name, code, cities) of the demo company of one industry in one country."""
+def unpack(spec):
+    """v1.105.4 (key, country, industry, name, code, cities, type of business) – a spec of before 1.105.4 has no type"""
+    s = tuple(spec)
+    return s[:6] + ((s[6] if len(s) > 6 else '') or '',)
+
+
+def spec_for(cc, ind, sub=''):
+    """(key, country, industry, name, code, cities[, type of business]) of the demo company of one industry (v1.105.4: and one type of
+    business – a pharmacy, an MEP contractor …) in one country."""
+    from . import demo_subs as DS
     cc, ind = str(cc or 'AE').upper(), str(ind or 'CON').upper()
+    if ':' in ind:
+        ind, _, sub = ind.partition(':')
+    ind, sub = DS.resolve(ind, sub)
     if cc not in COUNTRIES or ind not in INDUSTRIES:
         raise ValueError('unknown country or industry')
+    if sub:
+        d = DS.data(ind, sub)
+        if not d:
+            raise ValueError('unknown type of business')
+        cities = list(COUNTRIES[cc]['cities'])[:2]
+        return (f'{cc.lower()}_{ind.lower()}_{sub.lower()}', cc, ind, f'{d["name"]} {LEGAL[cc]} (Demo)', d['code'] + cc[0], cities, sub)
     for p in PLAN:
         if p[1] == cc and p[2] == ind:
             return p
@@ -268,10 +315,10 @@ def spec_for(cc, ind):
     return (f'{cc.lower()}_{ind.lower()}', cc, ind, f'{ONE_NAME[ind]} {LEGAL[cc]} (Demo)', ONE_CODE[ind] + cc[0], cities)
 
 
-def plan_for(scope, industry=None, country=None):
-    """The demo companies to make: scope 'all' – the 10 of PLAN; 'one' – the chosen industry (in the chosen country)."""
+def plan_for(scope, industry=None, country=None, sub=''):
+    """The demo companies to make: scope 'all' – the 14 of PLAN; 'one' – the chosen industry or type of business (in the chosen country)."""
     if scope == 'one':
-        return [spec_for(country, industry)]
+        return [spec_for(country, industry, sub)]
     return list(PLAN)
 
 
@@ -280,11 +327,27 @@ def estimate(level, scope):
     return ESTIMATE[(level, 'one' if scope == 'one' else 'all')]
 
 
-ESTIMATE = {('simple', 'one'): '1–3', ('heavy', 'one'): '4–8', ('simple', 'all'): '10–18', ('heavy', 'all'): '25–40'}
+ESTIMATE = {('simple', 'one'): '1–3', ('heavy', 'one'): '4–8', ('simple', 'all'): '12–21', ('heavy', 'all'): '29–47'}   # v1.105.4 14 companies
 
 
 NO_EXPIRY = D(2099, 12, 31)   # Aadhaar and PAN have no expiry; the document screen needs a date
 SICK_OPENING = {'SA': 30, 'QA': 14, 'OM': 21, 'BH': 15, 'KW': 15, 'IN': 12}
+
+
+def months_between(first, last):
+    """v1.101.0 the full months from `first` to `last` ('YYYY-MM') – [(year, month, last day)]"""
+    y, m = (int(x) for x in str(first).split('-')[:2])
+    y2, m2 = (int(x) for x in str(last).split('-')[:2])
+    res = []
+    while (y, m) <= (y2, m2):
+        nxt = D(y + (m == 12), m % 12 + 1, 1)
+        res.append((y, m, (nxt - datetime.timedelta(days=1)).day))
+        y, m = nxt.year, nxt.month
+        if len(res) > 24:
+            raise ValueError('at most 24 months of demo data')
+    if not res:
+        raise ValueError('the first month must be before the last')
+    return res
 
 
 def months_for(today, n):
@@ -314,7 +377,7 @@ def _round(v, step):
 def people(spec, size):
     """The employees of a demo company: [{code, first, last, gender, dob, joined, nat, branch, dept, desig, cat, marital, mgr,
     total, flags}]. size 'small' ≈ 10, 'full' ≈ 20."""
-    key, cc, ind, name, code, cities = spec
+    key, cc, ind, name, code, cities, sub = unpack(spec)
     C, I = COUNTRIES[cc], INDUSTRIES[ind]
     rows = []
     top = max(r[3] for r in I['roles'])
@@ -379,17 +442,44 @@ def _j(o):
     return json.dumps(o, ensure_ascii=False, default=str)
 
 
+# v1.105.0 "Only these apps": the app of each demo sheet (by its name, else by the app named on the sheet); a sheet of no app (the
+# company core: branches, departments, employees, customers, items …) is always made
+SHEET_APP = {'Salary components': 'payroll', 'Employee salary': 'payroll', 'Payroll approver': 'payroll', 'Commission input': 'payroll',
+             'Monthly inputs': 'payroll', 'Payroll': 'payroll', 'Leave opening balances': 'hrms', 'Leave accrual': 'hrms', 'Leave requests': 'hrms',
+             'Leave approvals': 'hrms', 'Attendance rules': 'hrms', 'Attendance': 'hrms', 'Approvals – setup': 'hrms', 'Logins': None,
+             'ERP – masters': None, 'ERP – apps': None, 'Every screen': None}
+APP_KEY_OF = {'People': 'people', 'HR': 'hrms', 'Recruitment': 'hrms', 'Expenses': 'hrms', 'CRM': 'crm', 'Assets': 'assets', 'Maintenance': 'maintenance',
+              'HSE': 'hse', 'Projects': 'projects', 'Property': 'property', 'Purchase': 'purchase', 'Sales': 'sales', 'Inventory': 'inventory',
+              'Accounting': 'accounting', 'Manufacturing': 'manufacturing', 'Job Costing': 'jobcosting', 'POS': 'pos', 'Garage': 'garage'}
+# the app of an API path (its first segment): a row that calls an app not chosen is left out of its sheet
+SLUG_APP = {'attendance-plus': 'hrms', 'expense': 'hrms', 'leave-policy': 'hrms', 'recruitment': 'hrms', 'zeo-hr': 'hrms', 'calendars': 'hrms',
+            'payroll': 'payroll', 'payroll-plus': 'payroll', 'zeo-assets': 'assets', 'zeo-crm': 'crm', 'zeo-garage': 'garage', 'zeo-hse': 'hse',
+            'zeo-inventory': 'inventory', 'zeo-job-costing': 'jobcosting', 'zeo-ledger': 'accounting', 'zeo-maintenance': 'maintenance',
+            'zeo-manufacturing': 'manufacturing', 'zeo-people': 'people', 'zeo-pos': 'pos', 'zeo-projects': 'projects', 'zeo-property': 'property',
+            'zeo-purchase': 'purchase', 'zeo-sales': 'sales'}
+
+
 class Book:
     """The demo workbook being written: the client template's own sheets (tsheet) and extra API sheets (nsheet)."""
 
-    def __init__(self, template_path):
+    def __init__(self, template_path, only=None):
         from openpyxl import load_workbook
         self.wb = load_workbook(template_path)
         self.ix = self.wb['Index']
         self.hdr_ix = [c.value for c in self.ix[1]]
         self.order = 300
+        self.only = set(only) if only else None   # v1.105.0 the chosen apps (None: every app)
+
+    def wants(self, name, app=None):
+        """Is the sheet made? Always without a choice of apps; else when it is of the company core or of a chosen app."""
+        if not self.only:
+            return True
+        key = SHEET_APP[name] if name in SHEET_APP else APP_KEY_OF.get(app)
+        return key is None or key in self.only
 
     def tsheet(self, name, rows):
+        if not self.wants(name):
+            rows = []
         ws = self.wb[name]
         hdr = [c.value for c in ws[1]]
         ws.delete_rows(2, ws.max_row)
@@ -397,8 +487,20 @@ class Book:
             ws.append([r.get(h) for h in hdr])
 
     def nsheet(self, name, how, endpoint, phase, cols, rows, note, screen='', app='HRMS', method=None):
-        if not rows:
+        if not rows or not self.wants(name, app):
             return
+        if self.only:   # v1.105.0 only the rows of the chosen apps; no warehouse without Inventory
+            keep = []
+            for r in rows:
+                k = SLUG_APP.get(str(r.get('@endpoint') or endpoint or '').strip('/').split('/')[0])
+                if k and k not in self.only:
+                    continue
+                if 'inventory' not in self.only and isinstance(r.get('@body'), dict) and r['@body'].get('warehouse') == '{ref:WH1}':
+                    r = dict(r, **{'@body': {x: v for x, v in r['@body'].items() if x != 'warehouse'}})
+                keep.append(r)
+            rows = keep
+            if not rows:
+                return
         from openpyxl.styles import Font, PatternFill
         ws = self.wb.create_sheet(name[:31])
         ws.append(cols)
@@ -434,13 +536,13 @@ def build(spec, level, today, ctx, template_path):
     """→ the demo workbook (.xlsx bytes) of one demo company. ctx: what the new company already has (read by demo_jobs.context):
     pay [(component code, share of the monthly total)], leave {'annual': name, 'sick': name}, docs (document types), depts,
     desigs, cats (names), apps (active app keys)."""
-    key, cc, ind, name, code, cities = spec
+    key, cc, ind, name, code, cities, sub = unpack(spec)
     C, I, L = COUNTRIES[cc], INDUSTRIES[ind], LEVELS[level]
     rows = people(spec, L['size'])
     by = {r['code']: r for r in rows}
-    months = months_for(today, L['months'])
+    months = ctx.get('months') or months_for(today, L['months'])   # v1.101.0 a fixed period (e.g. October 2025 – March 2026)
     first = D(months[0][0], months[0][1], 1)
-    B = Book(template_path)
+    B = Book(template_path, ctx.get('only'))
     br = {f'{code}-{i + 1:02d}': c for i, c in enumerate(cities)}
     br_of = {c: b for b, c in br.items()}
     allb = ','.join(br)
@@ -541,9 +643,11 @@ def build(spec, level, today, ctx, template_path):
              [{'@note': f"Login for {c} {by[c]['first']} {by[c]['last']} (user name = employee code)",
                '@body': {'action': 'create_user', 'employee_id': emp(c), 'method': 'slip'}} for c in mgrs],
              'Settings › Users: logins for the general manager, the department heads and the finance approver', 'Settings › Users')
-    B.nsheet('Payroll approver', 'action', '/users/company-admins/', 'setup', A,
-             [{'@note': f'{fin} approves each payroll – HR prepares it (segregation of duties)',
-               '@body': {'user': _q('UserManagement.CustomUser', username=fin), 'admin': 'true'}}],
+    # v1.105.0 on the first day of the first month (monthly phase): the logins of the setup phase are there by then – loaded into a
+    # second company, the login of the approver is made as "<code>.<company>" and the setup row found the first company's login
+    B.nsheet('Payroll approver', 'action', '/users/company-admins/', 'monthly', MA,
+             [{'@month': f'{months[0][0]}-{months[0][1]:02d}', '@note': f'{fin} approves each payroll – HR prepares it (segregation of duties)',
+               '@body': {'user': ('{user:' + fin + '}'), 'admin': 'true'}}],
              'Settings › Users › Administrators: the finance approver', 'Settings › Users')
     # attendance rules: office hours for everyone, an earlier shift with overtime for site / field staff
     rules = [{'@endpoint': '/attendance-plus/api/rules/', '@body': {'name': 'Office hours', 'scope': 'company', 'default_start': '08:30', 'default_end': '17:30',
@@ -583,7 +687,7 @@ def build(spec, level, today, ctx, template_path):
             else:
                 a = 3 + (t * 9 + k * 2) % 20
                 z = a + (1 if sick else 3)
-            a, z = _workdays(C, y, m, a, z)   # a leave starts and ends on a working day (weekday numbers of the country's weekend)
+            a, z = _workdays(C, y, m, a, z, ctx.get('holidays'))   # a leave starts and ends on a working day (weekday numbers of the country's weekend)
             if a is None:
                 continue
             ref = f'LV{r["code"][-3:]}{y % 100:02d}{m:02d}{t}'
@@ -628,6 +732,21 @@ def build(spec, level, today, ctx, template_path):
 
     from . import demo_apps
     demo_apps.add(B, spec, level, today, ctx, rows, months, br, br_of)
+    from . import demo_erp   # v1.101.0 Inventory, Accounting, Purchase, Sales and the industry's app (Manufacturing, Job Costing, POS, Garage)
+    demo_erp.add(B, spec, level, today, ctx, rows, months, br, br_of, demo_apps.content(ind, sub)['customers'])
+    # v1.105.0 every other screen: the business apps' screens (records through each screen's API and its workflow), the Document
+    # Center, and the HR modules that had no demo records (Learning, Performance, Shift planner, Workflows, Self-service, HR actions)
+    per = 10 if level == 'simple' else 20
+    fr, to = first.isoformat(), today.isoformat()
+    only = ','.join(sorted(B.only)) if B.only else ''   # v1.105.0 the chosen apps (empty: every app)
+    lm = f'{months[-1][0]}-{months[-1][1]:02d}'   # after everything else of the last month (the business flow made its records first)
+    B.nsheet('Every screen', 'job', '', 'monthly', ['@month', 'job', 'n', 'start', 'end', 'industry', 'months', 'seed', 'apps'], [
+        {'@month': lm, 'job': 'demo-screens', 'n': per, 'start': fr, 'end': to, 'seed': 7, 'apps': only},
+        {'@month': lm, 'job': 'demo-documents', 'industry': ind, 'months': len(months), 'seed': 11, 'apps': only},
+        {'@month': lm, 'job': 'demo-hr', 'n': per, 'start': fr, 'end': to, 'seed': 5, 'apps': only}],
+        f'Every screen of the apps gets at least {per} records, made through the screen itself and taken through its workflow '
+        '(most all the way, some waiting, a few rejected); the Document Center (folders, files, versions, approvals, expiry); '
+        'Learning, Performance, Shift planner, Workflows, Self-service and HR actions.', 'Every screen')
 
     rm = B.wb['Read me']
     rm.insert_rows(1, 3)
@@ -637,16 +756,22 @@ def build(spec, level, today, ctx, template_path):
     return B.bytes()
 
 
-def _workdays(C, y, m, a, z):
-    """(first, last) day of the month moved off the weekend; (None, None) when no working day is left in the month."""
+def _workdays(C, y, m, a, z, holidays=None):
+    """(first, last) day of the month moved off the weekend – v1.101.0 and off the public holidays; (None, None) when no working day is
+    left in the month."""
     wk = C.get('weekend', (5, 6))
+    off = set(holidays or ())
     last = (D(y + (m == 12), m % 12 + 1, 1) - datetime.timedelta(days=1)).day
-    while a <= min(z, last) and D(y, m, a).weekday() in wk:
+
+    def rest(d):
+        dd = D(y, m, d)
+        return dd.weekday() in wk or dd in off
+    while a <= min(z, last) and rest(a):
         a += 1
     z = max(a, min(z, last))
-    while z > a and D(y, m, z).weekday() in wk:
+    while z > a and rest(z):
         z -= 1
-    if a > last or D(y, m, a).weekday() in wk:
+    if a > last or rest(a):
         return None, None
     return a, z
 

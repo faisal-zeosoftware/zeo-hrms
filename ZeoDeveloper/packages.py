@@ -100,10 +100,18 @@ def preview(pkg):
         cur = Script.objects.filter(key=s.get('key')).first()
         act = 'new' if cur is None else ('same' if (cur.code == s.get('code') and cur.trigger == s.get('trigger')) else 'change')
         out.append({'kind': 'script', 'key': s.get('key'), 'name': s.get('name'), 'action': act, 'note': 'imported switched off' if act != 'same' else ''})
+    # v1.80.6 (#218): an identical report / layout / calculation is "same" (it always said "change")
+    cmp = {'reports': ('description', 'section', 'kind', 'columns', 'group_by', 'date_field', 'states', 'who'), 'prints': ('html', 'paper'),
+           'scheduled': ('field_key', 'formula', 'frequency', 'states')}
     for kind, M, lst in (('report', ModuleReport, 'reports'), ('print layout', PrintLayout, 'prints'), ('scheduled calculation', ScheduledCalc, 'scheduled')):
         for r in pkg.get(lst, []):
             cur = M.objects.filter(module_key=r.get('module_key'), name=r.get('name')).first()
-            out.append({'kind': kind, 'key': r.get('module_key'), 'name': r.get('name'), 'action': 'new' if cur is None else 'change'})
+            if cur is None:
+                act = 'new'
+            else:
+                curd = {k: getattr(cur, k, None) for k in cmp[lst]}
+                act = 'same' if _same(curd, {k: r.get(k, curd[k]) for k in cmp[lst]}, cmp[lst]) else 'change'
+            out.append({'kind': kind, 'key': r.get('module_key'), 'name': r.get('name'), 'action': act})
     return out
 
 

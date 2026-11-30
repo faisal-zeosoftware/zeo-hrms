@@ -210,6 +210,9 @@ def _member(request, schema):
     """Only a signed-in user of this company (or one of its API keys) is told about the open steps; anyone else gets the
     view's own answer (401 / 403). Plain token check, without the session side effects of the full sign-in check."""
     try:
+        iu = getattr(request, 'zeo_internal_user', None)   # v1.80.6 (#218): a ZEO Developer script's call (no token) – the gate applies to it too
+        if iu is not None:
+            return bool(iu.is_active and (iu.is_superuser or iu.tenants.filter(schema_name=schema).exists()))
         h = request.META.get('HTTP_AUTHORIZATION', '')
         if h.startswith('Bearer '):
             from rest_framework_simplejwt.authentication import JWTAuthentication

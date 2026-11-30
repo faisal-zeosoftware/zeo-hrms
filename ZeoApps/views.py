@@ -48,6 +48,8 @@ class AppsView(Base):
                 from zeo.appkit.engine import REGISTRY
                 from zeo.appkit import features as FT
                 out['features'] = {a.slug.replace('zeo-', ''): FT.state(a) for a in REGISTRY.values() if getattr(a, 'features', None) and a.activated()}
+                if 'ledger' in out['features']:   # v1.101.2 the menu names Accounting "accounting" (feat:accounting.…) – its items were never hidden
+                    out['features']['accounting'] = out['features']['ledger']
                 from .hrfeatures import state as _hrstate
                 out['features']['hrms'] = _hrstate()
             except Exception:
@@ -66,7 +68,8 @@ class AppsView(Base):
             return Response(out)
         return Response({'apps': S.all_states(), 'company_industry': code, 'company_industry_label': label,
                          'industries': S.company_industries(), 'can_manage': can_manage(request), 'company': connection.schema_name,
-                         'core': S.tr_(S.CORE_TEXT), 'depends': S.DEPENDS})   # v1.67.3 (apps)
+                         'core': S.tr_(S.CORE_TEXT), 'depends': S.DEPENDS,   # v1.67.3 (apps)
+                         'bundles': __import__('ZeoApps.activation', fromlist=['bundles']).bundles()})   # v1.102.0
 
 
 class ActivateView(Base):
@@ -79,9 +82,48 @@ class ActivateView(Base):
             added = S.activate(key, (request.data or {}).get('industry') or None, request.user)
         except S.AppsError as e:
             return Response({'detail': e.message}, status=e.status)
+        d = request.data or {}
+        from . import activation as AC   # v1.102.0 companion apps, all features, the history from a date
+        also, failed = [], []
+        for k in [x for x in (d.get('also') or []) if x in S.BY_KEY]:
+            if S.is_active(k):
+                continue
+            try:
+                S.activate(k, None, request.user)
+                also.append(S.BY_KEY[k][2])
+            except S.AppsError as e:
+                failed.append(f'{S.BY_KEY[k][2]}: {e.message}')
+        feats = AC.features_all(key, request.user) if d.get('features') == 'all' else 0
+        hist = None
+        if d.get('history_from'):
+            from django.utils.dateparse import parse_date
+            since = parse_date(str(d['history_from'])[:10])
+            if since is None:
+                return Response({'detail': 'The history date is YYYY-MM-DD.'}, status=400)
+            hist = AC.catch_up(key, since, request.user)
         out = S.state(key)
-        out['added'] = added
+        out['added'] = dict(added or {}, also=also, also_failed=failed, features_on=feats, history=hist)
         return Response(out)
+
+
+class ImpactView(Base):
+    """v1.102.0 GET what deactivating the app leaves: documents waiting (refused) and open documents (said)"""
+
+    def get(self, request, key):
+        if key not in S.BY_KEY:
+            return Response({'detail': 'Unknown app.'}, status=404)
+        from .activation import impact
+        return Response(impact(key))
+
+
+class HistoryView(Base):
+    """v1.102.0 GET ?from=YYYY-MM-DD – what an app activated later would post from that date"""
+
+    def get(self, request, key):
+        from django.utils.dateparse import parse_date
+        from .activation import history
+        since = parse_date(request.query_params.get('from') or '') if request.query_params.get('from') else None
+        return Response({'history': history(key, since)})
 
 
 class NumberingView(Base):
@@ -118,6 +160,8 @@ class AppSetupView(Base):
         out = A.full(key)
         out['can_manage'] = can_manage(request)
         out['title'] = S.tr_(S.BY_KEY[key][2])
+        out['home'] = S.BY_KEY[key][6]   # v1.102.0
+        out['first_titles'] = [S.tr_(S.BY_KEY[a][2]) for a in out.get('first') or [] if a in S.BY_KEY]
         return Response(out)
 
     def post(self, request, key):
@@ -136,7 +180,30 @@ class AppSetupView(Base):
             return Response({'detail': str(e)}, status=400)
         out['can_manage'] = True
         out['title'] = S.tr_(S.BY_KEY[key][2])
+        out['home'] = S.BY_KEY[key][6]   # v1.102.0
+        out['first_titles'] = [S.tr_(S.BY_KEY[a][2]) for a in out.get('first') or [] if a in S.BY_KEY]
         return Response(out)
+
+
+class AppWizardView(Base):
+    """v1.102.0 GET – the wizards that open when a user enters an app (linked apps first, then the app's own); can_manage: the user can
+    do the setup (a company administrator) – others get a notice that the app is being set up."""
+
+    def get(self, request, key):
+        from . import appsetup as A
+        if key not in S.BY_KEY:
+            return Response({'detail': S.tr_('Unknown app.')}, status=404)
+        out = A.wizard(key)
+        out['can_manage'] = can_manage(request)
+        return Response(out)
+
+
+class SetupOverviewView(Base):
+    """v1.102.0 GET – Settings › Setup of the apps: every active app's setup in priority order."""
+
+    def get(self, request):
+        from . import appsetup as A
+        return Response({'apps': A.overview(), 'can_manage': can_manage(request)})
 
 
 class DeactivateView(Base):

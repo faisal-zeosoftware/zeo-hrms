@@ -15,6 +15,15 @@ urlpatterns = [
     path('api/history/', V.HistoryView.as_view()),
     path('api/usage/', V.UsageView.as_view()),
     path('api/settings/', V.SettingsView.as_view()),
+    path('api/vocabulary/', V.VocabularyView.as_view()),               # v1.80.3 (#214)
+    path('api/vocabulary/try/', V.VocabularyTryView.as_view()),
+    path('api/vocabulary/<int:pk>/', V.VocabularyItemView.as_view()),
+    path('api/questions/', V.QuestionsView.as_view()),
+    path('api/agent/me/', V.AgentMeView.as_view()),                    # v1.81.0 (#220) the AI agent
+    path('api/agent/permissions/', V.AgentPermissionsView.as_view()),
+    path('api/agent/permissions/<int:pk>/', V.AgentPermissionView.as_view()),
+    path('api/agent/log/', V.AgentLogView.as_view()),
+    path('api/agent/approvals/', V.AgentApprovalsView.as_view()),
     path('api/documents/', V.DocumentsView.as_view()),                 # 1.72.0
     path('api/documents/<int:pk>/', V.DocumentView.as_view()),
     path('api/uploads/<int:pk>/file/', V.UploadFileView.as_view()),

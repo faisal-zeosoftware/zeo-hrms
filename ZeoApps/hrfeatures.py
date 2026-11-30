@@ -182,7 +182,9 @@ def save(values, user=None):
 def approvals_switched(on_, user=None):
     """Approval hierarchy on: the "No approval" chains ZEO made become reporting-manager chains (the reporting manager approves; set more
     levels in Approval levels). Off (allowed only while not in use): every chain is "No approval"."""
-    from ZeoAdmin.approval_defaults import ROLE
+    from ZeoAdmin.approval_defaults import ROLE, no_approval_mode
+    if on_ and no_approval_mode():   # v1.88.0 (#203): the chains stay "No approval" – the user chooses who approves each request type
+        return
     for lbl in WORKFLOWS:
         try:
             W = apps.get_model(lbl)
@@ -249,10 +251,10 @@ def _type_saved(sender, instance, created, **kw):
     if not created or kw.get('raw'):
         return
     try:
-        if saved() is None or on('approvals'):
+        from ZeoAdmin.approval_defaults import ensure, no_approval_mode
+        if not no_approval_mode() and (saved() is None or on('approvals')):   # v1.88.0 (#203): with no approval by default always
             return
         from django.db import transaction
-        from ZeoAdmin.approval_defaults import ensure
         transaction.on_commit(lambda: ensure())
     except Exception:   # noqa: BLE001
         log.exception('no-approval chain of a new type')

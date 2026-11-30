@@ -60,6 +60,7 @@ def call(user, method, path, data=None, params=None):
     else:
         req = getattr(f, m)(url, data or {}, format='json')
     force_authenticate(req, user=user)
+    req.zeo_internal_user = user   # v1.80.6 (#218): the guards know the user of an internal call (it has no Authorization header)
     try:
         req.tenant = connection.tenant
     except Exception:   # noqa: BLE001

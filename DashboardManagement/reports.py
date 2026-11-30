@@ -749,7 +749,8 @@ def r_overtime(run):
 # ------------------------------------------------------------------ payroll
 def _payslips(run, components=False):
     qs = M('PayrollManagement', 'Payslip').objects.filter(run.emp_q()).select_related(
-        'payroll_run', 'employee__emp_branch_id', 'employee__emp_dept_id', 'employee__emp_desgntn_id', 'employee__emp_ctgry_id')
+        'payroll_run', 'employee__emp_branch_id', 'employee__emp_dept_id', 'employee__emp_desgntn_id', 'employee__emp_ctgry_id',
+        'employee__emp_nationality')   # v1.105.2 the nationality (pension) of each payslip's employee: one query, not one per employee
     if components:
         qs = qs.prefetch_related('components__component')
     keep = []
@@ -949,16 +950,17 @@ def _r_gratuity(run):
         gratuity_service_years = None
     wage = wage_by_employee([e.id for e in emps])
     try:
-        from PayrollManagement.signals import last_working_day
+        from PayrollManagement.signals import last_working_days
+        lwds = last_working_days(emps)   # v1.105.2 for every employee at once
     except ImportError:
-        last_working_day = None
+        lwds = None
     for e in emps:
         # v1.18.0: service by calendar years less unpaid leave / absence (Art. 51); UAE nationals are under the GPSSA pension
         # v1.20.2: counted as the country rule set says (anniversary years or days ÷ 365), kept to 4 decimals (2 lost up to 0.005 years)
         # v1.20.2: an employee who has left (or is leaving) is counted to the last working day, not past it
         end = run.today
-        if last_working_day:
-            lwd = last_working_day(e)
+        if lwds is not None:
+            lwd = lwds.get(e.pk)
             if lwd and lwd < end:
                 end = lwd
         _gs = e.emp_joined_date
@@ -1608,6 +1610,26 @@ PENSION_EMPLOYER = 0.125   # GPSSA employer share for UAE nationals (of the cont
 PENSION_CATS = ('basic', 'hra', 'housing_allowance', 'transport_allowance')
 
 
+_EC_MEMO = {}
+
+
+def _ec_memo(key, fn):
+    """v1.105.2: the country rules of a branch / the company asked once per report (for some seconds), not once per payslip – the
+    department cost of 42,000 payslips asked them 85,000 times (75 s)"""
+    import time as _t
+    from django.db import connection as _c
+    k = (getattr(_c, 'schema_name', ''), key)
+    hit = _EC_MEMO.get(k)
+    now = _t.monotonic()
+    if hit and now - hit[0] < 30:
+        return hit[1]
+    v = fn()
+    if len(_EC_MEMO) > 5000:
+        _EC_MEMO.clear()
+    _EC_MEMO[k] = (now, v)
+    return v
+
+
 def employer_cost(p, struct_basic=0.0):
     """One payslip → gross, employer-side monthly accruals (gratuity, leave salary, GPSSA pension) and total labour cost."""
     comps = list(p.components.all())
@@ -1620,10 +1642,11 @@ def employer_cost(p, struct_basic=0.0):
     uae_pension = True
     try:  # v1.14.0: another country's rule set (branch / company) → its accrual; GPSSA only for UAE companies
         from CountryPack import services as CP
-        if not CP.uses_uae_gratuity(p.employee.emp_branch_id_id):
-            g = CP.gratuity_breakdown(yrs, basic, 'termination', p.employee.emp_branch_id_id)
+        br = p.employee.emp_branch_id_id
+        if not _ec_memo(('uae_grat', br), lambda: CP.uses_uae_gratuity(br)):
+            g = CP.gratuity_breakdown(yrs, basic, 'termination', br)
             gratuity = g['daily'] * g['per_year_days'] / 12
-        uae_pension = CP.is_ae()
+        uae_pension = _ec_memo('is_ae', CP.is_ae)
     except Exception:
         pass
     if uae_pension and is_national(p.employee):
@@ -2308,6 +2331,9 @@ class ReportView(APIView):
         if key in _apps_hidden():   # v1.22.0
             return Response({'detail': 'This app is not active in the company (Settings → Apps).'}, status=status.HTTP_400_BAD_REQUEST)
         if key in _country_hidden():
+            if key in COUNTRY_PACK_REPORTS:   # v1.104.0 (checklist): a report of another country's law says which country (was the WPS message)
+                cn = {'IN': 'India', 'AE': 'the UAE', 'SA': 'Saudi Arabia', 'OM': 'Oman', 'KW': 'Kuwait', 'BH': 'Bahrain', 'QA': 'Qatar'}.get(COUNTRY_PACK_REPORTS[key], COUNTRY_PACK_REPORTS[key])
+                return Response({'detail': f'This report is for companies in {cn} (the company\'s country pack, Settings → Country settings).'}, status=status.HTTP_400_BAD_REQUEST)
             from CountryPack.services import WPS_SIF_OFF
             return Response({'detail': WPS_SIF_OFF}, status=status.HTTP_400_BAD_REQUEST)
         from DataTools.request_jobs import report_in_background   # v1.79.2 a long report: in the background after 20 s
@@ -2331,6 +2357,11 @@ class ReportView(APIView):
         if key in LEAVE_CAT_REPORTS:   # v1.73.7 leave category column; by category: one row per employee and category
             cols, rows = leave_by_category(key, cols, rows, request.query_params.get('cols') != 'item')
         cols, rows = _org_extend(request, key, cols, rows)
+        try:   # v1.101.2 drill-down on the trade and production reports that list records without a link
+            from .report_links import add_links
+            rows = add_links(key, rows)
+        except Exception:   # noqa: BLE001 – a link is never worth a failed report
+            pass
         extra = res[2] if len(res) > 2 and isinstance(res[2], dict) else {}
         skip = set(extra.get('no_totals') or ())
         columns = [{'key': k, 'label': l, 'type': t} for k, l, t in cols]
@@ -2363,7 +2394,7 @@ class ReportView(APIView):
                                           'filters': filters, 'ui': ui,
                                           'col_mode': (('item' if request.query_params.get('cols') == 'item' else 'category')
                                                        if key in COL_MODE_REPORTS or key in LEAVE_MERGE else None),
-                                          'col_labels': ['Leave category', 'Leave type'] if key in LEAVE_MERGE else ['Payroll category', 'Salary item']}), request)   # v1.16.0 filter row; v1.73.7 columns by category / item
+                                          'col_labels': ['Leave category', 'Leave type'] if key in LEAVE_MERGE else ['Payroll category', 'Salary component']}), request)   # v1.16.0 filter row; v1.73.7 columns by category / item
         # v1.79.1 a very long report (the screen asks with paged=1) stays on the server; the screen reads it a page at a time
         if request.query_params.get('paged') == '1' and len(out.get('rows') or []) > PAGED_ROWS:
             from .report_store import keep

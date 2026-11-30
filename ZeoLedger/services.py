@@ -22,12 +22,18 @@ CENT = Decimal('0.01')
 # account roles (default codes of the standard chart; a company changes them in the set-up)
 ROLE_CODES = {'receivable': '1200', 'payable': '2100', 'vat_out': '2210', 'vat_in': '1350', 'vat_settle': '2220', 'pdc_in': '1250', 'pdc_out': '2250',
               'retained': '3200', 'opening': '3900', 'fx_gain': '4910', 'fx_loss': '6910', 'rounding': '6990', 'suspense': '1999',
-              'ct_payable': '2230', 'ct_expense': '8900', 'revenue': '4000', 'expense': '6000'}
+              'ct_payable': '2230', 'ct_expense': '8900', 'revenue': '4000', 'expense': '6000',
+              'disc_allowed': '4150', 'disc_received': '4930',   # v1.89.0 (#198) early-payment discounts
+              'late_fee': '4940'}   # v1.94.0 (#229)
 ROLE_LABELS = {'receivable': 'Customer balances (receivable)', 'payable': 'Supplier balances (payable)', 'vat_out': 'VAT output', 'vat_in': 'VAT recoverable (input)',
                'vat_settle': 'VAT payable to the FTA (return)', 'pdc_in': 'Post-dated cheques received', 'pdc_out': 'Post-dated cheques issued',
                'retained': 'Retained earnings', 'opening': 'Opening balance equity', 'fx_gain': 'Exchange gain', 'fx_loss': 'Exchange loss',
                'rounding': 'Rounding difference', 'suspense': 'Suspense', 'ct_payable': 'Corporate tax payable', 'ct_expense': 'Corporate tax expense',
-               'revenue': 'Default sales account', 'expense': 'Default purchase account'}
+               'revenue': 'Default sales account', 'expense': 'Default purchase account',
+               'disc_allowed': 'Early-payment discounts allowed', 'disc_received': 'Early-payment discounts received',
+               'late_fee': 'Late payment charges'}
+AUTO_ROLES = {'disc_allowed': ('Early-payment discounts allowed', 'revenue'), 'disc_received': ('Early-payment discounts received', 'other_income'),
+              'late_fee': ('Late payment charges', 'other_income')}
 VAT_BOX_LABELS = [
     ('1a', 'Standard rated supplies in Abu Dhabi'), ('1b', 'Standard rated supplies in Dubai'), ('1c', 'Standard rated supplies in Sharjah'),
     ('1d', 'Standard rated supplies in Ajman'), ('1e', 'Standard rated supplies in Umm Al Quwain'), ('1f', 'Standard rated supplies in Ras Al Khaimah'),
@@ -63,21 +69,82 @@ def account(role):
     """the GL account of a role (set-up › Accounts, else the standard code)"""
     code = (settings().accounts or {}).get(role) or ROLE_CODES.get(role)
     a = GLAccount.objects.filter(code=code).first() if code else None
+    if a is None and role in AUTO_ROLES and code:   # v1.89.0 (#198) a chart made before 1.89.0 gets the discount account when it is first needed
+        try:
+            a = _make_role_account(code, *AUTO_ROLES[role])
+        except Exception:   # noqa: BLE001
+            a = None
     must(a is not None, f'The account for "{ROLE_LABELS.get(role, role)}" ({code}) is missing – add it to the chart of accounts or choose another in the set-up.')
     return a
+
+
+def _make_role_account(code, name, kind):
+    near = GLAccount.objects.filter(code__startswith=code[:2]).exclude(code=code).order_by('code').first() or GLAccount.objects.filter(code__startswith=code[:1]).first()
+    kw = {}
+    for f in GLAccount._meta.concrete_fields:
+        if f.name in ('id', 'code', 'name') or f.primary_key or not near:
+            continue
+        if f.name in ('parent', 'kind', 'type', 'account_type', 'group', 'nature', 'category', 'currency', 'ct_treatment'):
+            kw[f.attname] = getattr(near, f.attname)
+    return GLAccount.objects.create(code=code, name=name, **kw)
+
+
+def set_schedule(doc):
+    """v1.89.0 (#198) the instalments of the document's payment term and its early-payment discount; the due date = the first instalment"""
+    from ZeoMasters import terms as T
+    if doc.kind in ('credit', 'debit') or not doc.total:
+        doc.schedule, doc.discount_until, doc.discount_amount = [], None, D0
+        doc.due_date = doc.due_date or doc.date
+        return doc
+    rows = T.schedule(doc.payment_term if doc.payment_term_id else None, doc.date, doc.total, delivery=doc.supply_date)
+    doc.schedule = T.as_json(rows)
+    doc.due_date = rows[0]['due'] if rows else doc.date
+    doc.discount_until, doc.discount_amount = T.discount(doc.payment_term if doc.payment_term_id else None, doc.date, doc.total)
+    return doc
+
+
+def open_instalments(doc):
+    """[{due, open (document currency), label, seq}] – a document without a schedule is one instalment at its due date"""
+    from ZeoMasters import terms as T
+    if doc.schedule:
+        return T.open_instalments(doc.schedule, doc.total, doc.balance)
+    return [{'seq': 1, 'due': doc.due_date or doc.date, 'open': doc.balance, 'label': '', 'amount': doc.total}] if doc.balance else []
+
+
+def refresh_due(doc):
+    """the due date = the first instalment still open"""
+    if doc.schedule:
+        op = open_instalments(doc)
+        if op:
+            doc.due_date = op[0]['due']
+    return doc
 
 
 def base_currency():
     return (settings().currency or 'AED').upper()
 
 
-def fx(cur, on):
-    """1 unit of cur in the company currency on a date (the latest rate up to the date)"""
+def fx(cur, on, rate_type='spot'):
+    """1 unit of cur in the company currency on a date (the latest rate up to the date). v1.83.2.4 a rate type (month average, closing, budget,
+    customs): its latest rate in the same month, else the daily rate"""
     if not cur or cur.upper() == base_currency():
         return Decimal('1')
-    r = FxRate.objects.filter(currency=cur.upper(), date__lte=on).order_by('-date').first()
-    must(r is not None, f'Enter the exchange rate of {cur.upper()} on or before {on:%d/%m/%Y} (Accounting › Exchange rates).', 'rate')
+    if rate_type and rate_type != 'spot':
+        r = FxRate.objects.filter(currency=cur.upper(), rate_type=rate_type, date__lte=on, date__gte=date(on.year, on.month, 1)).order_by('-date').first()
+        if r is not None:
+            return r.rate
+    r = FxRate.objects.filter(currency=cur.upper(), rate_type='spot', date__lte=on).order_by('-date').first()
+    must(r is not None, f'Enter the exchange rate of {cur.upper()} on or before {on:%d/%m/%Y} (Accounting › Exchange rates, or import the UAE Central '
+                        f'Bank rates on Accounting › Exchange rate imports).', 'rate')
     return r.rate
+
+
+def to_reporting(base_amount, on):
+    """v1.83.2.4 an amount of the company currency in the reporting currency of the set-up (the daily rate of the date)"""
+    rc = (settings().reporting_currency or '').upper()
+    if not rc or rc == base_currency():
+        return r2(base_amount)
+    return r2(Decimal(base_amount) / fx(rc, on))
 
 
 # ------------------------------------------------------------------ periods
@@ -210,20 +277,43 @@ def make_entry(journal, on, lines, *, narration='', reference='', source='manual
     for ln in lines:
         if not ln.get('debit') and not ln.get('credit'):
             continue
+        kw = {'branch_id': ln['branch_id']} if ln.get('branch_id') else {'branch': ln.get('branch', branch)}   # v1.83.1 a branch by id (other apps)
+        kw.update({k: v for k, v in (ln.get('slots') or {}).items() if k in ('d1', 'd2', 'd3', 'd4', 'd5', 'd6')})   # v1.83.1 a reversal keeps the dimensions
         EntryLine.objects.create(entry=e, account=ln['account'], partner=ln.get('partner', partner), cost_centre=ln.get('cost_centre'),
-                                 branch=ln.get('branch', branch), description=(ln.get('description') or narration)[:255],
+                                 description=(ln.get('description') or narration)[:255],
                                  debit=r2(ln.get('debit')), credit=r2(ln.get('credit')), currency=ln.get('currency', currency) or '',
                                  amount_currency=r2(ln.get('amount_currency')), tax=ln.get('tax'), tax_base=ln.get('tax_base'),
-                                 vat_box=ln.get('vat_box', ''), emirate=ln.get('emirate', ''), due_date=ln.get('due_date'), doc=ln.get('doc'), date=on)
+                                 vat_box=ln.get('vat_box', ''), emirate=ln.get('emirate', ''), due_date=ln.get('due_date'), doc=ln.get('doc'), date=on,
+                                 dims=ln.get('dims') or {}, gst_head=ln.get('gst_head', ''), **kw)
     if post:
         post_entry(e, user, manager=manager, prior_year=prior_year)
     return e
 
 
+def _dims_on_lines(e, lines_):
+    """v1.83.1 (#149) every line gets its dimensions (chosen, from its branch / cost centre, account defaults) and is checked:
+    required / blocked per account and the cross-validation rules. A reversal keeps the dimensions of what it reverses."""
+    from . import dims as DM
+    if not DM.types():
+        return
+    problems = []
+    for ln in lines_:
+        if e.reversal_of_id:
+            continue
+        problems += [p for p in DM.resolve(ln, strict=False) if p not in problems]
+        ln.save(update_fields=list(DM.SLOTS))
+    must(not problems, ' '.join(problems))
+
+
 @transaction.atomic
 def post_entry(e, user=None, manager=False, prior_year=False):
     must(e.status == 'draft', 'Only a draft can be posted.')
-    check_open(e.date, manager, prior_year, module_of(e), user)
+    from . import closing as CL   # v1.83.1 part 2: audit period 13 and approval of journal entries
+    if e.audit_period:
+        CL.check_period13(e, manager)
+    else:
+        check_open(e.date, manager, prior_year, module_of(e), user)
+    CL.check_approval(e)
     lines = list(e.lines.select_related('account'))
     must(lines, 'Add the lines of the entry.')
     dr = sum((ln.debit for ln in lines), D0)
@@ -246,13 +336,36 @@ def post_entry(e, user=None, manager=False, prior_year=False):
             must(ln.cost_centre_id, f'{a} needs a cost centre on each line.')
         if a.control in ('receivable', 'payable') and e.source == 'manual':
             must(ln.partner_id, f'{a} is a control account – choose the customer or supplier on the line.')
+        if getattr(a, 'posting', 'any') == 'auto' and e.source == 'manual' and not e.reversal_of_id:   # v1.83.1 reconciliation account
+            must(False, f'{a} is posted only from its own app (automatic only) – a manual journal cannot use it.')
+    _dims_on_lines(e, lines)
+    from . import group as G   # v1.83.1.3 budget control (block: refused here; warn: the Post action says so)
+    G.check_entry(e)
+    from . import banking as BK   # v1.83.2.1 a reconciled bank account takes nothing on or before its reconciled date
+    BK.check_entry_lock(e)
     if not e.number:
         e.number = next_number(e.journal.code)
     e.status, e.total, e.posted_at, e.posted_by = 'posted', r2(dr), timezone.now(), user
     e.save()
     e.lines.update(posted=True, date=e.date)
+    _reporting_amounts(e)
     roll_forward(e, user)   # v1.79.3
     return e
+
+
+def _reporting_amounts(e):
+    """v1.83.2.4 each line in the reporting currency at the entry's daily rate; a rounding difference goes to the largest line"""
+    rc = (settings().reporting_currency or '').upper()
+    if not rc:
+        return
+    ls = list(e.lines.all())
+    for ln in ls:
+        ln.amount_reporting = to_reporting(ln.debit - ln.credit, e.date)
+    diff = sum((ln.amount_reporting for ln in ls), D0)
+    if diff and ls:
+        big = max(ls, key=lambda x: abs(x.amount_reporting))
+        big.amount_reporting -= diff
+    EntryLine.objects.bulk_update(ls, ['amount_reporting'])
 
 
 @transaction.atomic
@@ -262,7 +375,8 @@ def reverse_entry(e, on=None, user=None, narration='', prior_year=False):
     r = make_entry(e.journal, on, [{'account': ln.account, 'debit': ln.credit, 'credit': ln.debit, 'partner': ln.partner, 'cost_centre': ln.cost_centre,
                                     'branch': ln.branch, 'description': ln.description, 'currency': ln.currency, 'amount_currency': -ln.amount_currency,
                                     'tax': ln.tax, 'tax_base': -(ln.tax_base or 0) if ln.tax_base is not None else None, 'vat_box': ln.vat_box,
-                                    'emirate': ln.emirate, 'doc': ln.doc} for ln in e.lines.all()],
+                                    'emirate': ln.emirate, 'doc': ln.doc, 'dims': ln.dims,
+                                    'slots': {k: getattr(ln, k) for k in ('d1', 'd2', 'd3', 'd4', 'd5', 'd6')}} for ln in e.lines.all()],
                    narration=narration or f'Reversal of {e.number}', reference=e.number, source=e.source, source_ref=e.source_ref, partner=e.partner,
                    branch=e.branch, currency=e.currency, rate=e.rate, user=user, post=False)
     r.reversal_of = e
@@ -276,14 +390,25 @@ def reverse_entry(e, on=None, user=None, narration='', prior_year=False):
 
 
 # ------------------------------------------------------------------ balances
+def branch_ids(branch):
+    """v1.105.3 the branches a report reads: None / '' = every branch; one id; or a list of ids (an empty list = none). Before, the
+    reports took one branch only – with two of three branches chosen (or a user allowed two branches) they showed every branch."""
+    if branch is None or branch == '':
+        return None
+    if isinstance(branch, (list, tuple, set, frozenset)):
+        return [int(b) for b in branch]
+    return [int(branch)]
+
+
 def lines(date_from=None, date_to=None, branch=None, cost_centre=None):
     qs = EntryLine.objects.filter(posted=True)
     if date_from:
         qs = qs.filter(date__gte=date_from)
     if date_to:
         qs = qs.filter(date__lte=date_to)
-    if branch:
-        qs = qs.filter(branch_id=branch)
+    ids = branch_ids(branch)
+    if ids is not None:
+        qs = qs.filter(branch_id__in=ids)
     if cost_centre:
         qs = qs.filter(cost_centre_id=cost_centre)
     return qs
@@ -414,11 +539,22 @@ def post_doc(doc, user=None):
     must(doc.status == 'draft', 'Only a draft can be posted.')
     calc_doc(doc)
     must(doc.lines.exists() and doc.total, 'Add the lines.')
+    set_schedule(doc)   # v1.89.0 (#198)
     sale = doc.sale
     sign = doc_sign(doc)
     st = settings()
     cur = (doc.currency or '').upper()
     rate = Decimal(doc.rate) if doc.rate else fx(cur, doc.date)
+    if doc.original_id and doc.kind in ('credit', 'debit'):
+        # v1.105.4 a credit / debit note on an invoice or bill is in its currency and at its rate: the VAT adjusted is the VAT charged
+        # (before: the note's own date rate – its VAT in AED differed from the invoice's, and settling the invoice left the rate
+        # difference on the receivable, so the ageing no longer tied to the ledger)
+        o = doc.original
+        ocur = (o.currency or '').upper()
+        must(ocur == cur or (not ocur and cur == base_currency()) or (not cur and ocur == base_currency()),
+             f'A note on {o.number} is in its currency ({ocur or base_currency()}).', 'currency')
+        if cur and cur != base_currency():
+            rate = Decimal(o.rate) if o.rate else fx(cur, o.date)
     doc.rate = rate if cur and cur != base_currency() else None
     emirate = doc.emirate or st.emirate
     out = []
@@ -442,40 +578,62 @@ def post_doc(doc, user=None):
             box = EMIRATE_BOX.get(emirate, '1b') if tr == 'SR' else {'ZR': '4', 'EX': '5'}.get(tr, '')
         else:
             box = {'SR': '9', 'RC': '10', 'IM': '10'}.get(tr, '')
+        if t is not None and t.gst:   # v1.97.0 (#235) India GST is not in the UAE VAT boxes
+            box = ''
         blocked = (not sale) and tr == 'BL'
         dr, cr = side(net_b + (vat_b if blocked else 0), not sale)
         out.append({'account': acc, 'debit': dr, 'credit': cr, 'cost_centre': ln.cost_centre, 'description': ln.description or str(ln.product or ''),
-                    'tax': t, 'tax_base': r2(net_b * sign), 'vat_box': box, 'emirate': emirate if sale else '', 'currency': cur, 'amount_currency': r2(ln.net * sign)})
+                    'tax': t, 'tax_base': r2(net_b * sign), 'vat_box': box, 'emirate': emirate if sale else '', 'currency': cur, 'amount_currency': r2(ln.net * sign),
+                    'dims': ln.dims or {}})
         total_base += net_b + vat_b
         if vat_b and not blocked:
             va = (t.account if t and t.account_id else None) or account('vat_out' if sale else 'vat_in')
             rec = (t.recoverable if t else Decimal(100)) / 100 if not sale else 1
             vr = r2(vat_b * rec)
-            dr, cr = side(vr, not sale)
-            out.append({'account': va, 'debit': dr, 'credit': cr, 'description': f'VAT {t.rate:g} %' if t else 'VAT', 'tax': t, 'vat_box': box,
-                        'emirate': emirate if sale else ''})
+            if t is not None and t.gst:   # v1.97.0 (#235) CGST + SGST within the state, IGST between states
+                from . import india as IN
+                for acc_, amt_, head in IN.gst_split(doc, t, vr, va):
+                    dr, cr = side(amt_, not sale)
+                    out.append({'account': acc_, 'debit': dr, 'credit': cr, 'description': f'{head} {t.rate / (2 if head != "IGST" else 1):g} %', 'tax': t,
+                                'gst_head': head})
+            elif t is not None and t.split_account_id:   # the other team's 1.100.0: a tax with a second account, half each (CGST + SGST / UTGST)
+                h1 = r2(vr / 2)
+                for acc_, amt_, lbl_ in ((va, h1, 'CGST'), (t.split_account, vr - h1, 'SGST / UTGST')):
+                    dr, cr = side(amt_, not sale)
+                    out.append({'account': acc_, 'debit': dr, 'credit': cr, 'description': f'{lbl_} {t.rate / 2:g} %', 'tax': t, 'vat_box': box, 'emirate': ''})
+            else:
+                dr, cr = side(vr, not sale)
+                out.append({'account': va, 'debit': dr, 'credit': cr, 'description': f'VAT {t.rate:g} %' if t else 'VAT', 'tax': t, 'vat_box': box,
+                            'emirate': emirate if sale else ''})
             if vr != vat_b:   # the part not recoverable is a cost
                 dr, cr = side(vat_b - vr, True)
-                out.append({'account': acc, 'debit': dr, 'credit': cr, 'description': 'VAT not recoverable', 'cost_centre': ln.cost_centre})
+                out.append({'account': acc, 'debit': dr, 'credit': cr, 'description': 'VAT not recoverable', 'cost_centre': ln.cost_centre, 'dims': ln.dims or {}})
         if not sale and tr in ('RC', 'IM') and t is not None:   # reverse charge: the notional VAT both ways
             rc = r2(net_b * t.rate / 100)
             if rc:
                 dr, cr = side(rc, True)
-                out.append({'account': t.account or account('vat_in'), 'debit': dr, 'credit': cr, 'description': 'VAT reverse charge (recoverable)', 'tax': t, 'vat_box': '10'})
+                out.append({'account': t.account or account('vat_in'), 'debit': dr, 'credit': cr, 'description': 'VAT reverse charge (recoverable)', 'tax': t, 'vat_box': '' if t.gst else '10',
+                            'gst_head': 'IGST' if t.gst else ''})
                 dr, cr = side(rc, False)
                 out.append({'account': t.rc_account or account('vat_out'), 'debit': dr, 'credit': cr, 'description': 'VAT reverse charge (due)', 'tax': t,
-                            'vat_box': '3' if tr == 'RC' else '6'})
+                            'vat_box': ('' if t.gst else ('3' if tr == 'RC' else '6')), 'gst_head': 'IGST' if t.gst else ''})
     ctl = account('receivable' if sale else 'payable')
-    dr, cr = side(r2(total_base), sale)
+    from . import india as IN   # v1.97.0 (#235) TDS deducted from a supplier's bill, TCS collected on a customer's invoice
+    wh_lines, wh = IN.withholding(doc, rate, sale, side)
+    out += wh_lines
+    dr, cr = side(r2(total_base + wh), sale)
     out.insert(0, {'account': ctl, 'debit': dr, 'credit': cr, 'partner': doc.partner, 'due_date': doc.due_date or doc.date, 'doc': doc,
-                   'description': f'{doc.get_kind_display()} {doc.supplier_ref or ""}'.strip(), 'currency': cur, 'amount_currency': r2(doc.total * sign)})
+                   'description': f'{doc.get_kind_display()} {doc.supplier_ref or ""}'.strip(), 'currency': cur, 'amount_currency': r2((doc.total + wh / (rate or 1)) * sign)})
     if not doc.number:
         prefix = {'invoice': 'INV', 'credit': 'CN', 'bill': 'BILL', 'debit': 'DBN'}[doc.kind]
         doc.number = next_number(prefix)
     j = doc.journal or journal_of(doc.kind)
     e = make_entry(j, doc.date, out, narration=f'{doc.get_kind_display()} {doc.number} – {doc.partner}', reference=doc.number, source='invoice',
                    source_ref=doc.pk, partner=doc.partner, branch=doc.branch, currency=cur if cur != base_currency() else '', rate=doc.rate, user=user)
-    doc.entry, doc.status, doc.total_base, doc.balance = e, 'posted', r2(total_base), doc.total
+    doc.entry, doc.status, doc.total_base, doc.balance = e, 'posted', r2(total_base), r2(doc.total + (wh / (rate or 1) if wh else 0))
+    if st.tax_country == 'SA' and sale:   # v1.97.0 (#232) ZATCA phase 2: counter, hash chain, XML and QR when the invoice is posted
+        from . import zatca as ZT
+        ZT.stamp(doc)
     if st.einvoicing and sale:
         doc.einv_type = doc.einv_type or ('381' if doc.kind == 'credit' else '380')
         doc.einv_status = 'ready'
@@ -513,10 +671,26 @@ def _apply_note(note):
 
 @transaction.atomic
 def cancel_doc(doc, user=None, on=None):
-    must(doc.status in ('posted',), 'Only a posted document that nothing was paid on can be cancelled.')
-    must(not doc.allocations.exists(), 'Payments were allocated to it – reverse them first, or issue a credit note.')
+    # v1.105.3 (accounting test): a credit / debit note settles its original invoice / bill when posted, so it was "paid" and could never be
+    # cancelled – nor its invoice (part paid by the note). A note is cancelled now: what it settled on the original comes back first.
+    applied = D0
+    if doc.kind in ('credit', 'debit') and doc.original_id and doc.status in ('part_paid', 'paid'):
+        paid_by = sum(((a.doc_amount or a.amount) + (a.discount or D0) for a in doc.allocations.exclude(payment__status__in=('reversed', 'bounced'))), D0)
+        applied = r2(doc.total - doc.balance - paid_by)
+        must(applied > 0 and not paid_by, 'Only a posted document that nothing was paid on can be cancelled.')
+    else:
+        must(doc.status in ('posted',), 'Only a posted document that nothing was paid on can be cancelled.')
+    # v1.105.3 (multi-branch test): the allocations of a receipt that was reversed or a cheque that was returned are history – before, they
+    # kept the invoice from being cancelled ("reverse them first") although they were reversed
+    must(not doc.allocations.exclude(payment__status__in=('reversed', 'bounced')).exists(),
+         'Payments were allocated to it – reverse them first, or issue a credit note.')
     if doc.entry_id:
         reverse_entry(doc.entry, on or doc.date, user, f'Cancelled {doc.number}')
+    if applied > 0:   # v1.105.3 the original is open again by what the note settled
+        o = doc.original
+        o.balance = r2(o.balance + applied)
+        o.status = 'posted' if o.balance >= o.total else 'part_paid'
+        o.save(update_fields=['balance', 'status'])
     doc.status, doc.balance = 'cancelled', D0
     doc.save(update_fields=['status', 'balance'])
     return doc
@@ -529,15 +703,47 @@ def post_payment(p, user=None):
     Allocations settle the invoices / bills; the exchange difference between the invoice rate and the payment rate is realised."""
     must(p.status == 'draft', 'Only a draft can be posted.')
     must(p.amount and p.amount > 0, 'Enter the amount.', 'amount')
-    must(p.journal.account_id, f'{p.journal} has no bank / cash account.')
+    must(p.journal.account_id or p.contra_account_id, f'{p.journal} has no bank / cash account.')   # v1.83.1 netting / write-off: against an account
+    from . import banking as BK   # v1.83.2.1 dual release, cheque numbers, vouchers against the general ledger, bank charges
+    BK.check_release(p)
+    BK.assign_cheque(p)
     cur = (p.currency or p.journal.currency or '').upper()
     rate = Decimal(p.rate) if p.rate else fx(cur, p.date)
     base = r2(p.amount * rate)
     pdc = p.method == 'cheque' and p.cheque_date and p.cheque_date > p.date
+    if p.kind != 'transfer' and not p.partner_id and p.gl_lines.exists():
+        return _post_gl_voucher(p, cur, rate, base, pdc, user)
     if p.kind == 'transfer':
         must(p.to_journal_id and p.to_journal.account_id, 'Choose the bank / cash account to transfer to.', 'to_journal')
-        lines_ = [{'account': p.to_journal.account, 'debit': base, 'description': f'Transfer from {p.journal.code}'},
-                  {'account': p.journal.account, 'credit': base, 'description': f'Transfer to {p.to_journal.code}'}]
+        # v1.105.4 each bank keeps its own currency: the amount leaves the first bank in its currency and arrives in the other's (what the
+        # bank credited, else at the rates of the day); between two currencies the difference is a realised exchange gain / loss. Before:
+        # only the company-currency value moved – a foreign bank's balance in its currency did not go down, and the next revaluation
+        # booked the whole transfer again as an exchange gain.
+        bc = base_currency()
+        fcur = cur or bc
+        tcur = (p.to_journal.currency or bc).upper()
+        if tcur == fcur:
+            to_amt = Decimal(p.amount)
+        elif p.to_amount:
+            to_amt = Decimal(p.to_amount)
+        else:
+            to_amt = r2(Decimal(p.amount) * rate / fx(tcur, p.date))
+        if tcur == fcur or fcur == bc:
+            to_base = base   # the same currency, or paid in the company currency: that is its value
+        elif tcur == bc:
+            to_base = r2(to_amt)   # the company currency received
+        else:
+            to_base = r2(to_amt * fx(tcur, p.date))
+        diff = r2(to_base - base)
+        lines_ = [{'account': p.to_journal.account, 'debit': to_base, 'description': f'Transfer from {p.journal.code}',
+                   'currency': tcur if tcur != bc else '', 'amount_currency': r2(to_amt) if tcur != bc else D0},
+                  {'account': p.journal.account, 'credit': base, 'description': f'Transfer to {p.to_journal.code}',
+                   'currency': fcur if fcur != bc else '', 'amount_currency': -r2(Decimal(p.amount)) if fcur != bc else D0}]
+        if diff:
+            lines_.append({'account': account('fx_gain' if diff > 0 else 'fx_loss'), 'credit' if diff > 0 else 'debit': abs(diff),
+                           'description': f'Exchange difference on the transfer {fcur} → {tcur}'})
+        if tcur != fcur:
+            p.to_amount = r2(to_amt)
         e = make_entry(p.journal, p.date, lines_, narration=f'Transfer {p.journal.code} → {p.to_journal.code}', reference=p.reference, source='payment',
                        source_ref=p.pk, user=user, branch=p.branch)
         p.number = p.number or next_number('TRF')
@@ -551,28 +757,52 @@ def post_payment(p, user=None):
         # v1.79.3 the bank's PDC account is the cheques RECEIVED (an asset); a cheque issued goes to "Post-dated cheques issued" (a liability)
         bank_acc = (p.journal.pdc_account or account('pdc_in')) if sale else account('pdc_out')
     else:
-        bank_acc = p.journal.account
+        bank_acc = p.contra_account or p.journal.account
     allocated = D0
     fx_total = D0
     ctl_lines = []
-    for a in p.allocations.select_related('doc'):
+    allowed = payable_for(p.partner)
+    for a in p.allocations.select_related('doc', 'doc__partner'):
         doc = a.doc
         must(doc.status in ('posted', 'part_paid'), f'{doc} is not open.')
-        must(doc.partner_id == p.partner_id, f'{doc} is of another partner.')
+        must(doc.partner_id in allowed, f'{doc} is of another partner' + (' – a branch settles only its own documents; its head office may settle those of all its branches.'
+                                                                           if p.partner and p.partner.parent_id else '.'))   # v1.101.2
         must((doc.kind in ('invoice', 'debit')) == sale or (doc.kind in ('credit', 'bill')) != sale, f'{doc} cannot be settled by a {p.get_kind_display().lower()}.')
         amt = r2(a.amount)
-        must(0 < amt <= doc.balance + Decimal('0.005'), f'{doc}: at most {doc.balance:,.2f} is open.')
+        # v1.83.2.4 cross-currency settlement: the amount paid (payment currency) settles its worth in the document's currency at the payment date
+        d_amt = to_doc_currency(p, doc, amt, rate)
+        disc = r2(a.discount or 0)   # v1.89.0 (#198) the early-payment discount settles the rest of the document
+        if disc:
+            must(doc.discount_until and p.date <= doc.discount_until, f'{doc}: the early-payment discount was until {doc.discount_until:%d/%m/%Y}.' if doc.discount_until
+                 else f'{doc}: its payment term has no early-payment discount.')
+            must(disc <= r2(doc.discount_amount) + Decimal('0.005'), f'{doc}: the discount is at most {doc.discount_amount:,.2f}.')
+            must(r2(d_amt + disc) >= r2(doc.balance) - Decimal('0.005'), f'{doc}: the discount is given when the rest is paid in full ({r2(doc.balance - disc):,.2f}).')
+        must(0 < d_amt <= doc.balance + Decimal('0.005'), f'{doc}: at most {doc.balance:,.2f} {(doc.currency or base_currency()).upper()} is open.')
         doc_rate = Decimal(doc.rate) if doc.rate else Decimal(1)
-        at_doc = r2(amt * doc_rate)
+        at_doc = r2(d_amt * doc_rate)
         at_pay = r2(amt * rate)
+        a.doc_amount = d_amt
+        a.save(update_fields=['doc_amount'])
         a.fx_diff = r2(at_pay - at_doc) if sale else r2(at_doc - at_pay)
         a.save(update_fields=['fx_diff'])
         fx_total += a.fx_diff
-        ctl_lines.append({'account': ctl, 'debit': D0 if sale else at_doc, 'credit': at_doc if sale else D0, 'partner': p.partner, 'doc': doc,
-                          'description': f'{doc.number}', 'currency': cur, 'amount_currency': -amt if sale else amt})
-        doc.balance = r2(doc.balance - amt)
+        dcur = (doc.currency or '').upper()
+        if disc:
+            d_base = r2(disc * doc_rate)
+            ctl_lines.append({'account': ctl, 'debit': D0 if sale else d_base, 'credit': d_base if sale else D0, 'partner': doc.partner, 'doc': doc,
+                              'description': f'{doc.number} – early-payment discount', 'currency': dcur if dcur != base_currency() else '',
+                              'amount_currency': -disc if sale else disc})
+            ctl_lines.append({'account': account('disc_allowed' if sale else 'disc_received'), 'debit': d_base if sale else D0, 'credit': D0 if sale else d_base,
+                              'description': f'Early-payment discount {doc.number}'})
+        # v1.79.6 the line is the document's partner – a branch's invoice paid by its head office is settled on the branch
+        dcur = (doc.currency or '').upper()
+        ctl_lines.append({'account': ctl, 'debit': D0 if sale else at_doc, 'credit': at_doc if sale else D0, 'partner': doc.partner, 'doc': doc,
+                          'description': f'{doc.number}' + (f' – paid by {p.partner}' if doc.partner_id != p.partner_id else ''),
+                          'currency': dcur if dcur != base_currency() else '', 'amount_currency': -d_amt if sale else d_amt})
+        doc.balance = r2(doc.balance - d_amt - disc)
         doc.status = 'paid' if doc.balance <= Decimal('0.005') else 'part_paid'
-        doc.save(update_fields=['balance', 'status'])
+        refresh_due(doc)
+        doc.save(update_fields=['balance', 'status', 'due_date'])
         allocated += amt
     must(allocated <= p.amount + Decimal('0.005'), 'The allocations are more than the amount.')
     rest = r2(p.amount - allocated)
@@ -586,10 +816,68 @@ def post_payment(p, user=None):
             lines_.append({'account': account('fx_gain'), 'credit': fx_total, 'description': 'Realised exchange gain'})
         else:
             lines_.append({'account': account('fx_loss'), 'debit': -fx_total, 'description': 'Realised exchange loss'})
+    lines_ = _merge_bank(lines_ + _charge_lines(p, rate), bank_acc)
     p.number = p.number or next_number('RCT' if sale else 'PAY')
     e = make_entry(p.journal, p.date, lines_, narration=f'{p.get_kind_display()} {p.number} – {p.partner}', reference=p.reference or p.cheque_no,
                    source='payment', source_ref=p.pk, partner=p.partner, branch=p.branch, currency=cur if cur != base_currency() else '', rate=rate, user=user)
     p.entry, p.unallocated, p.status = e, rest, ('pdc' if pdc else 'posted')
+    p.rate = rate if cur and cur != base_currency() else None
+    p.save()
+    return p
+
+
+def _charge_lines(p, rate):
+    """v1.83.2.1 bank charges on the voucher: Dr the charges account / Cr the bank (also for a cheque held as a PDC – the bank charges now)"""
+    if not p.charges or not p.journal.account_id:
+        return []
+    from . import banking as BK
+    c = r2(p.charges * rate)
+    acc = p.charges_account or BK.charges_account()
+    return [{'account': acc, 'debit': c, 'description': 'Bank charges'}, {'account': p.journal.account, 'credit': c, 'description': 'Bank charges', '_bank': True}]
+
+
+def _merge_bank(lines_, bank_acc):
+    """the charges taken off the voucher's bank line, so the bank statement shows one amount (charges with a cheque held as a PDC stay apart)"""
+    out, first = [], next((x for x in lines_ if x['account'] == bank_acc and not x.get('_bank')), None)
+    for x in lines_:
+        if x.pop('_bank', False) and first is not None and x['account'] == bank_acc:
+            first['credit'] = r2((first.get('credit') or D0) + x['credit'] - (first.get('debit') or D0))
+            first['debit'] = D0
+            if first['credit'] < 0:
+                first['debit'], first['credit'] = -first['credit'], D0
+            continue
+        out.append(x)
+    return out
+
+
+def _post_gl_voucher(p, cur, rate, base, pdc, user):
+    """v1.83.2.1 a receipt or payment against the general ledger: the lines' accounts (with VAT and dimensions) against the bank"""
+    from . import banking as BK
+    sale = p.kind == 'receipt'
+    must(not pdc, 'A voucher against the general ledger is paid now – a post-dated cheque needs a customer or supplier.')
+    gls = list(p.gl_lines.select_related('account', 'tax'))
+    tot = r2(sum((x.amount + x.vat for x in gls), D0))
+    must(tot == r2(p.amount), f'The lines add up to {tot:,.2f}, the voucher is {p.amount:,.2f}.')
+    lines_ = [{'account': p.journal.account, 'debit': base if sale else D0, 'credit': D0 if sale else base, 'description': p.reference or p.notes[:80],
+               'currency': cur, 'amount_currency': p.amount if sale else -p.amount}]
+    for x in gls:
+        must(x.account.control not in ('receivable', 'payable'), f'{x.account} is a customer / supplier account – choose the partner on the voucher instead.')
+        net, vat = r2(x.amount * rate), r2(x.vat * rate)
+        box = ''
+        if x.tax_id and x.vat:
+            box = (EMIRATE_BOX.get(settings().emirate, '1b') if x.tax.treatment == 'SR' else '') if sale else ('9' if x.tax.treatment == 'SR' else '')
+        lines_.append({'account': x.account, 'debit': D0 if sale else net, 'credit': net if sale else D0, 'description': x.description or p.reference,
+                       'dims': x.dims or {}, 'tax': x.tax if x.vat else None, 'tax_base': net if x.vat else None, 'vat_box': box,
+                       'currency': cur, 'amount_currency': -x.amount if sale else x.amount})
+        if x.vat:
+            va = x.tax.account if x.tax_id and x.tax.account_id else account('vat_out' if sale else 'vat_in')
+            lines_.append({'account': va, 'debit': D0 if sale else vat, 'credit': vat if sale else D0, 'description': f'VAT – {x.description or p.reference}',
+                           'tax': x.tax, 'vat_box': box})
+    lines_ = _merge_bank(lines_ + _charge_lines(p, rate), p.journal.account)
+    p.number = p.number or next_number('RCT' if sale else 'PAY')
+    e = make_entry(p.journal, p.date, lines_, narration=f'{"Receipt" if sale else "Payment"} {p.number} – {p.reference or "general ledger"}', reference=p.reference or p.cheque_no,
+                   source='payment', source_ref=p.pk, branch=p.branch, currency=cur if cur != base_currency() else '', rate=rate, user=user)
+    p.entry, p.unallocated, p.status = e, D0, 'posted'
     p.rate = rate if cur and cur != base_currency() else None
     p.save()
     return p
@@ -640,9 +928,10 @@ def bounce(p, on=None, user=None):
 def _undo_allocations(p):
     for a in p.allocations.select_related('doc'):
         doc = a.doc
-        doc.balance = r2(doc.balance + a.amount)
+        doc.balance = r2(doc.balance + (a.doc_amount or a.amount) + (a.discount or D0))   # v1.89.0 (#198) the discount comes back too
         doc.status = 'posted' if doc.balance >= doc.total else 'part_paid'
-        doc.save(update_fields=['balance', 'status'])
+        refresh_due(doc)
+        doc.save(update_fields=['balance', 'status', 'due_date'])
 
 
 @transaction.atomic
@@ -658,9 +947,51 @@ def reverse_payment(p, on=None, user=None):
     return p
 
 
+# ------------------------------------------------------------------ v1.79.6 head office and branches of a customer / supplier
+# A branch is a company partner whose company (parent) is another company – the head office (ZeoMasters: commercial partner).
+# Each branch keeps its own invoices, bills and balance; the head office may pay (or receive) for its branches, and the
+# statements, ledgers and ageing can show a head office with its branches consolidated or branch-wise.
+def head_office_map():
+    """{partner id: head office id} for every partner under a company (branches, and the people / addresses of a company)"""
+    Partner = apps.get_model('ZeoMasters', 'Partner')
+    return dict(Partner.objects.filter(parent__isnull=False, parent__kind='company').values_list('pk', 'parent_id'))
+
+
+def payable_for(partner):
+    """the partners whose documents this partner may settle: itself, and – for a head office – its branches"""
+    Partner = apps.get_model('ZeoMasters', 'Partner')
+    if partner is None:   # v1.101.2 a payment without a partner (a transfer) settles no documents
+        return []
+    if partner.parent_id and partner.parent.kind == 'company':
+        return [partner.pk]
+    return [partner.pk] + list(Partner.objects.filter(parent_id=partner.pk).values_list('pk', flat=True))
+
+
 def open_docs(partner, sale=True):
+    """the open documents a receipt / payment of the partner can settle – a head office: also those of its branches (v1.79.6)"""
     kinds = ('invoice', 'debit') if sale else ('bill', 'credit')
-    return Document.objects.filter(partner=partner, kind__in=kinds, status__in=('posted', 'part_paid')).order_by('due_date', 'date')
+    return Document.objects.filter(partner_id__in=payable_for(partner), kind__in=kinds, status__in=('posted', 'part_paid')).select_related('partner').order_by('due_date', 'date')
+
+
+def pay_currency(p):
+    return (p.currency or (p.journal.currency if p.journal_id else '') or base_currency()).upper()
+
+
+def to_doc_currency(p, doc, amt, rate=None):
+    """v1.83.2.4 an amount of the payment's currency in the document's currency (the same amount when they are the same currency)"""
+    dc = (doc.currency or base_currency()).upper()
+    if dc == pay_currency(p):
+        return r2(amt)
+    rate = Decimal(rate) if rate else (Decimal(p.rate) if p.rate else fx(pay_currency(p), p.date))
+    return r2(Decimal(amt) * rate / fx(dc, p.date))
+
+
+def to_pay_currency(p, doc, doc_amt):
+    dc = (doc.currency or base_currency()).upper()
+    if dc == pay_currency(p):
+        return r2(doc_amt)
+    rate = Decimal(p.rate) if p.rate else fx(pay_currency(p), p.date)
+    return r2(Decimal(doc_amt) * fx(dc, p.date) / rate)
 
 
 def auto_allocate(p):
@@ -671,26 +1002,29 @@ def auto_allocate(p):
             break
         if p.allocations.filter(doc=doc).exists():
             continue
-        amt = min(left, doc.balance)
+        amt = min(left, to_pay_currency(p, doc, doc.balance))
         Allocation.objects.create(payment=p, doc=doc, amount=amt)
         left -= amt
     return p
 
 
 # ------------------------------------------------------------------ partner balances, ageing, statements
-def ageing(on, sale=True, buckets=(30, 60, 90, 120)):
+def ageing(on, sale=True, buckets=(30, 60, 90, 120), branch=None):
+    # v1.105.3 branch: one branch or several (the report's choice, or the branches the user may see) – before, the ageing of a branch
+    # (and of a user allowed one branch) showed the documents of every branch
     kinds = ('invoice', 'credit') if sale else ('bill', 'debit')
     rows = defaultdict(lambda: defaultdict(lambda: D0))
     names = {}
-    for doc in Document.objects.filter(kind__in=kinds, status__in=('posted', 'part_paid'), date__lte=on).select_related('partner'):
-        amt = r2(doc.balance * (doc.rate or 1)) * doc_sign(doc)
-        days = (on - (doc.due_date or doc.date)).days
-        b = 'current' if days <= 0 else next((f'{lo + 1}-{hi}' for lo, hi in zip((0,) + tuple(buckets), buckets) if days <= hi), f'over {buckets[-1]}')
-        rows[doc.partner_id][b] += amt
-        rows[doc.partner_id]['total'] += amt
+    for doc in Document.objects.filter(kind__in=kinds, status__in=('posted', 'part_paid'), date__lte=on).filter(_branch_q(branch)).select_related('partner'):
+        for ins in open_instalments(doc):   # v1.89.0 (#198) each instalment in the bucket of its own due date
+            amt = r2(ins['open'] * (doc.rate or 1)) * doc_sign(doc)
+            days = (on - ins['due']).days
+            b = 'current' if days <= 0 else next((f'{lo + 1}-{hi}' for lo, hi in zip((0,) + tuple(buckets), buckets) if days <= hi), f'over {buckets[-1]}')
+            rows[doc.partner_id][b] += amt
+            rows[doc.partner_id]['total'] += amt
         names[doc.partner_id] = str(doc.partner)
     # receipts / payments on account
-    for p in Payment.objects.filter(kind='receipt' if sale else 'payment', status__in=('posted', 'pdc', 'cleared'), unallocated__gt=0, date__lte=on).select_related('partner'):
+    for p in Payment.objects.filter(kind='receipt' if sale else 'payment', status__in=('posted', 'pdc', 'cleared'), unallocated__gt=0, date__lte=on).filter(_branch_q(branch)).select_related('partner'):
         amt = -r2(p.unallocated * (p.rate or 1))
         rows[p.partner_id]['on account'] += amt
         rows[p.partner_id]['total'] += amt
@@ -762,39 +1096,11 @@ def reconciliation(journal, on):
 
 
 # ------------------------------------------------------------------ exchange revaluation
-@transaction.atomic
 def revalue(on, user=None):
-    """open foreign-currency invoices / bills and foreign-currency bank accounts at the rate of the date; reversed the next day"""
-    out = []
-    for doc in Document.objects.filter(status__in=('posted', 'part_paid')).exclude(currency='').exclude(currency=base_currency()).filter(date__lte=on):
-        new_rate = fx(doc.currency, on)
-        old = r2(doc.balance * (doc.rate or 1))
-        new = r2(doc.balance * new_rate)
-        diff = (new - old) * doc_sign(doc)
-        if not diff:
-            continue
-        ctl = account('receivable' if doc.sale else 'payable')
-        gain = diff > 0 if doc.sale else diff < 0
-        amt = abs(diff)
-        out.append({'account': ctl, 'debit': amt if diff > 0 else D0, 'credit': amt if diff < 0 else D0, 'partner': doc.partner, 'description': f'Revaluation {doc.number}'})
-        out.append({'account': account('fx_gain' if gain else 'fx_loss'), 'debit': D0 if gain else amt, 'credit': amt if gain else D0,
-                    'description': f'Revaluation {doc.number} {doc.currency} {new_rate}'})
-    for j in Journal.objects.filter(kind__in=('bank', 'cash'), is_active=True).exclude(currency='').exclude(currency=base_currency()):
-        fc = lines(None, on).filter(account=j.account).aggregate(s=Sum('amount_currency'))['s'] or 0
-        book = balance(j.account, on)
-        new = r2(Decimal(fc) * fx(j.currency, on))
-        diff = new - book
-        if not diff:
-            continue
-        out.append({'account': j.account, 'debit': diff if diff > 0 else D0, 'credit': -diff if diff < 0 else D0, 'description': f'Revaluation {j.code}'})
-        out.append({'account': account('fx_gain' if diff > 0 else 'fx_loss'), 'debit': D0 if diff > 0 else -diff, 'credit': diff if diff > 0 else D0,
-                    'description': f'Revaluation {j.code} {j.currency}'})
-    if not out:
-        return None
-    j = Journal.objects.filter(kind='fx').first() or Journal.objects.filter(kind='general').first()
-    e = make_entry(j, on, out, narration=f'Unrealised exchange revaluation at {on:%d/%m/%Y}', source='fx', user=user, manager=True)
-    r = reverse_entry(e, on + timedelta(days=1), user, f'Reversal of the revaluation at {on:%d/%m/%Y}')
-    return e, r
+    """open foreign-currency invoices / bills, foreign bank accounts and other foreign-currency accounts at the rate of the date; reversed the next
+    day (v1.83.2.4 ZeoLedger/currency.py: the month-end rate when there is one, and accounts kept in a foreign currency)"""
+    from . import currency as CU
+    return CU.revalue(on, user)
 
 
 # ------------------------------------------------------------------ year end
@@ -918,11 +1224,16 @@ def vat_period(on):
     return date(sy, sm, 1), date(ey, em, calendar.monthrange(ey, em)[1])
 
 
-def vat201(start, end, adjustments=None):
+def vat201(start, end, adjustments=None, branch=None):   # v1.105.3 branch: the share of one branch or several (the return is of the company)
     """the boxes from the posted lines: amounts from the taxable lines (tax_base), VAT from the VAT lines; adjustments column as entered"""
     adj = adjustments or {}
+    if isinstance(adj, list):   # v1.104.0 (checklist): rows {box, amount, vat} from a table – a list was a server error
+        adj = {str(x.get('box') or ''): x for x in adj if isinstance(x, dict) and x.get('box')}
+    if not isinstance(adj, dict):
+        adj = {}
+    adj = {k: v for k, v in adj.items() if isinstance(v, dict)}
     box = {k: {'amount': D0, 'vat': D0, 'adjustment': D0} for k, _ in VAT_BOX_LABELS}
-    qs = lines(start, end).exclude(vat_box='')
+    qs = lines(start, end, branch=branch).exclude(vat_box='')
     # v1.79.3 added up by the database per box (a quarter of a busy company has hundreds of thousands of VAT lines)
     for r in qs.filter(tax_base__isnull=False).values('vat_box').annotate(s=Sum('tax_base')):
         if r['vat_box'] in box:
@@ -932,13 +1243,16 @@ def vat201(start, end, adjustments=None):
         if b in box:
             box[b]['vat'] += ((r['c'] or D0) - (r['d'] or D0)) if b not in ('9', '10') else ((r['d'] or D0) - (r['c'] or D0))
     # reverse charge: the taxable amount of the purchase shows in box 3 (or 6) as well as box 10
-    for r in lines(start, end).filter(vat_box='10', tax_base__isnull=False).values('tax__treatment').annotate(s=Sum('tax_base')):
+    for r in lines(start, end, branch=branch).filter(vat_box='10', tax_base__isnull=False).values('tax__treatment').annotate(s=Sum('tax_base')):
         tr = r['tax__treatment'] or 'RC'
         box['3' if tr == 'RC' else '6']['amount'] += r['s'] or D0
     for k, v in adj.items():
         if k in box:
-            box[k]['adjustment'] += Decimal(str(v.get('vat', 0) or 0))
-            box[k]['amount'] += Decimal(str(v.get('amount', 0) or 0))
+            for fk, bk in (('vat', 'adjustment'), ('amount', 'amount')):
+                try:
+                    box[k][bk] += Decimal(str(v.get(fk, 0) or 0).replace(',', ''))
+                except Exception:   # noqa: BLE001  not a number: left out
+                    pass
     out_keys = ['1a', '1b', '1c', '1d', '1e', '1f', '1g', '2', '3', '4', '5', '6', '7']
     box['8']['amount'] = sum((box[k]['amount'] for k in out_keys), D0)
     box['8']['vat'] = sum((box[k]['vat'] for k in out_keys if k not in ('4', '5')), D0)
@@ -955,11 +1269,25 @@ def vat201(start, end, adjustments=None):
     return [{'box': k, 'label': lbl, **box[k]} for k, lbl in VAT_BOX_LABELS], r2(due - rec)
 
 
+def return_rows(ret):
+    """v1.97.0 the boxes of the return's form: UAE VAT 201, Saudi Arabia, Bahrain, Oman; India GSTR-3B (tables, payable by head)"""
+    form = getattr(ret, 'form', 'AE') or 'AE'
+    if form == 'AE':
+        return vat201(ret.start, ret.end, ret.adjustments)
+    if form == 'IN':
+        from . import india as IN
+        t, pay = IN.gstr3b(ret.start, ret.end)
+        rows = [{'box': k, 'label': k, 'amount': v['taxable'], 'vat': v['igst'] + v['cgst'] + v['sgst'], 'adjustment': D0} for k, v in t.items()]
+        return rows, r2(sum(pay.values(), D0))
+    from . import gcc as G
+    return G.vat_return(form, ret.start, ret.end, ret.adjustments)
+
+
 @transaction.atomic
 def file_vat(ret, user=None, reference=''):
     """the VAT accounts are cleared into "VAT payable to the FTA" at the end of the period"""
     must(ret.status == 'draft', 'This return is filed already.')
-    rows, due = vat201(ret.start, ret.end, ret.adjustments)
+    rows, due = return_rows(ret)
     ret.boxes = {r['box']: {k: str(r[k]) for k in ('amount', 'vat', 'adjustment')} for r in rows}
     ret.due = due
     out = []
@@ -1040,16 +1368,65 @@ def import_outbox(batch, user=None, make_missing=True):
         cc = None
         if ln.department:
             cc = CostCentre.objects.filter(name=ln.department).first() or CostCentre.objects.create(code=f'D{ln.department_id or ""}'[:20] or ln.department[:20], name=ln.department[:120])
-        out.append({'account': a, 'debit': ln.debit, 'credit': ln.credit, 'description': ln.label, 'cost_centre': cc, 'branch_id': ln.branch_id})
+        x = {'account': a, 'debit': ln.debit, 'credit': ln.credit, 'description': ln.label, 'cost_centre': cc, 'branch_id': ln.branch_id,
+             'dims': _outbox_dims(ln)}
+        pr = (getattr(ln, 'partner_ref', '') or '')
+        if pr.startswith('partner:') and pr[8:].isdigit():   # v1.101.2 the party of the line (a supplier's consignment settlement on the payable)
+            from django.apps import apps as _ap
+            x['partner'] = _ap.get_model('ZeoMasters', 'Partner').objects.filter(pk=int(pr[8:])).first()
+        elif pr:   # v1.105.2 the business partner number the journal builder writes (Property, payroll …): one balance per customer / supplier
+            from django.apps import apps as _ap
+            x['partner'] = _ap.get_model('ZeoMasters', 'Partner').objects.filter(number=pr).first()
+        an = getattr(ln, 'analytics', None) or {}
+        if an.get('vat_box'):   # v1.105.2 the VAT 201 box of the line (Property invoices, payouts, vendor bills): taxable amount or VAT
+            x['vat_box'], x['emirate'] = str(an['vat_box'])[:4], str(an.get('emirate') or '')[:2]
+            if an.get('tax_base') not in (None, ''):
+                x['tax_base'] = Decimal(str(an['tax_base'])) * (-1 if batch.reversal_of_id else 1)   # a reversal takes the amount out of the box
+        out.append(x)
     must(not missing, 'These accounts are not in the chart of accounts: ' + ', '.join(sorted(set(missing))))
     j = Journal.objects.filter(kind='outbox').first() or Journal.objects.filter(kind='general').first()
-    for x in out:
-        x.pop('branch_id', None)
+    for x in out:   # v1.83.1 the branch of the line is kept (before: dropped – payroll journals had no branch); only a branch of this company
+        if x.get('branch_id') and not _branch_exists(x['branch_id']):
+            x.pop('branch_id', None)
     e = make_entry(j, batch.date, out, narration=f'{batch.get_source_display()} – {batch.source_label}'[:255], reference=batch.number or str(batch.pk),
                    source='outbox', source_ref=batch.pk, user=user)
     batch.status, batch.connector, batch.external_id, batch.external_ref, batch.posted_at = 'posted', 'ledger', str(e.pk), e.number, timezone.now()
     batch.save(update_fields=['status', 'connector', 'external_id', 'external_ref', 'posted_at'])
+    try:   # v1.105.2 the Property document gets the entry number (it stayed "Not sent" after the Ledger posted it)
+        from ZeoAccounting.services import property_posted
+        property_posted(batch, 'posted')
+    except Exception:   # noqa: BLE001 – never block the posting
+        log.exception('property_posted %s', batch.pk)
     return e
+
+
+def _branch_exists(pk):
+    from django.apps import apps
+    return apps.get_model('OrganisationManager', 'brnch_mstr').objects.filter(pk=pk).exists()
+
+
+def _project_of(ln):
+    """v1.93.0 (#165) the project of an outbox line: analytics {"project": id} (Inventory, Manufacturing, payroll cost allocation)"""
+    v = (getattr(ln, 'analytics', None) or {}).get('project')
+    if isinstance(v, dict):
+        v = v.get('id')
+    try:
+        return int(str(v).lstrip('Pp')) if v not in (None, '') else None
+    except ValueError:
+        return None
+
+
+def _outbox_dims(ln):
+    """v1.83.1 the dimensions of a line of another app's journal: department, employee (and branch through the line's branch)"""
+    from . import dims as DM
+    out = {}
+    for t in DM.types():
+        sid = {'department': ln.department_id, 'employee': ln.employee_id, 'project': _project_of(ln)}.get(t.source)
+        if sid:
+            v = DM.value_for_source(t, sid)
+            if v is not None:
+                out[t.code] = v.code
+    return out
 
 
 def outbox_waiting():
@@ -1069,7 +1446,23 @@ def run_recurring(on=None, user=None):
         while r.next_date <= on and (not r.end_date or r.next_date <= r.end_date):
             ls = [{'account': GLAccount.objects.get(code=x['account']), 'debit': Decimal(str(x.get('debit') or 0)), 'credit': Decimal(str(x.get('credit') or 0)),
                    'description': x.get('description', ''), 'cost_centre': CostCentre.objects.filter(code=x.get('cost_centre') or '').first()} for x in r.lines]
-            make_entry(r.journal, r.next_date, ls, narration=r.name, source='recurring', source_ref=r.pk, user=user, post=r.auto_post)
+            cur = (r.currency or '').upper()
+            rate = None
+            if cur and cur != base_currency():   # v1.105.5 the lines are in the currency: each time at the rate of its date, the amount in currency kept
+                rate = fx(cur, r.next_date)
+                for x in ls:
+                    x['currency'], x['amount_currency'] = cur, r2(x['debit'] - x['credit'])
+                    x['debit'], x['credit'] = r2(x['debit'] * rate), r2(x['credit'] * rate)
+                diff = r2(sum((x['debit'] - x['credit'] for x in ls), D0))
+                if diff and ls:   # rounding: the last line takes the cent
+                    big = max(ls, key=lambda x: x['debit'] + x['credit'])
+                    if big['debit']:
+                        big['debit'] = r2(big['debit'] - diff)
+                    else:
+                        big['credit'] = r2(big['credit'] + diff)
+            else:
+                cur = ''
+            make_entry(r.journal, r.next_date, ls, narration=r.name, source='recurring', source_ref=r.pk, user=user, post=r.auto_post, currency=cur, rate=rate)
             made += 1
             m = {'month': 1, 'quarter': 3, 'year': 12}[r.every]
             y, mo = divmod(r.next_date.month - 1 + m, 12)
@@ -1085,6 +1478,11 @@ def daily():
         out['recurring'] = run_recurring()
     except Exception:   # noqa: BLE001
         log.exception('recurring entries')
+    try:   # v1.83.1 part 2 the months of the prepayment / accrual / deferred-revenue schedules that have ended
+        from . import closing as CL
+        out['schedules'] = len(CL.run_schedules())
+    except Exception:   # noqa: BLE001
+        log.exception('schedules')
     for p in Payment.objects.filter(status='pdc', cheque_date__lte=timezone.localdate()):
         try:
             clear_pdc(p)
@@ -1107,7 +1505,18 @@ def einvoice_xml(doc):
     p = doc.partner
     cur = (doc.currency or base_currency()).upper()
     lines_xml = []
-    for i, ln in enumerate(doc.lines.select_related('tax', 'product'), 1):
+    all_lines = list(doc.lines.select_related('tax', 'product'))
+    # v1.100.0 a negative out-of-scope line on an invoice with taxed lines is an amount the customer withholds (retention after VAT on the full value),
+    # not a supply: EN 16931 (PINT AE, ZATCA) does not mix "not subject to VAT" with other categories (BR-O-11) – it goes to a note, the lines and
+    # the amounts are the full value the invoice asks for
+    taxed = any(x.tax and x.tax.treatment != 'OS' for x in all_lines)
+    held = [x for x in all_lines if taxed and x.net < 0 and x.tax and x.tax.treatment == 'OS']
+    use = [x for x in all_lines if x not in held]
+    held_amt = -sum((x.net for x in held), Decimal(0))
+    net_x = sum((x.net for x in use), Decimal(0))
+    note = ''.join(f'<cbc:Note>{x(ln.description or "Withheld")}: {-ln.net} {(doc.currency or base_currency()).upper()} – withheld by the customer, '
+                   f'payable later (no VAT effect)</cbc:Note>' for ln in held)
+    for i, ln in enumerate(use, 1):
         t = ln.tax
         cat = {'SR': 'S', 'ZR': 'Z', 'EX': 'E', 'OS': 'O'}.get(t.treatment if t else 'SR', 'S')
         lines_xml.append(
@@ -1123,15 +1532,15 @@ def einvoice_xml(doc):
             f'<cbc:CustomizationID>urn:peppol:pint:billing-1@ae-1</cbc:CustomizationID><cbc:ProfileID>urn:peppol:bis:billing</cbc:ProfileID>'
             f'<cbc:ID>{x(doc.number)}</cbc:ID><cbc:UUID>{doc.einv_uuid}</cbc:UUID><cbc:IssueDate>{doc.date:%Y-%m-%d}</cbc:IssueDate>'
             f'<cbc:{"CreditNoteTypeCode" if root == "CreditNote" else "InvoiceTypeCode"}>{doc.einv_type or ("381" if root == "CreditNote" else "380")}'
-            f'</cbc:{"CreditNoteTypeCode" if root == "CreditNote" else "InvoiceTypeCode"}><cbc:DocumentCurrencyCode>{cur}</cbc:DocumentCurrencyCode>'
+            f'</cbc:{"CreditNoteTypeCode" if root == "CreditNote" else "InvoiceTypeCode"}>{note}<cbc:DocumentCurrencyCode>{cur}</cbc:DocumentCurrencyCode>'
             f'<cac:AccountingSupplierParty><cac:Party><cbc:EndpointID schemeID="0235">{x(st.endpoint_id or st.trn)}</cbc:EndpointID>'
             f'<cac:PartyTaxScheme><cbc:CompanyID>{x(st.trn)}</cbc:CompanyID><cac:TaxScheme><cbc:ID>VAT</cbc:ID></cac:TaxScheme></cac:PartyTaxScheme></cac:Party></cac:AccountingSupplierParty>'
             f'<cac:AccountingCustomerParty><cac:Party><cac:PartyName><cbc:Name>{x(str(p))}</cbc:Name></cac:PartyName>'
             f'<cac:PartyTaxScheme><cbc:CompanyID>{x(getattr(p, "tax_id", "") or "")}</cbc:CompanyID><cac:TaxScheme><cbc:ID>VAT</cbc:ID></cac:TaxScheme></cac:PartyTaxScheme></cac:Party></cac:AccountingCustomerParty>'
             f'<cac:TaxTotal><cbc:TaxAmount currencyID="{cur}">{doc.vat}</cbc:TaxAmount></cac:TaxTotal>'
-            f'<cac:LegalMonetaryTotal><cbc:LineExtensionAmount currencyID="{cur}">{doc.net}</cbc:LineExtensionAmount>'
-            f'<cbc:TaxExclusiveAmount currencyID="{cur}">{doc.net}</cbc:TaxExclusiveAmount><cbc:TaxInclusiveAmount currencyID="{cur}">{doc.total}</cbc:TaxInclusiveAmount>'
-            f'<cbc:PayableAmount currencyID="{cur}">{doc.balance}</cbc:PayableAmount></cac:LegalMonetaryTotal>' + ''.join(lines_xml) + f'</{root}>')
+            f'<cac:LegalMonetaryTotal><cbc:LineExtensionAmount currencyID="{cur}">{net_x}</cbc:LineExtensionAmount>'
+            f'<cbc:TaxExclusiveAmount currencyID="{cur}">{net_x}</cbc:TaxExclusiveAmount><cbc:TaxInclusiveAmount currencyID="{cur}">{net_x + doc.vat}</cbc:TaxInclusiveAmount>'
+            f'<cbc:PayableAmount currencyID="{cur}">{doc.balance + held_amt if held else doc.balance}</cbc:PayableAmount></cac:LegalMonetaryTotal>' + ''.join(lines_xml) + f'</{root}>')
 
 
 def einvoice_problems(doc):
@@ -1173,7 +1582,8 @@ def control_accounts(sale=True):
 
 
 def _branch_q(branch, field='branch'):
-    return Q(**{f'{field}_id': branch}) if branch else Q()
+    ids = branch_ids(branch)   # v1.105.3 one branch or several
+    return Q(**{f'{field}_id__in': ids}) if ids is not None else Q()
 
 
 def partner_ledger(date_from, date_to, sale=True, branch=None, partner=None, include_pdc=True, in_currency=False):
@@ -1186,13 +1596,14 @@ def partner_ledger(date_from, date_to, sale=True, branch=None, partner=None, inc
     sgn = 1 if sale else -1
     base = base_currency()
     qs = EntryLine.objects.filter(posted=True, account_id__in=accs, partner__isnull=False, date__lte=date_to)
-    if branch:
-        qs = qs.filter(Q(branch_id=branch) | Q(branch__isnull=True, entry__branch_id=branch))
+    ids = branch_ids(branch)   # v1.105.3 one branch or several
+    if ids is not None:
+        qs = qs.filter(Q(branch_id__in=ids) | Q(branch__isnull=True, entry__branch_id__in=ids))
     if partner:
         qs = qs.filter(partner_id=partner)
     lines_ = list(qs.select_related('entry', 'doc').order_by('date', 'entry_id', 'id'))
     pay_ids = {int(ln.entry.source_ref) for ln in lines_ if ln.entry.source == 'payment' and str(ln.entry.source_ref).isdigit()}
-    pays = {p.pk: p for p in Payment.objects.filter(pk__in=pay_ids).select_related('clear_entry')}
+    pays = {p.pk: p for p in Payment.objects.filter(pk__in=pay_ids).select_related('clear_entry', 'partner')}
     held = {k for k, p in pays.items() if _held_pdc(p, date_to)}
     Partner = apps.get_model('ZeoMasters', 'Partner')
     groups = {}
@@ -1232,6 +1643,8 @@ def partner_ledger(date_from, date_to, sale=True, branch=None, partner=None, inc
                 typ = 'Cheque returned' if pay.status == 'bounced' else 'Payment reversed'
             number, ref = pay.number, ' '.join(x for x in (pay.cheque_no and f'Chq {pay.cheque_no}', pay.cheque_bank, pay.reference) if x)
             desc = (f'Against {doc.number}' if doc is not None else (ln.description or 'On account')) if not e.reversal_of_id else (e.narration or desc)
+            if pay.partner_id != ln.partner_id and not e.reversal_of_id:   # v1.79.6 paid by the head office (or for a branch)
+                desc += f' – paid by {pay.partner}'
             url = f'r/payment/{pay.pk}'
         elif doc is not None:
             typ, number, ref = doc.get_kind_display(), doc.number, doc.supplier_ref or doc.reference
@@ -1297,19 +1710,20 @@ def open_items(on, sale=True, branch=None, partner=None, include_pdc=True, in_cu
     kinds = PARTY_KINDS[sale]
     docs = Document.objects.filter(kind__in=kinds, date__lte=on).exclude(status__in=('draft', 'cancelled')).filter(_branch_q(branch))
     pays = Payment.objects.filter(kind='receipt' if sale else 'payment', date__lte=on).exclude(status='draft').filter(_branch_q(branch))
-    if partner:
-        docs, pays = docs.filter(partner_id=partner), pays.filter(partner_id=partner)
+    if partner:   # v1.79.6 also the head office's receipts / payments that settle this partner's documents
+        docs = docs.filter(partner_id=partner)
+        pays = pays.filter(Q(partner_id=partner) | Q(allocations__doc__partner_id=partner)).distinct()
     docs = list(docs.select_related('partner', 'original'))
     pays = list(pays.select_related('partner', 'clear_entry'))
     held = {p.pk for p in pays if _held_pdc(p, on)}
     counted = {p.pk for p in pays if p.pk not in held and _counted(p, on)}
     alloc = defaultdict(lambda: D0)
     pdc_alloc = defaultdict(list)
-    for a in Allocation.objects.filter(payment_id__in=held | counted).select_related('doc'):
+    for a in Allocation.objects.filter(payment_id__in=held | counted).select_related('doc', 'doc__partner'):
         if a.payment_id in held:
             pdc_alloc[a.payment_id].append(a)
         else:
-            alloc[a.doc_id] += a.amount
+            alloc[a.doc_id] += (a.doc_amount or a.amount) + (a.discount or D0)   # v1.89.0 (#198) a discount taken settles too
     applied = defaultdict(lambda: D0)   # credit / debit notes on their original document
     for n in Document.objects.filter(original__isnull=False, kind__in=kinds, date__lte=on).exclude(status__in=('draft', 'cancelled')):
         applied[n.original_id] += r2(n.total - n.balance) if n.status in ('paid', 'part_paid') else D0
@@ -1323,23 +1737,39 @@ def open_items(on, sale=True, branch=None, partner=None, include_pdc=True, in_cu
         if open_amt <= Decimal('0.005'):
             continue
         rate = d.rate or Decimal(1)
-        due = d.due_date or d.date
         by[d.partner_id]['partner'] = d.partner
-        by[d.partner_id]['items'].append({'type': d.get_kind_display(), 'number': d.number, 'date': d.date, 'due': due, 'reference': d.supplier_ref or d.reference,
-                                          'currency': (d.currency or base_currency()).upper(), 'total': r2(d.total * sign), 'open_currency': r2(open_amt * sign),
-                                          'open': r2(open_amt * rate) * sign, 'days': max((on - due).days, 0), 'url': f'r/doc/{d.pk}'})
+        from ZeoMasters import terms as _T
+        parts = _T.open_instalments(d.schedule, d.total, open_amt) if (d.schedule and sign > 0) else [{'due': d.due_date or d.date, 'open': open_amt, 'label': ''}]
+        for k, ins in enumerate(parts):   # v1.89.0 (#198) one row per open instalment
+            due = ins['due']
+            o_amt = r2(ins['open'])
+            by[d.partner_id]['items'].append({'type': d.get_kind_display(), 'number': d.number + (f' ({ins.get("seq")}/{len(d.schedule)})' if len(parts) > 1 or len(d.schedule or []) > 1 else ''),
+                                              'date': d.date, 'due': due, 'reference': d.supplier_ref or d.reference,
+                                              'currency': (d.currency or base_currency()).upper(), 'total': r2(d.total * sign) if k == 0 else D0, 'open_currency': r2(o_amt * sign),
+                                              'open': r2(o_amt * rate) * sign, 'days': max((on - due).days, 0), 'url': f'r/doc/{d.pk}'})
     for p in pays:
         rate = p.rate or Decimal(1)
         cur = (p.currency or p.journal.currency or base_currency()).upper() if p.journal_id else base_currency()
         if p.pk in held:
             al = pdc_alloc.get(p.pk, [])
-            by[p.partner_id]['partner'] = p.partner
-            by[p.partner_id]['pdc'].append({'number': p.number, 'date': p.date, 'cheque_no': p.cheque_no, 'cheque_date': p.cheque_date, 'bank': p.cheque_bank,
-                                            'currency': cur, 'amount_currency': r2(p.amount),
-                                            # in the company currency as the books took it off the open items: the part paid on a document at the
-                                            # document's rate, the rest (on account) at the cheque's rate – so the net balance equals the ledger balance
-                                            'amount': r2(sum((r2(a.amount * (a.doc.rate or 1)) for a in al), D0) + r2((p.amount - sum((a.amount for a in al), D0)) * rate)),
-                                            'against': ', '.join(a.doc.number for a in al) or 'On account', 'url': f'r/payment/{p.pk}'})
+            # v1.79.6 a cheque of a head office for its branches' documents: listed under each partner whose documents it pays (the rest on account
+            # under the head office) – so each branch's net balance equals its ledger balance; one cheque only: the same as before
+            parts = defaultdict(list)
+            for a in al:
+                parts[a.doc.partner_id].append(a)
+            rest = r2(p.amount - sum((a.amount for a in al), D0))
+            if not al or rest > Decimal('0.005'):
+                parts.setdefault(p.partner_id, [])
+            for pid, als in parts.items():
+                mine = rest if pid == p.partner_id else D0
+                by[pid]['partner'] = als[0].doc.partner if als else p.partner
+                by[pid]['pdc'].append({'number': p.number, 'date': p.date, 'cheque_no': p.cheque_no, 'cheque_date': p.cheque_date, 'bank': p.cheque_bank,
+                                       'currency': cur, 'amount_currency': r2(sum((a.amount for a in als), D0) + mine),
+                                       # in the company currency as the books took it off the open items: the part paid on a document at the
+                                       # document's rate, the rest (on account) at the cheque's rate – so the net balance equals the ledger balance
+                                       'amount': r2(sum((r2((a.doc_amount or a.amount) * (a.doc.rate or 1)) for a in als), D0) + r2(mine * rate)),
+                                       'against': ', '.join(a.doc.number for a in als) or 'On account', 'url': f'r/payment/{p.pk}',
+                                       'paid_by': str(p.partner) if pid != p.partner_id else ''})
         elif p.pk in counted:
             onacc = r2(p.amount - sum((a.amount for a in p.allocations.all()), D0))
             if onacc > Decimal('0.005'):
@@ -1350,6 +1780,8 @@ def open_items(on, sale=True, branch=None, partner=None, include_pdc=True, in_cu
                                                   'url': f'r/payment/{p.pk}'})
     out = []
     for pid, v in by.items():
+        if partner and pid != int(partner):
+            continue
         if not include_pdc:
             v['pdc'] = []
         keys = sorted({r['currency'] for r in v['items'] + v['pdc']}) if in_currency else [None]
@@ -1364,4 +1796,91 @@ def open_items(on, sale=True, branch=None, partner=None, include_pdc=True, in_cu
             out.append({'partner': v['partner'], 'partner_id': pid, 'currency': cur or base_currency(), 'items': items, 'pdc': pdc,
                         'outstanding': outstanding, 'pdc_total': pdc_total, 'net': r2(outstanding - pdc_total)})
     out.sort(key=lambda x: (str(x['partner'].name).lower(), x['currency']))
+    return out
+
+
+# ------------------------------------------------------------------ v1.79.6 a head office with its branches in the ledgers and statements
+HO_MODES = ('each', 'consolidated', 'branch_wise')
+
+
+def _ho_families(groups):
+    """the groups (one per partner and currency) put together per head office and currency: [(head office partner, currency, [member groups])];
+    a partner without a head office is its own head office; the head office's own group first, then its branches by name"""
+    Partner = apps.get_model('ZeoMasters', 'Partner')
+    ho = head_office_map()
+    fam = {}
+    for g in groups:
+        key = (ho.get(g['partner_id'], g['partner_id']), g['currency'])
+        fam.setdefault(key, []).append(g)
+    heads = {p.pk: p for p in Partner.objects.filter(pk__in={k[0] for k in fam})}
+    out = []
+    for (hid, cur), members in fam.items():
+        members.sort(key=lambda g: (g['partner_id'] != hid, str(getattr(g['partner'], 'name', '') or '').lower()))
+        out.append((heads.get(hid), cur, members))
+    out.sort(key=lambda t: (str(getattr(t[0], 'name', '') or '').lower(), t[1]))
+    return out
+
+
+def ledger_by_head_office(groups, mode):
+    """partner_ledger groups → one group per head office (and currency). Every line carries 'branch' (the customer / supplier it belongs to).
+    consolidated: the lines of the head office and its branches in date order with one running balance;
+    branch_wise: each branch's lines with its own opening, running balance and closing ('branch_opening' / 'branch_closing' rows)."""
+    if mode not in ('consolidated', 'branch_wise'):
+        return groups
+    out = []
+    for head, cur, members in _ho_families(groups):
+        if len(members) == 1 and members[0]['partner_id'] == getattr(head, 'pk', None):   # no branches in the period: as before
+            out.append(members[0])
+            continue
+        opening = r2(sum((g['opening'] for g in members), D0))
+        g2 = {'partner': head, 'partner_id': getattr(head, 'pk', members[0]['partner_id']), 'currency': cur, 'opening': opening,
+              'closing': r2(sum((g['closing'] for g in members), D0)), 'debit': r2(sum((g['debit'] for g in members), D0)),
+              'credit': r2(sum((g['credit'] for g in members), D0)), 'branches': len(members)}
+        rows = [{'kind': 'opening', 'partner_id': g2['partner_id'], 'date': members[0]['rows'][0]['date'], 'balance': opening}]
+        if mode == 'consolidated':
+            lines_ = []
+            for i, g in enumerate(members):
+                name = str(g['partner'] or '')
+                lines_ += [(r['date'], i, n, dict(r, branch=name)) for n, r in enumerate(g['rows']) if r['kind'] == 'line']
+            lines_.sort(key=lambda t: (t[0], t[1], t[2]))
+            bal = opening
+            for *_, r in lines_:
+                bal = r2(bal + r['amount'])
+                r['balance'] = bal
+                rows.append(r)
+        else:
+            for g in members:
+                name = str(g['partner'] or '')
+                rows.append({'kind': 'branch_opening', 'branch': name, 'date': g['rows'][0]['date'], 'balance': g['opening']})
+                rows += [dict(r, branch=name) for r in g['rows'] if r['kind'] == 'line']
+                rows.append({'kind': 'branch_closing', 'branch': name, 'balance': g['closing'], 'debit': r2(g['debit']), 'credit': r2(g['credit'])})
+        g2['rows'] = rows
+        out.append(g2)
+    return out
+
+
+def open_items_by_head_office(groups, mode):
+    """open_items groups → one group per head office (and currency); items and cheques carry 'branch'.
+    branch_wise: g['branches'] = [{'branch', 'items', 'pdc', 'outstanding', 'pdc_total', 'net'}] in the order printed."""
+    if mode not in ('consolidated', 'branch_wise'):
+        return groups
+    out = []
+    for head, cur, members in _ho_families(groups):
+        if len(members) == 1 and members[0]['partner_id'] == getattr(head, 'pk', None):   # nothing open at its branches: as before
+            out.append(members[0])
+            continue
+        items, pdc, parts = [], [], []
+        for g in members:
+            name = str(g['partner'] or '')
+            gi = [dict(r, branch=name) for r in g['items']]
+            gp = [dict(r, branch=name) for r in g['pdc']]
+            items += gi
+            pdc += gp
+            parts.append({'branch': name, 'partner_id': g['partner_id'], 'items': gi, 'pdc': gp, 'outstanding': g['outstanding'], 'pdc_total': g['pdc_total'], 'net': g['net']})
+        if mode == 'consolidated':
+            items.sort(key=lambda r: (r['date'], r['number'] or ''))
+            pdc.sort(key=lambda r: (r['cheque_date'] or r['date'], r['number'] or ''))
+        outstanding, pdc_total = r2(sum((g['outstanding'] for g in members), D0)), r2(sum((g['pdc_total'] for g in members), D0))
+        out.append({'partner': head, 'partner_id': getattr(head, 'pk', members[0]['partner_id']), 'currency': cur, 'items': items, 'pdc': pdc,
+                    'outstanding': outstanding, 'pdc_total': pdc_total, 'net': r2(outstanding - pdc_total), 'branches': parts})
     return out

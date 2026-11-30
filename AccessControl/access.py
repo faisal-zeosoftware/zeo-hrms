@@ -166,6 +166,12 @@ class Ctx:
         with schema_context(schema or 'public'):
             self._load(request, schema)
 
+    def model_right(self, verb, model):
+        """v1.105.1 view / add / change / delete of this model, with its app: several apps have a model of the same name (Sales and
+        Purchase "order", POS and HR "shift", Accounting and HR "document") – the right of one is not the right of the other"""
+        m = model._meta
+        return f'{m.app_label}.{verb}_{m.model_name}' in self.qcodes
+
     def _load(self, request, schema):
         from tenant_users.tenants.models import UserTenantPermissions
         from OrganisationManager.models import UserBranchAccess
@@ -174,11 +180,14 @@ class Ctx:
         self.tenant_schema = schema or 'public'
         self.admin = bool(u.is_superuser)
         self.codes = set()
-        utp = UserTenantPermissions.objects.filter(profile=u).prefetch_related('groups__permissions').first() if self.tenant_schema != 'public' else None
+        self.qcodes = set()   # v1.105.1 the same rights with their app ('ZeoSales.view_order'): Sales and Purchase both have an "order"
+        utp = UserTenantPermissions.objects.filter(profile=u).prefetch_related('groups__permissions__content_type').first() if self.tenant_schema != 'public' else None
         if utp:
             self.admin = self.admin or bool(utp.is_superuser)
             for g in utp.groups.all():
-                self.codes.update(p.codename for p in g.permissions.all())
+                for p in g.permissions.all():
+                    self.codes.add(p.codename)
+                    self.qcodes.add(f'{p.content_type.app_label}.{p.codename}')
         self.emp = Emp.objects.filter(users=u).first() if self.tenant_schema != 'public' else None
         self.backoffice = self.admin or bool(self.codes)
         self.branches = None
@@ -262,6 +271,22 @@ def _data(request):
         return {}
 
 
+class CompanyGate(permissions.BasePermission):
+    """v1.105.1 a signed-in login asks a company it is not a user of (?schema=): refused, also on the views that check their rights
+    themselves (zeo_access = False) – some of them answered another company's settings and lists to any signed-in login."""
+    message = 'You do not have access to this company.'
+
+    def has_permission(self, request, view):
+        user = getattr(request, 'user', None)
+        if not user or not getattr(user, 'is_authenticated', False) or getattr(user, 'is_superuser', False) or not hasattr(user, 'tenants'):
+            return True
+        schema = request_schema(request)
+        if schema and not user.tenants.filter(schema_name=schema).exists():
+            self.message = tr('You do not have access to this company.')
+            return False
+        return True
+
+
 class ZeoAccess(permissions.BasePermission):
     message = 'You do not have permission to do this.'
 
@@ -317,7 +342,7 @@ class ZeoAccess(permissions.BasePermission):
             return True
         name = model._meta.model_name
         verb = verb_for(request, view)
-        if f'{verb}_{name}' in c.codes:
+        if c.model_right(verb, model):   # v1.105.1 the right of THIS model's app (a POS "shift" right is not the HR shift right)
             if verb in ('add', 'change') and not self._branch_ok(request, model, c, detail=bool(getattr(view, 'detail', False))):
                 self.message = tr('You can only work with records of your own branches.')
                 return False
@@ -409,7 +434,7 @@ class ZeoAccess(permissions.BasePermission):
             self.message = tr('You can only change your own login.')
             return False
         verb = verb_for(request, view)
-        if f'{verb}_{model._meta.model_name}' in c.codes or verb == 'view':
+        if c.model_right(verb, model) or verb == 'view':
             return True
         if verb == 'delete':
             ep = emp_path(model)
@@ -601,7 +626,7 @@ def _scope_queryset(request, view, qs):
     if c.admin:
         return qs
     name = model._meta.model_name
-    if f'view_{name}' in c.codes:
+    if c.model_right('view', model):
         return _branch_or_mine(qs, model, c.branches, user)
     if 'list' in (getattr(view, 'self_service_actions', None) or ()):
         return _branch_or_mine(qs, model, c.branches, user)  # the view declares the list open to all staff
@@ -642,7 +667,7 @@ def install():
     def get_permissions(self):
         perms = orig_gp(self)
         if getattr(self, 'zeo_access', True) is False:
-            return perms
+            return [CompanyGate()] + list(perms)   # v1.105.1 the view checks the rights itself – the company is still checked
         try:  # v1.13.0 employee self-service guard (HR-only fields, request status, payroll results)
             from .ess_guard import EssGuard
             return [ZeoAccess(), EssGuard()] + list(perms)

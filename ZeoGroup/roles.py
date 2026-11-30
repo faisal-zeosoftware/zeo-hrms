@@ -56,8 +56,8 @@ def _take_back(role):
 
 def set_role(group, by, user_id, role):
     from .models import GroupRole
-    if role not in ('hr_head', 'viewer'):
-        raise ValueError(_tr('Choose Group HR head or Group viewer.'))
+    if role not in ('hr_head', 'viewer', 'finance'):   # v1.106.0 Group finance head
+        raise ValueError(_tr('Choose Group HR head, Group finance head or Group viewer.'))
     u = members(group).filter(pk=user_id).first()
     if u is None:
         raise ValueError(_tr('Only users of the group\'s companies can get a group role.'))

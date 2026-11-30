@@ -585,6 +585,27 @@ PJ_WEAK = [(r'\btickets?\b', 'pj:tickets'), (r'\btasks?\b', 'pj:tasks-by-employe
            (r'\bcontracts?\b', 'pj:amc-profit'), (r'\bcustomers?\b', 'pj:tickets')]
 
 
+# v1.80.4 (#219) what each ERP app answers when a question matched none of its reports
+ERP_HELP = {
+    'accounting': 'I can answer questions about the trial balance, profit and loss (by month, against last year), the balance sheet, cash and bank balances, '
+                  'customer and supplier ageing and statements, VAT, budgets against actual and financial ratios. Try for example: *Trial balance* or *Receivables over 90 days*.',
+    'sales': 'I can answer questions about sales by customer, item, salesperson and month, orders to deliver, delivered but not invoiced, quotation conversion '
+             'and commissions. Try for example: *Sales this month by customer*.',
+    'purchase': 'I can answer questions about purchases by supplier, item and month, open purchase orders to receive, received but not billed and supplier '
+                'performance. Try for example: *Purchases this month by supplier*.',
+    'inventory': 'I can answer questions about stock value and quantity by warehouse or item, items below reorder level, stock ageing, ABC, lots and expiry, '
+                 'and stock movements. Try for example: *Stock value by warehouse*.',
+    'manufacturing': 'I can answer questions about production by item, open production orders (work in progress), material usage and shortages, work centre '
+                     'load and variances, quality alerts, component allocation, machine reliability and planned against attendance. Try for example: *Open production orders*.',
+    'garage': 'I can answer questions about the job queue, job profitability, technician productivity, insurance claims, parts used and service reminders. '
+              'Try for example: *Job queue*.',   # v1.101.0
+    'pos': 'I can answer questions about POS sales by day, hour, store, cashier, item and category, the payment mix, Z reports and cash, voids and approvals, '
+           'returns, gift cards and loyalty. Try for example: *POS sales by day*.',
+    'jobcosting': 'I can answer questions about job cost and profit, cost by type and category, budget against actual by job, work packages, estimated against '
+                  'actual and the job cost detail. Try for example: *Job cost and profit*.',
+}
+
+
 # v1.22.0: CRM / Property / Maintenance words – used in those apps (and anywhere for the unmistakable ones)
 KIT_WORDS = {
     # v1.73.2 (Ask ZEO test): lead scores, follow-ups, quotations, complaints, contracts and close dates have their own CRM reports
@@ -615,7 +636,152 @@ KIT_STRONG = [(r'rent roll', 'prop-rent-roll'), (r'occupancy', 'prop-occupancy')
               (r'\blead.*\bscor|\bscor.*\blead', 'crm-ai-lead-scores'), (r'sales pipeline', 'crm-pipeline')]   # v1.73.2: "opportunit" left to the CRM words
 
 
+# v1.80.4 (#219) the ERP apps – Accounting, Sales, Purchase, Inventory, Manufacturing – and the People questions of HR.
+# ERP_WORDS[app]: checked first inside that app (the Ask ZEO panel there) and – for an app that is switched on – before the HR words
+# everywhere else, so "balance" with bank / trial / account / customer / supplier is never the leave balance, "customer" with sales /
+# invoices is never the support tickets. 'gl-bank' is the cash and bank accounts of Trial balance by account group (see ERP_ALIAS).
+ERP_WORDS = {
+    'accounting': [
+        (r'\btrial balance\b|\btb\b', 'gl-trial-balance'),
+        (r'\bbalance sheet\b|\bfinancial position\b|\bnet worth\b', 'gl-balance-sheet'),
+        (r'(profit (and|&) loss|\bp ?& ?l\b|\bp ?and ?l\b|\bincome statement\b|\bnet profit\b|\bgross profit\b).*\b(against|compared|vs\.?|versus) (last|previous|the previous) year|'
+         r'\b(against|compared to|vs\.?|versus) last year\b.*(profit|p ?& ?l)', 'gl-pl-compare'),
+        (r'(profit (and|&) loss|\bp ?& ?l\b|\bp ?and ?l\b|\bincome statement\b).*\b(by|per) month|\bmonthly (profit|p ?& ?l)|month.?wise (profit|p ?& ?l)', 'gl-pl-monthly'),
+        (r'profit (and|&) loss|\bp ?& ?l\b|\bp ?and ?l\b|\bincome statement\b|\b(net|gross) profit\b|\bprofit this\b|\bhow much (profit|did we make)', 'gl-profit-loss'),
+        (r'\b(bank|cash) (balances?|position)\b|\bcash position\b|\bbank accounts? balances?\b|\bcash in (the )?bank\b|\bhow much (cash|money) (do we have|in)\b', 'gl-bank'),
+        (r'\bcash ?flow\b', 'gl-cash-flow'),
+        (r'\b(customer|debtor)s? statements?\b|\bstatements? (of|for) (the )?customer|\bstatement of account\b', 'gl-customer-statement'),
+        (r'\b(supplier|vendor|creditor)s? statements?\b|\bstatements? (of|for) (the )?(supplier|vendor)', 'gl-supplier-statement'),
+        (r'\bvat\b|\bvat ?201\b|\boutput tax\b|\binput tax\b|\btax return\b', 'gl-vat201'),
+        (r'\breceivables?\b|\bdebtors?\b|\b(customer|ar) ageing\b|\b(customer|ar) aging\b|\baged (debtors|receivables)\b|\b(unpaid|overdue|outstanding|open) (customer |sales )?invoices\b|'
+         r'\bwho owes (us|me)\b|\bcollections? due\b', 'gl-ar-ageing'),
+        (r'(?<!vat )\bpayables?\b|\bcreditors?\b|\b(supplier|vendor|ap) age?ing\b|\baged (creditors|payables)\b|\b(unpaid|overdue|outstanding|open) (supplier |purchase |vendor )?bills\b|'
+         r'\bbills? (due|to pay|outstanding|payable)\b|\bwhat do we owe\b|\bpayments? due\b', 'gl-ap-ageing'),
+        (r'\bbudget\b.*\b(by|per) month|\bmonthly budget', 'gl-budget-monthly'),
+        (r'\bbudget (against|vs\.?|versus) actual|\bbudget\b.*\b(actual|spent|variance|used)\b|\bover budget\b', 'gl-budget'),
+        (r'\bgeneral ledger\b|\bledger of\b|\baccount ledger\b|\bledger (for|balance)\b', 'gl-general-ledger'),
+        (r'\bfinancial ratios?\b|\bcurrent ratio\b|\bquick ratio\b|\bratios?\b', 'gl-ratios'),
+    ],
+    'sales': [
+        (r'\bdelivered,? (but )?not (yet )?invoiced\b|\bto (be )?invoiced?\b|\bnot (yet )?invoiced\b|\buninvoiced\b', 'sal-to-invoice'),
+        (r'\bback ?orders?\b|\b(sales )?orders? (to|waiting to|pending|not yet) (be )?deliver|\bnot (yet )?delivered\b|\bpending deliver|\bto deliver\b', 'sal-backorders'),
+        (r'\bquot\w* conversion\b|\bconversion rate\b|\bquotes? (won|converted)\b|\bwin rate of quot', 'sal-conversion'),
+        (r'\bcommissions?\b', 'sal-commissions'),
+        (r'\b(sales|sold|revenue|selling)\b.*\b(by|per) (sales ?person|sales ?man|salesmen|sales rep|rep|agent)\b|\btop sales ?(people|persons|men|reps)\b', 'sal-by-salesperson'),
+        (r'\b(sales|sold|revenue|selling)\b.*\b(by|per) (item|product|sku)s?\b|\b(top|best)\b.*\b(products?|items?)\b|\bbest.?selling\b|\b(products?|items?)\b.*\bby sales\b', 'sal-by-item'),
+        (r'\b(sales|sold|revenue)\b.*\b(by|per) (customer|client)s?\b|\b(top|best)\b.*\bcustomers?\b|\bcustomers?\b.*\b(sales|revenue|bought)\b', 'sal-by-customer'),
+        (r'\b(sales|revenue)\b.*\b(by|per) month\b|\bmonthly sales\b|\bsales trend\b|\bmonth.?wise sales\b', 'sal-by-month'),
+        (r'\bsales\b(?! pipeline)(?! orders? to)|\bhow much (did we|have we) (sell|sold)\b|\bwhat did we sell\b', 'sal-by-month'),
+    ],
+    'purchase': [
+        (r'\breceived,? (but )?not (yet )?billed\b|\bgrni\b|\bnot (yet )?billed\b|\bunbilled receipts?\b', 'pur-grni'),
+        (r'\b(open )?purchase orders? (to|waiting to|pending|not yet) (be )?receiv|\bopen purchase orders?\b|\bpos? to receive\b|\bnot (yet )?received\b|\bpending receipts?\b', 'pur-to-receive'),
+        (r'\bsupplier performance\b|\bvendor performance\b|\bon.?time deliver|\bsupplier rating\b|\blate suppliers?\b', 'pur-performance'),
+        (r'\b(purchases?|bought|spend|spent|purchasing)\b.*\b(by|per) (item|product)s?\b|\bmost (bought|purchased) (items?|products?)\b', 'pur-by-item'),
+        (r'\b(purchases?|bought|spend|spent|purchasing)\b.*\b(by|per) (supplier|vendor)s?\b|\b(top|biggest|main) (suppliers?|vendors?)\b|\b(suppliers?|vendors?)\b.*\b(spend|purchases?)\b', 'pur-by-supplier'),
+        (r'\b(purchases?|spend)\b.*\b(by|per) month\b|\bmonthly (purchases?|spend)\b', 'pur-by-month'),
+        (r'\bpurchases?\b|\bhow much (did we|have we) (buy|bought|spend|spent)\b', 'pur-by-month'),
+    ],
+    'inventory': [
+        (r'\breorder\b|\bre-order\b|\bbelow (the )?(minimum|min|reorder)\b|\blow stock\b|\bout of stock\b|\bshort(age)? of stock\b|\bstock to (buy|order)\b', 'inv-reorder'),
+        (r'\b(stock|inventory|item) age?ing\b|\bslow.?moving\b|\bnon.?moving\b|\bdead stock\b|\bold stock\b', 'inv-ageing'),
+        (r'\babc\b', 'inv-abc'),
+        (r'\b(lots?|batch(es)?)\b|\bexpir\w* (stock|items?|lots?|batch)', 'inv-lots'),
+        (r'\bstock (moves?|movements?|in and out|transactions?)\b|\bmovements? of (stock|items?)\b|\binventory movements?\b', 'inv-movement'),
+        (r'\bstock value\b|\binventory value\b|\bvaluation\b|\bstock (on hand|level|levels|of|by warehouse|in)\b|\bhow much stock\b|\bquantity on hand\b|'
+         r'\bqty on hand\b|\b(stock|inventory) (balance|position|report)\b|\bon hand\b|\bin stock\b|\bstock\b', 'inv-valuation'),
+    ],
+    'manufacturing': [
+        (r'\bquality alerts?\b', 'mfg-alerts'), (r'\ballocation\b|\ballocated\b', 'mfg-allocation'),   # v1.101.0 (1.97.0 reports)
+        (r'\breliability\b|\bmtbf\b|\bmttr\b|\bbreakdowns?\b', 'mfg-reliability'), (r'\bplanned (against|vs\.?|versus) (attendance|actual)\b', 'mfg-planned-actual'),
+        (r'\bplanning by role\b|\bshifts? by role\b', 'mfg-plan-roles'), (r'\bshop floor steps\b', 'mfg-steps'), (r'\bwork ?cent(er|re) calendar\b|\btime off\b', 'mfg-calendar'),
+        (r'\bshortages?\b|\bshort of (material|components?)\b|\bmaterials? (missing|short|not available)\b|\bcomponents? short\b', 'mfg-usage'),
+        (r'\bmaterials? (usage|used|consum\w*)\b|\bconsumption\b|\bbom usage\b', 'mfg-usage'),
+        (r'\bwork ?cent(er|re)s?\b.*\b(load|capacity|busy|hours)\b|\b(load|capacity)\b.*\bwork ?cent(er|re)s?\b|\bmachine load\b|\bcapacity\b', 'mfg-load'),
+        (r'\bvariances?\b|\bcost overrun\b', 'mfg-variances'),
+        (r'\bproduction costs?\b|\bcost of production\b|\bcost per (unit|order)\b', 'mfg-costs'),
+        (r'\bwork in progress\b|\bwip\b|\bopen (production|manufacturing|work) orders?\b|\b(production|manufacturing) orders? (open|in progress|running|not (yet )?(done|finished|closed))\b|'
+         r'\bmanufacturing orders?\b|\bproduction orders?\b|\bin production\b', 'mfg-wip'),
+        (r'\bproduction\b|\bproduced\b|\bmanufactured\b|\boutput\b|\bhow much (did we|have we) (make|made|produce)\b', 'mfg-by-item'),
+    ],
+    # v1.101.0 Garage, POS and Job Costing
+    'garage': [
+        (r'\bjob queue\b|\bjobs? (open|waiting|in the workshop)\b', 'gar-queue'), (r'\btechnicians?\b', 'gar-technicians'),
+        (r'\binsurance\b', 'gar-insurance'), (r'\breminders?\b', 'gar-reminders'), (r'\bparts?\b', 'gar-parts'),
+        (r'\blabour operations?\b', 'gar-by-operation'), (r'\bjob types?\b|\bby type\b', 'gar-by-type'), (r'\bprofit\w*|\brevenue\b', 'gar-profit'),
+    ],
+    'jobcosting': [
+        (r'\bestimated? (against|vs\.?|versus) actual\b', 'jc-est-actual'), (r'\bwork packages?\b', 'jc-packages'),
+        (r'\bbudget\b', 'jc-budget'), (r'\bdetail\b|\bentries\b', 'jc-detail'), (r'\bby (type|category)\b|\bcategor', 'jc-by-category'),
+        (r'\bgeneral ledger\b|\bgl\b', 'jc-glcheck'), (r'\bprofit\b|\bmargin\b|\bcost\b', 'jc-profit'),
+    ],
+    'pos': [
+        (r'\bby hour\b|\bhourly\b', 'pos-hour'), (r'\bby store\b', 'pos-store'), (r'\bby cashier\b|\bcashiers?\b', 'pos-cashier'),
+        (r'\bby item\b|\bitems?\b', 'pos-item'), (r'\bby category\b', 'pos-category'), (r'\bpayment\w*\b', 'pos-payments'),
+        (r'\bvoids?\b|\bno-?sales?\b|\bapprovals?\b', 'pos-exceptions'), (r'\breturns?\b|\brefunds?\b', 'pos-returns'),
+        (r'\bz reports?\b|\bcash\b|\bshifts?\b', 'pos-z'), (r'\bgift cards?\b|\bstore credit\b', 'pos-giftcards'), (r'\bloyalty\b', 'pos-loyalty'),
+        (r'\bsales\b|\bsold\b|\bby day\b|\bdaily\b', 'pos-day'),
+    ],
+}
+# 'gl-bank' – the cash and bank accounts' closing balances (Trial balance by account group, account groups Cash and Bank) – the answer says so
+ERP_ALIAS = {'gl-bank': ('gl-tb-group', 'Cash and bank accounts – closing balance (from Trial balance by account group, account groups Cash and Bank)')}
+# questions that name an ERP app – its words are checked even outside the app's own panel; the order matters (sales before purchase …)
+ERP_ORDER = ['jobcosting', 'garage', 'pos', 'accounting', 'sales', 'purchase', 'inventory', 'manufacturing']   # v1.101.0 the named apps first
+ERP_HINT = {
+    'accounting': r'\b(trial balance|balance sheet|profit (and|&) loss|p ?& ?l|income statement|ledger|journal|vat|receivables?|payables?|debtors?|creditors?|'
+                  r'(bank|cash) (balances?|position)|cash ?flow|budget|ratios?|statements? of account|statements? (of|for) (the )?(customer|supplier|vendor)|(customer|supplier|vendor) statements?|bills? (due|to pay|outstanding)|'
+                  r'(unpaid|overdue|outstanding|open) (customer |sales |supplier |purchase )?(invoices|bills)|who owes|what do we owe|payments? due)\b',
+    'sales': r'\b(sales(?! pipeline)|sold|selling|revenue|back ?orders?|to deliver|not (yet )?(invoiced|delivered)|best.?selling|commissions?|quot\w* conversion|'
+             r'(top|best) (products?|items?|customers?))\b',
+    'purchase': r'\b(purchases?|purchasing|bought|spend|spent|grni|not (yet )?(billed|received)|purchase orders?|pos? to receive|supplier performance|'
+                r'vendor performance|(top|biggest|main) (suppliers?|vendors?))\b',
+    'inventory': r'\b(stock(?! count)|inventory|reorder|re-order|warehouses?|on hand|in stock|valuation|slow.?moving|non.?moving|lots?|batch(es)?|abc)\b',
+    'manufacturing': r'\b(production|produced|manufactur\w*|work in progress|wip|bills? of materials?|boms?|shortages?|work ?cent(er|re)s?|variances?|capacity|machine load|output|'
+                     r'quality alerts?|allocation|reliability|mtbf|mttr|breakdowns?|planned (against|vs\.?|versus) (attendance|actual)|planning by role|shop floor)\b',
+    'garage': r'\b(garage|workshop|job queue|job cards?|technicians?|service reminders?|insurance claims?|job profitability|labour operations?)\b',   # v1.101.0
+    'jobcosting': r'\b(job cost\w*|job costing|jobs? (cost|budget|margin|profit)|by job|estimated? (against|vs\.?|versus) actual|work packages?|progress claims?|retention|'
+                  r'cost by (type|category))\b',
+    'pos': r'\b(pos|point of sale|till|cashiers?|z reports?|voids?|no-?sales?|gift cards?|store credit|loyalty)\b',
+}
+
+
+def erp_pick(q, suite='', active=None):
+    """(report key, app) of an ERP question, or (None, app named but switched off) / (None, None). Inside an ERP app's panel its own words
+    come first; elsewhere the first switched-on ERP app named by the question."""
+    if active is None:
+        try:
+            from ZeoApps.services import is_active as active
+        except Exception:   # noqa: BLE001
+            active = lambda k: True   # noqa: E731
+    order = ([suite] if suite in ERP_WORDS else []) + [a for a in ERP_ORDER if a != suite]
+    off = None
+    for app in order:
+        if app != suite and not re.search(ERP_HINT[app], q):
+            continue
+        k = next((k for pat, k in ERP_WORDS[app] if re.search(pat, q)), None)
+        if k is None:
+            continue
+        if not active(app):
+            off = off or app
+            continue
+        return k, app
+    return None, off
+
+
 def pick_report(q, suite):
+    if re.search(r'\basset tickets?\b|\bspare parts?\b', q) and suite in ('', 'assets', 'hrms', 'hr'):   # v1.80.4 (#219) – not air tickets / inventory
+        try:
+            from ZeoApps.services import is_active
+            if is_active('assets'):
+                return 'ast-ticket' if re.search(r'tickets?', q) else 'ast-part'
+        except Exception:   # noqa: BLE001
+            pass
+    if suite in ERP_WORDS or suite in ('', 'hrms', 'hr', 'settings', 'people', 'payroll'):   # v1.80.4 (#219)
+        k, _app = erp_pick(q, suite)
+        if k:
+            return k
+    if re.search(r'\btimesheets?\b', q) and not re.search(r'\b(approv|pending|waiting)\w*', q):   # v1.80.4 (#219) hours by project are the timesheets
+        return 'timesheets'
     if suite in KIT_WORDS:
         k = next((k for pat, k in KIT_WORDS[suite] if re.search(pat, q)), None)
         if k:
@@ -704,6 +870,30 @@ def ask_basic(request, question, branch, suite=''):
         if got is not None:
             return got
     key = pick_report(q, suite)
+    off_note = ''
+    erp_key, erp_app = erp_pick(q, suite) if (suite in ERP_WORDS or suite in ('', 'hrms', 'hr', 'settings', 'people', 'payroll')) else (None, None)
+    if key is None or key != erp_key:
+        erp_key = None
+    if erp_key is None and erp_app:   # v1.80.4 (#219) an app that is on may still have the report ("bills due" in Property); a looser match of another app ("balance" → Leave balance) does not count
+        try:
+            from ZeoApps.services import is_active as _on
+            got = next(((s_, k) for s_ in ('property', 'maintenance', 'assets', 'crm') if s_ != suite and _on(s_)
+                        for pat, k in KIT_WORDS.get(s_, []) if re.search(pat, q)), None)
+            key = got[1] if got else None
+            if got:
+                from ZeoApps.services import BY_KEY as _BY
+                off_note = f"{_BY[erp_app][2]} is not switched on in this company – this is from {_BY[got[0]][2]}"
+        except Exception:   # noqa: BLE001
+            key = None
+    if erp_key is None and erp_app and not key:   # v1.80.4 (#219) the question is about an app that is switched off
+        from ZeoApps.services import BY_KEY
+        return (f"{BY_KEY[erp_app][2]} is not switched on in this company, so I cannot answer that. An administrator switches it on in Settings › Apps."), \
+            [{'label': 'Settings › Apps', 'url': '/main-sidebar/settings/apps'}]
+    alias_note = off_note   # v1.80.4 (#219) the note goes first, as the alias note
+    alias_where = []
+    if key in ERP_ALIAS:   # v1.80.4 (#219) 'gl-bank' – the cash and bank accounts of Trial balance by account group
+        key, alias_note = ERP_ALIAS[key]
+        alias_where = [{'column': 'group', 'op': 'in', 'value': ['Cash', 'Bank']}]
     pj = bool(key and key.startswith(PJ))
     hrms_off = False
     if key and not pj:   # v1.22.0: reports of apps that are switched off (HRMS too) are not used
@@ -724,7 +914,7 @@ def ask_basic(request, question, branch, suite=''):
         ps = d.get('payslip')
         return (f"**Your leave balance:** {bal}.\n\n" + (f"**Last payslip:** {ps['period']} – net AED {float(ps['net']):,.0f}.\n\n" if ps else '')
                 + f"Documents: {len(d.get('documents') or [])} · assets with you: {len(d.get('assets') or [])}."), tools.links
-    if not pj and not hrms_off and suite in ('', 'hrms', 'hr'):   # v1.37.0 workforce analytics (forecasts, hot-spots, hiring needs, cost comparison)
+    if not pj and not hrms_off and not erp_key and suite in ('', 'hrms', 'hr'):   # v1.37.0 workforce analytics (forecasts, hot-spots, hiring needs, cost comparison)
         try:
             from ZeoAI import workforce as _wf
             if re.search(r'forecast|budget|turnover|attrition|absentee|hot.?spot|hiring need|hires|headcount|compare|workforce|manpower|recruitment need', q):
@@ -744,6 +934,8 @@ def ask_basic(request, question, branch, suite=''):
         return ('You do not have access to that part of Projects. Ask your administrator for the Projects rights, '
                 'or ask about your own tickets, for example *Show my tickets*.'), []
     if key is None or (key not in REPORTS and not pj):
+        if suite in ERP_HELP:   # v1.80.4 (#219)
+            return ERP_HELP[suite], []
         if suite in KIT_SUITES:
             return ({'crm': 'I can answer questions about contacts, opportunities, the sales pipeline by stage, won and lost deals by agent and lead sources. '
                             'Try for example: *Pipeline by stage this month*.',
@@ -789,6 +981,8 @@ def ask_basic(request, question, branch, suite=''):
                                                           for x in re.findall(r'\(([^()]+)\)', v.lower())))]
         if hits:
             where.append({'column': col, 'op': 'in', 'value': sorted(hits, key=len, reverse=True)[:5]})
+    if alias_where:   # v1.80.4 (#219) the rows the alias stands for (cash and bank accounts)
+        where = [w for w in where if w['column'] not in {a['column'] for a in alias_where}] + alias_where
     if re.search(r'pending|waiting', q) and not any(w['column'] == 'status' for w in where) and 'status' in {c['key'] for c in d['columns']}:
         where.append({'column': 'status', 'op': 'eq', 'value': 'Pending'})
     if re.search(r'expired', q) and key == 'documents':
@@ -813,6 +1007,8 @@ def ask_basic(request, question, branch, suite=''):
            (' – ' + ', '.join(f"{labels_all.get(w['column'], w['column'])} = {' / '.join(w['value']) if isinstance(w['value'], list) else w['value']}" for w in where) if where else '')
     labels = {c['key']: c['label'] for c in res['columns']}
     parts = [head + f": **{res['rows_matching']}** {'row' if res['rows_matching'] == 1 else 'rows'}."]
+    if alias_note:   # v1.80.4 (#219) which report the figure comes from
+        parts.insert(0, f'_{alias_note}._')
     if res.get('totals'):
         parts.append(' · '.join(f"{labels[k]}: **{v:,.2f}**".replace('.00**', '**') for k, v in res['totals'].items()))
     if res.get('groups'):

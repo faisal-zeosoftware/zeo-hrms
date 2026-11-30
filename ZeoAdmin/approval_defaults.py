@@ -6,6 +6,12 @@ someone set the chains up by hand. ensure() adds, for every branch that has none
 level (the employee's reporting manager approves), and the same for every leave type and loan type. Nothing that exists is
 changed. Run by setup_zeo and the company creation, for a new branch, by the setup guide (step 10) and by
 `python manage.py ensure_approval_chains`.
+
+v1.88.0 (#203) – USER'S RULE: by default every approval is "No approval". A company made from 1.88.0 on has the mode
+"no_approval" (CompanyOption approvals_default): every chain ZEO makes – for a new company, a new branch, a new leave / loan /
+request / document / asset type, by any loader – is "No approval", and a request type or branch without a chain is approved as made
+(never refused, never sent to the reporting manager by itself). Approvals exist only where the user sets them up (Approval levels,
+or the setup guide's choice per request type). A company made before keeps its behaviour until HR presses "Make these No approval".
 """
 import logging
 
@@ -31,6 +37,56 @@ def _on(key):
         return is_active(key)
     except Exception:   # noqa: BLE001
         return True
+
+
+MODE_KEY = 'approvals_default'
+
+
+def _opt():
+    return apps.get_model('ZeoApps', 'CompanyOption')
+
+
+def no_approval_mode():
+    """True: chains ZEO makes and request types without a chain are "No approval" (#203)."""
+    try:
+        r = _opt().objects.filter(key=MODE_KEY).first()
+        return bool(r and (r.value or {}).get('mode') == 'no_approval')
+    except Exception:   # noqa: BLE001
+        return False
+
+
+def set_no_approval_mode(user=None):
+    from django.utils import timezone
+    _opt().objects.update_or_create(key=MODE_KEY, defaults={'value': {'mode': 'no_approval', 'at': timezone.now().isoformat(),
+                                                                       'by': getattr(user, 'email', '') or ''}})
+
+
+def new_kind():
+    """the kind of a chain a loader / a new type / a new branch gets: "No approval" in the no-approval mode, else as before"""
+    if no_approval_mode():
+        return 'no_approval'
+    try:
+        from ZeoApps.hrfeatures import on as _feat
+        return 'reporting_manager' if _feat('approvals') else 'no_approval'
+    except Exception:   # noqa: BLE001
+        return 'reporting_manager'
+
+
+def fallback_kind():
+    """a request whose type / branch has no chain: approved as made in the no-approval mode, else the reporting manager (before 1.88.0)"""
+    return 'no_approval' if no_approval_mode() else 'reporting_manager'
+
+
+def fill_missing():
+    """the no-approval mode: give every type / branch without a chain a "No approval" one (a request is never refused for it); returns
+    what was added – used where a request would otherwise be refused ("Approval workflow is not configured")."""
+    if not no_approval_mode():
+        return []
+    try:
+        return ensure(kind='no_approval')
+    except Exception:   # noqa: BLE001
+        log.exception('no-approval chains')
+        return []
 
 
 def _m(label):
@@ -63,26 +119,39 @@ def missing(branches=None):
                     miss.add(b.branch_name)
         if miss:
             out.append(('Leave', sorted(miss)))
+    # v1.88.0 (#203): loan types and general / document / asset request types without a chain too
+    LoT, LoW = _m('PayrollManagement.LoanType'), _m('PayrollManagement.LoanApprovalWorkflow')
+    if LoT is not None and LoW is not None and _on('payroll'):
+        have = set(LoW.objects.values_list('loan_type_id', flat=True))
+        miss = [t.name for t in LoT.objects.all() if t.pk not in have and not getattr(t, 'use_common_workflow', False)]
+        if miss:
+            out.append(('Loans', miss))
+    for label, tmodel, wmodel, fk in TYPED:
+        T, Wf = _m(tmodel), _m(wmodel)
+        if T is None or Wf is None:
+            continue
+        have = {t for t, b in Wf.objects.values_list(f'{fk}_id', 'branch')}
+        miss = [str(t) for t in T.objects.all() if t.pk not in have and not getattr(t, 'use_common_workflow', False)]
+        if miss:
+            out.append((label, miss[:10] + (['…'] if len(miss) > 10 else [])))
     return out
 
 
 @transaction.atomic
-def ensure(branches=None, user=None):
-    """Adds the reporting-manager chains that are missing. Returns a list of what was added (labels)."""
+def ensure(branches=None, user=None, kind=None, only=None):
+    """Adds the chains that are missing (of `kind`, else new_kind()); `only`: the labels of the request types to do. Returns a list of
+    what was added (labels)."""
     B = apps.get_model('OrganisationManager', 'brnch_mstr')
     brs = list(branches) if branches is not None else list(B.objects.all())
     if not brs or not _on('hrms'):
         return []
     pay = _on('payroll')
     added = []
-    try:   # v1.75.1 a company with the approval hierarchy off (every new company): the chains are "No approval"
-        from ZeoApps.hrfeatures import on as _feat
-        kind = 'reporting_manager' if _feat('approvals') else 'no_approval'
-    except Exception:   # noqa: BLE001
-        kind = 'reporting_manager'
+    kind = kind or new_kind()   # v1.75.1 approval hierarchy off: "No approval"; v1.88.0 (#203) the no-approval mode: always "No approval"
+    want = (lambda lbl: only is None or lbl in only)
     role = ROLE if kind == 'reporting_manager' else 'No approval'
     for label, wf, lv in SIMPLE:
-        if label in PAYROLL and not pay:
+        if label in PAYROLL and not pay or not want(label):
             continue
         W, L = _m(wf), _m(lv)
         if W is None or L is None:
@@ -103,7 +172,7 @@ def ensure(branches=None, user=None):
         added.append(f'{label}: {", ".join(b.branch_name for b in need)}')
     # leave types: one reporting-manager workflow per type and branch that has none
     LT, LW = _m('calendars.leave_type'), _m('calendars.LVApprovalWorkflow')
-    if LT is not None and LW is not None:
+    if LT is not None and LW is not None and want('Leave'):
         have = set(LW.objects.values_list('request_type_id', 'branch'))
         n = 0
         for t in LT.objects.all():
@@ -118,7 +187,7 @@ def ensure(branches=None, user=None):
             added.append(f'Leave: {n} leave types')
     # loan types: one reporting-manager workflow each
     LoT, LoW, LoL = _m('PayrollManagement.LoanType'), _m('PayrollManagement.LoanApprovalWorkflow'), _m('PayrollManagement.LoanApprovalLevels')
-    if LoT is not None and LoW is not None and pay:
+    if LoT is not None and LoW is not None and pay and want('Loans'):
         n = 0
         for t in LoT.objects.all():
             if t.use_common_workflow if hasattr(t, 'use_common_workflow') else False:
@@ -137,7 +206,7 @@ def ensure(branches=None, user=None):
     # and branch, like leave (the button said "every request type that has no chain yet" but left these out)
     for label, tmodel, wmodel, fk in TYPED:
         T, Wf = _m(tmodel), _m(wmodel)
-        if T is None or Wf is None:
+        if T is None or Wf is None or not want(label):
             continue
         have = set(Wf.objects.values_list(f'{fk}_id', 'branch'))
         # a workflow of the type without branches is used for every branch (the request falls back to it) – kept as it is
@@ -173,3 +242,124 @@ TYPED = [
     ('Document requests', 'EmpManagement.DocRequestType', 'EmpManagement.DocumentApprovalWorkflow', 'request_type'),
     ('Asset requests', 'OrganisationManager.AssetType', 'OrganisationManager.AssetApprovalWorkflow', 'asset_type'),
 ]
+
+
+# ------------------------------------------------------------------ v1.88.0 (#203) the chain of each request type, chosen by the user
+# (label, workflow model, label of ensure())
+CHOICES = [
+    ('Leave', 'calendars.LVApprovalWorkflow', 'Leave'),
+    ('Late in / early out', 'calendars.LatinEarlyApprovalWorkflow', 'Late in / early out'),
+    ('Loans', 'PayrollManagement.LoanApprovalWorkflow', 'Loans'),
+    ('Advance salary', 'PayrollManagement.AdvanceApprovalWorkflow', 'Advance salary'),
+    ('Air ticket', 'PayrollManagement.AirticketApprovalWorkflow', 'Air ticket'),
+    ('General requests', 'EmpManagement.ApprovalWorkflow', 'General requests'),
+    ('Document requests', 'EmpManagement.DocumentApprovalWorkflow', 'Document requests'),
+    ('Resignation', 'EmpManagement.ResignationApprovalWorkflow', 'Resignation'),
+    ('Asset requests', 'OrganisationManager.AssetApprovalWorkflow', 'Asset requests'),
+]
+KIND_LABEL = {'no_approval': 'No approval', 'reporting_manager': 'Reporting manager', 'multi_approval': 'Approval levels'}
+
+
+def current(label):
+    """{kind: number of chains} of one request type"""
+    wf = next((w for l, w, _ in CHOICES if l == label), None)
+    W = _m(wf) if wf else None
+    if W is None:
+        return {}
+    out = {}
+    for k in W.objects.values_list('approval_type', flat=True):
+        out[k] = out.get(k, 0) + 1
+    return out
+
+
+def plan_choices(choices):
+    """[(label, now text, new text)] of the request types whose choice changes something; choices {label: kind | 'keep'}"""
+    from Translations.i18n import tr
+    rows = []
+    for label, wf, _ in CHOICES:
+        k = (choices or {}).get(label)
+        if k not in ('no_approval', 'reporting_manager'):
+            continue
+        cur = current(label)
+        now = ', '.join(f'{tr(KIND_LABEL.get(a, a))} ({n})' for a, n in sorted(cur.items())) or tr('No chain (as made)' if no_approval_mode() else 'No chain')
+        if set(cur) == {k}:
+            continue
+        rows.append((label, now, tr(KIND_LABEL[k])))
+    return rows
+
+
+@transaction.atomic
+def apply_choices(choices, user=None):
+    """every chain of the chosen request types becomes the chosen kind; branches / types without one get it too"""
+    done = []
+    for label, wf, ens in CHOICES:
+        k = (choices or {}).get(label)
+        if k not in ('no_approval', 'reporting_manager'):
+            continue
+        W = _m(wf)
+        if W is None:
+            continue
+        n = 0
+        for w in W.objects.exclude(approval_type=k):
+            w.approval_type = k
+            w.save(update_fields=['approval_type'])
+            n += 1
+            if k == 'reporting_manager':   # the single automatic level of a chain ZEO made: the reporting manager
+                for rel in w._meta.related_objects:
+                    if rel.one_to_many and any(f.name == 'role' for f in rel.related_model._meta.concrete_fields):
+                        rel.related_model.objects.filter(**{rel.field.name: w}, role='No approval').update(role=ROLE)
+        added = ensure(user=user, kind=k, only=[ens])
+        done.append(f'{label}: {n} chain(s) changed' + (f'; {", ".join(added)}' if added else ''))
+    return done
+
+
+# ------------------------------------------------------------------ v1.88.0 (#203) the approval switches of the other apps
+def approval_on():
+    """the default of an "… needs approval" switch: off in a company with no approval by default, on before (callable model default)"""
+    return not no_approval_mode()
+
+
+# (model, field) – singletons (settings) and records that carry their own approval switch; new companies start with them off
+APP_SWITCHES = [
+    ('ZeoCRM.CRMSettings', 'enquiry_approval'), ('ZeoAssets.AssetSettings', 'audit_approval'),
+    ('ZeoProjects.ProjectsSettings', 'approval_not_covered'), ('ZeoProjects.DevRequest', 'needs_customer_approval'),
+    ('ZeoPeople.BenefitPlan', 'needs_approval'), ('ZeoHSE.PermitType', 'requires_contractor_approval'),
+    ('ZeoPurchase.PurchaseSettings', 'request_approval'), ('ZeoInventory.InvSettings', 'requisition_approval'),
+]
+
+
+def new_company():
+    """company creation: no approval by default – the mode, the "No approval" chains and every app switch off"""
+    set_no_approval_mode()
+    for label, field in APP_SWITCHES:
+        M_ = _m(label)
+        if M_ is None or not any(f.name == field for f in M_._meta.concrete_fields):
+            continue
+        try:
+            M_.objects.filter(**{field: True}).update(**{field: False})
+        except Exception:   # noqa: BLE001
+            log.exception('approval switch %s.%s', label, field)
+    EP = _m('ExpenseManagement.ExpensePolicy')
+    if EP is not None:
+        try:
+            EP.objects.filter(is_default=True).update(approval_roles=['none'])
+        except Exception:   # noqa: BLE001
+            log.exception('expense policy')
+    try:   # every chain made from the template is "No approval"
+        for _, wf, _e in CHOICES:
+            W = _m(wf)
+            if W is not None:
+                W.objects.exclude(approval_type='no_approval').update(approval_type='no_approval')
+    except Exception:   # noqa: BLE001
+        log.exception('no approval chains')
+    return True
+
+
+@transaction.atomic
+def make_no_approval(user=None):
+    """an existing company: the request types refused or sent to the reporting manager for want of a chain get "No approval" and the
+    company follows the rule from now on (new types / branches "No approval"); chains set up are not changed"""
+    before = missing()
+    set_no_approval_mode(user)
+    added = ensure(user=user, kind='no_approval')
+    return before, added

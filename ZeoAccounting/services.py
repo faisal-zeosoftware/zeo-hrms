@@ -791,35 +791,50 @@ def build_expenses(date_from, date_to, user=None):
 # back (accounting_posted). Accounts come from AccountMap kind 'property' (key below); the default when the accountant
 # has not mapped one yet. Dimensions: branch of the bill, employee (agent) of a commission; building has no dimension kind.
 PROPERTY_ACCOUNTS = [   # (key, label, side, default account, group)
-    ('receivable', 'Tenant / buyer receivable', 'debit', '1200', 'Property – balances'),
+    ('receivable', 'Tenant / buyer receivable', 'debit', '1280', 'Property – balances'),
     ('receivable_owner', 'Owner receivable (owner bills)', 'debit', '1210', 'Property – balances'),
-    ('deposit', 'Tenant deposits held (liability)', 'credit', '2400', 'Property – balances'),
+    ('deposit', 'Tenant deposits held (liability)', 'credit', '2440', 'Property – balances'),
     ('vat_output', 'VAT output (on invoices)', 'credit', '2210', 'Property – balances'),
-    ('vat_input', 'VAT input (on vendor bills)', 'debit', '1410', 'Property – balances'),
+    ('vat_input', 'VAT input (on vendor bills)', 'debit', '1350', 'Property – balances'),
     ('bank', 'Bank (transfers, cheques, direct debit)', 'debit', '1010', 'Property – cash and bank'),
     ('cash', 'Cash receipts', 'debit', '1000', 'Property – cash and bank'),
     ('card', 'Card / online receipts (clearing)', 'debit', '1015', 'Property – cash and bank'),
-    ('income_rent', 'Rent income', 'credit', '4100', 'Property – income'),
-    ('income_service', 'Service charge income', 'credit', '4110', 'Property – income'),
-    ('income_utility', 'Utility recharge income', 'credit', '4120', 'Property – income'),
-    ('income_fee', 'Fees income (late fee, reservation, admin)', 'credit', '4130', 'Property – income'),
-    ('income_sale', 'Sale instalments (property sales)', 'credit', '4140', 'Property – income'),
-    ('income_recharge', 'Maintenance recharge income', 'credit', '4150', 'Property – income'),
-    ('income_other', 'Other property income', 'credit', '4190', 'Property – income'),
-    ('income_mgmt', 'Management fee income (owner payouts)', 'credit', '4200', 'Property – income'),
+    ('income_rent', 'Rent income', 'credit', '4300', 'Property – income'),
+    ('income_service', 'Service charge income', 'credit', '4310', 'Property – income'),
+    ('income_utility', 'Utility recharge income', 'credit', '4315', 'Property – income'),
+    ('income_fee', 'Fees income (late fee, reservation, admin)', 'credit', '4330', 'Property – income'),
+    ('income_sale', 'Sale instalments (property sales)', 'credit', '4320', 'Property – income'),
+    ('income_recharge', 'Maintenance recharge income', 'credit', '4335', 'Property – income'),
+    ('income_other', 'Other property income', 'credit', '4390', 'Property – income'),
+    ('income_mgmt', 'Management fee income (owner payouts)', 'credit', '4340', 'Property – income'),
     ('owner_payable', 'Owner payable (rent collected for owners)', 'credit', '2500', 'Property – payables'),
     ('agent_payable', 'Agent commission payable (employees)', 'credit', '2190', 'Property – payables'),
     ('broker_payable', 'Broker commission payable', 'credit', '2510', 'Property – payables'),
     ('vendor_payable', 'Vendor payable (maintenance)', 'credit', '2100', 'Property – payables'),
     ('commission_expense', 'Commission expense', 'debit', '6300', 'Property – expenses'),
     ('maintenance_expense', 'Maintenance / repairs expense', 'debit', '6400', 'Property – expenses'),
+    # v1.105.2 rent invoiced ahead of the months it is for (released month by month), and government fees collected for the authority
+    ('rent_advance', 'Rent received in advance / accrued rent', 'credit', '2450', 'Property – balances'),
+    ('gov_fees', 'Government fees collected (Ejari, DLD … passed on)', 'credit', '2470', 'Property – payables'),
 ]
 PROP_DEFAULT = {k: a for k, _, _, a, _ in PROPERTY_ACCOUNTS}
 CHARGE_INCOME = {'rent': 'income_rent', 'service': 'income_service', 'utility': 'income_utility', 'fee': 'income_fee', 'sale': 'income_sale',
-                 'maintenance': 'income_recharge', 'deposit': 'deposit', 'other': 'income_other'}
+                 'maintenance': 'income_recharge', 'deposit': 'deposit', 'other': 'income_other', 'government': 'gov_fees'}
 RECEIPT_ACCOUNT = {'cash': 'cash', 'card': 'card', 'online': 'card'}   # the rest (cheque, transfer, direct debit) → bank
 PROP_KIND = {'prop_bill': 'bills', 'prop_receipt': 'receipts', 'prop_payout': 'payouts', 'prop_commission': 'commissions', 'prop_vendor': 'vendor_bills'}
 PROP_SOURCES = tuple(PROP_KIND)
+
+
+def ledger_chart():
+    """v1.105.2 the account codes of ZEO Ledger's chart when ZEO Ledger keeps this company's books (else an empty set: no check)"""
+    try:
+        from zeo.appkit.engine import REGISTRY
+        from ZeoApps.services import is_active
+        if 'ZeoLedger' not in REGISTRY or not is_active('accounting'):
+            return set()
+        return set(M('ZeoLedger', 'GLAccount').objects.values_list('code', flat=True))
+    except Exception:   # noqa: BLE001 – Ledger not installed
+        return set()
 
 
 def property_app():
@@ -843,7 +858,20 @@ def _prop_item(kind, pk):
     raise Refused(f'Property {kind.replace("_", " ")[:-1]} #{pk} not found (or not issued / posted yet).', 404)
 
 
-PARTNER_KEYS = ('receivable', 'receivable_owner', 'owner_payable', 'broker_payable', 'vendor_payable', 'deposit')   # v1.44.0
+PARTNER_KEYS = ('receivable', 'receivable_owner', 'owner_payable', 'broker_payable', 'vendor_payable', 'deposit')
+EMIRATE_BOX = {'AZ': '1a', 'DU': '1b', 'SH': '1c', 'AJ': '1d', 'UQ': '1e', 'RK': '1f', 'FU': '1g'}   # v1.105.2 the VAT 201 box of a supply by emirate
+
+
+def vat_tags(treatment, emirate, base=None):
+    """v1.105.2 the VAT 201 box of a Property line (carried to ZEO Ledger in the line's analytics): standard rated → 1a–1g by emirate,
+    zero rated → 4, exempt → 5, vendor bill → 9; out of scope → none. With base: the taxable line (its amount in the box), else the VAT line."""
+    box = {'SR': EMIRATE_BOX.get(emirate or 'DU', '1b'), 'ZR': '4', 'EX': '5', 'IN': '9'}.get(treatment or '', '')
+    if not box:
+        return {}
+    t = {'vat_box': box, 'emirate': emirate or ''}
+    if base is not None:
+        t['tax_base'] = str(q2(base))
+    return t   # v1.44.0
 
 
 class PropBuilder(Builder):
@@ -854,33 +882,69 @@ class PropBuilder(Builder):
             a, lvl = self.accts.find('property', key, 'credit', emp, None, branch, PROP_DEFAULT.get(key, ''))
         return a, lvl
 
-    def put(self, key, label, amount, side, emp=None, branch=None, group=None, partner=None):
+    def put(self, key, label, amount, side, emp=None, branch=None, group=None, partner=None, tags=None):
         a, lvl = self.acct(key, emp, branch)
         if a and q2(amount):   # v1.62.0: which ZEO key each account plays (receivable, income, VAT …) – for invoice / bill sync
             self.extra.setdefault('doc', {}).setdefault('roles', {})[a] = key
         self.add(a, label, amount, side, emp, None, branch, cost=True, level=lvl, group=group or key,
-                 partner=partner if key in PARTNER_KEYS else None)
+                 partner=partner if key in PARTNER_KEYS else None, tags=tags)
 
 
 def build_prop_bill(pk, user=None):
     """Dr receivable (tenant / buyer, or the owner) / Cr income by charge kind (security deposit → deposits held), Cr VAT output.
-    A credit note is the same entry the other way round."""
+    A credit note is the same entry the other way round.
+    v1.105.2: rent of a unit managed for its owner → owner payable (the company collects it as the owner's agent, VAT included);
+    rent of the company's own units → rent received in advance (released month by month); government fees → passed on;
+    every line carries its VAT 201 box (1a–1g by emirate, 4 zero rated, 5 exempt)."""
     it = _prop_item('bills', pk)
     kind = 'Credit note' if it['credit'] else 'Invoice'
     b = PropBuilder('prop_bill', it['id'], f"{kind} {it['number']} – {it['party']} – {it['charge']}"[:200], it['date'], it['number'])
     dr, cr = ('credit', 'debit') if it['credit'] else ('debit', 'credit')
+    sign = -1 if it['credit'] else 1
     br = it.get('branch')
     desc = it.get('description') or it['charge']
     b.put('receivable_owner' if it.get('party_kind') == 'owner' else 'receivable', f"{it['party']} – {it['number']}", it['total'], dr, branch=br,
           partner=it.get('partner_id'))
     unit = it.get('unit') or ''
-    b.put(CHARGE_INCOME.get(it.get('charge_kind'), 'income_other'), desc if unit in desc else f'{desc} {unit}'.strip(), it['amount'], cr, branch=br)
-    b.put('vat_output', f"VAT – {it['number']}", it.get('vat') or 0, cr, branch=br)
+    ck = it.get('charge_kind')
+    managed = bool(it.get('managed')) and ck in ('rent', 'service', 'utility')
+    if ck == 'deposit' or ck == 'government':
+        key = CHARGE_INCOME[ck]
+    elif managed:
+        key = 'owner_payable'
+    elif it.get('advance'):
+        key = 'rent_advance'
+    else:
+        key = CHARGE_INCOME.get(ck, 'income_other')
+    tr, em = (it.get('treatment') or ''), (it.get('emirate') or '')
+    label = desc if unit in desc else f'{desc} {unit}'.strip()
+    if managed:
+        b.put('owner_payable', f"{label} – for {it.get('owner') or 'the owner'}", it['total'], cr, branch=br, partner=it.get('owner_partner_id'))
+    else:
+        b.put(key, label, it['amount'], cr, branch=br, tags=vat_tags(tr, em, sign * Decimal(str(it['amount']))) if key not in ('deposit', 'gov_fees') else None)
+        b.put('vat_output', f"VAT – {it['number']}", it.get('vat') or 0, cr, branch=br, tags=vat_tags(tr, em) if tr == 'SR' else None)
     b.extra = {'prop_kind': 'bills', 'prop_id': it['id'], 'building': it.get('building', ''),
                'doc': {**b.extra.get('doc', {}), 'kind': 'credit_note' if it['credit'] else 'invoice', 'number': it['number'],
                        'date': str(it['date']), 'due': str(it.get('due') or it['date']), 'party': it['party'], 'charge': it['charge'],
                        'description': desc, 'unit': unit, 'amount': float(it['amount']), 'vat': float(it.get('vat') or 0),
-                       'total': float(it['total'])}}   # v1.62.0
+                       'total': float(it['total']), 'treatment': tr, 'emirate': em}}   # v1.62.0
+    return b.save(user)
+
+
+def build_prop_recognition(key, user=None):
+    """v1.105.2 rent earned in a month (straight line over the lease, rent-free days spread): Dr rent received in advance / Cr rent income.
+    Kept under the invoices source as S<lease>-<yyyymm>."""
+    it = None
+    for x in property_items('recognitions', date(2000, 1, 1)):
+        if x['key'] == key:
+            it = x
+            break
+    if it is None:
+        raise Refused(f'Rent recognition {key} not found.', 404)
+    b = PropBuilder('prop_bill', key, f"Rent earned {it['month']:%m/%Y} – lease {it['lease']} – {it['party']}"[:200], it['date'], f"{it['lease']}/{it['month']:%Y%m}")
+    b.put('rent_advance', f"Rent earned {it['month']:%m/%Y} – {it['lease']}", it['amount'], 'debit', branch=it.get('branch'))
+    b.put('income_rent', f"Rent {it['month']:%m/%Y} – {it['unit']}", it['amount'], 'credit', branch=it.get('branch'))
+    b.extra = {'prop_kind': 'recognitions', 'prop_id': it['id']}
     return b.save(user)
 
 
@@ -899,15 +963,22 @@ def build_prop_receipt(pk, user=None):
     liability when the deposit bill was never journalled. Money not allocated yet stays on the receivable (advance)."""
     it = _prop_item('receipts', pk)
     b = PropBuilder('prop_receipt', it['id'], f"Receipt {it['number']} – {it['party']}"[:200], it['date'], it['number'])
-    b.put(RECEIPT_ACCOUNT.get(it['method'], 'bank'), f"{it['number']} {it.get('reference') or it['method']}".strip(), it['amount'], 'debit')
+    if it['method'] == 'deposit':   # v1.105.2 the held security deposit applied to the tenant's bills at move-out
+        b.put('deposit', f"{it['number']} deposit applied – {it['party']}", it['amount'], 'debit', partner=it.get('partner_id'))
+    elif it.get('bank_account'):   # v1.105.2 the bank account of the Ledger bank journal chosen in Settings › Property (bank statement matching)
+        b.add(it['bank_account'], f"{it['number']} {it.get('reference') or it['method']}".strip(), it['amount'], 'debit', cost=True, group='bank')
+    else:
+        b.put(RECEIPT_ACCOUNT.get(it['method'], 'bank'), f"{it['number']} {it.get('reference') or it['method']}".strip(), it['amount'], 'debit')
     alloc = ZERO
     for a in it.get('bills') or []:
         key = 'deposit' if a.get('deposit') and not _deposit_billed(a['bill']) else 'receivable'
+        if it.get('owner'):   # v1.105.2 money an owner pays in is held for the owner (settled on the owner statement)
+            key = 'owner_payable'
         b.put(key, f"{it['party']} – {a['bill']}", a['amount'], 'credit', group=f"{key}-{a['bill']}", partner=it.get('partner_id'))
         alloc += q2(a['amount'])
     rest = q2(it['amount']) - alloc
     if rest > 0:
-        b.put('receivable', f"{it['party']} – unallocated", rest, 'credit', group='unalloc', partner=it.get('partner_id'))
+        b.put('owner_payable' if it.get('owner') else 'receivable', f"{it['party']} – unallocated", rest, 'credit', group='unalloc', partner=it.get('partner_id'))
     b.extra = {'prop_kind': 'receipts', 'prop_id': it['id'],
                'doc': {**b.extra.get('doc', {}), 'kind': 'payment', 'number': it['number'], 'date': str(it['date']), 'party': it['party'],
                        'amount': float(it['amount']), 'method': it['method'], 'reference': it.get('reference') or '',
@@ -932,10 +1003,15 @@ def build_prop_payout(pk, user=None):
     """Dr owner payable (net + management fees) / Cr bank (net) / Cr management fee income (fees)."""
     it = _prop_item('payouts', pk)
     b = PropBuilder('prop_payout', it['id'], f"Owner payout {it['number']} – {it['owner']}"[:200], it['date'], it['number'])
-    net, fees = q2(it['net']), q2(it.get('fees') or 0)
-    b.put('owner_payable', f"{it['owner']} – {it['number']}", net + fees, 'debit', partner=it.get('partner_id'))
+    net, fees, fvat = q2(it['net']), q2(it.get('fees') or 0), q2(it.get('fee_vat') or 0)
+    em = it.get('emirate') or ''
+    obills = q2(it.get('owner_bills') or 0)   # v1.105.2 the owner's bills (expenses, leasing fees) deducted on the statement are settled by it
+    b.put('owner_payable', f"{it['owner']} – {it['number']}", net + fees + fvat + obills, 'debit', partner=it.get('partner_id'))
+    b.put('receivable_owner', f"Owner bills deducted – {it['number']}", obills, 'credit', partner=it.get('partner_id'))
     b.put('bank', f"Payout {it['number']}", net, 'credit')
-    b.put('income_mgmt', f"Management fees – {it['owner']}", fees, 'credit')
+    # v1.105.2 the management fee is a standard-rated service (5 %), on the company's VAT return
+    b.put('income_mgmt', f"Management fees – {it['owner']}", fees, 'credit', tags=vat_tags('SR', em, fees) if fvat else None)
+    b.put('vat_output', f"VAT on fees – {it['number']}", fvat, 'credit', tags=vat_tags('SR', em))
     b.extra = {'prop_kind': 'payouts', 'prop_id': it['id'], 'collected': it.get('collected'), 'expenses': it.get('expenses')}
     return b.save(user)
 
@@ -958,9 +1034,10 @@ def build_prop_vendor(pk, user=None):
     """Purchase order with the vendor's invoice matched: Dr maintenance expense (+ VAT input when the item carries a vat) / Cr vendor payable."""
     it = _prop_item('vendor_bills', pk)
     b = PropBuilder('prop_vendor', it['id'], f"Vendor bill {it.get('invoice_no') or it['number']} – {it['vendor']}"[:200], it['date'], it.get('invoice_no') or it['number'])
-    vat = q2(it.get('vat') or 0)   # TODO v1.40.0: the Property purchase order has no VAT split yet – the whole invoice is expense until it does
-    b.put('maintenance_expense', f"{it.get('description') or it['number']} – {it['vendor']}", q2(it['amount']) - vat, 'debit')
-    b.put('vat_input', f"VAT – {it.get('invoice_no') or it['number']}", vat, 'debit')
+    vat = q2(it.get('vat') or 0)   # v1.105.2 the VAT of the vendor's invoice (the purchase order has its VAT %) – recoverable, box 9
+    b.put('maintenance_expense', f"{it.get('description') or it['number']} – {it['vendor']}", q2(it['amount']) - vat, 'debit',
+          tags=vat_tags('IN', '', q2(it['amount']) - vat) if vat else None)
+    b.put('vat_input', f"VAT – {it.get('invoice_no') or it['number']}", vat, 'debit', tags=vat_tags('IN', ''))
     b.put('vendor_payable', f"{it['vendor']} – {it.get('invoice_no') or it['number']}", it['amount'], 'credit', partner=it.get('partner_id'))
     b.extra = {'prop_kind': 'vendor_bills', 'prop_id': it['id'],
                'doc': {**b.extra.get('doc', {}), 'kind': 'bill', 'number': it['number'], 'invoice_no': it.get('invoice_no') or it['number'],
@@ -976,8 +1053,12 @@ PROP_BUILD = {'prop_bill': build_prop_bill, 'prop_receipt': build_prop_receipt, 
 def build_property(source, pk, user=None):
     if property_app() is None:
         raise Refused('The Property app is not active in this company.')
+    if pk in (None, ''):   # v1.105.2 no document given (was a server error)
+        raise Refused('Choose the Property documents to journal.')
     if source == 'prop_receipt' and str(pk).upper().startswith('R'):
         return build_prop_refund(int(str(pk)[1:]), user)
+    if source == 'prop_bill' and str(pk).upper().startswith('S'):   # v1.105.2 rent earned in a month
+        return build_prop_recognition(str(pk).upper(), user)
     return PROP_BUILD[source](int(pk), user)
 
 
@@ -1119,6 +1200,9 @@ def mark_done(batch, status, user=None, external_id='', external_ref=''):
     if batch.source in ('prj_invoice', 'prj_payment'):   # v1.67.14 (billing connectors): sync status on the Projects invoice
         from .projects_billing import posted as _prj_posted
         _prj_posted(batch)
+    if batch.source in ('sal_invoice', 'pur_bill'):   # v1.89.0 (#192) the number given by the connected accounting, the journal number
+        from .trade_billing import _write_back
+        _write_back(batch)
     hooks_fire('journal.posted' if status == 'posted' else 'journal.exported', batch)
 
 
@@ -1233,6 +1317,9 @@ def document_kind(batch, st=None):
     else None. Only Property invoices and credit notes, receipts (not refunds) and vendor bills are documents; payroll,
     provisions, settlements, expenses, owner payouts, commissions and refunds always go as journal vouchers."""
     st = st or settings()
+    if batch.source in ('sal_invoice', 'pur_bill') and st.connector in ('odoo', 'zoho'):   # v1.89.0 (#192) made there: always a document
+        from .trade_billing import doc_kind
+        return doc_kind(batch)
     if st.post_style != 'documents' or st.connector not in ('odoo', 'zoho'):
         return None
     doc = (batch.rules or {}).get('doc') or {}

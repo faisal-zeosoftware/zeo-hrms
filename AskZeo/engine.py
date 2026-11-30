@@ -73,9 +73,21 @@ def _src(d, source, intent):
     return d
 
 
-def answer(request, conv, question, uploads=(), suite='', branch='', lang='en'):
+def answer(request, conv, question, uploads=(), suite='', branch='', lang='en', context=None):
     c = S.ctx(request)
+    fixes = []
+    try:   # v1.80.3 (#214) the company's words and the spelling, offline
+        from .vocabulary import understand
+        question, fixes = understand(question)
+    except Exception:   # noqa: BLE001
+        log.exception('Ask ZEO vocabulary')
     cq = canon(question)
+    from . import agent as AG   # v1.81.0 (#220) a prompt to DO accounting work goes to the AI agent (drafts the user confirms)
+    try:
+        if AG._apps_on() and AG.wants(question, cq, uploads):
+            return AG.handle(request, c, conv, question, uploads, lang, context)
+    except changes.Refused as e:
+        return {'text': str(e), 'source': 'check', 'intent': 'agent'}
     intent = intent_of(cq)
     if uploads:
         intent = upload_intent(cq, intent, uploads)
@@ -100,6 +112,9 @@ def answer(request, conv, question, uploads=(), suite='', branch='', lang='en'):
         out = {'text': str(e), 'source': 'check', 'intent': intent}
     if note:
         out['text'] = f'_{note}_\n\n' + (out.get('text') or '')
+    if fixes:   # v1.80.3 (#214)
+        out['read_as'] = fixes
+        out['text'] = '_' + tr('Read as: {0}', ', '.join(f'{f["from"]} → {f["to"]}' for f in fixes), lang=lang) + '_\n\n' + (out.get('text') or '')
     return out
 
 
@@ -153,7 +168,7 @@ def route(request, c, conv, question, cq, intent, uploads, suite, branch, lang):
         if got is not None:
             return got
         intent = 'howto'
-    if intent in ('record', 'app_setup', 'my_work'):   # 1.73.0 every app: a record by its number, the setup check of an app
+    if intent in ('record', 'app_setup', 'my_work', 'people'):   # 1.73.0 every app: a record by its number, the setup check of an app; v1.80.4 people
         from . import allapps
         got = allapps.route(request, c, conv, question, cq, intent, suite, L)
         if got is not None:
@@ -327,10 +342,12 @@ def route(request, c, conv, question, cq, intent, uploads, suite, branch, lang):
             return _src(ready.leave_form(request, c, L), 'help', intent)
         intent = 'howto'
     if intent == 'guide':
-        gs = H.find_guides(c, question)
+        gs = H.find_guides(c, question, app=question_app(cq))
         if gs:
             return guide_answer(gs, L)
         intent = 'howto'
+    if intent == 'howto' and re.search(r'\b(warnings?|disciplinary|show.?cause)\b', cq):   # v1.80.4 (#219) a warning – not the HR letter request
+        return warning_howto(c, L)
     if intent == 'howto':
         return howto(c, question, L)
     # 1.73.0: explain a record of any app by its name ("tell me about the lease of Marina Tower 1204")
@@ -349,9 +366,32 @@ def guide_answer(gs, L):
             'follow': [x['title'].get(L) or x['title']['en'] for x in gs[1:]]}
 
 
+def warning_howto(c, L):
+    """v1.80.4 (#219) how a warning is given: on the employee (Journey), or through a disciplinary case (HR operations)."""
+    lines = [tr('**Give an employee a warning**', lang=L),
+             '1. ' + tr('Open **Employees** and the employee.', lang=L),
+             '2. ' + tr('On the **Journey** tab press **Add a warning** – choose verbal, written or final, the date and the subject. It is kept on the employee\'s timeline.', lang=L)]
+    links = [{'label': tr('Employees', lang=L), 'url': MS + 'sub-sidebar/employee-master'}]
+    from django.apps import apps as _apps
+    if _apps.is_installed('ZeoHR') and H.active_apps()('hrms'):
+        lines.append(tr('For the full process – show-cause notice, hearing and decision – open **HR operations › Disciplinary cases**: a warning decided there is '
+                        'recorded on the employee by itself.', lang=L))
+        links.append({'label': tr('Disciplinary cases', lang=L), 'url': MS + 'zeo-hr/r/case'})
+    return {'text': '\n'.join(lines), 'source': 'help', 'intent': 'howto', 'links': links}
+
+
+def question_app(cq):
+    """v1.80.4 (#219) the app a question is about (the ERP and other apps by their words, the apps named), '' for HR or not known"""
+    try:
+        from .allapps import app_named
+        return guess_suite(cq) or app_named(cq) or ''
+    except Exception:   # noqa: BLE001
+        return ''
+
+
 def howto(c, question, L):
     sc = H.find_screens(c, question)
-    gs = H.find_guides(c, question, 1)
+    gs = H.find_guides(c, question, 1, app=question_app(canon(question)))
     news = H.find_news(question)
     if not sc and not gs:
         return {'text': tr('I did not find a screen for that. Try other words, or open the menu search (Ctrl+K).', lang=L), 'source': 'help', 'intent': 'howto'}
@@ -379,8 +419,13 @@ SUITE_WORDS = [('projects', r'\b(support )?tickets?\b(?!.*\bair\b)|\bsla\b|\bamc
                ('property', r'\boccupan|\brent\b|\bleases?\b|\btenants?\b|\bunits?\b|\bbuildings?\b|\bcheques?\b'),
                ('maintenance', r'\bwork ?orders?\b|\bpreventive\b|\btechnicians?\b|\binspections?\b'),
                ('assets', r'\bdepreciation\b|\bspare parts?\b|\basset counts?\b|\bstock\b|\bwarrant(y|ies)\b|\basset register\b'),   # v1.73.2: + warranty
-               ('hse', r'\bincidents?\b|\bnear miss|\bpermits?\b|\bcorrective actions?\b|\bhazards?\b|\bsafety\b')]
-SUITE_APP = {'projects': 'projects', 'crm': 'crm', 'property': 'property', 'maintenance': 'maintenance', 'assets': 'assets', 'hse': 'hse'}
+               ('hse', r'\bincidents?\b|\bnear miss|\bpermits?\b|\bcorrective actions?\b|\bhazards?\b|\bsafety\b'),
+               ('pos', r'\bpos\b|\bpoint of sale\b|\bz reports?\b|\bcashiers?\b|\btill\b'),   # v1.101.0
+               ('jobcosting', r'\bjob cost\w*|\bprogress claims?\b|\bretention\b|\bestimated against actual\b'),
+               ('garage', r'\bgarage\b|\bjob cards?\b|\btechnician productivity\b|\bservice reminders?\b')]
+SUITE_APP = {'projects': 'projects', 'crm': 'crm', 'property': 'property', 'maintenance': 'maintenance', 'assets': 'assets', 'hse': 'hse',
+             'accounting': 'accounting', 'sales': 'sales', 'purchase': 'purchase', 'inventory': 'inventory', 'manufacturing': 'manufacturing',
+             'garage': 'garage', 'pos': 'pos', 'jobcosting': 'jobcosting'}   # v1.80.4, v1.101.0
 
 
 def guess_suite(cq):
@@ -388,6 +433,19 @@ def guess_suite(cq):
     if re.search(r'\bair ?tickets?\b', cq):
         return ''
     active = H.active_apps()
+    if re.search(r'\basset tickets?\b|\bspare parts?\b', cq) and active('assets'):   # v1.80.4 (#219)
+        return 'assets'
+    if re.search(r'\bwork ?orders?\b', cq) and active('maintenance'):   # v1.80.4 (#219) "work orders by category and SLA" is Maintenance, not the Projects SLA
+        return 'maintenance'
+    try:   # v1.80.4 (#219) the ERP apps that are switched on – before CRM ("sales orders") and Asset Management ("stock")
+        from DashboardManagement.assistant import erp_pick
+        k, app = erp_pick(cq, '', active)
+        if k:
+            return app
+        if app:   # v1.80.4 (#219) an ERP app that is switched off: no other app's panel ("stock" is not Asset Management) – the report centre says it is off
+            return ''
+    except Exception:   # noqa: BLE001
+        log.info('Ask ZEO ERP suite', exc_info=True)
     for suite, rx in SUITE_WORDS:
         if re.search(rx, cq) and active(SUITE_APP[suite]):
             return suite

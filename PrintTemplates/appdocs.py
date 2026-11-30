@@ -106,13 +106,49 @@ APP_DOCS = [
         'fields': [('Title|العنوان', 'title'), ('Start|البداية', 'start'), ('Target date|التاريخ المستهدف', 'target_date'), ('Mentor / coach|المرشد', 'mentor'),
                    ('Progress %|نسبة الإنجاز', 'progress')],
         'notes': 'notes'}),
+    # v1.99.0 Job Costing: estimate, progress claim / payment certificate, subcontractor payment certificate, variation
+    ('jc_estimate', 'Estimate (job costing)', 'تقدير التكلفة', 'form', {'view_estimate', 'change_estimate'}, 'calculate', 'jobcosting', 'ZeoJobCost.Estimate', {
+        'number': 'number', 'date': 'date', 'status': 'status', 'party': ('Customer|العميل', ['partner']),
+        'fields': [('Title|العنوان', 'title'), ('Revision|المراجعة', 'revision'), ('Job type|نوع العمل', 'job_type'), ('Approval|الاعتماد', 'approval')],
+        'lines': ('lines', [('Description|الوصف', 'description'), ('Qty|الكمية', 'qty', 'num'), ('Unit|الوحدة', 'unit'), ('Unit price|سعر الوحدة', 'unit_price', 'money'),
+                            ('Amount|المبلغ', 'amount', 'money')]),
+        'totals': [('Provisional sums|المبالغ الاحتياطية', 'provisional_total'), ('VAT|ضريبة القيمة المضافة', 'vat_total'), ('Total|الإجمالي', 'price_total', 'net')],
+        'notes': 'note'}),
+    ('jc_claim', 'Progress claim / payment certificate', 'مطالبة دفع / شهادة دفع', 'form', {'view_progressclaim', 'change_progressclaim'}, 'request_quote', 'jobcosting',
+     'ZeoJobCost.ProgressClaim', {
+        'number': 'number', 'date': 'period_to', 'status': 'status', 'party': ('Customer|العميل', ['partner', 'job.partner']),
+        'fields': [('Job|العمل', 'job'), ('Period to|الفترة حتى', 'period_to'), ('Billing method|طريقة الفوترة', 'method'),
+                   ('Certificate no.|رقم الشهادة', 'cert_number'), ('Certified on|تاريخ الاعتماد', 'cert_date'), ('Certified by|اعتمدها', 'certified_by')],
+        'lines': ('lines', [('Description|الوصف', 'description'), ('Contract value|قيمة العقد', 'contract_value', 'money'), ('% to date|النسبة حتى تاريخه', 'pct_to_date', 'num'),
+                            ('To date|حتى تاريخه', 'to_date', 'money'), ('Previous|السابق', 'previous', 'money'), ('This period|هذه الفترة', 'this_period', 'money')]),
+        'totals': [('Gross to date|الإجمالي حتى تاريخه', 'gross_to_date'), ('Previous|السابق', 'previous'), ('This claim|هذه المطالبة', 'this_claim'),
+                   ('Retention|المحتجزات', 'retention'), ('Advance recovery|استرداد الدفعة المقدمة', 'advance_recovery'), ('Deductions|الخصومات', 'deductions'),
+                   ('VAT|ضريبة القيمة المضافة', 'vat'), ('Net payable|صافي المستحق', 'net', 'net')], 'notes': 'note'}),
+    ('jc_sub_certificate', 'Subcontractor payment certificate', 'شهادة دفع مقاول الباطن', 'form', {'view_subcertificate', 'change_subcertificate'}, 'engineering',
+     'jobcosting', 'ZeoJobCost.SubCertificate', {
+        'number': 'number', 'date': 'period_to', 'status': 'status', 'party': ('Subcontractor|مقاول الباطن', ['subcontract.supplier']),
+        'fields': [('Subcontract|عقد الباطن', 'subcontract'), ('Job|العمل', 'subcontract.job'), ('Period to|الفترة حتى', 'period_to')],
+        'lines': ('lines', [('Description|الوصف', 'description'), ('Value|القيمة', 'value', 'money'), ('% to date|النسبة حتى تاريخه', 'pct_to_date', 'num'),
+                            ('To date|حتى تاريخه', 'to_date', 'money'), ('Previous|السابق', 'previous', 'money'), ('This period|هذه الفترة', 'this_period', 'money')]),
+        'totals': [('Gross to date|الإجمالي حتى تاريخه', 'gross_to_date'), ('Previous|السابق', 'previous'), ('This certificate|هذه الشهادة', 'this_cert'),
+                   ('Retention|المحتجزات', 'retention'), ('Advance recovery|استرداد الدفعة المقدمة', 'advance_recovery'), ('Back-charges|الخصومات المحمّلة', 'back_charges'),
+                   ('Net payable|صافي المستحق', 'net', 'net')], 'notes': 'note'}),
+    ('jc_variation', 'Variation order', 'أمر تغيير', 'form', {'view_variation', 'change_variation'}, 'difference', 'jobcosting', 'ZeoJobCost.Variation', {
+        'number': 'number', 'date': 'approved_date', 'status': 'status', 'party': ('Customer|العميل', ['job.partner']),
+        'fields': [('Job|العمل', 'job'), ('Title|العنوان', 'title'), ('Reason|السبب', 'reason'), ('Instructed by|بتعليمات من', 'instructed_by'),
+                   ('Extension of time (days)|تمديد المدة (أيام)', 'days')],
+        'lines': ('lines', [('Description|الوصف', 'description'), ('Qty|الكمية', 'qty', 'num'), ('Unit|الوحدة', 'unit'), ('Rate|السعر', 'rate', 'money'),
+                            ('Value|القيمة', 'value', 'money')]),
+        'totals': [('Variation value|قيمة التغيير', 'value', 'net')], 'notes': 'note'}),
 ]
 BY_KEY = {d[0]: d for d in APP_DOCS}
-CUSTOMER_FACING = ('quotation', 'sales_order', 'lease_contract', 'property_bill', 'property_receipt', 'amc_contract')
+CUSTOMER_FACING = ('quotation', 'sales_order', 'lease_contract', 'property_bill', 'property_receipt', 'amc_contract', 'jc_estimate', 'jc_claim', 'jc_variation')
 # the app of every print document (the HR / Payroll ones of 1.62 included)
 DOC_APP = {'payslip': 'payroll', 'final_settlement': 'payroll', 'loan_agreement': 'payroll', 'salary_certificate': 'hrms',
            'experience_letter': 'hrms', 'noc': 'hrms', 'salary_transfer': 'hrms', 'offer_letter': 'hrms', 'warning_letter': 'hrms',
            'expense_claim': 'hrms', 'leave_approval': 'hrms', 'asset_handover': 'hrms', **{d[0]: d[6] for d in APP_DOCS}}
+from . import trade as _TR   # noqa: E402  v1.103.0 the business documents of Sales, Purchase and Accounting
+DOC_APP.update(_TR.DOC_APP)
 
 
 def doc_for_model(model):
@@ -223,6 +259,20 @@ def record_ctx(doc_type, obj, lang='en'):
 
 
 SAMPLES = {
+    'jc_estimate': {'party': ['Al Noor Trading LLC'], 'fields': ['Office fit-out – level 3', '1', 'Interior fit-out', 'Approved'],
+                    'rows': [['Gypsum partitions', '420', 'm2', '95.00', '39,900.00'], ['Suspended ceiling', '380', 'm2', '78.00', '29,640.00'],
+                             ['Joinery – reception counter', '1', 'lot', '18,500.00', '18,500.00']],
+                    'totals': [('Provisional sums|المبالغ الاحتياطية', '5,000.00', False), ('VAT|ضريبة القيمة المضافة', '4,402.00', False), ('Total|الإجمالي', '92,442.00', True)],
+                    'notes': 'Valid for 30 days.'},
+    'jc_claim': {'party': ['Al Noor Trading LLC'], 'fields': ['JOB-0007 Office fit-out', '30/09/2026', 'Progress %', 'PC-03', '05/10/2026', 'Consultant'],
+                 'rows': [['Gypsum partitions', '39,900.00', '80', '31,920.00', '19,950.00', '11,970.00'], ['Suspended ceiling', '29,640.00', '50', '14,820.00', '5,928.00', '8,892.00']],
+                 'totals': [('Gross to date|الإجمالي حتى تاريخه', '46,740.00', False), ('Previous|السابق', '25,878.00', False), ('This claim|هذه المطالبة', '20,862.00', False),
+                            ('Retention|المحتجزات', '2,086.20', False), ('VAT|ضريبة القيمة المضافة', '938.79', False), ('Net payable|صافي المستحق', '19,714.59', True)]},
+    'jc_sub_certificate': {'party': ['Gulf Ceilings Contracting'], 'fields': ['SC-0004 Ceilings', 'JOB-0007 Office fit-out', '30/09/2026'],
+                           'rows': [['Suspended ceiling – supply and fix', '22,800.00', '50', '11,400.00', '4,560.00', '6,840.00']],
+                           'totals': [('This certificate|هذه الشهادة', '6,840.00', False), ('Retention|المحتجزات', '684.00', False), ('Net payable|صافي المستحق', '6,156.00', True)]},
+    'jc_variation': {'party': ['Al Noor Trading LLC'], 'fields': ['JOB-0007 Office fit-out', 'Additional glass partition', 'Client request', 'Consultant', '5'],
+                     'rows': [['Frameless glass partition', '24', 'm2', '420.00', '10,080.00']], 'totals': [('Variation value|قيمة التغيير', '10,080.00', True)]},
     'support_ticket': {'party': ['Al Noor Trading LLC', 'Omar Haddad', 'omar@alnoor.example.ae'],
                        'fields': ['Printer offline on the 2nd floor', 'High', 'Hardware', 'Service desk', 'Rami Saleh', 'AMC-00012', '08/11/2026 10:30', '09/11/2026 09:00'],
                        'notes': 'The office printer shows "offline" since this morning. Restarted twice.'},
@@ -319,7 +369,7 @@ def print_doc_for(model, request):
 
 
 def app_prefix(app):
-    return {'projects': 'zp_', 'crm': 'crm_', 'property': 'prop_', 'maintenance': 'mnt_', 'assets': 'am_', 'hse': 'hse_', 'people': 'ppl_'}.get(app, '~')
+    return {'projects': 'zp_', 'crm': 'crm_', 'property': 'prop_', 'maintenance': 'mnt_', 'assets': 'am_', 'hse': 'hse_', 'people': 'ppl_', 'jobcosting': 'jc_'}.get(app, '~')
 
 
 def label_of(doc_type, o):

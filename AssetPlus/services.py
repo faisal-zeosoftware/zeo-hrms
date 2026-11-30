@@ -283,8 +283,25 @@ def months_between(start, end):
     return max(m, 0)
 
 
+def _card_book_value(asset):
+    """v1.105.6 with Asset Management the asset card's book value is the one the books hold (cost + revaluations and impairments −
+    depreciation posted): the disposal record and the HR reports use it, so their gain / loss is the ledger's"""
+    try:
+        from django.apps import apps as _a
+        Card = _a.get_model('ZeoAssets', 'AssetCard')
+    except LookupError:
+        return None
+    c = Card.objects.filter(hr_asset_id=getattr(asset, 'pk', asset)).first()
+    if c is None:
+        return None
+    return money(money(c.purchase_cost) + money(c.value_adjust) - money(c.accumulated))
+
+
 def book_value(profile, asset, on=None):
     """Book value on a date: cost less depreciation (never below the salvage value)."""
+    cb = _card_book_value(asset)
+    if cb is not None:
+        return cb
     on = on or today()
     cost = money(profile.purchase_cost)
     salvage = min(money(profile.salvage_value), cost)
@@ -1120,6 +1137,17 @@ def decide_disposal(d, user, approve, note=''):
         return d
     if open_allocation(asset.pk) or open_shared(asset.pk):
         raise AssetError(tr('The asset was allocated again. Return it before approving the disposal.'))
+    try:   # v1.105.6 Asset Management: depreciation up to the disposal date first; an asset whose cost never reached the books is refused
+        from django.apps import apps as _a
+        _a.get_model('ZeoAssets', 'AssetCard')
+        from ZeoAssets import services as _AS
+        _AS.before_disposal(asset.pk, d.disposal_date, user)
+    except LookupError:
+        pass
+    except Exception as ex:   # noqa: BLE001 – the reason goes back to the screen
+        if ex.__class__.__name__ == 'AppError':
+            raise AssetError(str(getattr(ex, 'message', None) or ex))
+        raise
     prof = ensure_profile(asset)
     d.book_value = book_value(prof, asset, d.disposal_date)
     d.gain_loss = money(d.value) - d.book_value

@@ -985,7 +985,7 @@ class  LoanApplication(models.Model):
             ).first()
 
         if not workflow:
-            workflow = LoanApprovalWorkflow(loan_type=self.loan_type, approval_type="reporting_manager")   # v1.73.19 (item 5): no set-up – the step made at the start (reporting manager) decides; a 'No approval' set-up was saved here, so every later request of the type was approved by itself
+            workflow = LoanApprovalWorkflow(loan_type=self.loan_type, approval_type=__import__('ZeoAdmin.approval_defaults', fromlist=['x']).fallback_kind())   # v1.88.0 (#203) no chain: approved as made in a company with no approval by default (else the reporting manager); v1.73.19 (item 5): no set-up – the step made at the start (reporting manager) decides; a 'No approval' set-up was saved here, so every later request of the type was approved by itself
         approval_type = workflow.approval_type
         if self.loan_type.use_common_workflow:   # v1.7.0: the common workflow's levels decide
             approval_type = "multi_approval"
@@ -2489,7 +2489,14 @@ def create_initial_airticket_approval(sender, instance, created, **kwargs):
         # ---------------- NO APPROVAL ----------------
         if approval_type == 'no_approval':
 
-            approver = instance.created_by
+            approver = instance.created_by or getattr(instance.employee, 'users', None)
+            if not approver:   # v1.88.0 (#203): a request made by the system (no maker, no login) – a company admin is recorded as the auto-approver
+                try:
+                    from django.db import connection as _cn
+                    from ZeoCloud.companyadmin import approver_admin
+                    approver = approver_admin(_cn.schema_name, ())
+                except Exception:   # noqa: BLE001
+                    approver = None
 
             if not approver:
                 raise ValidationError("Created_by user is missing.")

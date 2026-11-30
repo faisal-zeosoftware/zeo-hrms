@@ -22,8 +22,27 @@ app = App(
            ('ZeoLedger', 'Accounting', 'Supplier bills and debit notes are made in Accounting from the order (three-way match).')),
     page=PAGE,
 )
-app.settings_fields = ('currency', 'bill_policy', 'qty_tolerance', 'price_tolerance', 'over_receipt', 'approve_amount', 'approve_amount_2', 'rfq_min_quotes',
-                       'default_warehouse')
+app.settings_fields = ('currency', 'bill_policy', 'qty_tolerance', 'price_tolerance', 'over_receipt', 'approve_amount', 'approve_amount_2', 'rfq_min_quotes', 'request_approval',
+                       'default_warehouse', 'bills_in',   # v1.89.0 (#192)
+                       'project_budget_check')   # v1.93.0 (#165)
+
+
+def settings_check(s, request):
+    """v1.89.0 (#192) where bills are entered changes only when no bill of this year was entered elsewhere"""
+    from zeo.appkit.engine import AppError, today as _today
+    old = PurchaseSettings.objects.filter(pk=s.pk).first()
+    if old is None or old.bills_in == s.bills_in:
+        return
+    other = Bill.objects.filter(date__year=_today().year).exclude(made_in=s.bills_in)
+    if other.exists():
+        raise AppError(f'{other.count()} supplier bill(s) of this year were entered elsewhere – change this at the start of a year.', 'bills_in')
+    if s.bills_in == 'connected':
+        from ZeoAccounting.trade_billing import connected_ok
+        if not connected_ok():
+            raise AppError('Connect Odoo or Zoho Books first (Accounting integration › Settings).', 'bills_in')
+
+
+app.settings_check = settings_check
 
 MGR = ('pur_manager',)
 BUY = ('pur_manager', 'pur_buyer')
@@ -62,7 +81,8 @@ try:
 except Exception:   # noqa: BLE001
     pass
 try:
-    from ZeoMasters.models import PaymentTerm as _PT, Product as _Product
+    from ZeoMasters.models import PaymentTerm as _PT, Product as _Product, UOM as _UOM
+    app.option('units', lambda: _UOM.objects.filter(is_active=True), lambda x: f'{x.code} – {x.name}', ('code', 'name'), _UOM)   # v1.93.1: the line's unit picker was empty
     app.option('items', lambda: _Product.objects.filter(is_active=True, is_purchased=True), lambda x: f'{x.number} {x.name}', ('number', 'name', 'code', 'barcode'), _Product)
     app.option('payment-terms', lambda: _PT.objects.filter(is_active=True), lambda x: x.name, ('code', 'name'), _PT)
 except Exception:   # noqa: BLE001
@@ -83,7 +103,18 @@ def req_defaults(o, request):
         o.warehouse_id = S.settings().default_warehouse_id
 
 
+def _rows(o, field, label):
+    """v1.101.2 a table field holds rows (a list of {…}); another shape is a message – it was saved and the record could not open"""
+    v = getattr(o, field)
+    if v in (None, '', {}):
+        setattr(o, field, [])
+        return
+    if not isinstance(v, list) or not all(isinstance(x, dict) for x in v):
+        raise AppError(f'Give the {label} as rows.', field)
+
+
 def req_check(o, request, old):
+    _rows(o, 'lines', 'lines')
     if old is not None and old.status not in ('draft', 'submitted'):
         raise AppError('An approved request is not changed.')
     for x in o.lines or []:
@@ -107,16 +138,25 @@ def req_saver(o, request, creating, old):
 def a_req_submit(o, request, f):
     if not o.lines:
         raise AppError('Add the items.', 'lines')
+    if not S.settings().request_approval:   # v1.88.0 (#203): approval off (a new company) – a submitted request is approved at once
+        o.status, o.approved_by = 'approved', request.user
+        o.save(update_fields=['status', 'approved_by'])
+        app.event('request', o.pk, 'Approved (no approval needed)', request.user)
+        return {'message': 'Approved – order it or ask suppliers for quotes.'}
     o.status = 'submitted'
     o.save(update_fields=['status'])
     return {'message': 'Sent to the buyer for approval.'}
 
 
 def a_req_approve(o, request, f):
+    try:   # v1.99.0 the job budget (Notify: warned here; Block: refused)
+        warn = S.call('ZeoJobCost', 'request_check', request_obj=o) if S._job_costing() else None
+    except S.PurchaseError as e:
+        raise AppError(e.message, e.field)
     o.status, o.approved_by = 'approved', request.user
     o.save(update_fields=['status', 'approved_by'])
     app.event('request', o.pk, 'Approved', request.user)
-    return {'message': 'Approved – order it or ask suppliers for quotes.'}
+    return {'message': 'Approved – order it or ask suppliers for quotes.' + (' Over the job budget: ' + ' '.join(warn) if warn else '')}
 
 
 def a_req_reject(o, request, f):
@@ -149,6 +189,12 @@ def rfq_defaults(o, request):
 
 
 def rfq_check(o, request, old):
+    _rows(o, 'lines', 'lines')
+    for x in o.lines:
+        try:
+            int(x.get('product')); Decimal(str(x.get('qty') or 0))
+        except (TypeError, ValueError, ArithmeticError):
+            raise AppError('Choose the item and the quantity on every line.', 'lines')
     if old is not None and old.status in ('awarded', 'cancelled'):
         raise AppError('This RFQ is closed.')
 
@@ -220,10 +266,15 @@ def order_defaults(o, request):
         o.warehouse_id = st.default_warehouse_id
     if o.supplier_id:
         p = o.supplier
-        if not o.payment_term_id and getattr(p, 'payment_term_id', None):
-            o.payment_term_id = p.payment_term_id
+        if not o.payment_term_id:   # v1.89.0 (#198) the supplier term (else the customer term)
+            from ZeoMasters import terms as _T
+            o.payment_term_id = getattr(_T.term_for(p, sale=False), 'pk', None)
         if not o.currency and p.currency and p.currency.upper() != st.currency.upper():
             o.currency = p.currency.upper()
+        if not o.currency and S.ledger_on():   # v1.83.2.4 the partner's currency kept in Accounting
+            rule = S.call('ZeoLedger', 'partner_currency', partner_id=o.supplier_id)
+            if rule and rule['currency'] != st.currency.upper():
+                o.currency = rule['currency']
     o.buyer = o.buyer or request.user
     o.created_by = o.created_by or request.user
 
@@ -233,6 +284,14 @@ def order_check(o, request, old):
         raise AppError('A submitted order is not changed – send it back to draft (Reject) or cancel what is left.')
     if o.supplier_id and getattr(o.supplier, 'status', 'active') == 'blocked':
         raise AppError(f'{o.supplier} is blocked: {o.supplier.blocked_reason or "see the partner"}.', 'supplier')
+    if o.ship_to_kind == 'site' and not (o.ship_to_site or '').strip():   # v1.89.0 (#196) drop-ship
+        raise AppError('Enter the site address the supplier delivers to.', 'ship_to_site')
+    if o.pay_to_id and o.pay_to_id == o.supplier_id:
+        o.pay_to = None
+    if o.supplier_id and S.ledger_on():   # v1.83.2.4 the currencies the partner deals in (Accounting › Customers' and suppliers' currencies)
+        pb = S.call('ZeoLedger', 'currency_check', partner_id=o.supplier_id, currency=o.currency or '')
+        if pb:
+            raise AppError(pb, 'currency')
 
 
 def order_saver(o, request, creating, old):
@@ -250,7 +309,7 @@ def order_extra(o, request):
     if o.status == 'draft':
         need = S.levels_needed(o)
         if need:
-            warn.append('Needs approval: ' + ', '.join('the purchase manager' if x == 'pur_manager' else 'the finance manager' for x in need) + '.')
+            warn.append('Needs approval: ' + ', '.join(S.level_label(x) for x in need) + '.')
     if o.approval_note and o.status == 'approval':
         warn.insert(0, o.approval_note)
     late = o.expected_date and o.expected_date < today() and o.status in ('approved', 'sent', 'part_received')
@@ -310,7 +369,8 @@ def a_send(o, request, f):
 
 def a_receive(o, request, f):
     qtys = f.j('qtys') if f.has('qtys') else None
-    rc = run(lambda: S.receive(o, qtys or None, f.dt('date'), request.user, f.s('delivery_note')))
+    rc = run(lambda: S.receive(o, qtys or None, f.dt('date'), request.user, f.s('delivery_note'),
+                               serials=f.j('serials') if f.has('serials') else None, lots=f.j('lots') if f.has('lots') else None))   # v1.105.3
     return {'message': f'Received{" – " + rc.stock_number if rc.stock_number else ""}; order {o.get_status_display().lower()}.'}
 
 
@@ -329,7 +389,8 @@ def a_return(o, request, f):
 
 
 def a_copy(o, request, f):
-    n = Order.objects.create(supplier=o.supplier, date=today(), branch=o.branch, warehouse=o.warehouse, payment_term=o.payment_term, currency=o.currency,
+    n = Order.objects.create(supplier=o.supplier, pay_to=o.pay_to, ship_to_kind=o.ship_to_kind, ship_to_site=o.ship_to_site,   # v1.89.0 (#196)
+                             date=today(), branch=o.branch, warehouse=o.warehouse, payment_term=o.payment_term, currency=o.currency,
                              bill_policy=o.bill_policy, notes=o.notes, terms=o.terms, buyer=request.user, created_by=request.user, number=app.next_number('order', 'PO'))
     for ln in o.lines.all():
         OrderLine.objects.create(order=n, product=ln.product, description=ln.description, qty=ln.qty, price=ln.price, discount=ln.discount, tax_code=ln.tax_code,
@@ -384,6 +445,11 @@ def a_ret_done(o, request, f):
 
 
 R = app.reg
+try:   # v1.93.0 (#165) the project of an order / document
+    from ProjectManagement.models import Project as _Pj
+    app.option('projects', lambda: _Pj.objects.filter(is_active=True).exclude(status__in=('completed', 'cancelled', 'closed')), lambda x: x.title, ('title',), _Pj)
+except Exception:   # noqa: BLE001
+    pass
 R(Reg('request', Request, 'Purchase request', 'Purchase requests', 'Purchase', cols=('number', 'date', 'needed_by', 'requested_by', 'department', 'source', 'status'),
       form=('date', 'needed_by', 'department', 'warehouse', 'branch', 'lines', 'note'), manage=MGR, view=VIEW, create=REQ, own=(('requested_by', 'user'),), own_edit=True,
       search=('number', 'department'), filters=('status', 'source', 'warehouse'), title='number', subtitle='department', defaults=req_defaults, check=req_check, saver=req_saver,
@@ -412,7 +478,8 @@ R(Reg('quote', Quote, 'Supplier quote', 'Supplier quotes', 'Purchase', cols=('rf
       tables={'prices': [('product', 'Item', 'opt', 'items'), ('price', 'Unit price', 'decimal')]}))
 R(Reg('order', Order, 'Purchase order', 'Purchase orders', 'Purchase',
       cols=('number', 'date', 'supplier', 'supplier_ref', 'expected_date', 'total', 'billed', 'status'),
-      form=('supplier', 'date', 'expected_date', 'supplier_ref', 'warehouse', 'payment_term', 'currency', 'bill_policy', 'branch', 'notes', 'terms'),
+      form=('supplier', 'pay_to', 'date', 'expected_date', 'supplier_ref', 'ship_to_kind', 'warehouse', 'ship_to_site', 'payment_term', 'currency', 'bill_policy', 'branch',
+            'project', 'notes', 'terms'),   # v1.89.0 (#196) Ordered from / Bill from – Pay to / Ship to; Bill to = the branch
       manage=MGR, view=VIEW, create=BUY, own=(('buyer', 'user'), ('created_by', 'user')), own_edit=True,
       search=('number', 'supplier_ref', 'supplier__name'), filters=('status', 'supplier', 'warehouse', 'branch'),
       title='number', subtitle='supplier', defaults=order_defaults, check=order_check, saver=order_saver, extra=order_extra, deletable=True, pdf='Purchase order',
@@ -426,7 +493,9 @@ R(Reg('order', Order, 'Purchase order', 'Purchase orders', 'Purchase',
                Act('send', 'Mark as sent', a_send, lambda o, r: o.status == 'approved' and app.any(r, *BUY)),
                Act('receive', 'Receive', a_receive, lambda o, r: o.status in ('approved', 'sent', 'part_received') and app.any(r, *AP), style='primary',
                    fields=(('date', 'Receipt date (empty: today)', 'date', False), ('delivery_note', "Supplier's delivery note", 'text', False),
-                           ('qtys', 'Quantities by line {line id: qty} (empty: everything left)', 'json', False))),
+                           ('qtys', 'Quantities by line {line id: qty} (empty: everything left)', 'json', False),
+                           ('lots', 'Lots by line {line id: lot} (empty: numbered by Inventory)', 'json', False),
+                           ('serials', 'Serial numbers by line {line id: [serials]}', 'json', False))),
                Act('bill', 'Enter the bill', a_bill, lambda o, r: o.status in OPEN_PO and app.any(r, *AP),
                    fields=(('supplier_ref', "Supplier's invoice number", 'text', True), ('date', 'Bill date (empty: today)', 'date', False),
                            ('lines', 'Lines [{line, qty, price}] (empty: everything received and not billed)', 'json', False),
@@ -437,8 +506,9 @@ R(Reg('order', Order, 'Purchase order', 'Purchase orders', 'Purchase',
                Act('cancel', 'Cancel / close', a_cancel, lambda o, r: o.status in ('draft', 'approval', 'approved', 'sent', 'part_received', 'received') and app.any(r, *MGR),
                    style='danger', fields=(('note', 'Why', 'text', False),))],
       help='Approved by amount; received in full or in part (Inventory); the supplier bill is checked against what was ordered and received before it goes to Accounting.'))
-R(Reg('line', OrderLine, 'Line', 'Lines', 'Purchase', cols=('product', 'description', 'qty', 'price', 'discount', 'tax_code', 'net', 'vat', 'received', 'billed_qty', 'returned'),
-      form=('order', 'product', 'description', 'qty', 'price', 'discount', 'tax_code', 'account_code'), manage=MGR, view=VIEW, create=BUY, child_of='order',
+R(Reg('line', OrderLine, 'Line', 'Lines', 'Purchase', cols=('product', 'description', 'qty', 'uom', 'price', 'discount', 'tax_code', 'net', 'vat', 'received', 'billed_qty', 'returned'),
+      form=('order', 'row_type', 'product', 'description', 'qty', 'uom', 'price', 'discount', 'tax_code', 'account_code', 'optional', 'project', 'cost_category_id', 'work_package_id'), manage=MGR, view=VIEW, create=BUY, child_of='order',
+      links={'cost_category_id': 'jobcosting.categories', 'work_package_id': 'jobcosting.packages'},   # v1.94.0 Job Costing
       search=('description', 'product__name'), filters=(), title='description', defaults=line_defaults, check=line_check, saver=line_saver,
       edit_when=lambda o: o.order.status == 'draft', files=False, deletable=True, info=('net', 'vat', 'received', 'billed_qty', 'returned', 'is_service')))
 R(Reg('return', Return, 'Supplier return', 'Supplier returns', 'Purchase', cols=('number', 'date', 'order', 'reason', 'total', 'stock_number', 'debit_number', 'status'),
@@ -450,18 +520,32 @@ R(Reg('return', Return, 'Supplier return', 'Supplier returns', 'Purchase', cols=
       help='Goods sent back to the supplier: out of stock and a debit note.'))
 R(Reg('receipt', Receipt, 'Receipt', 'Receipts', 'Purchase', cols=('order', 'date', 'stock_number', 'delivery_note', 'value', 'on_time'), form=(), manage=MGR, view=ALL,
       create='none', search=('order__number', 'stock_number', 'delivery_note'), filters=('on_time',), title='stock_number', files=False))
-R(Reg('bill', Bill, 'Supplier bill', 'Supplier bills', 'Purchase', cols=('order', 'kind', 'date', 'supplier_ref', 'doc_number', 'total'), form=(), manage=MGR, view=ALL, create='none',
-      search=('order__number', 'doc_number', 'supplier_ref'), filters=('kind',), title='doc_number', files=False))
+def bill_paid(o, request, f):   # v1.92.0
+    run(lambda: S.record_bill_paid(o, f.s('amount') or None, f.dt('date'), request.user))
+    o.refresh_from_db()
+    return {'message': f'{o.doc_number or o.supplier_ref}: {o.paid:,.2f} paid' + (' – fully paid.' if o.paid_on else f' – {o.total - o.paid:,.2f} still due.')}
+
+
+R(Reg('bill', Bill, 'Supplier bill', 'Supplier bills', 'Purchase', cols=('order', 'kind', 'date', 'supplier_ref', 'doc_number', 'net', 'vat', 'total', 'paid', 'paid_on', 'made_in', 'journal'),
+      form=(), manage=MGR, view=ALL, create='none',
+      search=('order__number', 'doc_number', 'supplier_ref'), filters=('kind', 'made_in'), title='doc_number', files=False,
+      actions=[Act('paid', 'Record payment', bill_paid, lambda o, r: o.made_in == 'export' and o.kind == 'bill' and not o.paid_on and app.any(r, *AP),
+                   fields=(('amount', 'Amount (empty: all that is due)', 'decimal', False), ('date', 'Paid on (empty: today)', 'date', False)))]))
 R(Reg('supplier_price', SupplierPrice, 'Supplier price', 'Supplier prices', 'Setup',
       cols=('supplier', 'product', 'supplier_code', 'min_qty', 'price', 'currency', 'lead_days', 'date_from', 'date_to', 'is_active'),
       form=('supplier', 'product', 'supplier_code', 'min_qty', 'price', 'currency', 'lead_days', 'date_from', 'date_to', 'is_active'), manage=MGR, view=ALL,
       search=('supplier__name', 'product__name', 'supplier_code'), filters=('supplier', 'is_active'), title='product', subtitle='supplier', deletable=True, files=False,
       help="Each supplier's price for an item, from a quantity, with the lead time – the lowest valid price is proposed on the order. Awarded quotes update it."))
 try:   # the shared payment terms of Masters (also on Sales, CRM and Accounting)
-    from ZeoMasters.models import PaymentTerm as _PT2
+    from ZeoMasters.models import PaymentTerm as _PT2, PaymentTermLine as _PTL
     R(Reg('payment_term', _PT2, 'Payment term', 'Payment terms', 'Setup', cols=('code', 'name', 'kind', 'days', 'instalments', 'is_default', 'is_active'),
-          form=('code', 'name', 'kind', 'days', 'instalments', 'is_default', 'is_active'), manage=MGR, view=ALL, search=('code', 'name'), filters=('is_active',), title='name',
-          deletable=True, files=False, help='Due dates of the supplier bills (shared with Sales, CRM and Accounting).'))
+          form=('code', 'name', 'kind', 'days', 'instalments', 'use', 'discount_pct', 'discount_days', 'text', 'text_ar', 'is_default', 'is_active'), manage=MGR, view=ALL, search=('code', 'name'), filters=('is_active', 'use'), title='name',
+          deletable=True, files=False, children=(('Instalments', 'term_line', 'term'),),
+          help='Due dates of the supplier bills: net days, end of month + days, advance, post-dated cheques or split instalments; an early-payment discount (shared with Sales, CRM and Accounting).'))
+    R(Reg('term_line', _PTL, 'Instalment', 'Instalments', 'Setup', cols=('sequence', 'percent', 'basis', 'days', 'label'), form=('term', 'sequence', 'percent', 'basis', 'days', 'label'),
+          manage=MGR, view=ALL, search=('label',), filters=(), title='label', child_of='payment_term', deletable=True, files=False,
+          help='A split term: e.g. 30 % advance, 40 % on delivery, 30 % 60 days after the invoice. Empty = the kind, days and number of payments of the term.'))   # v1.89.0 (#198)
+
 except Exception:   # noqa: BLE001
     pass
 
@@ -516,6 +600,9 @@ _attach_partners(app)
 from zeo.appkit.features import Feature as _F   # noqa: E402
 
 app.features = [
+    _F('projects', 'Purchase for projects', 'Projects', "A purchase order for a project: checked against the project's cost budget (Settings); its bill lines carry the project "
+       'dimension in Accounting.', fields={'order': ('project',)}, settings=('project_budget_check',),
+       in_use=lambda: Order.objects.filter(project__isnull=False).count()),   # v1.93.0 (#165)
     _F('requests', 'Purchase requests', 'Procurement', 'Departments ask for items; the buyer approves and orders them (also from the reorder list of Inventory).', regs=('request',),
        fields={'order': ('request',)}, in_use=lambda: Request.objects.count()),
     _F('rfq', 'Requests for quotation', 'Procurement', 'The same items to several suppliers, their quotes compared line by line, the best awarded.', regs=('rfq', 'quote'),
@@ -535,3 +622,904 @@ app.presets = {
     'controlled': ('Controlled procurement', ('requests', 'rfq', 'approvals', 'match', 'supplier_prices', 'returns')),
     'all': ('Everything', tuple(f.key for f in app.features)),
 }
+
+app.doc_pdf = True   # v1.86.0 (#222) the printed documents (quotation, purchase order, tax invoice …) – api/r/<kind>/<id>/pdf/
+
+
+
+# ------------------------------------------------------------------ v1.83.3.5 order types, the approval matrix, amendments with versions, blanket orders with releases,
+# recurring orders, supplier onboarding with documents, supplier agreements (commitment, price protection, MOQ and multiples, rebates), sealed tenders
+from zeo.appkit.engine import today as _today   # noqa: E402
+
+from .models import ApprovalRule, OrderVersion, SupplierAgreement, SupplierDocument, SupplierProfile, Tender, TenderBid   # noqa: E402
+
+app.option('agreements', lambda: SupplierAgreement.objects.exclude(status='cancelled'), lambda x: str(x), ('number', 'name'), SupplierAgreement)
+app.option('tender-bids', lambda: TenderBid.objects.select_related('supplier', 'tender'), lambda x: f'{x.tender.number} – {x.supplier}', ('supplier__name',), TenderBid)
+try:
+    from ZeoMasters.models import ProductCategory as _Cat
+    app.option('categories', lambda: _Cat.objects.all(), lambda x: x.name, ('name', 'code'), _Cat)
+except Exception:   # noqa: BLE001
+    pass
+app.settings_fields = tuple(app.settings_fields) + ('approval_matrix', 'approved_suppliers_only', 'required_documents', 'rebate_account')
+
+ro = app.regs['order']
+_ocheck0, _oextra0 = ro.check, ro.extra
+
+
+def order_check5(o, request, old):
+    if old is None or old.status == 'draft':
+        if o.kind == 'release' and not o.blanket_id:
+            raise AppError('A release needs its blanket order.', 'blanket')
+        if o.blanket_id and (o.kind != 'release' or o.blanket.kind != 'blanket'):
+            raise AppError('Only a release has a blanket order (and it must be a blanket order).', 'blanket')
+        if o.recur_every and not o.recur_next:
+            o.recur_next = S._next(o.date or _today(), o.recur_every)
+    _ocheck0(o, request, old)
+
+
+def order_extra5(o, request):
+    out = _oextra0(o, request)
+    if o.kind == 'blanket':
+        rows = [{'item': x['item'], 'ordered': float(x['ordered']), 'released': float(x['released']), 'left': float(x['left']), 'price': float(x['price'])} for x in S.blanket_rows(o)]
+        out['tables'].insert(0, tbl('Releases', [('item', 'Item', 'text'), ('ordered', 'Ordered', 'number'), ('released', 'Released', 'number'),
+                                                 ('left', 'Still to release', 'number'), ('price', 'Price', 'number')], rows))
+    vs = [{'version': v.version, 'at': d(v.at), 'by': str(v.by or ''), 'reason': v.reason, 'total': money(v.total)} for v in o.versions.all()]
+    if vs:
+        out['tables'].append(tbl('Versions', [('version', 'Version', 'number'), ('at', 'Changed', 'text'), ('by', 'By', 'text'), ('reason', 'Reason', 'text'),
+                                              ('total', 'Total then', 'number')], vs))
+        ch = S.compare_versions(o)
+        if ch:
+            out['tables'].append(tbl('Changes since the last version', [('item', 'Item', 'text'), ('was_qty', 'Quantity was', 'text'), ('now_qty', 'Quantity now', 'text'),
+                                                                         ('was_price', 'Price was', 'text'), ('now_price', 'Price now', 'text')], ch))
+    if S.settings().approved_suppliers_only and o.status == 'draft' and o.supplier_id:
+        out['warnings'] += S.supplier_problems(o.supplier)
+    return out
+
+
+def a_amend(o, request, f):
+    run(lambda: S.amend(o, f.s('reason'), request.user))
+    app.event('order', o.pk, f'Amended – version {o.version}: {o.amend_reason}', request.user)
+    return {'message': f'Version {o.version} – change it and submit it again (within the approved {o.approved_total:,.2f} it is approved at once).'}
+
+
+def a_release(o, request, f):
+    n_ = run(lambda: S.release(o, f.j('qtys') if f.has('qtys') else {}, f.dt('date'), request.user, f.dt('expected')))
+    app.event('order', o.pk, f'Release {n_.number}', request.user)
+    return {'message': f'Release {n_.number} approved ({n_.total:,.2f}).', 'open': f'r/order/{n_.pk}'}
+
+
+ro.check, ro.extra = order_check5, order_extra5
+ro.form = tuple(ro.form[:1]) + ('kind', 'department', 'blanket', 'blanket_until', 'incoterm') + tuple(ro.form[1:]) + ('recur_every', 'recur_next', 'recur_until')
+ro.cols = tuple(ro.cols[:1]) + ('kind', 'version') + tuple(ro.cols[1:])
+ro.info = tuple(ro.info) + ('version', 'approved_total', 'amend_reason', 'recur_of', 'tender')
+ro.filters = tuple(ro.filters) + ('kind',)
+ro.actions = list(ro.actions) + [
+    Act('amend', 'Amend', a_amend, lambda o, r: o.status in ('approved', 'sent', 'part_received') and app.any(r, *BUY), fields=(('reason', 'Why', 'text', True),),
+        confirm='The order as it is now is kept as a version; it goes back to draft as the next version.'),
+    Act('release', 'Release', a_release, lambda o, r: o.kind == 'blanket' and o.status in ('approved', 'sent', 'part_received') and app.any(r, *BUY), style='primary',
+        fields=(('qtys', 'Quantities by line {line id: qty}', 'json', True), ('date', 'Date (empty: today)', 'date', False), ('expected', 'Expected delivery', 'date', False)))]
+rl = app.regs['line']
+_lcheck0 = rl.check
+
+
+def line_check5(o, request, old):
+    if o.order_id and o.order.kind == 'release' and not o.blanket_line_id and o.product_id and o.order.blanket_id:
+        o.blanket_line = o.order.blanket.lines.filter(product=o.product_id).first()
+        if o.blanket_line is None:
+            raise AppError(f'{o.product} is not on the blanket order {o.order.blanket.number}.', 'product')
+    if old is not None and o.order.version > 1 and Decimal(o.qty) < old.received:
+        raise AppError(f'{old.received} are received already.', 'qty')
+    _lcheck0(o, request, old)
+    try:
+        S.check_quantity(o)
+    except S.PurchaseError as e:
+        raise AppError(e.message, e.field)
+
+
+rl.check = line_check5
+rl.cols = tuple(rl.cols) + ('price_source',)
+rl.info = tuple(rl.info) + ('price_source', 'agreement', 'blanket_line')
+_submit0 = S.submit
+
+
+def _submit_checked(o, user=None):
+    S.check_price_protection(o)
+    return _submit0(o, user)
+
+
+S.submit = _submit_checked
+
+
+# ---- the approval matrix
+R(Reg('approvalrule', ApprovalRule, 'Approval rule', 'Approval matrix', 'Setup', cols=('level', 'name', 'min_amount', 'max_amount', 'branch', 'department', 'category', 'kind',
+                                                                                    'approver_role', 'approver', 'is_active'),
+      form=('name', 'level', 'min_amount', 'max_amount', 'branch', 'department', 'category', 'kind', 'approver_role', 'approver', 'is_active'), manage=MGR, view=ALL,
+      search=('name', 'department'), filters=('level', 'is_active'), title='name', deletable=True, files=False,
+      help='Who approves an order, level by level: by its total, branch, department, item category and order type. Switch it on in the Purchase set-up.'))
+
+
+# ---- supplier onboarding
+def sp_extra(o, request):
+    pb = S.supplier_problems(o.partner)
+    names = dict(SupplierDocument._meta.get_field('kind').choices)
+    rows = []
+    for k in S.required_docs():
+        dd = o.documents.filter(kind=k).order_by('-expiry').first()
+        rows.append({'document': names.get(k, k), 'number': dd.number if dd else '', 'expiry': d(dd.expiry) if dd and dd.expiry else '',
+                     'state': 'Missing' if dd is None else ('Expired' if dd.expiry and dd.expiry < _today() else ('Checked' if dd.checked else 'Not checked'))})
+    return {'warnings': [x for x in pb if 'not an approved supplier' not in x] + ([o.blocked_reason] if o.blocked_reason else []),
+            'tables': [tbl('Required documents', [('document', 'Document', 'text'), ('number', 'Number', 'text'), ('expiry', 'Expiry', 'text'), ('state', 'State', 'text')], rows)]}
+
+
+def a_sp_check(o, request, f):
+    o.status = 'onboarding'
+    o.save(update_fields=['status'])
+    return {'message': 'Being checked.'}
+
+
+def a_sp_approve(o, request, f):
+    run(lambda: S.approve_supplier(o, request.user))
+    app.event('supplierprofile', o.pk, 'Approved', request.user)
+    return {'message': f'{o.partner} is an approved supplier.'}
+
+
+def a_sp_block(o, request, f):
+    o.status, o.blocked_reason = 'blocked', f.s('note')[:200]
+    o.save(update_fields=['status', 'blocked_reason'])
+    return {'message': 'Blocked – no new orders.'}
+
+
+R(Reg('supplierprofile', SupplierProfile, 'Supplier onboarding', 'Supplier onboarding', 'Purchase', cols=('partner', 'category', 'status', 'approved_at'),
+      form=('partner', 'category', 'notes'), manage=MGR, view=ALL, create=BUY, search=('partner__name', 'category'), filters=('status',), title='partner', extra=sp_extra,
+      info=('approved_by', 'approved_at', 'blocked_reason'), children=(('Documents', 'supplierdoc', 'profile'),),
+      actions=[Act('check', 'Start the check', a_sp_check, lambda o, r: o.status == 'prospect' and app.any(r, *BUY)),
+               Act('approve', 'Approve', a_sp_approve, lambda o, r: o.status in ('prospect', 'onboarding', 'blocked') and app.any(r, *MGR), style='primary'),
+               Act('block', 'Block', a_sp_block, lambda o, r: o.status != 'blocked' and app.any(r, *MGR), style='danger', fields=(('note', 'Why', 'text', True),))],
+      help="A new supplier's documents (trade licence, VAT certificate …) with their expiry, checked and approved before orders; blocked when a required document expires."))
+R(Reg('supplierdoc', SupplierDocument, 'Supplier document', 'Supplier documents', 'Purchase', cols=('profile', 'kind', 'number', 'issued', 'expiry', 'checked'),
+      form=('profile', 'kind', 'number', 'issued', 'expiry', 'checked'), manage=MGR, view=ALL, create=BUY, child_of='profile', search=('number', 'profile__partner__name'),
+      filters=('kind', 'checked'), title='kind', subtitle='profile', deletable=True, help='Attach the scan to the record.'))
+
+
+# ---- supplier agreements
+def sa_extra(o, request):
+    u = S.agreement_use(o)
+    fig = [{'what': 'Ordered under the agreement (net)', 'value': money(u['net'])}]
+    if o.commitment_amount:
+        fig += [{'what': 'Committed amount', 'value': money(o.commitment_amount)}, {'what': 'Amount left', 'value': money(u['left'])},
+                {'what': 'Commitment used %', 'value': u['pct']}]
+    out = {'tables': [tbl('Commitment and use', [('what', 'What', 'text'), ('value', 'Value', 'number')], fig)]}
+    if o.rebate_tiers:
+        r = S.rebate_due(o, min(o.date_to or _today(), _today()))
+        out['tables'].append(tbl('Volume rebate', [('what', 'What', 'text'), ('value', 'Value', 'number')],
+                                 [{'what': 'Bought in the period (net)', 'value': money(r['volume'])}, {'what': 'Rebate %', 'value': float(r['percent'])},
+                                  {'what': 'Rebate earned', 'value': money(r['rebate'])}, {'what': 'Claimed', 'value': money(o.rebate_claimed)}, {'what': 'Due', 'value': money(r['due'])}]))
+    return out
+
+
+def a_sa_approve(o, request, f):
+    run(lambda: S.approve_agreement(o))
+    return {'message': f'Agreement {o.number} active – its prices come first on the orders to {o.supplier}.'}
+
+
+def a_sa_rebate(o, request, f):
+    res = run(lambda: S.claim_rebate(o, f.dt('date') or _today(), request.user))
+    return {'message': f'Debit note {res["number"]} of {Decimal(str(res["total"])):,.2f}.' if res else 'No rebate due.'}
+
+
+R(Reg('suppagreement', SupplierAgreement, 'Supplier agreement', 'Supplier agreements', 'Purchase',
+      cols=('number', 'name', 'supplier', 'date_from', 'date_to', 'commitment_amount', 'price_protection', 'rebate_claimed', 'status'),
+      form=('name', 'supplier', 'date_from', 'date_to', 'commitment_amount', 'price_protection', 'rebate_tiers', 'branch'), manage=MGR, view=ALL, create=BUY,
+      search=('number', 'name', 'supplier__name'), filters=('status', 'supplier'), title='name', subtitle='number', extra=sa_extra, edit_when=lambda o: o.status == 'draft',
+      tables={'rebate_tiers': [('from', 'From purchases of', 'decimal'), ('percent', 'Rebate %', 'decimal')]},
+      actions=[Act('approve', 'Approve', a_sa_approve, lambda o, r: o.status == 'draft' and app.any(r, *MGR), style='primary'),
+               Act('rebate', 'Claim the rebate', a_sa_rebate, lambda o, r: o.status in ('active', 'expired') and bool(o.rebate_tiers) and app.any(r, *MGR),
+                   fields=(('date', 'Up to (empty: today)', 'date', False),), confirm='A debit note is made in Accounting for the rebate earned and not yet claimed.'),
+               Act('cancel', 'Cancel', lambda o, r, f: (setattr(o, 'status', 'cancelled'), o.save(update_fields=['status']), {'message': 'Cancelled.'})[-1],
+                   lambda o, r: o.status in ('draft', 'active') and app.any(r, *MGR), style='danger')],
+      help='Prices agreed with a supplier (add them in Supplier prices with the agreement): they come first on the orders with their source; a commitment and what was '
+           'ordered against it; prices fixed for the term; a volume rebate claimed by a debit note.'))
+rsp = app.regs['supplier_price']
+rsp.cols = tuple(rsp.cols) + ('moq', 'multiple', 'agreement')
+rsp.form = tuple(rsp.form) + ('moq', 'multiple', 'agreement')
+
+
+# ---- sealed tenders
+def tender_extra(o, request):
+    out = {'tables': [], 'warnings': []}
+    if o.status == 'open':
+        out['warnings'].append(f'{o.bids.count()} sealed bid(s) – the prices stay sealed until the tender is opened after {o.closing:%d/%m/%Y}.')
+        out['tables'].append(tbl('Bids', [('supplier', 'Supplier', 'text'), ('received', 'Received', 'text')],
+                                 [{'supplier': str(b.supplier), 'received': d(b.received_at)} for b in o.bids.all()]))
+    else:
+        out['tables'].append(tbl('Bids and scores', [('supplier', 'Supplier', 'text'), ('total', 'Total', 'number'), ('lead', 'Delivery (days)', 'number'),
+                                                     ('score', 'Score', 'number')],
+                                 [{'supplier': str(b.supplier), 'total': money(b.total), 'lead': b.lead_days, 'score': float(b.score or 0)}
+                                  for b in o.bids.order_by('-score')]))
+    return out
+
+
+def a_t_bid(o, request, f):
+    from ZeoMasters.models import Partner
+    sup = Partner.objects.filter(pk=f.i('supplier')).first()
+    if sup is None:
+        raise AppError('Choose the supplier.', 'supplier')
+    if o.suppliers.exists() and not o.suppliers.filter(pk=sup.pk).exists():
+        raise AppError(f'{sup} is not invited to this tender.', 'supplier')
+    b, _ = TenderBid.objects.get_or_create(tender=o, supplier=sup)
+    run(lambda: S.seal_bid(b, f.j('prices') if f.has('prices') else [], f.i('lead_days')))
+    return {'message': f'Bid of {sup} received and sealed.'}
+
+
+def a_t_open(o, request, f):
+    run(lambda: S.open_tender(o, request.user))
+    app.event('tender', o.pk, 'Opened', request.user)
+    return {'message': 'Opened – the bids are scored.'}
+
+
+def a_t_score(o, request, f):
+    b = TenderBid.objects.filter(tender=o, supplier_id=f.i('supplier')).first()
+    if b is None:
+        raise AppError('No bid from this supplier.', 'supplier')
+    b.scores = f.j('scores') if f.has('scores') else {}
+    b.save(update_fields=['scores'])
+    run(lambda: S.score_tender(o))
+    b.refresh_from_db()
+    return {'message': f'{b.supplier}: score {b.score}.'}
+
+
+def a_t_award(o, request, f):
+    b = TenderBid.objects.filter(tender=o, supplier_id=f.i('supplier')).first() if f.i('supplier') else o.bids.order_by('-score').first()
+    if b is None:
+        raise AppError('No bid.', 'supplier')
+    po = run(lambda: S.award_tender(o, b, request.user))
+    return {'message': f'Awarded to {b.supplier}: draft order {po.number or po.pk}.', 'open': f'r/order/{po.pk}'}
+
+
+def tender_saver(o, request, creating, old):
+    if not o.number:
+        o.number = app.next_number('tender', 'TND')
+    o.save()
+    return o
+
+
+def tender_check(o, request, old):
+    tot = Decimal(o.price_weight or 0) + sum((Decimal(str(c.get('weight') or 0)) for c in o.criteria or []), Decimal(0))
+    if tot != 100:
+        raise AppError(f'The weights add up to {tot} – they must make 100.', 'criteria')
+
+
+R(Reg('tender', Tender, 'Tender', 'Sealed tenders', 'Purchase', cols=('number', 'title', 'closing', 'status', 'awarded_to'),
+      form=('title', 'closing', 'lines', 'suppliers', 'price_weight', 'criteria'), manage=MGR, view=ALL, create=BUY, search=('number', 'title'), filters=('status',),
+      title='title', subtitle='number', saver=tender_saver, check=tender_check, extra=tender_extra, edit_when=lambda o: o.status == 'open' and not o.bids.exists(),
+      tables={'lines': [('product', 'Item id', 'int'), ('qty', 'Quantity', 'decimal')], 'criteria': [('name', 'Criterion', 'text'), ('weight', 'Weight %', 'decimal')]},
+      actions=[Act('bid', 'Enter a sealed bid', a_t_bid, lambda o, r: o.status == 'open' and app.any(r, *BUY),
+                   fields=(('supplier', 'Supplier', 'opt:partners', True), ('prices', 'Prices [one per line]', 'json', True), ('lead_days', 'Delivery (days)', 'int', False))),
+               Act('open', 'Open the bids', a_t_open, lambda o, r: o.status == 'open' and app.any(r, *MGR), style='primary',
+                   confirm='The sealed bids are opened and scored – they cannot be changed afterwards.'),
+               Act('score', 'Score a bid', a_t_score, lambda o, r: o.status == 'opened' and app.any(r, *BUY),
+                   fields=(('supplier', 'Supplier', 'opt:partners', True), ('scores', 'Scores {criterion: 0–10}', 'json', True))),
+               Act('award', 'Award', a_t_award, lambda o, r: o.status == 'opened' and app.any(r, *MGR), style='primary',
+                   fields=(('supplier', 'Supplier (empty: the best score)', 'opt:partners', False),))],
+      help='Bids are sealed (encrypted) until the tender is opened after its closing date, then scored: the price (lowest total = full weight) and the other criteria.'))
+
+app.features += [
+    _F('order_types', 'Order types', 'Procurement', 'Standard, blanket (with releases), services and import orders; the department and Incoterm on the order.',
+       fields={'order': ('kind', 'department', 'incoterm', 'blanket', 'blanket_until')}, in_use=lambda: Order.objects.exclude(kind='standard').count()),
+    _F('approval_matrix', 'Approval matrix', 'Control', 'Approvals level by level by amount, branch, department, item category and order type – a role or a person.',
+       regs=('approvalrule',), settings=('approval_matrix',), in_use=lambda: ApprovalRule.objects.count()),
+    _F('amendments', 'Amendments with versions', 'Control', 'An approved order amended keeps its earlier versions and their changes; within the approved amount no new approval.',
+       fields={'order': ('version', 'approved_total', 'amend_reason')}, in_use=lambda: OrderVersion.objects.count()),
+    _F('recurring', 'Recurring orders', 'Procurement', 'An order repeated every week, month or quarter until a date – each copy submitted for approval.',
+       fields={'order': ('recur_every', 'recur_next', 'recur_until', 'recur_of')}, in_use=lambda: Order.objects.exclude(recur_every='').count()),
+    _F('onboarding', 'Supplier onboarding', 'Suppliers', 'Suppliers checked and approved with their documents and expiry dates; orders only from approved suppliers.',
+       regs=('supplierprofile', 'supplierdoc'), settings=('approved_suppliers_only', 'required_documents'), in_use=lambda: SupplierProfile.objects.count()),
+    _F('agreements', 'Supplier agreements', 'Pricing', 'Agreed prices first on the orders with their source, MOQ and multiples, commitment and use, price protection, volume rebates.',
+       regs=('suppagreement',), fields={'line': ('price_source', 'agreement'), 'supplier_price': ('moq', 'multiple', 'agreement')}, settings=('rebate_account',),
+       in_use=lambda: SupplierAgreement.objects.count()),
+    _F('tenders', 'Sealed tenders', 'Procurement', 'Bids sealed until the closing date, opened and scored on price and criteria, the best awarded.', regs=('tender',),
+       fields={'order': ('tender',)}, in_use=lambda: Tender.objects.count()),
+]
+app.presets['all'] = ('Everything', tuple(f.key for f in app.features))
+
+
+# ------------------------------------------------------------------ v1.83.3.6 receiving in steps with the quality check, shipping notices, import shipments with
+# customs and landed costs, duplicate invoices, holds and disputes, retentions, price variances, payment runs with the bank file, reverse charge, spend
+from django.http import HttpResponse as _Http   # noqa: E402
+
+from .models import Asn, PaymentRun, Shipment   # noqa: E402
+
+app.option('asns', lambda: Asn.objects.filter(status='expected'), lambda x: str(x), ('number', 'order__number'), Asn)
+app.option('shipments', lambda: Shipment.objects.exclude(status='received'), lambda x: f'{x.number} {x.bl_awb}', ('number', 'bl_awb', 'container'), Shipment)
+try:
+    from ZeoLedger.models import Journal as _J
+    app.option('bank-journals', lambda: _J.objects.filter(kind__in=('bank', 'cash'), is_active=True), lambda x: f'{x.code} {x.name}', ('code', 'name'), _J)
+except Exception:   # noqa: BLE001
+    pass
+app.settings_fields = tuple(app.settings_fields) + ('receive_steps', 'variance_account', 'retention_account')
+
+
+def a_receive2(o, request, f):
+    qtys = f.j('qtys') if f.has('qtys') else None
+    asn = Asn.objects.filter(pk=f.i('asn')).first() if f.i('asn') else None
+    rc = run(lambda: S.receive(o, qtys or None, f.dt('date'), request.user, f.s('delivery_note'), asn))
+    if rc.status == 'quality':
+        return {'message': 'Received for the quality check – accept it to bring it into stock.', 'open': f'r/receipt/{rc.pk}'}
+    return {'message': f'Received{" – " + rc.stock_number if rc.stock_number else ""}; order {o.get_status_display().lower()}.'}
+
+
+def a_release_ret(o, request, f):
+    b = run(lambda: S.release_retention(o, f.s('amount') or None, f.dt('date'), request.user, f.s('supplier_ref')))
+    return {'message': f'Retention released: bill {b.doc_number} of {b.total:,.2f}.'}
+
+
+ro = app.regs['order']
+for a_ in ro.actions:
+    if a_.name == 'receive':
+        a_.run = a_receive2
+        a_.fields = tuple(a_.fields) + (('asn', "The supplier's shipping notice", 'opt:asns', False),)
+ro.form = tuple(ro.form) + ('retention_pct', 'shipment')
+ro.info = tuple(ro.info) + ('retention_held', 'retention_released')
+ro.children = tuple(ro.children) + (('Shipping notices', 'asn', 'order'),)
+ro.actions = list(ro.actions) + [Act('release_retention', 'Release the retention', a_release_ret, lambda o, r: o.retention_held > o.retention_released and app.any(r, *AP),
+                                     fields=(('amount', 'Amount (empty: all that is held)', 'decimal', False), ('supplier_ref', "Supplier's invoice number", 'text', False),
+                                             ('date', 'Date (empty: today)', 'date', False)))]
+
+
+# ---- receipts: the quality check and the put-away
+def rc_extra(o, request):
+    if not o.inspection:
+        return {'tables': [tbl('Items', [('item', 'Item', 'text'), ('qty', 'Received', 'number')],
+                               [{'item': o.order.lines.filter(pk=int(x['line'])).values_list('description', flat=True).first() or '', 'qty': float(Decimal(str(x['qty'])))}
+                                for x in o.lines or []])]}
+    return {'tables': [tbl('Quality check', [('item', 'Item', 'text'), ('received', 'Received', 'number'), ('accepted', 'Accepted', 'number'), ('rejected', 'Rejected', 'number'),
+                                             ('reason', 'Reason', 'text')],
+                           [{'item': x['item'], 'received': float(x['received']), 'accepted': float(x['accepted']), 'rejected': float(x['rejected']), 'reason': x.get('reason', '')}
+                            for x in o.inspection])]}
+
+
+def a_rc_quality(o, request, f):
+    run(lambda: S.quality(o, f.j('accepted') if f.has('accepted') else None, f.j('reasons') if f.has('reasons') else None, request.user))
+    rej = sum((Decimal(x['rejected']) for x in o.inspection), Decimal(0))
+    return {'message': 'Accepted into stock' + (f' – {o.stock_number}' if o.stock_number else '') + (f'; {S.n(rej)} rejected' if rej else '') + '.'}
+
+
+def a_rc_putaway(o, request, f):
+    run(lambda: S.put_away(o, f.s('location')))
+    return {'message': f'Put away to {o.location}.'}
+
+
+rr = app.regs['receipt']
+rr.cols = tuple(rr.cols) + ('status', 'location')
+rr.filters = tuple(rr.filters) + ('status',)
+rr.extra = rc_extra
+rr.actions = list(rr.actions) + [
+    Act('quality', 'Quality check', a_rc_quality, lambda o, r: o.status == 'quality' and app.any(r, *AP), style='primary',
+        fields=(('accepted', 'Accepted by line {line id: qty} (empty: everything)', 'json', False), ('reasons', 'Why rejected {line id: reason}', 'json', False))),
+    Act('putaway', 'Put away', a_rc_putaway, lambda o, r: o.status == 'putaway' and app.any(r, *AP), fields=(('location', 'Where (bin, rack …)', 'text', True),))]
+
+
+# ---- bills: holds and disputes
+def a_b_hold(o, request, f):
+    run(lambda: S.hold_bill(o, f.s('reason'), str(f.s('disputed')).lower() in ('true', '1', 'yes')))
+    return {'message': f'{o.get_status_display()} – left out of the payment runs.'}
+
+
+def a_b_release(o, request, f):
+    run(lambda: S.release_bill(o))
+    return {'message': 'Released – it can be paid.'}
+
+
+rb = app.regs['bill']
+rb.cols = tuple(rb.cols) + ('variance', 'retention', 'status')
+rb.filters = tuple(rb.filters) + ('status',)
+rb.info = ('hold_reason',)
+rb.actions = list(rb.actions) + [
+    Act('hold', 'Hold / dispute', a_b_hold, lambda o, r: o.kind == 'bill' and o.status == 'open' and app.any(r, *AP), style='danger',
+        fields=(('reason', 'Reason', 'text', True), ('disputed', 'Disputed with the supplier', 'bool', False))),
+    Act('release', 'Release', a_b_release, lambda o, r: o.status in ('hold', 'disputed') and app.any(r, *MGR), style='primary')]
+
+
+# ---- shipping notices
+def asn_check(o, request, old):
+    for x in o.lines or []:
+        ln = o.order.lines.filter(pk=int(x.get('line') or 0)).first()
+        if ln is None:
+            raise AppError(f'Line {x.get("line")} is not on the order.', 'lines')
+
+
+R(Reg('asn', Asn, 'Shipping notice', 'Shipping notices', 'Purchase', cols=('order', 'number', 'ship_date', 'eta', 'carrier', 'tracking', 'status'),
+      form=('order', 'number', 'ship_date', 'eta', 'carrier', 'tracking', 'lines'), manage=MGR, view=ALL, create=AP, child_of='order', search=('number', 'order__number', 'tracking'),
+      filters=('status',), title='number', subtitle='order', check=asn_check, deletable=True, edit_when=lambda o: o.status == 'expected',
+      tables={'lines': [('line', 'Order line id', 'int'), ('qty', 'Quantity', 'decimal')]},
+      help="The supplier's advance shipping notice: what is coming, when and how. Receiving from it fills the quantities."))
+
+
+# ---- import shipments
+def sh_saver(o, request, creating, old):
+    if not o.number:
+        o.number = app.next_number('shipment', 'SHP')
+    o.save()
+    return o
+
+
+def sh_extra(o, request):
+    rows = [{'order': x.number, 'supplier': str(x.supplier), 'total': money(x.total), 'status': x.get_status_display()} for x in o.orders.all()]
+    out = {'tables': [tbl('Purchase orders', [('order', 'Order', 'text'), ('supplier', 'Supplier', 'text'), ('total', 'Total', 'number'), ('status', 'Status', 'text')], rows)],
+           'warnings': []}
+    if o.eta and o.eta < _today() and o.status in ('booked', 'transit'):
+        out['warnings'].append(f'Late: expected on {o.eta:%d/%m/%Y}.')
+    est = [x for x in o.estimates if isinstance(x, dict)] if isinstance(o.estimates, list) else []   # v1.101.2 rows only (an old record could hold text)
+    if est:
+        out['tables'].append(tbl('Landed cost estimate', [('charge', 'Charge', 'text'), ('amount', 'Amount', 'number'), ('basis', 'Split by', 'text')],
+                                 [{'charge': x.get('charge'), 'amount': float(Decimal(str(x.get('amount') or 0))), 'basis': x.get('basis') or 'value'} for x in est]))
+    return out
+
+
+def _sh_status(st, label):
+    def fn(o, request, f):
+        if st == 'cleared':
+            o.declaration = f.s('declaration') or o.declaration
+            for k in ('customs_value', 'duty', 'import_vat'):
+                if f.s(k):
+                    setattr(o, k, f.n(k))   # v1.104.0 (checklist) not a number: a message
+        o.status = st
+        o.save()
+        return {'message': label}
+    return fn
+
+
+def a_sh_receive(o, request, f):
+    run(lambda: S.receive_shipment(o, f.dt('date'), request.user))
+    return {'message': 'Received' + (f' – landed cost estimate {o.estimate_doc} posted on the receipts.' if o.estimate_doc else '.')}
+
+
+def a_sh_actual(o, request, f):
+    lc = run(lambda: S.actual_costs(o, f.j('charges') if f.has('charges') else [], f.dt('date'), request.user))
+    return {'message': f'The bills are entered; the actual landed cost {lc.number} ({lc.total:,.2f}) settles the estimate.'}
+
+
+R(Reg('shipment', Shipment, 'Import shipment', 'Import shipments', 'Purchase',
+      cols=('number', 'mode', 'bl_awb', 'container', 'etd', 'eta', 'declaration', 'status'),
+      form=('mode', 'bl_awb', 'container', 'vessel', 'port_of_loading', 'port_of_discharge', 'etd', 'eta', 'estimates', 'notes'), manage=MGR, view=ALL, create=BUY,
+      search=('number', 'bl_awb', 'container', 'declaration'), filters=('status', 'mode'), title='number', subtitle='bl_awb', saver=sh_saver, extra=sh_extra,
+      check=lambda o, request, old: _rows(o, 'estimates', 'landed cost estimates'),
+      info=('declaration', 'customs_value', 'duty', 'import_vat', 'estimate_doc', 'actual_doc'),
+      tables={'estimates': [('charge', 'Charge (freight, insurance, duty, clearing …)', 'text'), ('amount', 'Amount', 'decimal'), ('basis', 'Split by (value, quantity, weight)', 'text')]},
+      actions=[Act('transit', 'In transit', _sh_status('transit', 'In transit.'), lambda o, r: o.status == 'booked' and app.any(r, *BUY)),
+               Act('arrived', 'Arrived', _sh_status('arrived', 'Arrived.'), lambda o, r: o.status in ('booked', 'transit') and app.any(r, *BUY)),
+               Act('cleared', 'Cleared customs', _sh_status('cleared', 'Cleared.'), lambda o, r: o.status in ('arrived', 'transit') and app.any(r, *BUY),
+                   fields=(('declaration', 'Customs declaration no.', 'text', True), ('customs_value', 'Customs value (CIF, AED)', 'decimal', False), ('duty', 'Customs duty', 'decimal', False),
+                           ('import_vat', 'Import VAT', 'decimal', False))),
+               Act('receive', 'Receive the shipment', a_sh_receive, lambda o, r: o.status in ('arrived', 'cleared') and app.any(r, *AP), style='primary',
+                   fields=(('date', 'Date (empty: today)', 'date', False),), confirm='Its orders are received and the landed cost estimate is posted on the receipts.'),
+               Act('actual', 'Actual costs', a_sh_actual, lambda o, r: o.status == 'received' and not o.actual_doc and app.any(r, *AP),
+                   fields=(('charges', 'Bills [{charge, amount, partner, invoice, basis}]', 'json', True), ('date', 'Date (empty: today)', 'date', False)))],
+      help='Several purchase orders in one container or waybill: tracked to the warehouse, cleared through customs, the landed cost estimated at receipt and settled by the actual bills.'))
+
+
+# ---- payment runs
+def run_saver(o, request, creating, old):
+    if not o.number:
+        o.number = app.next_number('payrun', 'PRN')
+    o.save()
+    if creating or (old is not None and (old.due_by != o.due_by or old.supplier_id != o.supplier_id)):
+        S.propose_run(o)
+    else:
+        o.total = sum((Decimal(x['amount']) for x in o.items or [] if x.get('pay')), Decimal(0))
+        o.save(update_fields=['total'])
+    return o
+
+
+def run_extra(o, request):
+    rows = [{'number': x['number'], 'supplier': x['supplier'], 'ref': x.get('ref') or '', 'due': x['due'], 'amount': float(Decimal(x['amount'])), 'iban': x.get('iban') or 'No IBAN',
+             'pay': 'Yes' if x.get('pay') else 'No'} for x in o.items or []]
+    out = {'tables': [tbl('Bills', [('number', 'Bill', 'text'), ('supplier', 'Supplier', 'text'), ('ref', 'Supplier invoice', 'text'), ('due', 'Due', 'text'),
+                                    ('amount', 'To pay', 'number'), ('iban', 'IBAN', 'text'), ('pay', 'Pay', 'text')], rows)]}
+    if o.payments:
+        out['tables'].append(tbl('Payments', [('supplier', 'Supplier', 'text'), ('payment', 'Payment', 'text'), ('amount', 'Amount', 'number')],
+                                 [{'supplier': x['supplier'], 'payment': x['payment'], 'amount': float(Decimal(x['amount']))} for x in o.payments]))
+    return out
+
+
+def a_pr_skip(o, request, f):
+    keep = {str(x) for x in (f.j('docs') if f.has('docs') else [])}
+    for x in o.items or []:
+        if str(x['number']) in keep or str(x['doc']) in keep:
+            x['pay'] = False
+    o.total = sum((Decimal(x['amount']) for x in o.items or [] if x.get('pay')), Decimal(0))
+    o.save(update_fields=['items', 'total'])
+    return {'message': f'Left out – the run is {o.total:,.2f}.'}
+
+
+def a_pr_refresh(o, request, f):
+    S.propose_run(o)
+    return {'message': f'{len(o.items)} bill(s) due – {o.total:,.2f}.'}
+
+
+def a_pr_approve(o, request, f):
+    o.journal_id = f.i('journal') or o.journal_id
+    run(lambda: S.approve_run(o, request.user))
+    return {'message': 'Approved – pay it and send the bank file.'}
+
+
+def a_pr_pay(o, request, f):
+    made = run(lambda: S.pay_run(o, request.user))
+    return {'message': f'{len(made)} payment(s) posted.'}
+
+
+def a_pr_file(o, request, f):
+    name, data, mime = run(lambda: S.bank_file(o, f.s('layout')))
+    r = _Http(data, content_type=mime)
+    r['Content-Disposition'] = f'attachment; filename="{name}"'
+    return r
+
+
+def _h2h_of(o):
+    try:
+        from ZeoLedger.models import BankChannel
+        return BankChannel.objects.filter(journal_id=o.journal_id, protocol='sftp', enabled=True).first()
+    except Exception:   # noqa: BLE001
+        return None
+
+
+def a_pr_h2h(o, request, f):   # v1.101.2 (#231)
+    from ZeoLedger import h2h as H
+    ch = _h2h_of(o)
+    if ch is None:
+        raise AppError('The paying bank account has no host-to-host channel switched on (Accounting › Bank connections).')
+    try:
+        ex = H.send_payment_file(ch, o, request.user)
+    except H.H2HError as e:
+        raise AppError(e.message, e.field)
+    app.event('payrun', o.pk, f'Bank file {ex.file_name} sent to the bank (host-to-host)', request.user)
+    return {'message': f'{ex.file_name} is on the bank\'s server.'}
+
+
+def a_pr_status(o, request, f):   # v1.94.0 (#226)
+    up = f.files.get('file') if f.files else None
+    if not up:
+        raise AppError('Choose the status file from the bank.', 'file')
+    n = run(lambda: S.bank_status(o, up.read(), request.user))
+    return {'message': f'{n} payment(s) updated from the bank status file.'}
+
+
+def _supplier_layouts():
+    try:
+        from PayrollPlus import layouts as L
+        return '|'.join(f"{x['code']}={x['name']}" for x in L.all_layouts() if x.get('source') == 'suppliers')
+    except Exception:   # noqa: BLE001
+        return 'supplier_csv=Supplier payments – bulk transfer CSV'
+
+
+class _LayoutAct(Act):
+    """v1.94.0 (#226) the layouts are the company's own (Payroll › File layouts) – the choice is made when the form is asked for"""
+    @property
+    def fields(self):
+        names = '|'.join(x.replace('|', '/') for x in _supplier_layouts().split('|') if x)
+        return (('layout', 'Layout of the bank', f'choice:=The last one used for this bank account|{names}', False),)
+
+    @fields.setter
+    def fields(self, v):
+        pass
+
+
+R(Reg('payrun', PaymentRun, 'Payment run', 'Payment runs', 'Purchase', cols=('number', 'date', 'due_by', 'supplier', 'total', 'status'), form=('date', 'due_by', 'supplier'),
+      manage=MGR, view=('pur_ap', 'pur_viewer'), create=AP, search=('number',), filters=('status',), title='number', saver=run_saver, extra=run_extra,
+      edit_when=lambda o: o.status == 'draft', files=False,
+      actions=[Act('refresh', 'Find the bills due again', a_pr_refresh, lambda o, r: o.status == 'draft' and app.any(r, *AP)),
+               Act('skip', 'Leave bills out', a_pr_skip, lambda o, r: o.status == 'draft' and app.any(r, *AP), fields=(('docs', 'Bills ["BILL-…"]', 'json', True),)),
+               Act('approve', 'Approve', a_pr_approve, lambda o, r: o.status == 'draft' and app.any(r, *MGR), style='primary',
+                   fields=(('journal', 'Paid from', 'opt:bank-journals', True),)),
+               Act('pay', 'Pay', a_pr_pay, lambda o, r: o.status == 'approved' and app.any(r, *AP), style='primary',
+                   confirm='One payment per supplier is posted in Accounting from the bank account, allocated to its bills.'),
+               _LayoutAct('file', 'Bank file', a_pr_file, lambda o, r: o.status in ('approved', 'paid')),
+               Act('bank_status', 'Bank status file', a_pr_status, lambda o, r: o.status in ('approved', 'paid') and app.any(r, *AP),
+                   fields=(('file', 'Status file from the bank (CSV / Excel)', 'file', True),)),   # v1.94.0 (#226)
+               Act('h2h_send', 'Send to the bank (host-to-host)', a_pr_h2h, lambda o, r: o.status in ('approved', 'paid') and app.any(r, *AP) and _h2h_of(o) is not None,
+                   style='primary', confirm="The bank file goes to the bank's server now – the bank pays it. A file is never sent twice.")],   # v1.101.2 (#231)
+      help='The supplier bills due by a date paid together: held and disputed bills are left out; one payment per supplier; the bank file for the bulk transfer.'))
+
+# ------------------------------------------------------------------ v1.95.0 (#240) purchase types and their templates
+from .models import PurchaseType   # noqa: E402
+
+TEMPLATE_FIELDS = ('prefix', 'kind', 'warehouse_id', 'buyer_id', 'payment_term_id', 'incoterm', 'delivery_terms', 'warranty_terms', 'penalty_terms',
+                   'inspection_terms', 'notes', 'lines')
+
+
+def pt_check(o, request, old):
+    o.code = (o.code or '').strip().upper()
+    if not o.code:
+        raise AppError('Enter the code.', 'code')
+    for x in o.lines or []:
+        if not (x.get('product') or x.get('description')):
+            raise AppError('Each template line needs an item or a description.', 'lines')
+    if old is not None and any(getattr(old, k) != getattr(o, k) for k in TEMPLATE_FIELDS):   # the version before is kept
+        snap = {k: (getattr(old, k) if not k.endswith('_id') else getattr(old, k)) for k in TEMPLATE_FIELDS}
+        snap['version'], snap['changed_at'], snap['changed_by'] = old.version, today().isoformat(), str(request.user)
+        o.history = list(old.history or []) + [snap]
+        o.version = (old.version or 1) + 1
+
+
+def pt_extra(o, request):
+    rows = [{'version': x.get('version'), 'changed_at': x.get('changed_at', ''), 'changed_by': x.get('changed_by', ''), 'prefix': x.get('prefix') or '',
+             'lines': len(x.get('lines') or [])} for x in reversed(o.history or [])]
+    used = o.orders.count()
+    return {'totals': {'version': o.version, 'orders': used},
+            'tables': [tbl('Earlier versions', [('version', 'Version', 'number'), ('changed_at', 'Changed on', 'text'), ('changed_by', 'By', 'text'),
+                                                ('prefix', 'Prefix', 'text'), ('lines', 'Template lines', 'number')], rows)]}
+
+
+R(Reg('potype', PurchaseType, 'Purchase type', 'Purchase types and templates', 'Setup', cols=('code', 'name', 'kind', 'prefix', 'version', 'is_active'),
+      form=('code', 'name', 'arabic_name', 'prefix', 'kind', 'warehouse', 'buyer', 'payment_term', 'incoterm', 'delivery_terms', 'warranty_terms', 'penalty_terms',
+            'inspection_terms', 'notes', 'lines', 'is_active'),
+      manage=MGR, view=VIEW, search=('code', 'name'), filters=('kind', 'is_active'), title='code', subtitle='name', check=pt_check, extra=pt_extra, files=False,
+      info=('version',), tables={'lines': [('product', 'Item', 'opt', 'items'), ('description', 'Description', 'text'), ('qty', 'Quantity', 'decimal')]},
+      help='Each type of purchase order with its template: the number prefix, warehouse, buyer, payment term, Incoterm, the delivery, warranty, penalty and '
+           'inspection terms and preset lines. A new order of the type starts from it; each change of the template keeps the version before, and the order '
+           'notes the version it was made from.'))
+
+ro = app.regs['order']
+ro.form = tuple(ro.form[:1]) + ('po_type',) + tuple(ro.form[1:])
+ro.filters = tuple(ro.filters) + ('po_type',)
+ro.info = tuple(ro.info) + ('po_type_version',)
+_po_defaults0, _po_saver0 = ro.defaults, ro.saver
+
+
+def po_defaults2(o, request):
+    t = o.po_type if o.po_type_id else None
+    if t is not None and not o.pk:   # the purchase type's template
+        o.kind = t.kind if o.kind in ('', 'standard') else o.kind
+        o.warehouse_id = o.warehouse_id or t.warehouse_id
+        o.buyer_id = o.buyer_id or t.buyer_id
+        o.payment_term_id = o.payment_term_id or t.payment_term_id
+        o.incoterm = o.incoterm or t.incoterm
+        o.notes = o.notes or t.notes
+        o.terms = o.terms or t.terms_text()
+        o.po_type_version = t.version
+    _po_defaults0(o, request)
+
+
+def po_saver2(o, request, creating, old):
+    t = o.po_type if o.po_type_id else None
+    if creating and t is not None and not o.number:
+        o.number = app.next_number(f'order-{t.code}', t.prefix or t.code)
+    o = _po_saver0(o, request, creating, old)
+    if creating and t is not None and t.lines and not o.lines.exists():
+        from ZeoMasters.models import Product
+        for x in t.lines:
+            p = Product.objects.filter(pk=x.get('product')).first() if str(x.get('product') or '').isdigit() else None
+            if p is None and not x.get('description'):
+                continue
+            ln = OrderLine(order=o, product=p, description=x.get('description') or '', qty=Decimal(str(x.get('qty') or 1)))
+            S.price_line(ln)
+            ln.save()
+        S.totals(o)
+    return o
+
+
+ro.defaults, ro.saver = po_defaults2, po_saver2
+app.option('purchase-types', lambda: PurchaseType.objects.filter(is_active=True), lambda x: f'{x.code} {x.name}', ('code', 'name'), PurchaseType)
+
+app.features += [
+    _F('po_types', 'Purchase types and templates', 'Procurement', 'Types of purchase orders with their number prefix and template: warehouse, buyer, payment term, '
+       'Incoterm, delivery, warranty, penalty and inspection terms and preset lines; versions kept.', regs=('potype',), fields={'order': ('po_type', 'po_type_version')},
+       in_use=lambda: PurchaseType.objects.count()),
+    _F('receive_steps', 'Receiving in steps', 'Receiving', 'Receive, then the quality check (accepted into stock, rejected noted), then the put-away.',
+       settings=('receive_steps',), in_use=lambda: Receipt.objects.exclude(status='done').count() + int(S.settings().receive_steps != '1')),
+    _F('asn', 'Shipping notices', 'Receiving', "The supplier's advance shipping notices; receiving from one fills the quantities.", regs=('asn',), in_use=lambda: Asn.objects.count()),
+    _F('shipments', 'Import shipments', 'Imports', 'Containers and waybills with several orders, customs clearance, the landed cost estimated at receipt and settled by the bills.',
+       regs=('shipment',), fields={'order': ('shipment',)}, in_use=lambda: Shipment.objects.count()),
+    _F('bill_control', 'Bill holds, disputes and price variances', 'Billing', 'The same supplier invoice refused twice; bills on hold or disputed left out of payment runs; '
+       'GRNI cleared at the order price and the difference to the price variance account.', fields={'bill': ('status', 'hold_reason', 'variance')},
+       settings=('variance_account',), in_use=lambda: Bill.objects.exclude(status='open').count()),
+    _F('retentions', 'Retentions', 'Billing', 'A % held from each bill on the retentions payable account and released later.',
+       fields={'order': ('retention_pct', 'retention_held', 'retention_released'), 'bill': ('retention',)}, settings=('retention_account',),
+       in_use=lambda: Order.objects.filter(retention_pct__gt=0).count()),
+    _F('payment_runs', 'Payment runs', 'Money', 'The bills due paid together from a bank account with one payment per supplier and the bank file.', regs=('payrun',),
+       in_use=lambda: PaymentRun.objects.count()),
+    _F('reverse_charge', 'Reverse charge on imports', 'Billing', 'Lines from a supplier outside the UAE get the reverse charge: RC for services, IM for goods.', in_use=lambda: 0),
+]
+app.presets['all'] = ('Everything', tuple(f.key for f in app.features))
+
+
+# ------------------------------------------------------------------ v1.95.0 (#238, #239) Print as… and E-mail with a template
+from ZeoMasters import docout as _DO   # noqa: E402
+_DO.add_actions(app, 'order', 'pur_order', BUY)
+_DO.add_actions(app, 'rfq', 'pur_rfq', BUY)
+
+
+# ------------------------------------------------------------------ v1.96.0 (#241) invoices sent through the supplier portal; the supplier's confirmation
+from ZeoMasters.models import PortalUpload   # noqa: E402
+
+
+def a_pu_enter(o, request, f):
+    po = Order.objects.filter(number=o.order_number, supplier=o.partner).first()
+    if po is None:
+        raise AppError(f'Purchase order {o.order_number} is not there any more.')
+    b = run(lambda: S.bill(po, o.reference, None, on=o.date, user=request.user))
+    o.status, o.answer = 'entered', f'Bill entered on {po.number}'
+    o.save(update_fields=['status', 'answer'])
+    app.event('order', po.pk, f'Bill {o.reference} entered from the supplier portal', request.user)
+    return {'message': f'Bill {o.reference} entered on {po.number} ({getattr(b, "total", "")}).', 'open': f'r/order/{po.pk}'}
+
+
+def a_pu_reject(o, request, f):
+    o.status, o.answer = 'rejected', (f.s('answer') or 'Rejected')[:255]
+    o.save(update_fields=['status', 'answer'])
+    return {'message': 'Rejected – the supplier sees the answer in the portal.'}
+
+
+def a_pu_file(o, request, f):
+    from django.http import FileResponse
+    if not o.file:
+        raise AppError('No file was sent with this invoice.')
+    return FileResponse(o.file.open('rb'), as_attachment=True, filename=o.file.name.rsplit('/', 1)[-1])
+
+
+def pu_extra(o, request):
+    po = Order.objects.filter(number=o.order_number, supplier=o.partner).first()
+    if po is None:
+        return {'warnings': [f'Purchase order {o.order_number} is not found.']}
+    rows, problems = S.match(po, [{'line': ln.pk, 'qty': str(max(Decimal(0), (ln.received if S.policy(po) != 'ordered' else ln.qty) - ln.billed_qty)), 'price': str(ln.price)}
+                                  for ln in po.lines.all() if ((ln.received if S.policy(po) != 'ordered' else ln.qty) - ln.billed_qty) > 0]) if po.lines.exists() else ([], [])
+    return {'totals': {'order_total': money(po.total), 'billed_so_far': money(po.billed), 'invoice_total': money(o.amount)},
+            'warnings': problems + ([f'The invoice total {o.amount:,.2f} is not what is still to bill on the order.'] if not rows else [])}
+
+
+R(Reg('portal_invoice', PortalUpload, 'Invoice from the supplier portal', 'Invoices from the supplier portal', 'Purchase',
+      cols=('partner', 'order_number', 'reference', 'date', 'amount', 'status', 'created_at'), form=(), manage=AP, view=VIEW, create='none',
+      search=('reference', 'order_number', 'partner__name'), filters=('status', 'partner'), title='reference', subtitle='partner', extra=pu_extra,
+      info=('note', 'answer'), files=False,
+      actions=[Act('file', 'The invoice (PDF)', a_pu_file, lambda o, r: bool(o.file)),
+               Act('enter', 'Enter the bill', a_pu_enter, lambda o, r: o.status == 'new' and app.any(r, *AP), style='primary',
+                   confirm='The bill is entered on the purchase order with the three-way match (ordered, received, billed).'),
+               Act('reject', 'Reject', a_pu_reject, lambda o, r: o.status == 'new' and app.any(r, *AP), style='danger',
+                   fields=(('answer', 'Answer to the supplier', 'text', True),))],
+      help='Invoices suppliers sent through the supplier portal with the PDF: entered as the bill of the purchase order (three-way match) or rejected with '
+           'an answer the supplier sees.'))
+ro = app.regs['order']
+ro.info = tuple(ro.info) + ('supplier_ack', 'supplier_promise', 'supplier_note')
+
+
+# ------------------------------------------------------------------ v1.96.0 international options (#247): punch-out, vendor-managed inventory, EDI
+from . import intl as PI   # noqa: E402
+from .models import EdiMessage, EdiPartner, PunchoutCatalog, VmiAgreement   # noqa: E402
+
+
+def _prun(fn):
+    try:
+        return fn()
+    except PI.PurIntlError as e:
+        raise AppError(e.message, e.field)
+
+
+def a_po_start(o, request, f):
+    from django.conf import settings as dj_settings
+    ret = (getattr(dj_settings, 'ZEO_APP_URL', '') or '').rstrip('/') + f'/zeo-purchase/api/punchout/return/{o.pk}/'
+    cookie, url = _prun(lambda: PI.start(o, request.user, ret))
+    return {'message': f'Open the supplier\'s catalogue: {url} – the cart comes back as a draft purchase order.', 'open_url': url}
+
+
+def a_po_cart(o, request, f):
+    po, unknown = _prun(lambda: PI.cart_to_po(o, f.s('cxml'), request.user))
+    return {'message': f'Draft purchase order with {po.lines.count()} line(s) from the cart' + (f'; not found by code: {", ".join(unknown)}' if unknown else '.'),
+            'open': f'r/order/{po.pk}'}
+
+
+def a_po_secret(o, request, f):
+    from AISettings.service import encrypt_key
+    o.secret_enc = encrypt_key(f.s('secret'))
+    o.save(update_fields=['secret_enc'])
+    return {'message': 'The shared secret is saved (encrypted).'}
+
+
+def punchout_check(o, request, old):
+    # v1.101.2 the catalogue address is a web address
+    if o.url and not o.url.lower().startswith(('http://', 'https://')):
+        raise AppError('The catalogue address is a web address (https://…).', 'url')
+
+
+R(Reg('punchout', PunchoutCatalog, 'Punch-out catalogue', 'Punch-out catalogues', 'Setup', cols=('name', 'supplier', 'url', 'is_active'), check=punchout_check,
+      form=('name', 'supplier', 'url', 'from_domain', 'from_identity', 'to_identity', 'is_active'), manage=MGR, view=ALL, search=('name', 'supplier__name'),
+      filters=('is_active',), title='name', subtitle='supplier', files=False,
+      actions=[Act('secret', 'Shared secret', a_po_secret, lambda o, r: app.any(r, *MGR), fields=(('secret', 'Shared secret', 'text', True),)),
+               Act('start', 'Open the catalogue', a_po_start, lambda o, r: o.is_active and app.any(r, *BUY), style='primary'),
+               Act('cart', 'Bring the cart', a_po_cart, lambda o, r: o.is_active and app.any(r, *BUY), fields=(('cxml', 'The cart (cXML PunchOutOrderMessage)', 'textarea', True),))],
+      help='Shop in the supplier\'s own web catalogue (cXML punch-out): the cart comes back as a draft purchase order with the supplier\'s prices.'))
+
+
+def vmi_extra(o, request):
+    rows = [{'item': r['item'], 'on_hand': float(r['on_hand']), 'on_order': float(r['on_order']), 'min': float(r['min']), 'max': float(r['max']), 'to_send': float(r['to_send'])}
+            for r in PI.vmi_view(o)]
+    return {'tables': [tbl('Stock of the agreement', [('item', 'Item', 'text'), ('on_hand', 'On hand', 'number'), ('on_order', 'On order', 'number'),
+                                                       ('min', 'Minimum', 'number'), ('max', 'Maximum', 'number'), ('to_send', 'To send', 'number')], rows)]}
+
+
+def a_vmi(o, request, f):
+    po = _prun(lambda: PI.vmi_propose(o, request.user))
+    return {'message': f'Replenishment purchase order ({po.get_status_display().lower()}) with {po.lines.count()} line(s).', 'open': f'r/order/{po.pk}'}
+
+
+R(Reg('vmi', VmiAgreement, 'Vendor-managed stock', 'Vendor-managed inventory', 'Setup', cols=('supplier', 'warehouse', 'auto_approve', 'last_proposal', 'is_active'),
+      form=('supplier', 'warehouse', 'items', 'auto_approve', 'is_active'), manage=MGR, view=ALL, search=('supplier__name',), filters=('is_active',), title='supplier',
+      subtitle='warehouse', extra=vmi_extra, files=False,
+      actions=[Act('propose', 'Replenish now', a_vmi, lambda o, r: o.is_active and app.any(r, *BUY), style='primary')],
+      help='The supplier keeps our stock of its items between a minimum and a maximum: it sees the stock in the trade portal and sends its replenishment, '
+           'which becomes a purchase order (approved at once when the agreement says so).'))
+
+
+def a_edi_send(o, request, f):
+    ep = EdiPartner.objects.filter(partner=o.supplier, is_active=True).first()
+    if ep is None:
+        raise AppError(f'{o.supplier} has no EDI set-up (Purchase › Setup › EDI partners).')
+    text = PI.x12_850(o, ep) if ep.standard == 'x12' else PI.edifact_orders(o, ep)
+    import base64 as _b
+    return {'message': f'EDI {"850" if ep.standard == "x12" else "ORDERS"} made for {o.number}.',
+            'download': {'name': f'{o.number}.edi', 'mime': 'application/edi-x12' if ep.standard == 'x12' else 'application/edifact', 'data': _b.b64encode(text.encode()).decode()}}
+
+
+def a_edi_in(o, request, f):
+    text = f.s('message')
+    kind, note = _prun(lambda: PI.x12_in(o, text, request.user) if o.standard == 'x12' else PI.edifact_in(o, text))
+    return {'message': f'{kind}: {note}'}
+
+
+_rpo = app.regs['order']
+_rpo.actions = list(_rpo.actions) + [Act('edi', 'EDI order (850 / ORDERS)', a_edi_send, lambda o, r: o.status in ('approved', 'sent') and app.any(r, *BUY)
+                                         and EdiPartner.objects.filter(partner=o.supplier, is_active=True).exists())]
+R(Reg('edipartner', EdiPartner, 'EDI partner', 'EDI partners', 'Setup', cols=('partner', 'standard', 'our_id', 'their_id', 'control', 'is_active'),
+      form=('partner', 'standard', 'our_id', 'their_id', 'qualifier', 'is_active'), manage=MGR, view=ALL, search=('partner__name', 'their_id'), filters=('standard', 'is_active'),
+      title='partner', files=False, children=(('Messages', 'edimsg', 'partner'),),
+      actions=[Act('read', 'Read a message', a_edi_in, lambda o, r: app.any(r, *BUY), style='primary',
+                   fields=(('message', 'The message (X12 855 / 856 / 810 / 850 or EDIFACT ORDRSP / INVOIC)', 'textarea', True),))],
+      help='Suppliers and customers who trade by EDI: purchase orders go out as X12 850 or EDIFACT ORDERS; acknowledgements, ship notices and invoices come in, '
+           'and a customer\'s 850 becomes a sales quotation.'))
+R(Reg('edimsg', EdiMessage, 'EDI message', 'EDI messages', 'Setup', cols=('created_at', 'partner', 'direction', 'kind', 'reference', 'status', 'note'), form=(),
+      manage=MGR, view=ALL, create='none', child_of='partner', search=('reference', 'kind'), filters=('direction', 'kind', 'status'), title='kind', files=False))
+app.features += [
+    _F('punchout', 'Punch-out catalogues', 'Buying', 'Shop in the supplier\'s web catalogue (cXML); the cart comes back as a purchase order.', regs=('punchout',),
+       in_use=lambda: PunchoutCatalog.objects.count()),
+    _F('vmi', 'Vendor-managed inventory', 'Buying', 'The supplier keeps our stock between a minimum and a maximum through the trade portal.', regs=('vmi',),
+       in_use=lambda: VmiAgreement.objects.count()),
+    _F('edi', 'EDI (X12 / EDIFACT)', 'Buying', 'Orders, acknowledgements, ship notices and invoices by EDI with suppliers and customers.', regs=('edipartner', 'edimsg'),
+       in_use=lambda: EdiPartner.objects.count()),
+]
+app.presets['all'] = ('Everything', tuple(f.key for f in app.features))
+
+
+# ------------------------------------------------------------------ v1.101.2 a simple start (keep this block last)
+# A new company sees purchase orders, receipts, bills and payment terms. Bill-from / pay-to another company, drop-ship to a site, the billing
+# rule per order, split payment terms and invoices from the supplier portal are features (Settings › Features); a company that already uses
+# one keeps it.
+from django.db.models import F as _Fx   # noqa: E402
+
+from zeo.appkit.features import Feature as _F2, counts as _counts   # noqa: E402
+
+app.features += [
+    _F2('pay_to', 'Bill from / pay to another company', 'Billing', 'The bill comes from, and is paid to, a company other than the supplier '
+        '(a distributor, a factoring company).', fields={'order': ('pay_to',)},
+        in_use=_counts(lambda: Order.objects.exclude(pay_to__isnull=True).exclude(pay_to=_Fx('supplier')).count())),
+    _F2('drop_ship', 'Deliver to a site', 'Receiving', 'The supplier delivers to a site or to the customer instead of our warehouse.',
+        fields={'order': ('ship_to_kind', 'ship_to_site')}, in_use=_counts(lambda: Order.objects.exclude(ship_to_kind='warehouse').count())),
+    _F2('bill_rule', 'Billing rule per order', 'Billing', 'Choose on each order whether what is ordered or what is received is billed. '
+        'Off: the rule of Settings for every order.', fields={'order': ('bill_policy',)}, in_use=_counts(lambda: Order.objects.exclude(bill_policy='').count())),
+    _F2('split_terms', 'Split payment terms and early-payment discount', 'Billing', 'A term in instalments and a discount when paid early. '
+        'Off: a term is a number of days.', regs=('term_line',), fields={'payment_term': ('instalments', 'discount_pct', 'discount_days')},
+        in_use=_counts(lambda: _PT.objects.filter(discount_pct__gt=0).count(), lambda: Order.objects.filter(payment_term__instalments__gt=1).count())),
+    _F2('supplier_portal', 'Invoices from the supplier portal', 'Billing', 'Suppliers upload their invoices in the portal; the buyer checks and turns them '
+        'into bills.', regs=('portal_invoice',), in_use=_counts(PortalUpload)),
+]
+for _f in app.features:
+    if _f.key == 'requests':
+        _f.settings = tuple(_f.settings) + ('request_approval',)
+app.presets['all'] = ('Everything', tuple(f.key for f in app.features))
+
+# ------------------------------------------------------------------ v1.105.3 guided workflows (the status moved only by typing it in the form)
+from zeo.appkit.flows import step as _st, steps as _steps   # noqa: E402
+_steps(app, 'asn', [
+    _st('cancel', 'Cancel', 'cancelled', ('expected',), style='danger'),
+])
+
+
+from . import app3  # noqa: E402,F401  v1.105.4 advances, e-invoices received, RFQ links, chasing, letters of credit, WhatsApp

@@ -589,6 +589,8 @@ def report_replacements(schema_name=None):
             new = p['labels'].get(k) or ''
             if new and new != AE_LABELS[k]:
                 pairs.append((AE_LABELS[k], new))
+        if p['labels'].get('wps') and p['labels']['wps'] != AE_LABELS['wps']:   # v1.104.0 "WPS transfer list" → "Salary bank transfer list"
+            pairs.append(('WPS transfer', p['labels']['wps']))
         cur = p['currency']['code']
         if cur and cur != 'AED':
             pairs.append(('AED', cur))
@@ -608,10 +610,27 @@ def localize(text, pairs=None):
     if not pairs:
         return text
     s = text.replace(_PROTECT, '\x00')
-    for a, b in pairs:
-        if a in s:
-            s = re.sub(r'\b' + re.escape(a) + r'\b', b, s) if a[-1].isalnum() and a[0].isalnum() else s.replace(a, b)
+    # v1.104.0 one pass, longest first: a phrase put in is not changed again by a later pair (and a caption already in the company's terms
+    # stays as it is – "Gratuity" gave "Gratuity (Payment of Gratuity (Payment of Gratuity Act) Act)" when the text was localized twice)
+    rx = _localize_rx(pairs)
+    done = [(m.start(), m.end()) for m in rx[1].finditer(s)] if rx[1] is not None else []
+    tbl = dict(pairs)
+    s = rx[0].sub(lambda m: m.group(0) if any(a <= m.start() < b for a, b in done) else tbl.get(m.group(0), m.group(0)), s)
     return s.replace('\x00', _PROTECT).replace('  ', ' ').strip()
+
+
+_RX = {}
+
+
+def _localize_rx(pairs):
+    key = tuple(pairs)
+    if key not in _RX:
+        def part(a):
+            return (r'\b' if a[0].isalnum() else '') + re.escape(a) + (r'\b' if a[-1].isalnum() else '')
+        keys = sorted({a for a, _b in pairs}, key=len, reverse=True)
+        outs = sorted({b for _a, b in pairs if b and b not in dict(pairs)}, key=len, reverse=True)
+        _RX[key] = (re.compile('|'.join(part(a) for a in keys)), re.compile('|'.join(part(b) for b in outs)) if outs else None)
+    return _RX[key]
 
 
 def localize_report(data):
@@ -740,7 +759,7 @@ def apply_defaults(user=None, schema_name=None):
                                           include_weekend=True, include_holiday=True, leave_category=cat, use_common_workflow=False,
                                           include_dashboard=cat in ('annual', 'sick'), created_by=user)
                     if not WF.objects.filter(request_type=t).exists():
-                        wf = WF.objects.create(request_type=t, approval_type='reporting_manager', created_by=user)
+                        wf = WF.objects.create(request_type=t, approval_type=__import__('ZeoAdmin.approval_defaults', fromlist=['x']).new_kind(), created_by=user)   # v1.88.0 (#203) "No approval" in a company with no approval by default
                         wf.branch.set(branches)
                     added.append({'kind': 'Leave type', 'name': name, 'detail': desc})
             # 4. v1.18.0 – UAE: the GPSSA pension deduction of Emirati employees (0 for everybody else)

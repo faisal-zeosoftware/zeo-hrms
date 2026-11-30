@@ -130,7 +130,7 @@ def salary_budget(branch_id=None, department_id=None, months=None, growth_pct=0.
         out.append({'month': f['month'], 'headcount': round(n), 'salary': round(sal, 2), 'overtime': round(ot, 2), 'total': round(sal + ot, 2)})
     return {'current_monthly_gross': round(base, 2), 'employees_with_salary': len(gross), 'average_gross': round(avg, 2), 'overtime_avg': round(ot_avg, 2),
             'actual': list(actual.values()), 'forecast': out, 'annual_forecast': round(sum(r['total'] for r in out) * 12 / max(1, len(out)), 2),
-            'assumptions': [f'Average gross per employee {avg:,.0f} from the active salary structures.', f'Headcount follows the 6-month trend ({hc["notes"][0]})',
+            'assumptions': [f'Average gross per employee {avg:,.0f} from the active salary structures.', 'Headcount follows the 6-month trend.', hc['notes'][0],   # v1.104.0 two sentences, each translated (nested it stayed English in Arabic)
                             f'Overtime average {ot_avg:,.0f}/month over the last processed runs' + (f', trending {ot_slope:+,.0f}/month' if ot_slope else '') + '.',
                             *( [f'Planned growth {growth_pct:g}% per year.'] if growth_pct else []), *( [f'Increment {increment_pct:g}% from {increment_month}.'] if increment_pct else [])]}
 

@@ -71,8 +71,40 @@ def emp_name(e):
     return f'{n} ({e.emp_code})'
 
 
+import threading as _threading
+_PRE = _threading.local()   # v1.105.2 a report of many employees reads the salary lines, schemes and payslips once (cost_preload)
+
+
 def salary_rows(e):
-    return list(M('PayrollManagement', 'EmployeeSalaryStructure').objects.filter(employee_id=e.pk, is_active=True).select_related('component'))
+    pre = getattr(_PRE, 'data', None)
+    if pre is not None and e.pk in pre['rows']:
+        return list(pre['rows'][e.pk])
+    return list(M('PayrollManagement', 'EmployeeSalaryStructure').objects.filter(employee_id=e.pk, is_active=True).select_related('component').order_by('id'))
+
+
+class cost_preload:
+    """with cost_preload(employee_ids): ctc() and salary_rows() of those employees use rows read in three queries (a report of 7,000
+    employees made five queries per employee: 89 s)"""
+    def __init__(self, ids):
+        self.ids = list(ids)
+
+    def __enter__(self):
+        from collections import defaultdict
+        rows, slips = defaultdict(list), defaultdict(list)
+        for r in M('PayrollManagement', 'EmployeeSalaryStructure').objects.filter(employee_id__in=self.ids, is_active=True).select_related('component').order_by('employee_id', 'id'):
+            rows[r.employee_id].append(r)
+        for p in M('PayrollManagement', 'Payslip').objects.filter(employee_id__in=self.ids).exclude(status__iexact='rejected').select_related('payroll_run').order_by('employee_id', 'id'):
+            slips[p.employee_id].append(p)
+        try:
+            from PayrollPlus.statutory import active_schemes
+            schemes = list(active_schemes())
+        except Exception:   # noqa: BLE001
+            schemes = None
+        _PRE.data = {'rows': {i: rows.get(i, []) for i in self.ids}, 'slips': {i: slips.get(i, []) for i in self.ids}, 'schemes': schemes}
+        return self
+
+    def __exit__(self, *a):
+        _PRE.data = None
 
 
 def basic_of(e):
@@ -89,7 +121,8 @@ def gross_of(e):
 
 
 # ------------------------------------------------------------------ the monthly input components
-COMPONENTS = {'ZCOMM': ('Commission', 'commission'), 'ZSVC': ('Service charge share', 'other_allowance'), 'ZRETB': ('Retention bonus', 'bonus')}
+COMPONENTS = {'ZCOMM': ('Commission', 'commission'), 'ZSVC': ('Service charge share', 'other_allowance'), 'ZRETB': ('Retention bonus', 'bonus'),
+              'ZPIECE': ('Piece rate and production incentive', 'bonus')}   # v1.93.0 (#166) from Manufacturing
 
 
 def component(code):
@@ -562,8 +595,9 @@ def ctc(e):
     extra = []
     try:   # employer statutory contributions (GPSSA, ILOE paid by the company …)
         from PayrollPlus.statutory import active_schemes, compute
-        for s in active_schemes():
-            _b, _emp, er = compute(s, e)
+        pre = getattr(_PRE, 'data', None)
+        for s in (pre['schemes'] if pre is not None and pre.get('schemes') is not None else active_schemes()):
+            _b, _emp, er = compute(s, e, rows=rows) if pre is not None else compute(s, e)
             if er:
                 extra.append({'label': tr('{0} (employer)', s.name), 'month': float(er), 'year': float(er * 12)})
     except Exception:   # noqa: BLE001
@@ -586,7 +620,9 @@ def ctc(e):
     since = date(today.year - 1, today.month, 1)
     act_g = act_n = ZERO
     n = 0
-    for p in PS.objects.filter(employee_id=e.pk).exclude(status__iexact='rejected').select_related('payroll_run'):
+    pre = getattr(_PRE, 'data', None)
+    for p in (pre['slips'][e.pk] if pre is not None and e.pk in pre['slips'] else
+              PS.objects.filter(employee_id=e.pk).exclude(status__iexact='rejected').select_related('payroll_run')):
         pr = p.payroll_run
         if pr and date(pr.year, pr.month, 1) >= since:
             act_g += q2(getattr(p, 'gross_salary', 0) or 0)

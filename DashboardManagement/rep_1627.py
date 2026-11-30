@@ -194,6 +194,14 @@ INPUT_VARS = [('days_without_pay', 'Days without pay'), ('unpaid_leave_days', 'U
 
 def r_payroll_inputs(run):
     """the figures of one payroll month (the month of the period's start)"""
+    # v1.105.2 with the payroll run's memo (shift plan, weekends, holidays, attendance settings read once): 7,000 employees did not
+    # answer in 10 minutes – the settings were read again for every employee and day
+    from PayrollManagement.perf import payroll_cache
+    with payroll_cache():
+        return _r_payroll_inputs(run)
+
+
+def _r_payroll_inputs(run):
     R = _R()
     from PayrollManagement.signals import get_formula_variables
     from PayrollPlus import monthly_inputs as MI
@@ -682,7 +690,7 @@ def r_salary_bands(run):
     cols = R.EMP_COLS + [('grade', 'Grade', 'text'), ('band_min', 'Band minimum (AED)', 'number'), ('band_mid', 'Band midpoint (AED)', 'number'),
                          ('band_max', 'Band maximum (AED)', 'number'), ('basic', 'Basic (AED)', 'number'), ('salary', 'Monthly salary (AED)', 'number'),
                          ('compa', 'Compa-ratio', 'number'), ('penetration', 'Range penetration %', 'number'), ('position', 'Position', 'text')]
-    return cols, rows, {'notes': ['Monthly salary = the fixed earnings of the salary structure (as the grade\'s minimum and maximum, Settings › Grades). '
+    return cols, rows, {'notes': ['Monthly salary = the fixed earnings of the salary template (as the grade\'s minimum and maximum, Settings › Grades). '
                                   'Compa-ratio = salary ÷ band midpoint (1.00 = the middle); range penetration = where the salary sits from minimum (0 %) '
                                   'to maximum (100 %). The grade comes from the employee\'s organisation details or job position.']}
 

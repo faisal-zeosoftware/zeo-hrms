@@ -27,7 +27,9 @@ class company(TenantMixin):
         ('OG', 'Oil and gas'),                      # v1.21.0 (HSE oil and gas pack)
         ('PM', 'Property management'),              # v1.21.0 (CRM / Property / Maintenance property pack)
         ('RET', 'Retail'),
-        ('OTH', 'General'),                         # v1.21.0: was "Other" – the apps use their general setup
+        # v1.105.4 the kinds of business of the new-company form that had no industry type (the apps already read these codes)
+        ('TRD', 'Trading and distribution'), ('FNB', 'Restaurant and café'), ('AUT', 'Garage and workshop'), ('SRV', 'Services and consulting'),
+        ('OTH', 'General / other'),                 # v1.21.0: was "Other" – the apps use their general setup; v1.105.4 any industry not listed
         # v1.67.13 (service): the service industries of the Master SOP (choices only – the column is text, no migration)
         ('HVAC', 'HVAC and air conditioning'), ('MEP', 'MEP contractors'), ('FIRE', 'Fire and safety'),
         ('CCTV', 'CCTV and security systems'), ('LIFT', 'Elevators and escalators'), ('MEDEQ', 'Medical equipment'),

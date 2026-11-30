@@ -127,7 +127,7 @@ def copy_setup(new, source=None, user=None):
                 nw = _clone(w, request_type=nt)
                 nw.branch.set([new])
             if not WF.objects.filter(request_type=nt).exists():   # every leave type needs a workflow
-                nw = WF.objects.create(request_type=nt, approval_type='reporting_manager', created_by=user)
+                nw = WF.objects.create(request_type=nt, approval_type=__import__('ZeoAdmin.approval_defaults', fromlist=['x']).new_kind(), created_by=user)   # v1.88.0 (#203) "No approval" in a company with no approval by default
                 nw.branch.set([new])
         done['leave_types'] = made
         # payroll

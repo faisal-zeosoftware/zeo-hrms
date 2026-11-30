@@ -20,4 +20,7 @@ urlpatterns = [
     path('api/branding/file/<str:kind>/', V.BrandingImageView.as_view()),
     path('api/print/<str:doc_type>/<int:pk>/', V.PrintView.as_view()),
     path('api/printable/', V.PrintableView.as_view()),   # v1.67.7 (admin) the Print buttons
+    path('api/copy/', V.CopyView.as_view()),   # v1.103.0
+    path('api/ask/', V.AskView.as_view()),
+    path('api/partners/', V.PartnersView.as_view()),
 ]

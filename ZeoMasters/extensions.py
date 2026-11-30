@@ -194,6 +194,9 @@ def attach(app):
     from zeo.appkit.engine import AppError
 
     app.option('partners', active_partners, partner_label, ('name', 'number', 'mobile', 'email', 'tax_id', 'id_number'), Partner)
+    from .models import PartnerAddress   # v1.89.0 (#196) Bill to / Ship to addresses on the documents of every app
+    app.option('partner-addresses', lambda: PartnerAddress.objects.filter(is_active=True).select_related('partner'), lambda x: f'{x.partner} – {x}',
+               ('label', 'city', 'address', 'street', 'partner__name'), PartnerAddress)
     for ext in PT.EXTS:
         if ext.app != app.slug or ext.reg not in app.regs:
             continue

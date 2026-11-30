@@ -37,21 +37,38 @@ APPS = [
     ('purchase', 'ZeoPurchase', 'Purchase', 'shopping_cart', 'Purchase requests, requests for quotation, purchase orders with approvals, receipts, supplier bills with the three-way match and supplier returns', 'kit', '/main-sidebar/zeo-purchase/home'),   # v1.78.0
     ('inventory', 'ZeoInventory', 'Inventory', 'warehouse', 'Warehouses, stock documents, costing (average, FIFO, standard, lot, serial), landed cost, stock journals and the closing stock JV', 'kit', '/main-sidebar/zeo-inventory/home'),   # v1.75.0
     ('manufacturing', 'ZeoMfg', 'Manufacturing', 'precision_manufacturing', 'Bills of materials, production orders, work centres and operations, issue and output through Inventory, production costs and variances, planning', 'kit', '/main-sidebar/zeo-manufacturing/home'),   # v1.79.0
+    ('garage', 'ZeoGarage', 'Garage', 'car_repair', 'Workshop management: vehicles, appointments, job cards from check-in to delivery, digital inspection, estimates with customer approval, technicians and bays with time clocks, parts, insurance claims, invoices, service reminders and WhatsApp', 'kit', '/main-sidebar/zeo-garage/home'),   # v1.83.0
+    ('jobcosting', 'ZeoJobCost', 'Job Costing', 'request_quote', 'Estimates with cost lines and price parts, jobs on the shared projects, budgets by work package and category with control and transfers, the job cost ledger, billing, retention, revenue and contracts', 'kit', '/main-sidebar/zeo-job-costing/home'),   # v1.94.0
+    ('pos', 'ZeoPOS', 'POS', 'point_of_sale', 'Point of sale for retail, food and beverage and service counters: stores and registers, five layouts and five themes in English and Arabic, shifts with X and Z reports, cash count, UAE VAT receipts, returns, gift cards, offline selling, restaurant tables and kitchen screens, promotions and loyalty', 'kit', '/main-sidebar/zeo-pos/home'),   # v1.94.0
     ('projects', 'ZeoProjects', 'Projects', 'account_tree', 'Support tickets with SLA, customers and AMC contracts, project delivery', 'core', '/main-sidebar/zeo-projects/dashboard'),
     ('crm', 'ZeoCRM', 'CRM', 'handshake', 'Leads, accounts, contacts, pipelines, opportunities, quotations, sales orders, targets and forecast', 'kit', '/main-sidebar/zeo-crm/home'),
     ('property', 'ZeoProperty', 'Property', 'apartment', 'Buildings, units, owners, leases, sales, billing, cheques and portals', 'kit', '/main-sidebar/zeo-property/home'),
     ('maintenance', 'ZeoMaintenance', 'Maintenance', 'build', 'Work orders, quotes, preventive plans, assets and inspections', 'kit', '/main-sidebar/zeo-maintenance/home'),
     ('assets', 'ZeoAssets', 'Asset Management', 'inventory_2', 'Asset register shared with HR, QR labels and scanning, check-out, reservations, physical counts and depreciation', 'kit', '/main-sidebar/zeo-assets/home'),
     ('hse', 'ZeoHSE', 'HSE', 'health_and_safety', 'Risk, permits to work, incidents, inspections, audits and corrective actions', 'hse', '/main-sidebar/zeo-hse/home'),
+    # v1.105.0 Documents is an app of its own (was a page of My work): a company can use only Documents; with HR, Projects, Property … their
+    # records get their folders. Companies made before 1.105.0 keep it on (no state row = active), a new company has it when chosen.
+    ('documents', 'ZeoDocs', 'Documents', 'folder_copy', 'Document management: one folder tree with rights, numbering, versions and the approval workflow, expiry and renewal, correspondence registers, checklists, upload and share links, templates and e-signature', 'core', '/main-sidebar/documents'),
     ('hrms', 'EmpManagement', 'HR', 'groups', 'People, leave, attendance, documents, letters, self service, expenses, assets and talent', 'core', '/main-sidebar/home'),
     # v1.23.0: Payroll is its own app; with HR it is the same menu as ZEO HRMS before
     ('payroll', 'PayrollManagement', 'Payroll', 'payments', 'Salaries, payslips, WPS, gratuity, loans and final settlement', 'core', '/main-sidebar/salary-options/pay-roll'),
     ('people', 'ZeoPeople', 'People', 'diversity_3', 'Part of HRMS (v1.38.1): benefits, e-signature, forms, surveys, recognition and rewards, chat, 360° reviews and development plans – switch off to hide these HR pages', 'kit', '/main-sidebar/zeo-people/home'),
 ]
 KEYS = [a[0] for a in APPS]
-KIT_KEYS = ('crm', 'property', 'maintenance', 'assets', 'people', 'inventory', 'accounting', 'sales', 'purchase', 'manufacturing')   # apps on the app kit (zeo.appkit)
-CORE = ('hrms', 'projects', 'payroll')   # state in ZeoApps.AppState
+KIT_KEYS = ('crm', 'property', 'maintenance', 'assets', 'people', 'inventory', 'accounting', 'sales', 'purchase', 'manufacturing', 'garage', 'pos', 'jobcosting')   # apps on the app kit (zeo.appkit)
+CORE = ('hrms', 'projects', 'payroll', 'documents')   # state in ZeoApps.AppState (v1.105.0 Documents)
 BY_KEY = {a[0]: a for a in APPS}
+# v1.105.6: the apps made for one industry are shown together as "Industry apps" (app switcher, Settings › Apps, sign-up, console)
+INDUSTRY_APPS = ('property', 'garage', 'hse')
+GROUPS = (('business', 'Business apps'), ('industry', 'Industry apps'), ('hr', 'HR and payroll'))
+
+
+def group_of(key):
+    if key in INDUSTRY_APPS:
+        return 'industry'
+    if key in ('hrms', 'payroll', 'people'):
+        return 'hr'
+    return 'business'
 BY_LABEL = {a[1]: a[0] for a in APPS}
 
 # v1.67.3 (apps) what every app needs besides the company core (Odoo-style "depends"). Asset Management works on the shared asset
@@ -69,11 +86,15 @@ DEPENDS = {
     'assets': [],
     'people': ['hrms'],
     'hse': [],
+    'documents': [],   # v1.105.0 works alone; the folders of employees, projects, partners … appear when those apps are on
     'inventory': [],   # v1.75.0 items and partners are the company core
     'accounting': [],   # v1.76.0 partners, items and payment terms are the company core
     'sales': [],   # v1.77.0 works alone; deliveries with Inventory, invoices with Accounting when they are on
     'purchase': [],   # v1.78.0 works alone; receipts with Inventory, bills with Accounting when they are on
     'manufacturing': ['inventory'],   # v1.79.0 the materials and the output are stock
+    'jobcosting': ['projects'],   # v1.94.0 a job is a ZEO project
+    'garage': [],   # v1.83.0 works alone; parts with Inventory, requests with Purchase, invoices with Accounting, technicians from HR when they are on
+    'pos': ['inventory'],   # v1.94.0 a store sells from an Inventory warehouse; journals with Accounting, credit with Sales, commission with Payroll when they are on
 }
 CORE_TEXT = ('Always on, not an app: company, branches, departments, designations, users and rights, business partners, items, '
              'locations and the employee directory.')
@@ -232,7 +253,14 @@ def industries_of(key):
         return list(INDUSTRIES), INDUSTRY_FROM_COMPANY.get(code, 'general')
     if key in KIT_KEYS:
         a = kit(key)
-        return [(c, a.packs[c]['label']) for c in a.packs], a.industry_from_company.get(code, 'general')
+        from zeo.appkit.packs import pick
+        return [(c, a.packs[c]['label']) for c in a.packs], pick(a, code)
+    if key == 'documents':   # v1.105.0 the Document Center industry packs (General + the HSE industry keys)
+        from ZeoDocs.packs import packs
+        from ZeoHSE.models import INDUSTRY_FROM_COMPANY
+        ps = packs()
+        sug = INDUSTRY_FROM_COMPANY.get(code, 'general')
+        return [(k, v['label']) for k, v in ps.items()], (sug if sug in ps else 'general')
     if key == 'projects':   # v1.67.13 (service): the service industries of the Projects packs
         from ZeoProjects.packs import FROM_COMPANY, INDUSTRIES
         return list(INDUSTRIES), FROM_COMPANY.get(code, 'general')
@@ -243,6 +271,7 @@ def industries_of(key):
 def state(key):
     t = BY_KEY[key]
     out = {'key': key, 'label': t[1], 'title': t[2], 'icon': t[3], 'description': t[4], 'kind': t[5], 'page': t[6],
+           'group': group_of(key), 'group_label': dict(GROUPS)[group_of(key)],   # v1.105.6
            'installed': installed(key), 'active': False, 'industry': '', 'industry_label': '', 'industry_source': '',
            'activated_at': None, 'activated_by': ''}
     if not out['installed']:
@@ -277,6 +306,16 @@ def state(key):
     nb = needed_by_active(key) if out['active'] else []
     out['needed_by'] = [{'key': d, 'title': BY_KEY[d][2]} for d in nb]
     out['needed_message'] = needs_message(key, nb) if nb else ''
+    if not out['active']:   # v1.102.0 the apps that complete it, and the work done before it (activated later)
+        try:
+            from . import activation as AC
+            act = [k for k in KEYS if k != key and is_active(k)]
+            out['recommends'] = AC.recommends(key, act + [d['key'] for d in out['brings']])
+            out['history'] = AC.history(key)
+            a_ = kit(key) if key in KIT_KEYS else None
+            out['has_features'] = bool(getattr(a_, 'features', None))
+        except Exception:   # noqa: BLE001
+            log.exception('activation hints for %s', key)
     if out['active']:   # v1.67.6 (setup) item 5: the app's setup wizard (HR and Payroll: the setup guide)
         try:
             from .appsetup import APPS_WITH_WIZARD, state as _setup
@@ -340,7 +379,7 @@ def links_of(key):
 
 
 # ------------------------------------------------------------------ role groups (Settings → Permission groups)
-ROLE_PREFIX = {'projects': 'Projects – ', 'crm': 'CRM – ', 'property': 'Property – ', 'maintenance': 'Maintenance – ', 'assets': 'Asset Management – ', 'people': 'People – ', 'hse': 'HSE – ', 'inventory': 'Inventory – ', 'accounting': 'Accounting – ', 'sales': 'Sales – ', 'purchase': 'Purchase – ', 'manufacturing': 'Manufacturing – '}
+ROLE_PREFIX = {'documents': 'Documents – ', 'projects': 'Projects – ', 'crm': 'CRM – ', 'property': 'Property – ', 'maintenance': 'Maintenance – ', 'assets': 'Asset Management – ', 'people': 'People – ', 'hse': 'HSE – ', 'inventory': 'Inventory – ', 'accounting': 'Accounting – ', 'sales': 'Sales – ', 'purchase': 'Purchase – ', 'manufacturing': 'Manufacturing – ', 'garage': 'Garage – ', 'pos': 'POS – ', 'jobcosting': 'Job Costing – '}
 
 
 # v1.67.19 (apps): which app a Django app's records belong to (not listed: the company core – shared by every app)
@@ -348,9 +387,9 @@ APP_OF_LABEL = {**{k: 'hrms' for k in ('EmpManagement', 'calendars', 'LeavePolic
                                        'ExpenseManagement', 'PerformanceManagement', 'RecruitmentManagement', 'LearningManagement',
                                        'LearningPlus', 'EmployeeProfile', 'SelfService', 'ZeoHR')},
                 'PayrollManagement': 'payroll', 'PayrollPlus': 'payroll',
-                'ZeoProjects': 'projects', 'ProjectManagement': 'projects', 'ProjectControl': 'projects',
+                'ZeoProjects': 'projects', 'ProjectManagement': 'projects', 'ProjectControl': 'projects', 'ZeoDocs': 'documents',
                 'ZeoCRM': 'crm', 'ZeoProperty': 'property', 'ZeoMaintenance': 'maintenance', 'ZeoAssets': 'assets',
-                'ZeoPeople': 'people', 'ZeoHSE': 'hse', 'ZeoInventory': 'inventory', 'ZeoLedger': 'accounting', 'ZeoSales': 'sales', 'ZeoPurchase': 'purchase', 'ZeoMfg': 'manufacturing'}
+                'ZeoPeople': 'people', 'ZeoHSE': 'hse', 'ZeoInventory': 'inventory', 'ZeoLedger': 'accounting', 'ZeoSales': 'sales', 'ZeoPurchase': 'purchase', 'ZeoMfg': 'manufacturing', 'ZeoGarage': 'garage', 'ZeoPOS': 'pos', 'ZeoJobCost': 'jobcosting'}
 # models of the core apps that belong to one app
 APP_OF_MODEL = {'OrganisationManager.assetapproval': 'hrms', 'OrganisationManager.assetapprovallevel': 'hrms',
                 'OrganisationManager.assetrequest': 'hrms', 'OrganisationManager.companypolicy': 'hrms', 'OrganisationManager.assetemailtemplate': 'hrms',
@@ -430,6 +469,11 @@ def make_roles(key):
     if key == 'projects':
         from ZeoProjects.management.commands.zeoprojects_setup import Command
         return Command().roles()
+    if key == 'documents':   # v1.105.0 "Documents – Administrator" (configure: categories, workflows, all folders), "Documents – Correspondence clerk"
+        from zeo.appkit.command import make_roles as mk
+        import types
+        return mk(types.SimpleNamespace(title='Documents', roles=[('manage_dms', 'Administrator'), ('manage_correspondence', 'Correspondence clerk')],
+                                        label='ZeoDocs', code=lambda k: k))
     if key == 'hrms':
         # v1.62.0: HR operations (part of HR) and Business partners (shared by every app) are on the app kit too, but they are
         # not apps of their own here – their role groups were never made, so the checklist roles could not be given to users
@@ -538,6 +582,16 @@ def activate(key, industry=None, user=None):
                         added = {'payroll_defaults': r}
                 except Exception:
                     log.exception('Payroll defaults when Payroll is activated')
+            if key == 'documents':   # v1.105.0 the industry pack of the Document Center (categories, checklists, templates – adds only)
+                try:
+                    from ZeoDocs.packs import install as _dinstall
+                    from ZeoDocs.services import Who as _Who
+                    r = _dinstall(_Who(user=user), ind)
+                    n = sum(len(v) for v in (r or {}).values() if isinstance(v, list))
+                    if n:
+                        added = {'defaults': n}
+                except Exception:
+                    log.exception('Documents pack')
             if key == 'projects':   # v1.67.13 (service): the main industry's pack (IT = the setup of v1.22.0, General, …)
                 try:
                     from ZeoProjects.packs import install as _pinstall
@@ -649,6 +703,11 @@ def deactivate(key, user=None):
     if nb:
         raise AppsError(tr_('{0} cannot be switched off: {1} Switch off {2} first.', tr_(BY_KEY[key][2]), needs_message(key, nb),
                             ', '.join(tr_(BY_KEY[k][2]) for k in nb)), 409)
+    from .activation import impact   # v1.102.0 refused while its documents wait to be posted or sent
+    imp = impact(key)
+    if imp['refused']:
+        raise AppsError(tr_('{0} cannot be switched off yet: {1}.', tr_(BY_KEY[key][2]),
+                            '; '.join(f"{w['count']} {tr_(w['what'])} ({tr_(w['fix'])})" for w in imp['waiting'])), 409)
     with transaction.atomic():
         if key in CORE:
             from .models import AppState
@@ -683,7 +742,7 @@ def set_core_default(keys, industry=''):
         s = AppState.objects.filter(app=k).first() or AppState(app=k)
         s.active = k in keys
         s.industry, s.industry_source = industry or '', 'company'
-        if s.active and not s.activated_at:
+        if s.active and not s.activated_at and k != 'documents':   # v1.105.0 Documents is activated next (its pack and its setup wizard)
             s.activated_at = timezone.now()
         s.save()
 
@@ -692,6 +751,18 @@ def setup_new_company(tenant, keys, user=None, progress=None):
     """Company creation: the apps ticked on the form (at least one). HRMS / Projects on or off; CRM, Property, Maintenance and
     HSE activated with the industry that matches the company industry type (it can be changed later in Settings → Apps)."""
     from django_tenants.utils import schema_context
+    # v1.105.4 the sub-industry of the form comes as "sub:<code>" among the apps; a service trade (HVAC, MEP …) becomes the company's industry
+    sub = next((str(k)[4:] for k in (keys or []) if str(k).startswith('sub:')), '')
+    coa = next((str(k)[4:] for k in (keys or []) if str(k).startswith('coa:')), 'standard')   # v1.105.4 standard chart, or only what the settings need
+    main = getattr(tenant, 'industry_type', '') or ''
+    from .starter import SERVICE_CODES, sub_plan
+    if main == 'SRV' and sub in SERVICE_CODES:
+        try:
+            type(tenant).objects.filter(pk=tenant.pk).update(industry_type=sub)
+            tenant.industry_type = sub
+        except Exception:
+            log.exception('service industry of %s', tenant.schema_name)
+    sub_packs = sub_plan(main, sub)[0] if sub else {}
     # v1.67.3 (apps): the apps chosen and what they need – HR only when chosen or needed (Payroll, People); none chosen = HR
     keys = with_deps([k for k in (keys or []) if k in BY_KEY]) or ['hrms']
     done, failed = [], {}
@@ -703,6 +774,12 @@ def setup_new_company(tenant, keys, user=None, progress=None):
             to_no_approval()
         except Exception:
             log.exception('HR features of %s', tenant.schema_name)
+        try:   # v1.88.0 (#203, user's rule): no approval by default – every chain ZEO makes is "No approval", the approval switches of the
+            # other apps start off (CRM enquiries, asset audits, benefits, project tickets, HSE contractors, purchase requests …)
+            from ZeoAdmin.approval_defaults import new_company as _no_approvals
+            _no_approvals()
+        except Exception:
+            log.exception('no approvals by default for %s', tenant.schema_name)
         try:   # v1.79.5: a new company sends no e-mails until an administrator switches them on (Settings › E-mail configuration)
             from .models import CompanyOption
             CompanyOption.objects.update_or_create(key='company_email', defaults={'value': {'on': False}})
@@ -765,6 +842,8 @@ def setup_new_company(tenant, keys, user=None, progress=None):
                         from .models import AppState
                         st = AppState.objects.filter(app='projects').first()
                         pind = st.industry if st is not None and st.industry in LABELS else FROM_COMPANY.get(company_industry()[0], 'general')
+                        if sub_packs.get('projects') in LABELS:   # v1.105.4 the sub-industry's pack (fit-out, MEP)
+                            pind = sub_packs['projects']
                         _pinstall(pind, user, main=True)
                         if st is not None and st.industry != pind:
                             st.industry = pind
@@ -779,7 +858,7 @@ def setup_new_company(tenant, keys, user=None, progress=None):
                 done.append(k)
                 continue
             try:
-                activate(k, None, user)
+                activate(k, sub_packs.get(k), user)   # v1.105.4 the sub-industry's pack, else the one of the industry type
                 done.append(k)
             except Exception as e:   # the company is made anyway; the app can be activated in Settings → Apps
                 log.exception('activate %s for %s', k, tenant.schema_name)
@@ -804,6 +883,22 @@ def setup_new_company(tenant, keys, user=None, progress=None):
             _print_seed()
         except Exception:
             log.exception('print templates of %s', tenant.schema_name)
+        try:   # v1.105.4 the very basic features of the company's kind of business (trading: returns, units, PDC …) – the rest stays off
+            from .starter import apply_sub as _starter
+            _starter(main, sub, done, user)   # the business (main industry) and its sub-industry
+        except Exception:
+            log.exception('starter features of %s', tenant.schema_name)
+        if coa == 'minimal' and 'accounting' in done:
+            try:   # v1.105.4 only the accounts the settings and the chosen apps need – the company renames and adds the rest
+                from .coa import make_minimal
+                make_minimal(done)
+            except Exception:
+                log.exception('minimal chart of %s', tenant.schema_name)
+        try:   # v1.105.4 the rules of the company's country in its apps (VAT registered and period, emirate, financial year, Property, Job Costing)
+            from .countrydefaults import apply as _country
+            _country(tenant, done)
+        except Exception:
+            log.exception('country defaults of %s', tenant.schema_name)
     return done, failed
 
 

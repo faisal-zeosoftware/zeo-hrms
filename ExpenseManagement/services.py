@@ -23,7 +23,7 @@ log = logging.getLogger(__name__)
 M = apps.get_model
 TWO = Decimal('0.01')
 DEFAULT_ROLES = ['reporting_manager', 'branch_hr']
-ROLE_LABELS = {'functional_manager': 'Functional (dotted-line) manager', 'reporting_manager': 'Reporting manager', 'manager_of_manager': "Manager's manager", 'branch_hr': 'Branch HR / finance',
+ROLE_LABELS = {'none': 'No approval (approved when submitted)', 'functional_manager': 'Functional (dotted-line) manager', 'reporting_manager': 'Reporting manager', 'manager_of_manager': "Manager's manager", 'branch_hr': 'Branch HR / finance',
                'department_head': 'Department head', 'company_hr': 'Company HR', 'admin': 'Company admin'}
 # currencies pegged to the US dollar – used when no exchange rate is given
 PEGGED_AED = {'AED': Decimal('1'), 'USD': Decimal('3.6725'), 'SAR': Decimal('0.979333'), 'QAR': Decimal('1.008929'),
@@ -433,10 +433,28 @@ def submit_report(report, user):
     report.submitted_at = timezone.now()
     report.save(update_fields=['policy', 'round', 'status', 'submitted_at', 'updated_at'])
     apply_advances(report)
-    start_approvals(report, emp, pol.roles() if pol else DEFAULT_ROLES)
+    roles = pol.roles() if pol else _no_policy_roles()
+    if roles == ['none']:   # v1.88.0 (#203): no approval – approved as submitted
+        report.status, report.approved_at = 'approved', timezone.now()
+        report.save(update_fields=['status', 'approved_at', 'updated_at'])
+        report.expenses.update(status='approved')
+        _settle_advances(report)
+        report.refresh_from_db()
+        return report
+    start_approvals(report, emp, roles)
     report.expenses.update(status='submitted')
     report.refresh_from_db()
     return report
+
+
+def _no_policy_roles():
+    try:   # v1.88.0 (#203)
+        from ZeoAdmin.approval_defaults import no_approval_mode
+        if no_approval_mode():
+            return ['none']
+    except Exception:   # noqa: BLE001
+        pass
+    return DEFAULT_ROLES
 
 
 @transaction.atomic
@@ -613,7 +631,17 @@ def submit_trip(trip, user):
         raise ExpenseError(tr('The trip ends before it starts.'))
     emp = employee(trip.employee_id)
     pol = policy_for(emp)
-    start_approvals(trip, emp, pol.roles() if pol else DEFAULT_ROLES)
+    roles = pol.roles() if pol else _no_policy_roles()
+    if roles == ['none']:   # v1.88.0 (#203): no approval – approved as submitted (the advance as the last approver would make it)
+        trip.status = 'approved'
+        trip.save(update_fields=['status'])
+        if trip.advance_requested and trip.advance_requested > 0 and not trip.advances.exists():
+            ExpenseAdvance.objects.create(number=next_number(ExpenseAdvance, 'ADV'), employee_id=trip.employee_id, branch_id=trip.branch_id,
+                                          trip=trip, amount=trip.advance_requested, date=_zt_today(), purpose=f'Trip {trip.number}: {trip.purpose}'[:200],
+                                          status='approved', approved_by_id=user.pk, created_by_id=user.pk)
+        trip_approved(trip, user)
+        return trip
+    start_approvals(trip, emp, roles)
     trip.status = 'submitted'
     trip.save(update_fields=['status'])
     return trip

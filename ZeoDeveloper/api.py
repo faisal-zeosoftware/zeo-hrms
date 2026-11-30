@@ -390,8 +390,9 @@ GENDER = {'M': 'Male', 'F': 'Female', 'O': 'Other'}
 
 class EmployeeProxy(SafeObject):
     zeo_label = 'employee'
-    zeo_public = frozenset({'id', 'code', 'name', 'first_name', 'last_name', 'gender', 'category', 'designation', 'department', 'branch', 'branch_id',
-                            'email', 'mobile', 'joining_date', 'nationality', 'is_active', 'user_id'})
+    FIELDS = frozenset({'id', 'code', 'name', 'first_name', 'last_name', 'gender', 'category', 'designation', 'department', 'branch', 'branch_id',
+                        'email', 'mobile', 'joining_date', 'nationality', 'is_active', 'user_id'})
+    zeo_public = FIELDS | {'get'}
 
     def __init__(self, e):
         self.id = e.pk
@@ -415,8 +416,18 @@ class EmployeeProxy(SafeObject):
     def zeo_text(self):
         return f'{self.name} ({self.code})'
 
+    def zeo_getitem(self, key):
+        """v1.80.6 (#218): e["code"] reads like a record of a module or an app (e.code works too)."""
+        if key not in self.FIELDS:
+            raise KeyError(key)
+        return getattr(self, key)
+
+    def get(self, key, default=None):
+        v = getattr(self, key, None) if key in self.FIELDS else None
+        return default if v in (None, '') else v
+
     def plain(self):
-        return {k: getattr(self, k) for k in self.zeo_public}
+        return {k: getattr(self, k) for k in self.FIELDS}
 
 
 class EmployeesAPI(SafeObject):
@@ -588,6 +599,11 @@ class ApiInfo(SafeObject):
         self.user_name = (ctx.user.get_full_name() or ctx.user.username) if ctx.user else ''
 
 
+def _local_now():
+    from zeo.tz import now as _zn
+    return _zn()
+
+
 def _local_today():
     from .formulas import _today
     return _today()
@@ -613,7 +629,7 @@ def globals_for(ctx, record=None, trigger=None, app_record=None):
     g = {
         'records': RecordsAPI(ctx), 'employees': EmployeesAPI(ctx), 'actions': acts, 'http': HttpAPI(ctx), 'api': ApiInfo(ctx),
         'send_email': SafeFunction(acts.send_email, 'send_email'), 'notify': SafeFunction(acts.notify, 'notify'),
-        'today': SafeFunction(_local_today, 'today'), 'now': SafeFunction(lambda: timezone.localtime(), 'now'),
+        'today': SafeFunction(_local_today, 'today'), 'now': SafeFunction(lambda: _local_now(), 'now'),   # v1.80.6 the company's / user's time, not the server's
         'add_days': SafeFunction(lambda d, n: F._date(d) + datetime.timedelta(days=int(n)), 'add_days'),
         'add_months': SafeFunction(F.add_months, 'add_months'),
         'days_between': SafeFunction(lambda a, b: (F._date(b) - F._date(a)).days, 'days_between'),

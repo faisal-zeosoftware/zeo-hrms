@@ -10,8 +10,10 @@ from django.conf import settings
 from django.db import models
 from django.utils import timezone
 
-APP_KEYS = ['payroll', 'projects', 'crm', 'property', 'maintenance', 'assets', 'hse', 'inventory', 'accounting', 'sales', 'purchase', 'manufacturing']      # paid apps
-FREE_APPS = ['hrms']                                                             # HR: free with any app
+APP_KEYS = ['payroll', 'projects', 'crm', 'property', 'maintenance', 'assets', 'hse', 'inventory', 'accounting', 'sales', 'purchase', 'manufacturing',
+            'garage', 'pos', 'jobcosting']      # paid apps (v1.105.6: + Garage, POS, Job Costing)
+INDUSTRY_APPS = ['property', 'garage', 'hse']   # v1.105.6: shown together as "Industry apps"
+FREE_APPS = ['hrms', 'documents']                                                # HR: free with any app; v1.105.6 Documents free too
 HOSTING = [('shared', 'Shared cloud'), ('own', 'Own database'), ('enterprise', 'Own servers')]
 
 
@@ -42,7 +44,7 @@ class Plan(models.Model):
 
 
 class Account(models.Model):
-    STATES = [('trial', 'Trial'), ('active', 'Active'), ('suspended', 'Suspended'), ('cancelled', 'Cancelled')]
+    STATES = [('pending', 'Waiting for approval'), ('trial', 'Trial'), ('active', 'Active'), ('suspended', 'Suspended'), ('cancelled', 'Cancelled')]   # v1.105.6 pending
     name = models.CharField(max_length=150)
     owner = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, blank=True, on_delete=models.SET_NULL, related_name='cloud_accounts')
     owner_email = models.EmailField()
@@ -56,6 +58,9 @@ class Account(models.Model):
     trial_ends = models.DateField(null=True, blank=True)
     renews_on = models.DateField(null=True, blank=True)
     grace_days = models.PositiveSmallIntegerField(default=15)
+    # v1.105.7: several companies / databases during the free trial – '' the console's default (Settings), 'many' allowed, 'one' one only
+    trial_companies = models.CharField(max_length=4, blank=True, default='',
+                                       choices=(('', 'Console default'), ('many', 'Allowed'), ('one', 'One company only')))
     # limits: empty = the plan's
     max_employees = models.PositiveIntegerField(null=True, blank=True)
     max_users = models.PositiveIntegerField(null=True, blank=True)
@@ -575,3 +580,65 @@ class CompanyLife(models.Model):
 
     def __str__(self):
         return f'{self.schema_name} ({self.state})'
+
+
+class TrustedSignIn(models.Model):
+    """v1.86.1 – a browser / device, network and country where the user already confirmed a sign-in with the e-mail code. A sign-in
+    from the same device, network and country does not ask for the code again (like Zoho's trusted browsers); a new device, a new
+    network (IP address) or a new country asks for it. Kept 90 days after the last use."""
+    user = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name='trusted_signins')
+    browser = models.CharField(max_length=64, help_text='sha256 of the browser / device id the app keeps')
+    ip = models.CharField(max_length=60, blank=True)
+    country = models.CharField(max_length=2, blank=True, default='')
+    first_at = models.DateTimeField(auto_now_add=True)
+    last_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        ordering = ['-last_at']
+        indexes = [models.Index(fields=['user', 'browser'])]
+
+
+
+# ------------------------------------------------------------------ v1.105.6 sign-up approval (lead check) and the console's settings
+class CloudSettings(models.Model):
+    """The console's own settings (one row): approve each sign-up and each new database before it is made, and where enquiries go."""
+    approval_required = models.BooleanField('new databases need the console\'s approval', default=False,
+                                            help_text='On: a sign-up, a new company, a new database or a copy is a request the console approves first')
+    enquiry_email = models.CharField('enquiry notification e-mails', max_length=300, blank=True, default='',
+                                     help_text='Where the details of each sign-up / request go (comma separated); empty: ZEO_CLOUD_ADMIN_EMAIL')
+    tell_customer = models.BooleanField('e-mail the customer when approved or refused', default=True)
+    copy_trial_days = models.PositiveSmallIntegerField('days a copy of a licensed database works', default=14)
+    # v1.105.7: off (default) – a trial account may create several companies and databases, as before 1.105.6
+    trial_one_company = models.BooleanField('a trial account has one company (database) only', default=False)
+    updated_at = models.DateTimeField(auto_now=True)
+    updated_by = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, blank=True, on_delete=models.SET_NULL, related_name='+')
+
+    @classmethod
+    def get(cls):
+        o = cls.objects.order_by('pk').first()
+        return o or cls.objects.create()
+
+
+class CreationRequest(models.Model):
+    """A sign-up, a new company, a new database or a copy waiting for the console's approval; once approved it is made."""
+    KINDS = [('signup', 'Sign-up (first company)'), ('company', 'New company'), ('database', 'New database'), ('duplicate_db', 'Copy of a database'),
+             ('duplicate_company', 'Copy of a company')]
+    STATUS = [('pending', 'Waiting for approval'), ('approved', 'Approved – being made'), ('done', 'Made'), ('rejected', 'Refused'), ('failed', 'Failed')]
+    account = models.ForeignKey(Account, on_delete=models.CASCADE, related_name='requests')
+    kind = models.CharField(max_length=20, choices=KINDS)
+    status = models.CharField(max_length=10, choices=STATUS, default='pending')
+    payload = models.JSONField(default=dict, blank=True, help_text='What to make: name, apps, industry, country, database, source …')
+    contact = models.JSONField(default=dict, blank=True, help_text='Who asked: name, e-mail, phone, country, IP')
+    requested_by = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, blank=True, on_delete=models.SET_NULL, related_name='+')
+    decided_by = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, blank=True, on_delete=models.SET_NULL, related_name='+')
+    decided_at = models.DateTimeField(null=True, blank=True)
+    note = models.CharField(max_length=300, blank=True, default='')
+    job = models.CharField(max_length=60, blank=True, default='')
+    result = models.CharField(max_length=200, blank=True, default='')
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ['-created_at', '-id']
+
+    def __str__(self):
+        return f'{self.get_kind_display()} – {self.account}'

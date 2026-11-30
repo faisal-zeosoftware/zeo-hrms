@@ -17,14 +17,16 @@ from .engine import PrintError, available, html_to_pdf, pdf_pages, pdf_to_png, r
 from .models import PrintBranding, PrintDefault, PrintTemplate, PrintTemplateVersion
 
 log = logging.getLogger(__name__)
-SAMPLE_VERSION = 7   # raise when the sample designs of the code change (seed --refresh brings them to every company)
-LANG_OF_LOOK = {'bilingual': 'bi', 'arabic': 'ar'}
+SAMPLE_VERSION = 8   # raise when the sample designs of the code change (seed --refresh brings them to every company)
+LANG_OF_LOOK = {'bilingual': 'bi', 'arabic': 'ar', 'formal': 'bi'}
 
 
 # ------------------------------------------------------------------ samples
 def sample_defs():
     for key, en, ar, family, perms, icon in C.DOC_TYPES:
         looks = ['classic', 'modern', 'compact', 'bilingual'] + (['arabic'] if key in D.ARABIC_DOCS else [])
+        if family == 'trade':   # v1.103.0 the business documents: the formal and the minimal look too
+            looks = ['classic', 'modern', 'minimal', 'compact', 'formal', 'arabic']
         for look in looks:
             yield key, look, LANG_OF_LOOK.get(look, 'en')
 
@@ -65,10 +67,11 @@ def ensure_defaults():
     said "Old layout (no default yet)" until somebody chose one. A default chosen by the company is never changed. Returns the
     document types that got one."""
     from .appdocs import app_active
-    have = set(PrintDefault.objects.filter(branch_id__isnull=True, language='').values_list('doc_type', flat=True))
+    have = set(PrintDefault.objects.filter(branch_id__isnull=True, language='', partner_id__isnull=True).values_list('doc_type', flat=True))
     out = []
-    for key, *_ in C.DOC_TYPES:
-        if key in have or not app_active(key):
+    for key, _en, _ar, fam, *_ in C.DOC_TYPES:
+        # v1.103.0: the Sales, Purchase and Accounting documents keep their built-in layout until the company chooses a design
+        if key in have or not app_active(key) or fam == 'trade':
             continue
         t = PrintTemplate.objects.filter(doc_type=key, is_sample=True, sample_key='classic').first()
         if t is not None:
@@ -136,6 +139,9 @@ def save(t, data, user_id=None):
                     raise PrintError('Give the template a name.')
             if k == 'settings' and not isinstance(v, dict):
                 raise PrintError('Settings must be an object.')
+            if k == 'settings' and C.BY_KEY.get(t.doc_type, ('',) * 4)[3] == 'trade':   # v1.103.0 every value checked
+                from .smart import clean
+                v = clean(t.doc_type, v)
             setattr(t, k, v)
             changed = True
     if t.mode == 'html':
@@ -180,7 +186,7 @@ COMPAT = {'en': ('en', 'bi'), 'ar': ('ar', 'bi'), 'bi': ('bi',)}
 
 
 def default_for(doc_type, branch_id=None, lang=None):
-    rows = list(PrintDefault.objects.filter(doc_type=doc_type).select_related('template'))
+    rows = list(PrintDefault.objects.filter(doc_type=doc_type, partner_id__isnull=True).select_related('template'))
     ok = COMPAT.get(lang) if lang else None
     order = ([(branch_id, lang or ''), (branch_id, '')] if branch_id else []) + [(None, lang or ''), (None, '')]
     for b, l in order:
@@ -193,14 +199,22 @@ def default_for(doc_type, branch_id=None, lang=None):
     return None
 
 
-def set_default(doc_type, t, branch_id=None, language='', user_id=None):
+def set_default(doc_type, t, branch_id=None, language='', user_id=None, partner_id=None):
     if t.doc_type != doc_type:
         raise PrintError('The template is of another document type.')
     if language not in ('', 'en', 'ar'):
         raise PrintError('Language must be empty, en or ar.')
-    row = PrintDefault.objects.filter(doc_type=doc_type, language=language, **({'branch_id': branch_id} if branch_id else {'branch_id__isnull': True})).first()
+    if partner_id:   # v1.103.0 one customer's / supplier's own design (every branch and language)
+        if C.BY_KEY.get(doc_type, ('',) * 4)[3] != 'trade':
+            raise PrintError('A design for one customer or supplier is only for the Sales, Purchase and Accounting documents.')
+        from django.apps import apps
+        if not apps.get_model('ZeoMasters', 'Partner').objects.filter(pk=partner_id).exists():
+            raise PrintError('That customer / supplier does not exist.')
+        branch_id, language = None, ''
+    row = PrintDefault.objects.filter(doc_type=doc_type, language=language, **({'partner_id': partner_id} if partner_id else {'partner_id__isnull': True}),
+                                      **({'branch_id': branch_id} if branch_id else {'branch_id__isnull': True})).first()
     if row is None:
-        row = PrintDefault(doc_type=doc_type, branch_id=branch_id or None, language=language)
+        row = PrintDefault(doc_type=doc_type, branch_id=branch_id or None, language=language, partner_id=partner_id or None)
     row.template, row.updated_by_id = t, user_id
     row.save()
     return row
@@ -217,7 +231,8 @@ def sources(t_or_dict):
 
 def editable_css(t):
     """The CSS the HTML tab starts with (base + look)."""
-    return D.BASE_CSS.strip() + '\n' + D.LOOK_CSS.get((t.settings or {}).get('look', 'classic'), '')
+    from .trade import BY_KEY as _TRK, TRADE_CSS
+    return D.BASE_CSS.strip() + '\n' + D.LOOK_CSS.get((t.settings or {}).get('look', 'classic'), '') + (TRADE_CSS if t.doc_type in _TRK else '')
 
 
 def document(t_or_dict, ctx):

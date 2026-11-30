@@ -77,6 +77,10 @@ def _build(data, user):
                          'keep_amounts': str(data.get('keep_amounts', True)).lower() not in ('0', 'false')}
         except (TypeError, ValueError):
             pass
+    # v1.80.0 (#210) the answers to the recalculation questions
+    for k, ok in (('leave_mode', ('keep', 'prorate', 'recalc')), ('salary_past', ('arrears', 'none'))):
+        if data.get(k) in ok:
+            t.options = {**(t.options or {}), k: data.get(k)}
     return t
 
 
@@ -119,6 +123,9 @@ class TransfersView(APIView):
         p = tr_svc.plan(t)
         if p['blockers']:
             return Response({'detail': ' '.join(p['blockers']), 'plan': p}, status=400)
+        if p.get('preview_token') and str(request.data.get('preview_token') or '') != p['preview_token']:   # v1.80.0 (#210) compulsory preview
+            return Response({'detail': _tr('Preview the change first and check the current and new figures – the change has not been saved.'),
+                             'plan': p, 'code': 'preview_needed'}, status=400)
         t.from_branch_id, t.from_department_id = emp.emp_branch_id_id, emp.emp_dept_id_id
         t.save()
         if t.effective_date <= _zt_today():
@@ -137,6 +144,20 @@ class TransferPreviewView(APIView):
         if not _can(request, TRANSFER):
             return Response({'detail': _tr('You may not transfer employees.')}, status=403)
         return Response(tr_svc.plan(_build(request.data, request.user)))
+
+
+class ChangeLockView(APIView):
+    """v1.80.0 (#210): whether branch / department / designation / category of the employee are changed only with the change wizard"""
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request, emp_id):
+        from .figures import has_calculations, LOCKED_FIELDS
+        emp = M('EmpManagement', 'emp_master').objects.filter(pk=emp_id).first()
+        if emp is None:
+            return Response({'detail': _tr('Employee not found.')}, status=404)
+        locked = has_calculations(emp)
+        return Response({'locked': locked, 'fields': list(LOCKED_FIELDS) if locked else [],
+                         'message': _tr('Branch, department, designation and category change with the change wizard: it shows the current and new salary and leave figures and asks how to recalculate them.') if locked else ''})
 
 
 class TransferActionView(APIView):

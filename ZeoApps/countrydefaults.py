@@ -1,0 +1,86 @@
+"""v1.105.4 – a new company gets the rules of its country in every app it activates (user request 29 Nov: "based on each country rules
+chart of accounts have to be setup … all default settings also need to be activated").
+
+The chart of accounts and the tax codes come from the Accounting pack of the country (ZeoLedger.app.suggest_pack): UAE (by industry),
+Saudi Arabia, Bahrain, Oman, India; any other country the general chart without VAT. This module sets what the packs do not:
+  Accounting   VAT registered (not in a country without VAT), the VAT / GST return period, the emirate of a UAE company (from its city),
+               the financial year of the company master
+  Property     the country (UAE rules: Ejari / Tawtheeq, rental index …) and the standard VAT rate on commercial rent
+  Job Costing  the VAT rate on claims
+"""
+import logging
+
+log = logging.getLogger(__name__)
+
+VAT = {'AE': 5, 'SA': 15, 'BH': 10, 'OM': 5, 'QA': 0, 'KW': 0, 'IN': 18}
+ALIASES = {'ARE': 'AE', 'SAU': 'SA', 'BHR': 'BH', 'OMN': 'OM', 'QAT': 'QA', 'KWT': 'KW', 'IND': 'IN'}
+NAMES = (('emirates', 'AE'), ('saudi', 'SA'), ('bahrain', 'BH'), ('oman', 'OM'), ('qatar', 'QA'), ('kuwait', 'KW'), ('india', 'IN'))
+EMIRATES = (('abu dhabi', 'AZ'), ('al ain', 'AZ'), ('dubai', 'DU'), ('sharjah', 'SH'), ('ajman', 'AJ'), ('umm al', 'UQ'), ('ras al', 'RK'),
+            ('rak', 'RK'), ('fujairah', 'FU'))
+
+
+def country_code(tenant):
+    c = getattr(tenant, 'country', None)
+    cc = (getattr(c, 'country_code', '') or '').upper()
+    cc = ALIASES.get(cc, cc)
+    if cc in VAT:
+        return cc
+    name = (getattr(c, 'country_name', '') or '').lower()
+    return next((code for w, code in NAMES if w in name), cc)
+
+
+def emirate_of(tenant):
+    place = ' '.join(str(x or '') for x in (getattr(tenant, 'city', ''), getattr(getattr(tenant, 'state', None), 'state_name', '') or getattr(tenant, 'state', ''),
+                                             getattr(tenant, 'address_line1', ''), getattr(tenant, 'address_line2', ''))).lower()
+    return next((code for w, code in EMIRATES if w in place), '')
+
+
+def apply(tenant, keys):
+    """inside the company's schema, after its apps are activated"""
+    from .services import KIT_KEYS, kit
+    cc = country_code(tenant)
+    out = {'country': cc}
+    rate = VAT.get(cc)
+    if 'accounting' in keys:
+        try:
+            s = kit('accounting').settings()
+            upd = []
+            if rate is not None:
+                s.vat_registered = rate > 0
+                s.vat_period = 'monthly' if cc == 'IN' else 'quarterly'
+                upd += ['vat_registered', 'vat_period']
+            if cc == 'AE':
+                em = emirate_of(tenant)
+                if em and em != s.emirate:
+                    s.emirate = em
+                    upd.append('emirate')
+            fy = getattr(tenant, 'financial_year', None)
+            if fy:
+                s.fy_start_month, s.fy_start_day = fy.month, fy.day
+                upd += ['fy_start_month', 'fy_start_day']
+            if upd:
+                s.save(update_fields=upd)
+            out['accounting'] = {k: getattr(s, k) for k in upd}
+        except Exception:   # noqa: BLE001 – the company is made anyway; Settings › Accounting
+            log.exception('country defaults of Accounting')
+    if 'property' in keys and 'property' in KIT_KEYS:
+        try:
+            s = kit('property').settings()
+            s.country = cc if cc in VAT else ''
+            upd = ['country']
+            if rate is not None:
+                s.commercial_vat_percent = rate
+                upd.append('commercial_vat_percent')
+            s.save(update_fields=upd)
+            out['property'] = {k: getattr(s, k) for k in upd}
+        except Exception:   # noqa: BLE001
+            log.exception('country defaults of Property')
+    if 'jobcosting' in keys and rate is not None:
+        try:
+            s = kit('jobcosting').settings()
+            s.vat_pct = rate
+            s.save(update_fields=['vat_pct'])
+            out['jobcosting'] = {'vat_pct': rate}
+        except Exception:   # noqa: BLE001
+            log.exception('country defaults of Job Costing')
+    return out

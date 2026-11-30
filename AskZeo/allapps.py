@@ -32,8 +32,18 @@ APPS = {
     'hr': ('ZeoHR', 'HR operations', r'hr operations|helpdesk|pro services'),
     'projects': (None, 'Projects', r'projects?|support|tickets?|amc'),
     'hse': (None, 'HSE', r'hse|health and safety|safety|permits? to work|incidents?'),
+    # v1.80.4 (#219) the ERP apps (app kit) – their setup check is the kit check plus the items each needs before use (ERP_CHECKS)
+    'accounting': ('ZeoLedger', 'Accounting', r'accounting|accounts app|ledger|books|bookkeeping|finance app'),
+    'sales': ('ZeoSales', 'Sales', r'sales(?! pipeline)|sales app|selling'),
+    'purchase': ('ZeoPurchase', 'Purchase', r'purchas\w*|procurement|buying'),
+    'inventory': ('ZeoInventory', 'Inventory', r'inventory|stock|warehouses?'),
+    'manufacturing': ('ZeoMfg', 'Manufacturing', r'manufacturing|production|factory|shop floor|quality alerts?|resource planning'),
+    'garage': ('ZeoGarage', 'Garage', r'garage|workshop|job cards?|vehicle repairs?'),   # v1.101.0
+    'pos': ('ZeoPOS', 'POS', r'\bpos\b|point of sale|till|cashiers?|registers?'),   # v1.101.0
+    'jobcosting': ('ZeoJobCost', 'Job Costing', r'job cost\w*|jobs? app|estimates?|progress claims?|retention'),   # v1.101.0
 }
 KIT = [v[0] for v in APPS.values() if v[0]]
+ERP_KEYS = ('accounting', 'sales', 'purchase', 'inventory', 'manufacturing', 'garage', 'pos', 'jobcosting')   # v1.80.4 (#219), v1.101.0
 # Projects / HSE records with a number the user may type
 NUMBERED = [('ZeoProjects', ('number', 'code')), ('ZeoHSE', ('number', 'code', 'ref'))]
 NUM_RX = re.compile(r'\b([A-Za-z]{1,8}[-/]?\d{2,}[A-Za-z0-9/-]*)\b')
@@ -232,6 +242,130 @@ def _kit_check(request, c, key, lang):
     return items
 
 
+def _erp_check(key, lang):
+    """v1.80.4 (#219) what an ERP app needs before use, and what to look at – read from the app's own records (the kit check covers
+    activation, roles and the empty setup lists)."""
+    L = lang
+    M = django_apps.get_model
+    out = []
+
+    def add(level, text, link):
+        out.append(_item(level, tr(text, lang=L) if isinstance(text, str) else text, link))
+    try:
+        if key == 'accounting':
+            from datetime import date
+            base = MS + 'zeo-ledger/'
+            if not M('ZeoLedger', 'GLAccount').objects.exists():
+                add('block', 'No chart of accounts yet – load the chart of your country in the setup.', base + 'setup')
+            if not M('ZeoLedger', 'FiscalYear').objects.filter(start__lte=date.today(), end__gte=date.today()).exists():
+                add('block', 'No financial year for today – make the year in Setup › Financial years.', base + 'r/year')
+            if not M('ZeoLedger', 'Journal').objects.filter(kind__in=('bank', 'cash')).exists():
+                add('block', 'No bank or cash account – add one in Setup › Journals (bank and cash).', base + 'r/journal')
+            if not M('ZeoLedger', 'Entry').objects.filter(journal__kind='opening', status='posted').exists():
+                add('warn', 'No opening balances posted – enter them before the first month (Journals › Opening balances).', base + 'r/entry')
+            st = M('ZeoLedger', 'LedgerSettings').get()
+            if st.vat_registered and not (st.trn or '').strip():
+                add('warn', 'VAT registered but no tax registration number (TRN) in the settings.', base + 'setup')
+            if not M('ZeoLedger', 'Tax').objects.exists():
+                add('warn', 'No VAT codes yet (standard rate, zero rated, exempt).', base + 'r/tax')
+        elif key in ('sales', 'purchase'):
+            Partner, Product = M('ZeoMasters', 'Partner'), M('ZeoMasters', 'Product')
+            role = 'customer' if key == 'sales' else 'supplier'
+            base = MS + ('zeo-sales/' if key == 'sales' else 'zeo-purchase/')
+            has = Partner.objects.filter(roles__contains=[role]).exists()
+            if not has:   # a customer / supplier is also one with an invoice / bill in Accounting or an order in the app
+                try:
+                    has = M('ZeoLedger', 'Document').objects.filter(kind__in=('invoice', 'credit') if key == 'sales' else ('bill', 'debit')).exists()
+                except LookupError:
+                    pass
+            if not has:
+                try:
+                    has = M('ZeoSales' if key == 'sales' else 'ZeoPurchase', 'Order').objects.exists()
+                except LookupError:
+                    pass
+            if not has:
+                add('warn', f'No {role}s yet.', MS + 'zeo-masters/r/partner')
+            items = Product.objects.filter(is_active=True, **({'is_sold': True} if key == 'sales' else {'is_purchased': True}))
+            if not items.exists():
+                add('block', f'No items that can be {"sold" if key == "sales" else "purchased"} yet.', MS + 'zeo-masters/r/item')
+            else:
+                n = items.filter(**({'sale_price': 0} if key == 'sales' else {'cost_price': 0})).count()
+                if n:
+                    add('warn', tr('{0} item(s) have no {1}.', n, tr('sale price' if key == 'sales' else 'cost', lang=L), lang=L), MS + 'zeo-masters/r/item')
+            if key == 'sales' and not M('ZeoMasters', 'PriceBook').objects.exists():
+                add('info', 'No price lists – the item list price is used.', MS + 'zeo-sales/r/price_book')
+            if not M('ZeoMasters', 'PaymentTerm').objects.exists():
+                add('info', 'No payment terms yet.', base + 'r/payment_term')
+        elif key == 'inventory':
+            base = MS + 'zeo-inventory/'
+            Product = M('ZeoMasters', 'Product')
+            if not M('ZeoInventory', 'Warehouse').objects.exists():
+                add('block', 'No warehouse yet.', base + 'r/warehouse')
+            if not M('ZeoMasters', 'UOM').objects.exists():
+                add('block', 'No units of measure yet.', MS + 'zeo-masters/r/uom')
+            stocked = Product.objects.filter(is_active=True, track_stock=True)
+            if not stocked.exists():
+                add('warn', 'No items with stock tracking yet (Items › track stock).', MS + 'zeo-masters/r/item')
+            else:
+                n = stocked.filter(cost_price=0, standard_cost__isnull=True).count()
+                if n:
+                    add('warn', tr('{0} stocked item(s) have no cost.', n, lang=L), MS + 'zeo-masters/r/item')
+                n = stocked.filter(uom__isnull=True).count()
+                if n:
+                    add('warn', tr('{0} stocked item(s) have no unit.', n, lang=L), MS + 'zeo-masters/r/item')
+        elif key == 'manufacturing':
+            base = MS + 'zeo-manufacturing/'
+            if not M('ZeoMfg', 'WorkCentre').objects.exists():
+                add('warn', 'No work centres yet.', base + 'r/workcentre')
+            boms = M('ZeoMfg', 'Bom').objects.filter(is_active=True)
+            if not boms.exists():
+                add('block', 'No bills of materials yet.', base + 'r/bom')
+            else:
+                n = boms.filter(lines__isnull=True).distinct().count() if hasattr(M('ZeoMfg', 'Bom'), 'lines') else 0
+                if n:
+                    add('warn', tr('{0} bill(s) of materials have no components.', n, lang=L), base + 'r/bom')
+            try:
+                from ZeoApps.services import is_active
+                if not is_active('inventory'):
+                    add('block', 'Manufacturing issues and receives stock through Inventory – switch Inventory on.', MS + 'settings/apps')
+            except Exception:   # noqa: BLE001
+                pass
+            if M('ZeoMfg', 'OperationStep').objects.exists() and not M('ZeoMfg', 'ShopOperator').objects.exclude(pin_hash='').exists():   # v1.101.0
+                add('warn', 'Operations have shop floor steps but no operator has a PIN yet.', base + 'r/shopop')
+            if M('ZeoMfg', 'InspectionPlan').objects.filter(auto=True, is_active=True).exists() and not M('ZeoMfg', 'QualityTeam').objects.filter(is_active=True).exists():
+                add('info', 'No quality team – quality alerts go to no one.', base + 'r/qteam')
+        elif key == 'pos':   # v1.101.0
+            base = MS + 'zeo-pos/'
+            if not M('ZeoPOS', 'Store').objects.filter(is_active=True).exists():
+                add('block', 'No store yet.', base + 'r/store')
+            elif M('ZeoPOS', 'Store').objects.filter(is_active=True, warehouse__isnull=True).exists():
+                add('warn', 'A store has no warehouse – its sales do not take stock out.', base + 'r/store')
+            if not M('ZeoPOS', 'Register').objects.filter(is_active=True).exists():
+                add('block', 'No register yet.', base + 'r/register')
+            cs = M('ZeoPOS', 'Cashier').objects.filter(is_active=True)
+            if not cs.exists():
+                add('block', 'No cashier yet.', base + 'r/cashier')
+            elif cs.filter(pin_hash='').exists():
+                add('warn', tr('{0} cashier(s) have no PIN.', cs.filter(pin_hash='').count(), lang=L), base + 'r/cashier')
+            pm = M('ZeoPOS', 'PayMethod').objects.filter(is_active=True)
+            if not pm.exists():
+                add('block', 'No payment methods yet.', base + 'r/method')
+            elif pm.filter(journal__isnull=True).exclude(kind__in=('credit', 'giftcard', 'points')).exists():
+                add('warn', 'A payment method has no clearing account – the shift cannot be posted in Accounting.', base + 'r/method')
+            if M('ZeoMasters', 'Product').objects.filter(is_active=True, is_sold=True, tax__isnull=True).exists() and \
+                    M('ZeoPOS', 'Register').objects.filter(is_active=True, default_tax__isnull=True).exists():   # v1.101.2
+                add('warn', 'Some items have no VAT code and a register has no "VAT of items without a VAT code" – they sell without VAT.', base + 'r/register')
+        elif key == 'jobcosting':   # v1.101.0
+            base = MS + 'zeo-job-costing/'
+            if not M('ZeoJobCost', 'CostCategory').objects.exists():
+                add('block', 'No cost categories yet.', base + 'r/category')
+            if not M('ZeoJobCost', 'JobProfile').objects.exists():
+                add('info', 'No jobs yet – make one from an estimate or a project.', base + 'r/job')
+    except Exception:   # noqa: BLE001 – a check that cannot run is left out
+        log.info('Ask ZEO ERP check %s', key, exc_info=True)
+    return out
+
+
 def _projects_check(request, c, lang):
     L = lang
     items = []
@@ -297,6 +431,10 @@ def setup_check(request, c, key, lang):
         items = _hse_check(request, c, L)
     else:
         items = _kit_check(request, c, key, L)
+        if isinstance(items, list) and key in ERP_KEYS and not any(i['level'] == 'block' and 'not activated' in i['text'] for i in items):
+            # v1.80.4 (#219) what the ERP app needs first, then the kit's activation, review and roles – not every optional setup list that is empty
+            # (tags, attributes, packing rules … are not needed before use)
+            items = _erp_check(key, L) + [i for i in items if not i['text'].endswith(tr(': none yet.', lang=L)) and not i['text'].endswith(': none yet.')]
     if isinstance(items, dict) or items is None:
         return items
     blocks = sum(1 for x in items if x['level'] == 'block')
@@ -307,6 +445,68 @@ def setup_check(request, c, key, lang):
         text = tr('**{0} setup:** {1} item(s) to do before use, {2} to look at.', title, blocks, warns, lang=L)
     return {'text': text, 'source': 'check', 'intent': 'app_setup',
             'cards': [{'type': 'checks', 'title': tr('{0} setup', title, lang=L), 'items': items, 'block_label': tr('To do first', lang=L)}] if items else []}
+
+
+# ------------------------------------------------------------------ v1.80.4 (#219) People questions: grievances, HR letters, notices, warnings
+PEOPLE_RX = re.compile(r'\b(grievances?|hr complaints?|employee complaints?|hr letters?|letter requests?|warnings?|disciplinary|on notice|serving notice|notice period)\b')
+
+
+def people_answer(request, c, cq, lang):
+    """Counts from the records, read as the user (the screens' own APIs and the user's employees), with the screen to open."""
+    from datetime import date
+    from . import scope as S
+    L = lang
+    if re.search(r'\bgrievances?\b|\b(hr|employee) complaints?\b', cq):
+        try:
+            rows = apicall.call(request, 'get', '/self-service/api/complaints/') or []
+        except apicall.ApiError as e:
+            return {'text': e.detail if e.status in (401, 403) else tr('The grievances could not be read.', lang=L), 'source': 'check', 'intent': 'people'}
+        closed = ('resolved', 'closed')
+        open_ = [r for r in rows if str(r.get('status')) not in closed]
+        late = [r for r in open_ if r.get('due_date') and str(r['due_date'])[:10] < date.today().isoformat()]
+        by = {}
+        for r in open_:
+            k = r.get('status_label') or str(r.get('status') or '').title()
+            by[k] = by.get(k, 0) + 1
+        text = tr('**{0}** open grievance(s)', len(open_), lang=L) + (' – ' + ', '.join(f'{k} {v}' for k, v in sorted(by.items())) if by else '') + '. ' + \
+            tr('**{0}** past the due date.', len(late), lang=L)
+        return {'text': text, 'source': 'data', 'intent': 'people', 'links': [{'label': tr('Complaints / grievances', lang=L), 'url': MS + 'self-service/hr-complaints'}]}
+    if re.search(r'\b(hr letters?|letter requests?|letters?)\b', cq) and not re.search(r'\bwarning', cq):
+        try:
+            rows = apicall.call(request, 'get', '/self-service/api/letters/', query={'status': 'pending'}) or []
+        except apicall.ApiError as e:
+            return {'text': e.detail if e.status in (401, 403) else tr('The letter requests could not be read.', lang=L), 'source': 'check', 'intent': 'people'}
+        by = {}
+        for r in rows:
+            k = r.get('letter_type_label') or r.get('letter_type') or ''
+            by[k] = by.get(k, 0) + 1
+        text = tr('**{0}** HR letter request(s) waiting for HR', len(rows), lang=L) + (' – ' + ', '.join(f'{k} {v}' for k, v in sorted(by.items()) if k) if by else '') + '.'
+        return {'text': text, 'source': 'data', 'intent': 'people', 'links': [{'label': tr('HR letters', lang=L), 'url': MS + 'self-service/hr-letters'}]}
+    if not S.is_hr(c):
+        return {'text': tr('Notices and warnings are for HR. You can ask about your own data, for example "What is my leave balance?"', lang=L), 'source': 'check', 'intent': 'people'}
+    emps = S.employees(c)
+    if re.search(r'\bwarnings?\b|\bdisciplinary\b', cq):
+        W = django_apps.get_model('HRActions', 'EmployeeWarning')
+        ids = list(emps.values_list('pk', flat=True))
+        qs = W.objects.filter(employee_id__in=ids, status='issued')
+        this_year = qs.filter(date__year=date.today().year)
+        by = {}
+        for w in this_year:
+            by[w.get_level_display()] = by.get(w.get_level_display(), 0) + 1
+        text = tr('**{0}** warning(s) issued this year', this_year.count(), lang=L) + (' – ' + ', '.join(f'{k} {v}' for k, v in sorted(by.items())) if by else '') + \
+            '. ' + tr('**{0}** in force in all.', qs.count(), lang=L)
+        return {'text': text, 'source': 'data', 'intent': 'people', 'links': [{'label': tr('Disciplinary cases', lang=L), 'url': MS + 'zeo-hr/r/case'}]}
+    # on notice: resignations and terminations with the last working day still to come
+    R = django_apps.get_model('EmpManagement', 'EmployeeResignation')
+    qs = R.objects.filter(employee__in=emps, last_working_date__gte=date.today()).exclude(status__in=('Rejected', 'Withdrawn', 'Cancelled')) \
+        .select_related('employee').order_by('last_working_date')
+    rows = [[f'{r.employee.emp_first_name} {r.employee.emp_last_name or ""} ({r.employee.emp_code})'.strip(), r.get_termination_type_display(), r.status,
+             r.last_working_date.strftime('%d/%m/%Y')] for r in qs[:40]]
+    text = tr('**{0}** employee(s) on notice (last working day still to come).', qs.count(), lang=L)
+    return {'text': text, 'source': 'data', 'intent': 'people',
+            'cards': [{'type': 'table', 'title': tr('On notice', lang=L), 'columns': [tr('Employee', lang=L), tr('Type', lang=L), tr('Status', lang=L), tr('Last working day', lang=L)],
+                       'rows': rows}] if rows else [],
+            'links': [{'label': tr('Resignations and end of service', lang=L), 'url': MS + 'report-options/r/exits'}]}
 
 
 # ------------------------------------------------------------------ my work in every app
@@ -366,6 +566,8 @@ def route(request, c, conv, question, cq, intent, suite, lang):
     """1.73.0: the answers of this module, or None (the other answers then run)."""
     if intent == 'my_work':
         return my_work(request, c, lang)
+    if intent == 'people':   # v1.80.4 (#219)
+        return people_answer(request, c, cq, lang)
     if intent == 'app_setup':
         key = app_named(cq) or (suite if suite in APPS else None)
         if key:

@@ -1,4 +1,4 @@
-"""v1.73.15 – demo data jobs: make the 10 demo companies (DataTools/demo_data.py) in the background, show progress, remove them.
+"""v1.73.15 – demo data jobs: make the 14 demo companies (DataTools/demo_data.py) in the background, show progress, remove them.
 
     start(level, user)    → job id; level 'simple' or 'heavy'. Up to PARALLEL companies are made at the same time.
     status(job)           → {state, level, done, total, companies: [{key, name, country, industry, state, schema, rows, failed, seconds}], ...}
@@ -112,8 +112,21 @@ def running():
     return d if d and d.get('state') == 'running' else None
 
 
-def start(level, user, scope='all', industry=None, country=None, run_now=False, specs=None):
-    """Make the demo companies: scope 'all' (the 10 companies of the 7 countries) or 'one' (one industry, in `country`).
+def only_apps(keys):
+    """v1.105.0 the chosen apps and every app they need (Manufacturing → Inventory, Job Costing → Projects …); unknown keys are left out."""
+    from ZeoApps.services import KEYS, requires
+    out = set()
+    for k in keys or ():
+        k = str(k).strip().lower()
+        if k in KEYS:
+            out.add(k)
+            out.update(requires(k))
+    return out
+
+
+def start(level, user, scope='all', industry=None, country=None, run_now=False, specs=None, period=None, only=None, all_apps=False, sub=''):
+    """Make the demo companies: scope 'all' (the 14 companies of the 7 countries) or 'one' (one industry, v1.105.4 or one type of
+    business – `sub` or "IND:type" – in `country`); v1.105.0 `only` the chosen apps, `all_apps` every app.
     Returns the job id; a job already running is returned instead of a second one."""
     from .demo_data import LEVELS, COUNTRIES, INDUSTRIES, plan_for, estimate
     if level not in LEVELS:
@@ -121,12 +134,14 @@ def start(level, user, scope='all', industry=None, country=None, run_now=False, 
     r = running()
     if r:
         return r['job']
-    specs = [tuple(x) for x in (specs or plan_for(scope, industry, country))]
+    specs = [tuple(x) for x in (specs or plan_for(scope, industry, country, sub))]
+    from . import demo_subs as DS
     job = uuid.uuid4().hex[:16]
     _job(job, state='running', level=level, scope=scope, total=len(specs), done=0, started=time.time(), by=getattr(user, 'pk', None), error='',
-         pid=os.getpid(), host=_host(),   # v1.73.18 (merge test): the process that runs the job – a restart is seen at once
+         pid=os.getpid(), host=_host(), period=list(period) if period else None, only=sorted(only_apps(only)) if only else None, all_apps=bool(all_apps),   # v1.105.0 only these apps / every app
+           # v1.101.0 a fixed period ('2025-10', '2026-03')   # v1.73.18 (merge test): the process that runs the job – a restart is seen at once
          minutes=estimate(level, 'one' if len(specs) == 1 else 'all'), specs=[list(x) for x in specs],
-         companies=[{'key': p[0], 'name': p[3], 'country': COUNTRIES[p[1]]['country'], 'industry': INDUSTRIES[p[2]]['title'],
+         companies=[{'key': p[0], 'name': p[3], 'country': COUNTRIES[p[1]]['country'], 'industry': INDUSTRIES[p[2]]['title'] + (f' – {DS.label(p[2], p[6])}' if len(p) > 6 and p[6] else ''),
                      'state': 'waiting', 'schema': '', 'rows': 0, 'failed': 0, 'seconds': 0, 'step': ''} for p in specs])
     cache.set(LAST, job, 60 * 60 * 24 * 30)
     args = (job, level, specs, getattr(user, 'pk', None))
@@ -147,7 +162,8 @@ def refresh(user, level=None):
             specs.append(tuple(sp))
     if not specs:
         raise ValueError('There are no demo companies to refresh.')
-    return start(level or (have[0].get('level') if have else last.get('level')) or 'simple', user, specs=specs)
+    return start(level or (have[0].get('level') if have else last.get('level')) or 'simple', user, specs=specs,
+                 only=last.get('only') or None, all_apps=bool(last.get('all_apps')))   # v1.105.0 the same apps as the last demo
 
 
 def make_one_safe(job, sp, level, user_id):
@@ -241,7 +257,34 @@ def _run(job, level, specs, user_id):
         close_old_connections()
 
 
+class _Heartbeat:
+    """v1.101.0 the job's heartbeat every minute while one long step runs (the template's migrations take more than half an hour on a
+    small server – the job was taken for one stopped by a restart)"""
+    def __init__(self, job):
+        self.job, self.stop = job, threading.Event()
+
+    def __enter__(self):
+        def beat():
+            while not self.stop.wait(60):
+                try:
+                    _job(self.job, beat=time.time())
+                except Exception:   # noqa: BLE001
+                    pass
+        self.t = threading.Thread(target=beat, daemon=True)
+        self.t.start()
+        return self
+
+    def __exit__(self, *a):
+        self.stop.set()
+        return False
+
+
 def _ensure_template(job):
+    with _Heartbeat(job):
+        return _ensure_template_now(job)
+
+
+def _ensure_template_now(job):
     """The demo companies are copies of the ready template (seconds each); it is made once when missing (a few minutes)."""
     from ZeoCloud.services import TEMPLATE, template_ready
     from django.core.management import call_command
@@ -308,8 +351,9 @@ def make_one(job, spec, level, user_id):
     from Core.models import cntry_mstr
     from UserManagement.models import company as Company, CustomUser
     from UserManagement import company_jobs as CJ
-    from .demo_data import COUNTRIES, LEVELS, build, months_for
-    key, cc, ind, name, code, cities = spec
+    from .demo_data import COUNTRIES, LEVELS, build, months_for, months_between, COMPANY_INDUSTRY, unpack
+    from . import demo_subs as DS
+    key, cc, ind, name, code, cities, sub = unpack(spec)
     t0 = time.time()
     _company_state(job, key, state='creating', step='Creating the company')
     connection.set_schema_to_public()
@@ -319,25 +363,41 @@ def make_one(job, spec, level, user_id):
     country = cntry_mstr.objects.filter(country_name__iexact=COUNTRIES[cc]['country']).first()
     if country is None:
         raise ValueError(f'The country {COUNTRIES[cc]["country"]} is not in the country list (run load_master_data).')
-    data = {'name': name, 'country': country, 'industry_type': ind}
+    # v1.105.4 a service trade is the company's industry type (as on the new-company form: HVAC, fire and safety …)
+    data = {'name': name, 'country': country, 'industry_type': sub if ind == 'SRV' and sub else COMPANY_INDUSTRY.get(ind, ind)}
     cur = country.currency.order_by('id').first() if hasattr(country, 'currency') else None
     if cur is not None:
         data['currency'] = cur
     user = CustomUser.objects.filter(pk=user_id).first() if user_id else None
-    cj, schema = CJ.start(data, APPS_ALL, user, run_now=True)
+    only = (cache.get(JOB.format(job)) or {}).get('only') if job else None   # v1.105.0 the demo of the chosen apps only
+    # v1.105.4 the type of business gives the apps their starting packs (Projects: fit-out, MEP …) as on the new-company form
+    cj, schema = CJ.start(data, [a for a in APPS_ALL if not only or a in only] + ([f'sub:{sub}'] if sub else []), user, run_now=True)
     st = CJ.status(cj) or {}
     if st.get('state') != 'done':
         raise ValueError(st.get('error') or 'the company could not be created')
     _company_state(job, key, state='loading', schema=schema, step='Loading the demo data')
     from django.utils import timezone
     today = timezone.localdate()
-    months = months_for(today, LEVELS[level]['months'])
+    period = (cache.get(JOB.format(job)) or {}).get('period') if job else None
+    months = months_between(*period) if period else months_for(today, LEVELS[level]['months'])
     with schema_context(schema):
         prepare(schema, spec, level, user, months)
+        reviewed()   # v1.105.4 before the rows: an inspection or a permit is refused on a pack checklist or permit type not reviewed yet
         today = _company_today()
         ctx = context()
+    ctx['only'] = only
+    ctx['all_apps'] = bool((cache.get(JOB.format(job)) or {}).get('all_apps')) if job else False
+    if period:   # v1.101.0 as if the demo were made on the day after the period: every month of it is complete
+        import datetime as _dt
+        y, m = months[-1][0], months[-1][1]
+        today = _dt.date(y + (m == 12), m % 12 + 1, 1)
+        ctx['months'] = months
     tmpl = _template_path()
     raw = build(spec, level, today, ctx, tmpl)
+    if os.environ.get('ZEO_DEMO_RECORD'):   # v1.105.0 the demo maker of the help workbooks keeps the workbook it loads
+        os.makedirs(os.environ['ZEO_DEMO_RECORD'], exist_ok=True)
+        with open(os.path.join(os.environ['ZEO_DEMO_RECORD'], f'{schema}-workbook.xlsx'), 'wb') as fh:
+            fh.write(raw)
     fd, path = tempfile.mkstemp(suffix='.xlsx', prefix=f'zeo-demo-{key}-')
     with os.fdopen(fd, 'wb') as fh:
         fh.write(raw)
@@ -350,6 +410,15 @@ def make_one(job, spec, level, user_id):
             pass
     with schema_context(schema):
         reviewed()
+        pos_type = DS.packs(ind, sub)[1]
+        if pos_type:   # v1.105.4 the POS of the type of business (supermarket, fashion, pharmacy, electronics)
+            try:
+                from ZeoApps.services import kit
+                st = kit('pos').settings()
+                st.industry = pos_type
+                st.save(update_fields=['industry'])
+            except Exception:   # noqa: BLE001
+                log.exception('POS type of the demo company %s', schema)
         from ZeoApps.models import CompanyOption
         o = CompanyOption.objects.filter(key='demo').first()
         v = dict(o.value or {}) if o else {}
@@ -416,10 +485,22 @@ def prepare(schema, spec, level, user, months):
         log.exception('expense defaults of the demo company %s', schema)
     try:   # the setup wizards of the apps (Projects, CRM, Property, Maintenance, Assets, People, HSE)
         from ZeoApps import appsetup
-        for a in appsetup.APPS_WITH_WIZARD:
-            appsetup.set_allow(a, True, user)
+        for a in appsetup.APPS_WITH_WIZARD:   # v1.104.0 set up by the demo maker (an early "allow" is no longer given since 1.102.0)
+            appsetup.complete(a, 'demo company – set up by the demo data', user)
     except Exception:   # noqa: BLE001
         log.exception('app setup gates of the demo company %s', schema)
+    try:   # v1.104.0 a new company starts with the basics (1.101.2 simple start); a demo company shows the whole product – every feature
+        # of every app on, as before (the demo rows of People's awards and objectives were refused with the basics only)
+        from django.urls import get_resolver
+        get_resolver().url_patterns   # every app's screens loaded (the background process may not have imported them yet)
+        from zeo.appkit import features as FT
+        from zeo.appkit.engine import REGISTRY
+        for _app in REGISTRY.values():
+            if getattr(_app, 'features', None):
+                FT.save(_app, {f.key: True for f in _app.features}, user)
+        FT.forget()
+    except Exception:   # noqa: BLE001
+        log.exception('features of the demo company %s', schema)
     try:
         from django.apps import apps
         from CountryPack.holidays import seed_calendar
@@ -451,7 +532,17 @@ def context():
             leave['sick'] = n
     pay = _pay_split()
     from ZeoApps.services import active_keys
-    return {'depts': depts, 'desigs': desigs, 'cats': cats, 'docs': docs, 'leave': leave, 'pay': pay, 'apps': list(active_keys()),
+    holidays = set()   # v1.101.0 the public holidays of the company (leave never starts or ends on one)
+    try:
+        import datetime as _dt
+        for h in M('calendars', 'holiday').objects.all():
+            d, e = h.start_date, h.end_date or h.start_date
+            while d and d <= e:
+                holidays.add(d)
+                d += _dt.timedelta(days=1)
+    except Exception:   # noqa: BLE001
+        log.exception('holidays of the demo company')
+    return {'depts': depts, 'desigs': desigs, 'cats': cats, 'docs': docs, 'leave': leave, 'pay': pay, 'apps': list(active_keys()), 'holidays': holidays,
             'opp_x': _industry_values()}
 
 

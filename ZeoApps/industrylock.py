@@ -15,6 +15,7 @@ TRANSACTIONS = {
     'hrms': ['calendars.employee_leave_request', 'EmpManagement.GeneralRequest', 'calendars.Attendance'],
     'payroll': ['PayrollManagement.PayrollRun', 'PayrollManagement.Payslip'],
     'projects': ['ZeoProjects.Ticket', 'ZeoProjects.AMCContract', 'ProjectManagement.Project'],
+    'documents': ['ZeoDocs.Document', 'ZeoDocs.Correspondence'],   # v1.105.0 an app in use is never held back by its setup wizard
     'crm': ['ZeoCRM.Lead', 'ZeoCRM.Opportunity', 'ZeoCRM.Quotation', 'ZeoCRM.SalesOrder'],
     'property': ['ZeoProperty.Lease', 'ZeoProperty.Bill', 'ZeoProperty.Receipt', 'ZeoProperty.Sale'],
     'maintenance': ['ZeoMaintenance.WorkOrder'],
@@ -26,6 +27,9 @@ TRANSACTIONS = {
     'sales': ['ZeoSales.Order'],
     'purchase': ['ZeoPurchase.Order'],
     'manufacturing': ['ZeoMfg.ProductionOrder'],
+    'garage': ['ZeoGarage.Job'],
+    'jobcosting': ['ZeoJobCost.JobCostEntry'],   # v1.94.0
+    'pos': ['ZeoPOS.Sale'],
 }
 
 
@@ -63,7 +67,7 @@ def current_industry(app):
 def refusal(app, new_industry):
     """The message when `app` may not change its industry to `new_industry`, else ''."""
     from .services import is_active, tr_
-    if not new_industry or not is_active(app):
+    if not new_industry or not is_active(app) or app == 'documents':   # v1.105.0 a Documents pack only adds categories: always allowed
         return ''
     cur = current_industry(app)
     if not cur or cur == new_industry:

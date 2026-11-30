@@ -255,7 +255,6 @@ def _registered_elsewhere(gid):
 
 def shared_reason(g):
     """None when the group belongs to the open company only (edit / delete in place), else why it is shared."""
-    from tenant_users.permissions.models import UserTenantPermissions as UTP
     sch = schema()
     if not sch:
         return None
@@ -269,12 +268,10 @@ def shared_reason(g):
         return 'standard'
     if g.pk not in mine:
         return 'unregistered'
-    # a group made here before 1.62.0 (plain name): shared when logins of other companies hold it (platform
-    # administrators – superusers – do not count, they get every group)
-    outsiders = (UTP.objects.filter(groups=g, is_superuser=False).exclude(profile__is_superuser=True)
-                 .exclude(profile__in=own_members()))
-    if outsiders.exists():
-        return 'used'
+    # v1.105.1 a group of this company (registered here only) held by a login that is also a user of other companies is still
+    # this company's group: it gives no rights in those companies (foreign_ids). Before, changing it made a copy for this
+    # company's other users and left that login on the original – which then belonged to no company and gave its rights in
+    # EVERY company of the login. Edited in place now. (Shared by name with an invited login of another company: still a copy.)
     try:
         from ZeoCloud.models import CompanyAccess
         if CompanyAccess.objects.exclude(company__schema_name=sch).filter(groups__contains=[g.name]).exists():

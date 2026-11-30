@@ -41,6 +41,11 @@ urlpatterns = [
     path('api/history/', V.HistoryView.as_view()),                       # v1.62.0 log and history cleaning
     path('api/history/<int:pk>/archive/', V.HistoryArchiveView.as_view()),
     path('api/history/mine/', V.MyHistoryView.as_view()),
+    path('api/archive/', V.ArchiveView.as_view()),                        # v1.105.7 archive first, delete later
+    path('api/archive/load/', V.ArchiveLoadView.as_view()),
+    path('api/archive/<int:pk>/', V.ArchiveBatchView.as_view()),
+    path('api/archive/<int:pk>/file/', V.ArchiveFileView.as_view()),
+    path('api/archive/<int:pk>/<str:action>/', V.ArchiveBatchView.as_view()),
     path('api/bank-changes/', V.BankChangesView.as_view()),              # v1.62.0 a second person for bank-detail changes
     path('api/access/', V.AccessView.as_view()),                         # v1.62.0 give access
     path('api/access/slips/<str:key>/', V.AccessSlipsView.as_view()),

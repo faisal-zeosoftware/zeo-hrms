@@ -32,17 +32,31 @@ def may_make(request):
         return False
 
 
+def _demo_choices():
+    from .demo_subs import choices as c
+    return c()
+
+
 def choices():
     levels = [{'key': k, 'title': tr(v['title']), 'text': tr(v['text']), 'months': v['months'],
                'minutes': {'all': estimate(k, 'all'), 'one': estimate(k, 'one')}} for k, v in LEVELS.items()]
     return {
         'levels': levels,
-        'scopes': [{'key': 'all', 'title': tr('All industries'), 'text': tr('10 demo companies in the 7 countries')},
+        'scopes': [{'key': 'all', 'title': tr('All industries'), 'text': tr('14 demo companies in the 7 countries')},
                    {'key': 'one', 'title': tr('One industry'), 'text': tr('One demo company of the industry you choose')}],
-        'industries': [{'key': k, 'title': tr(v['title']), 'apps': v['apps']} for k, v in INDUSTRIES.items()],
+        'apps': _app_choices(),   # v1.105.0 "Only these apps"
+        # v1.105.4 each industry, then its types of business ("CON:mep" – Construction – MEP and specialist trades)
+        'industries': [{'key': k, 'title': ' – '.join(tr(x) for x in t.split(' – ')), 'apps': INDUSTRIES[k.split(':')[0]]['apps'],
+                        **({'sub': k.split(':', 1)[1]} if ':' in k else {})} for k, t in _demo_choices()],
         'countries': [{'key': k, 'title': tr(v['country'])} for k, v in COUNTRIES.items()],
         'plan': [{'key': p[0], 'name': p[3], 'country': COUNTRIES[p[1]]['country'], 'industry': INDUSTRIES[p[2]]['title']} for p in PLAN],
     }
+
+
+def _app_choices():
+    """v1.105.0 the apps the demo data can be limited to (key, title, what each needs)."""
+    from ZeoApps.services import APPS, requires
+    return [{'key': a[0], 'title': tr(a[2]), 'needs': requires(a[0])} for a in APPS]
 
 
 def start_from(data, user):
@@ -59,13 +73,38 @@ def start_from(data, user):
     if not data.get('demo_country') and len(raw_c) == 2 and raw_c.isalpha() and raw_c.upper() not in COUNTRIES:
         return None, tr('Choose the country of the demo data.')   # v1.73.18 (merge test): an unknown country code made an AE company
     country = str(data.get('demo_country') or (data.get('country') if str(data.get('country') or '').upper() in COUNTRIES else '') or 'AE').strip().upper()
+    sub = str(data.get('demo_sub') or data.get('sub') or '').strip()
+    if ':' in industry:   # v1.105.4 a type of business: "CON:MEP" (the list sends industry:type)
+        industry, _, sub = industry.partition(':')
     if scope == 'one' and industry not in INDUSTRIES:
         return None, tr('Choose the industry of the demo data.')
+    if scope == 'one' and sub:
+        from .demo_subs import resolve, data as sub_data
+        ri, rs = resolve(industry, sub)
+        if rs and not sub_data(ri, rs):
+            return None, tr('Choose the industry of the demo data.')
     if scope == 'one' and country not in COUNTRIES:
         return None, tr('Choose the country of the demo data.')
     if J.running():
         return J.running()['job'], None
-    return J.start(level, user, scope='one' if scope == 'one' else 'all', industry=industry, country=country), None
+    period = None   # v1.101.0 a fixed period of full months: period_from / period_to as YYYY-MM (e.g. 2025-10 and 2026-03)
+    pf, pt = str(data.get('period_from') or '').strip(), str(data.get('period_to') or '').strip()
+    if pf or pt:
+        from .demo_data import months_between
+        try:
+            months_between(pf, pt)
+        except (ValueError, TypeError):
+            return None, tr('Give the first and the last month of the demo data (YYYY-MM), at most 24 months.')
+        period = (pf, pt)
+    # v1.105.0 demo data of the chosen apps only: demo_apps (a list, or keys separated by commas); empty = every app
+    # (never "apps": on Create company those are the apps of the new company itself)
+    raw = data.getlist('demo_apps') if hasattr(data, 'getlist') and len(data.getlist('demo_apps')) > 1 else data.get('demo_apps')
+    keys = [str(x).strip().lower() for x in (raw if isinstance(raw, (list, tuple)) else str(raw or '').split(',')) if str(x).strip()]
+    only = J.only_apps(keys) if keys else None
+    if keys and not only:
+        return None, tr('Choose at least one app for the demo data.')
+    return J.start(level, user, scope='one' if scope == 'one' else 'all', industry=industry, country=country, period=period, only=only,
+                   sub=sub if scope == 'one' else ''), None   # v1.105.4 the type of business
 
 
 class _Base(APIView):

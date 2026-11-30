@@ -2,24 +2,38 @@
 profit and loss, balance sheet, cash flow, customer and supplier ageing, partner statement, VAT 201, VAT audit file, corporate tax,
 budget against actual, journal register, bank reconciliation, integrity check."""
 from collections import defaultdict
-from datetime import date
+from datetime import date, timedelta
 from decimal import Decimal
 
-from django.db.models import Sum
+from django.db.models import F, Sum
 
 
 def ledger_reports(a, page):
     from . import services as S
     from .models import Budget, Document, EntryLine, GLAccount, Journal
+    from .models import Entry as Entry_
     codes = [a.code(r) for r, _ in a.roles]
     mgr = [a.code('gl_manager'), a.code('gl_accountant')]
 
     def f(x):
         return float(x or 0)
 
+    def whole_company(fn):
+        def run_(run):
+            if getattr(run, 'branches', None) is not None:
+                msg = ('This report is of the whole company – it is shown when every branch is chosen (the top bar), '
+                       'by a user who sees every branch.')
+                return [('note', 'Note', 'text')], [{'note': msg}], {'notes': [msg]}
+            return fn(run)
+        return run_
+
     def br(run):
+        # v1.105.3 the branches chosen (or that the user may see): one id, a list of ids, or None for every branch. Before, two or more
+        # branches gave None – every branch, also the branches a user may not see
         b = getattr(run, 'branches', None)
-        return b[0] if b and len(b) == 1 else None
+        if b is None:
+            return None
+        return b[0] if len(b) == 1 else list(b)
 
     def tb_list(run):
         rows = [{'code': r['code'], 'account': r['name'], 'type': r['type'], 'opening': f(r['opening']), 'debit': f(r['debit']), 'credit': f(r['credit']),
@@ -27,6 +41,18 @@ def ledger_reports(a, page):
         return ([('code', 'Code', 'text'), ('account', 'Account', 'text'), ('type', 'Type', 'text'), ('opening', 'Opening', 'number'), ('debit', 'Debit', 'number'),
                  ('credit', 'Credit', 'number'), ('closing', 'Closing', 'number')], rows,
                 {'notes': ['Debit balances positive, credit balances negative. The closing column totals zero when the books balance.'], 'filters': ['type']})
+
+    def _segments():
+        """v1.83.1 fn(account code, slot value ids) → '6100-DXB-SAL' when Settings › segment display is on, else None"""
+        st = S.settings()
+        if not getattr(st, 'segment_display', False):
+            return None
+        from . import dims as DM_
+        from .models import DimensionValue
+        order = [t.slot - 1 for t in sorted([t for t in DM_.types() if t.in_display], key=lambda t: (t.seq, t.slot))]
+        codes = dict(DimensionValue.objects.values_list('pk', 'code'))
+        sep = st.segment_separator or '-'
+        return lambda code, slots: sep.join([code] + [codes[slots[i]] for i in order if slots[i] in codes])
 
     def names():
         """v1.79.3 the names of accounts, partners, cost centres once (a million lines: no object per line)"""
@@ -40,13 +66,16 @@ def ledger_reports(a, page):
         time; the opening of every account in one query"""
         rows = []
         accs, parts, ccs = names()
+        acc_codes = dict(GLAccount.objects.values_list('pk', 'code'))
         qs = S.lines(run.date_from, run.date_to, branch=br(run))
         q = getattr(getattr(run, 'request', None), 'query_params', {}) or {}
         only = [int(x) for x in str(q.get('accounts') or '').split(',') if x.strip().isdigit()]   # v1.79.4 drill down from a designed statement line
         if only:
             qs = qs.filter(account_id__in=only)
         qs = qs.order_by('account__code', 'date', 'id').values_list(
-            'account_id', 'date', 'entry__number', 'description', 'partner_id', 'cost_centre_id', 'debit', 'credit', 'entry_id')
+            'account_id', 'date', 'entry__number', 'description', 'partner_id', 'cost_centre_id', 'debit', 'credit', 'entry_id',
+            'd1_id', 'd2_id', 'd3_id', 'd4_id', 'd5_id', 'd6_id')
+        seg = _segments()   # v1.83.1 (#146) the account with its dimensions: 6100-DXB-SAL
         op = {}
         if run.date_from:
             # v1.79.4 the opening as the trial balance has it: balance-sheet accounts from the beginning, income and expense accounts from the
@@ -61,15 +90,17 @@ def ledger_reports(a, page):
                 for r in q_.values('account_id').annotate(d=Sum('debit'), c=Sum('credit')):
                     op[r['account_id']] = (r['d'] or 0) - (r['c'] or 0)
         bal = {}
-        for k, dt, num, desc, pid, cid, dr, cr, eid in qs.iterator(chunk_size=20000):
+        for k, dt, num, desc, pid, cid, dr, cr, eid, *slots in qs.iterator(chunk_size=20000):
             acc = accs.get(k, '')
             if k not in bal:
                 bal[k] = Decimal(op.get(k) or 0)
                 rows.append({'account': acc, 'date': None, 'entry': '', 'description': 'Opening balance', 'partner': '', 'debit': None, 'credit': None, 'balance': f(bal[k])})
             bal[k] += dr - cr
             rows.append({'account': acc, 'date': dt, 'entry': num, 'description': desc, 'partner': parts.get(pid, ''), 'cost_centre': ccs.get(cid, ''),
-                         'debit': f(dr), 'credit': f(cr), 'balance': f(bal[k]), '_url': f'{page}r/entry/{eid}'})
-        return ([('account', 'Account', 'text'), ('date', 'Date', 'date'), ('entry', 'Entry', 'text'), ('description', 'Description', 'text'), ('partner', 'Partner', 'text'),
+                         'debit': f(dr), 'credit': f(cr), 'balance': f(bal[k]), '_url': f'{page}r/entry/{eid}',
+                         **({'combination': seg(acc_codes.get(k, ''), slots)} if seg else {})})
+        return ([('account', 'Account', 'text')] + ([('combination', 'Account and dimensions', 'text')] if seg else []) +
+                [('date', 'Date', 'date'), ('entry', 'Entry', 'text'), ('description', 'Description', 'text'), ('partner', 'Partner', 'text'),
                  ('cost_centre', 'Cost centre', 'text'), ('debit', 'Debit', 'number'), ('credit', 'Credit', 'number'), ('balance', 'Balance', 'number')], rows,
                 {'no_totals': ('balance',), 'filters': ['account', 'partner', 'cost_centre'],
                  **({'notes': [f'Only the {len(only)} account(s) of the statement line you clicked.']} if only else {})})
@@ -249,16 +280,107 @@ def ledger_reports(a, page):
 
     def age(sale):
         def fn(run):
-            heads, rows = S.ageing(run.date_to, sale)
-            out = [{'partner': r['partner'], **{h: f(r[h]) for h in heads}, 'total': f(r['total'])} for r in rows]
-            return [('partner', 'Customer' if sale else 'Supplier', 'text')] + [(h, h.title() if not h[0].isdigit() else f'{h} days', 'number') for h in heads] + [('total', 'Total', 'number')], out
+            heads, rows = S.ageing(run.date_to, sale, branch=br(run))
+            hm = ho_mode(run)   # v1.79.6 head office and branches
+            ho = S.head_office_map()
+            from ZeoMasters.models import Partner
+            names = dict(Partner.objects.filter(pk__in=set(ho.values())).values_list('pk', 'name'))
+            out = []
+            for r in rows:
+                hid = ho.get(r['partner_id'])
+                out.append({'head_office': names.get(hid, r['partner']) if hid else r['partner'], 'partner': r['partner'], '_hid': hid or r['partner_id'],
+                            **{h: f(r[h]) for h in heads}, 'total': f(r['total'])})
+            if hm == 'consolidated':   # one line per head office: its own balance and its branches'
+                agg = {}
+                for r in out:
+                    a = agg.setdefault(r['_hid'], {'head_office': r['head_office'], 'partner': r['head_office'], 'branches': 0, **{h: 0.0 for h in heads}, 'total': 0.0})
+                    a['branches'] += 1
+                    for h in heads + ['total']:
+                        a[h] = round(a[h] + r[h], 2)
+                out = sorted(agg.values(), key=lambda r: str(r['head_office']).lower())
+            elif hm == 'branch_wise':
+                out.sort(key=lambda r: (str(r['head_office']).lower(), r['partner'] != r['head_office'], str(r['partner']).lower()))
+            for r in out:
+                r.pop('_hid', None)
+            who = 'Customer' if sale else 'Supplier'
+            cols = ([('head_office', 'Head office', 'text')] if hm != 'each' or any(ho.get(r['partner_id']) for r in rows) else []) + \
+                   ([('partner', who, 'text')] if hm != 'consolidated' else [('branches', 'Accounts', 'number')]) + \
+                   [(h, h.title() if not h[0].isdigit() else f'{h} days', 'number') for h in heads] + [('total', 'Total', 'number')]
+            extra = {'options': [ho_option(hm, sale)], 'notes': [ho_note(hm, sale)], 'filters': ['head_office']}
+            if hm == 'branch_wise':
+                extra['tree'] = ['head_office']
+            return cols, out, extra
         return fn
 
+    # ---- v1.97.0 GCC and India tax package (#232 – #235)
+    def gcc_vat(form):
+        def fn(run):
+            from . import gcc as G
+            rows, net = G.vat_return(form, run.date_from, run.date_to)
+            cur = {'SA': 'SAR', 'BH': 'BHD', 'OM': 'OMR'}[form]
+            return ([('box', 'Box', 'text'), ('label', 'Description', 'text'), ('amount', f'Amount ({cur})', 'number'), ('vat', f'VAT ({cur})', 'number'),
+                     ('adjustment', 'Adjustment', 'number')], [{**r, 'amount': f(r['amount']), 'vat': f(r['vat']), 'adjustment': f(r['adjustment'])} for r in rows],
+                    {'no_totals': ('amount', 'vat', 'adjustment'), 'notes': [f'Net VAT {"payable" if net >= 0 else "refundable"}: {abs(net):,.2f} {cur}. '
+                                                                             f'File by {G.due_date(form, run.date_to):%d/%m/%Y}.']})
+        return fn
+
+    def zakat_rep(run):
+        from . import gcc as G
+        from .services import LedgerError
+        try:
+            z = G.zakat(run.date_from, run.date_to)
+        except (LedgerError, Exception) as e:   # the accounts of the zakat base are not named yet
+            return ([('item', 'Item', 'text'), ('amount', 'Amount', 'number')], [], {'notes': [getattr(e, 'message', str(e))]})
+        rows = ([{'item': 'Added: ' + x['account'], 'amount': f(x['amount'])} for x in z['additions']]
+                + [{'item': 'Book net profit of the year', 'amount': f(z['book_profit'])}, {'item': 'Adjusted net profit', 'amount': f(z['adjusted_profit'])},
+                   {'item': 'Total additions', 'amount': f(z['additions_total'])}]
+                + [{'item': 'Deducted: ' + x['account'], 'amount': f(-x['amount'])} for x in z['deductions']]
+                + [{'item': 'Total deductions', 'amount': f(-z['deductions_total'])}, {'item': 'Zakat base' + (' (the adjusted net profit – the minimum)' if z['floor_used'] else ''),
+                                                                                    'amount': f(z['base'])},
+                   {'item': f'Zakat at {z["rate"]} %', 'amount': f(z['zakat'])}])
+        return ([('item', 'Item', 'text'), ('amount', 'Amount', 'number')], rows, {'no_totals': ('amount',),
+                'notes': [f'2.5 % for a Hijri year, {z["rate"]} % for these {(run.date_to - run.date_from).days + 1} days. Return and payment by {z["file_by"]:%d/%m/%Y} (120 days).']})
+
+    def gstr1_rep(run):
+        from . import india as IN
+        g = IN.gstr1(run.date_from, run.date_to)
+        rows = []
+        for sec, label in (('b2b', '4A B2B'), ('b2cl', '5 B2C large'), ('exp', '6A Exports'), ('cdnr', '9B Credit / debit notes (registered)')):
+            for r in g[sec]:
+                rows.append({'table': label, 'gstin': r['gstin'], 'party': r['party'], 'number': r['number'], 'date': r['date'], 'pos': r['pos'], 'taxable': r['taxable'],
+                             'igst': r['igst'], 'cgst': r['cgst'], 'sgst': r['sgst']})
+        for r in g['b2cs']:
+            rows.append({'table': '7 B2C small', 'gstin': '', 'party': f'Rate {r["rate"]:g} %', 'number': '', 'date': '', 'pos': r['pos'], 'taxable': r['taxable'],
+                         'igst': r['igst'], 'cgst': r['cgst'], 'sgst': r['sgst']})
+        for r in g['hsn']:
+            rows.append({'table': '12 HSN summary', 'gstin': '', 'party': f'HSN {r["hsn"] or "–"} at {r["rate"]:g} %', 'number': '', 'date': '', 'pos': '',
+                         'taxable': r['taxable'], 'igst': None, 'cgst': None, 'sgst': None})
+        return ([('table', 'Table', 'text'), ('gstin', 'GSTIN', 'text'), ('party', 'Customer / group', 'text'), ('number', 'Invoice', 'text'), ('date', 'Date', 'date'),
+                 ('pos', 'Place of supply', 'text'), ('taxable', 'Taxable value', 'number'), ('igst', 'IGST', 'number'), ('cgst', 'CGST', 'number'), ('sgst', 'SGST', 'number')],
+                rows, {'no_totals': ('taxable', 'igst', 'cgst', 'sgst'), 'notes': ['Outward supplies of the period; file by the 11th of the next month (13th quarterly – QRMP).']})
+
+    def gstr3b_rep(run):
+        from . import india as IN
+        t, pay = IN.gstr3b(run.date_from, run.date_to)
+        lab = {'3.1a': '3.1 (a) Outward taxable supplies', '3.1b': '3.1 (b) Zero rated (exports)', '3.1c': '3.1 (c) Nil rated / exempt', '3.1d': '3.1 (d) Inward supplies (reverse charge)',
+               '4A3': '4 (A)(3) ITC – inward supplies under reverse charge', '4A5': '4 (A)(5) ITC – all other', '4D': '4 (D) ITC not available (blocked)', '4C': '4 (C) Net ITC available'}
+        rows = [{'table': lab[k], 'taxable': f(v['taxable']), 'igst': f(v['igst']), 'cgst': f(v['cgst']), 'sgst': f(v['sgst'])} for k, v in t.items()]
+        rows.append({'table': 'Tax payable (3.1 a + d − 4 C)', 'taxable': None, 'igst': f(pay['igst']), 'cgst': f(pay['cgst']), 'sgst': f(pay['sgst'])})
+        return ([('table', 'Table', 'text'), ('taxable', 'Taxable value', 'number'), ('igst', 'IGST', 'number'), ('cgst', 'CGST', 'number'), ('sgst', 'SGST', 'number')], rows,
+                {'no_totals': ('taxable', 'igst', 'cgst', 'sgst'), 'notes': ['Payable in cash after the input tax credit (IGST credit first against IGST, then CGST and SGST).']})
+
+    def tds_rep(run):
+        from . import india as IN
+        return ([('date', 'Date', 'date'), ('bill', 'Bill', 'text'), ('supplier', 'Supplier', 'text'), ('pan', 'PAN', 'text'), ('section', 'Section', 'text'),
+                 ('amount', 'Amount', 'number'), ('rate', 'Rate %', 'number'), ('tds', 'TDS', 'number')], IN.tds_register(run.date_from, run.date_to),
+                {'no_totals': ('rate',), 'notes': ['TDS deducted on suppliers\' bills under section 393 of the Income-tax Act 2025 – deposit by the 7th of the next month.']})
+
     def vat(run):
-        rows, due = S.vat201(run.date_from, run.date_to)
+        rows, due = S.vat201(run.date_from, run.date_to, branch=br(run))
         return ([('box', 'Box', 'text'), ('label', 'Description', 'text'), ('amount', 'Amount (AED)', 'number'), ('vat', 'VAT (AED)', 'number'), ('adjustment', 'Adjustment', 'number')],
                 [{**r, 'amount': f(r['amount']), 'vat': f(r['vat']), 'adjustment': f(r['adjustment'])} for r in rows],
-                {'no_totals': ('amount', 'vat', 'adjustment'), 'notes': [f'Payable tax for the period: {due:,.2f} (box 14). The return and payment are due 28 days after the period end.']})
+                {'no_totals': ('amount', 'vat', 'adjustment'), 'notes': [f'Payable tax for the period: {due:,.2f} (box 14). The return and payment are due 28 days after the period end.']
+                 + (['Branches chosen: the boxes of their postings only – the return itself is filed for the whole company.'] if br(run) is not None else [])})
 
     def vat_audit(run):
         """v1.79.3 read as values (hundreds of thousands of VAT lines)"""
@@ -268,7 +390,7 @@ def ledger_reports(a, page):
         pn = dict(Partner.objects.values_list('pk', 'name'))
         tx = dict(Tax.objects.values_list('pk', 'code'))
         rows = []
-        qs = S.lines(run.date_from, run.date_to).exclude(vat_box='').order_by('date', 'id').values_list(
+        qs = S.lines(run.date_from, run.date_to, branch=br(run)).exclude(vat_box='').order_by('date', 'id').values_list(
             'date', 'entry__number', 'partner_id', 'entry__partner_id', 'vat_box', 'emirate', 'tax_id', 'tax_base', 'debit', 'credit', 'entry_id')
         for dt, num, pid, epid, box, em, tid, base, dr, cr, eid in qs.iterator(chunk_size=20000):
             p = pid or epid
@@ -310,6 +432,8 @@ def ledger_reports(a, page):
     def bank(run):
         rows = []
         for j in Journal.objects.filter(kind__in=('bank', 'cash'), is_active=True).exclude(account__isnull=True):
+            if not bank_ok(run, j):
+                continue
             r = S.reconciliation(j, run.date_to)
             rows.append({'bank': str(j), 'book': f(r['book']), 'statement': f(r['statement']) if r['statement'] is not None else None, 'not_on_statement_in': f(r['outstanding_in']),
                          'not_on_statement_out': f(r['outstanding_out']), 'not_in_books': f(r['unmatched_statement'])})
@@ -321,7 +445,7 @@ def ledger_reports(a, page):
         accs = {a.pk: str(a) for a in GLAccount.objects.all()}
         jn = dict(Journal.objects.values_list('pk', 'code'))
         rows = []
-        qs = S.lines(run.date_from, run.date_to).order_by('date', 'entry_id', 'id').values_list(
+        qs = S.lines(run.date_from, run.date_to, branch=br(run)).order_by('date', 'entry_id', 'id').values_list(
             'date', 'entry__journal_id', 'entry__number', 'entry__narration', 'account_id', 'debit', 'credit', 'entry_id')
         for dt, jid, num, nar, aid, dr, cr, eid in qs.iterator(chunk_size=20000):
             rows.append({'date': dt, 'journal': jn.get(jid, ''), 'entry': num, 'narration': nar, 'account': accs.get(aid, ''),
@@ -360,6 +484,25 @@ def ledger_reports(a, page):
         fc = fc if fc in ('no', 'show', 'only') else 'no'
         return pdc, fc
 
+    def ho_mode(run):   # v1.79.6 head office and branches: each partner / consolidated / branch-wise
+        q = getattr(getattr(run, 'request', None), 'query_params', {}) or {}
+        m = (q.get('ho') or 'each').lower()
+        return m if m in S.HO_MODES else 'each'
+
+    def ho_option(m, sale):
+        w = 'customer' if sale else 'supplier'
+        return {'key': 'ho', 'label': 'Head office and branches', 'value': m,
+                'choices': [{'value': 'each', 'label': f'Each {w} / branch'}, {'value': 'consolidated', 'label': 'Head office – consolidated'},
+                            {'value': 'branch_wise', 'label': 'Head office – branch-wise'}]}
+
+    def ho_note(m, sale):
+        w = 'customer' if sale else 'supplier'
+        return {'each': f'Head office and branches: each {w} and each branch on its own.',
+                'consolidated': f'Head office and branches: consolidated – a head office with every branch in one statement (column Branch); '
+                                f'a {w} without branches as usual.',
+                'branch_wise': f'Head office and branches: branch-wise – a head office with a section and subtotal for each branch, then the total; '
+                               f'a {w} without branches as usual.'}[m] + (f' A branch is a {w} whose company is another company (its head office).' if m != 'each' else '')
+
     def options(pdc, fc, sale):
         return [{'key': 'pdc', 'label': 'Post-dated cheques', 'value': 'yes' if pdc else 'no',
                  'choices': [{'value': 'yes', 'label': 'Include PDC'}, {'value': 'no', 'label': 'Without PDC'}]},
@@ -388,7 +531,9 @@ def ledger_reports(a, page):
             pdc, fc = opts(run)
             only = fc == 'only'
             rows = []
-            for g in S.partner_ledger(run.date_from, run.date_to, sale, branch=br(run), include_pdc=pdc, in_currency=only):
+            hm = ho_mode(run)
+            groups = S.ledger_by_head_office(S.partner_ledger(run.date_from, run.date_to, sale, branch=br(run), include_pdc=pdc, in_currency=only), hm)
+            for g in groups:
                 start = len(rows)
                 who, trn = pname(g['partner'], g['currency'] if only else None), getattr(g['partner'], 'tax_id', '') or ''
                 for r in g['rows']:
@@ -396,14 +541,25 @@ def ledger_reports(a, page):
                         rows.append({'partner': who, 'trn': trn, 'date': r['date'], 'type': 'Opening balance', 'description': 'Balance brought forward',
                                      'currency': g['currency'], 'balance': f(r['balance'])})
                         continue
-                    rows.append({'partner': who, 'trn': trn, 'date': r['date'], 'type': r['type'], 'number': r['number'], 'reference': r['reference'],
-                                 'description': r['description'], 'due': r['due'], 'currency': r['currency'], 'amount_currency': f(r['amount_currency']),
-                                 'debit': f(r['debit']), 'credit': f(r['credit']), 'balance': f(r['balance']), '_url': page + r['url']})
+                    if r['kind'] == 'branch_opening':   # v1.79.6 branch-wise
+                        rows.append({'partner': who, 'trn': trn, 'branch': r['branch'], 'date': r['date'], 'type': 'Branch opening balance',
+                                     'description': r['branch'], 'currency': g['currency'], 'balance': f(r['balance'])})
+                        continue
+                    if r['kind'] == 'branch_closing':
+                        rows.append({'partner': who, 'trn': trn, 'branch': r['branch'], 'date': run.date_to, 'type': 'Branch closing balance', 'currency': g['currency'],
+                                     'description': f'{r["branch"]} – debit {r["debit"]:,.2f} · credit {r["credit"]:,.2f}', 'balance': f(r['balance'])})
+                        continue
+                    rows.append({'partner': who, 'trn': trn, 'branch': r.get('branch', ''), 'date': r['date'], 'type': r['type'], 'number': r['number'],
+                                 'reference': r['reference'], 'description': r['description'], 'due': r['due'], 'currency': r['currency'],
+                                 'amount_currency': f(r['amount_currency']), 'debit': f(r['debit']), 'credit': f(r['credit']), 'balance': f(r['balance']),
+                                 '_url': page + r['url']})
                 rows.append({'partner': who, 'trn': trn, 'date': run.date_to, 'type': 'Closing balance', 'currency': g['currency'],
-                             'description': f'Debit {g["debit"]:,.2f} · credit {g["credit"]:,.2f}', 'balance': f(g['closing'])})
+                             'description': f'Debit {g["debit"]:,.2f} · credit {g["credit"]:,.2f}' + (f' · {g["branches"]} branches' if g.get('branches', 1) > 1 else ''),
+                             'balance': f(g['closing'])})
                 tag(rows, start, g)
             cur = 'currency' if only else S.base_currency()
-            cols = [('partner', 'Customer' if sale else 'Supplier', 'text'), ('trn', 'TRN', 'text'), ('date', 'Date', 'date'), ('type', 'Transaction', 'text'),
+            cols = [('partner', 'Customer' if sale else 'Supplier', 'text'), ('trn', 'TRN', 'text')] + ([('branch', 'Branch', 'text')] if hm != 'each' else []) + [
+                    ('date', 'Date', 'date'), ('type', 'Transaction', 'text'),
                     ('number', 'Number', 'text'), ('reference', 'Reference', 'text'), ('description', 'Description', 'text'), ('due', 'Due date', 'date')]
             if fc in ('show', 'only'):
                 cols.append(('currency', 'Currency', 'text'))
@@ -411,13 +567,43 @@ def ledger_reports(a, page):
                 cols.append(('amount_currency', 'Amount in currency', 'number'))
             cols += [('debit', f'Debit ({cur})', 'number'), ('credit', f'Credit ({cur})', 'number'), ('balance', f'Balance ({cur})', 'number')]
             return (cols, rows,
-                    {'no_totals': ('amount_currency', 'balance') + (('debit', 'credit') if only else ()), 'filters': ['partner', 'type', 'currency'],
-                     'options': options(pdc, fc, sale),
-                     'notes': [opt_note(pdc, fc, sale),
+                    {'no_totals': ('amount_currency', 'balance') + (('debit', 'credit') if only else ()),
+                     'filters': ['partner'] + (['branch'] if hm != 'each' else []) + ['type', 'currency'],
+                     'options': options(pdc, fc, sale) + [ho_option(hm, sale)],
+                     'notes': [opt_note(pdc, fc, sale), ho_note(hm, sale),
                                f'Every posting on the {"customer" if sale else "supplier"} control account{"s" if len(S.control_accounts(sale)) > 1 else ""} from '
                                f'{run.date_from:%d/%m/%Y} to {run.date_to:%d/%m/%Y}: invoices, notes, receipts and payments, journals, '
                                f'exchange differences and returned cheques. Balance: + {"the customer owes us" if sale else "we owe the supplier"}. '
                                f'Click a line to open the document. Choose one {"customer" if sale else "supplier"} in the filter for a ledger to print.']})
+        return fn
+
+    def due_list(sale):   # v1.89.0 (#198) every open instalment due up to the date, with the early-payment discount still to take
+        def fn(run):
+            on = run.date_to
+            kinds = ('invoice', 'debit') if sale else ('bill', 'credit')
+            rows = []
+            qs = Document.objects.filter(kind__in=kinds, status__in=('posted', 'part_paid')).select_related('partner', 'payment_term').order_by('due_date', 'date')
+            b = S.branch_ids(br(run))
+            if b is not None:
+                qs = qs.filter(branch_id__in=b)
+            for d in qs:
+                ins_all = S.open_instalments(d)
+                for ins in ins_all:
+                    if ins['due'] > on:
+                        continue
+                    disc = d.discount_amount if (d.discount_until and d.discount_until >= run.date_from and d.balance >= d.total - Decimal('0.005')) else Decimal(0)
+                    rate = d.rate or Decimal(1)
+                    rows.append({'partner': str(d.partner), 'number': d.number, 'instalment': f"{ins.get('seq', 1)}/{len(d.schedule) or 1}" + (f" {ins.get('label')}" if ins.get('label') else ''),
+                                 'term': str(d.payment_term or ''), 'date': d.date, 'due': ins['due'], 'days': max((on - ins['due']).days, 0) or None,
+                                 'currency': (d.currency or S.base_currency()).upper(), 'open': f(ins['open']), 'open_base': f(S.r2(ins['open'] * rate)),
+                                 'discount': f(disc) or None, 'pay_by': d.discount_until if disc else None, '_url': f'{page}r/doc/{d.pk}'})
+            cols = [('partner', 'Customer' if sale else 'Supplier', 'text'), ('number', 'Number', 'text'), ('instalment', 'Instalment', 'text'), ('term', 'Payment term', 'text'),
+                    ('date', 'Date', 'date'), ('due', 'Due date', 'date'), ('days', 'Overdue (days)', 'number'), ('currency', 'Currency', 'text'),
+                    ('open', 'Open', 'number'), ('open_base', f'Open ({S.base_currency()})', 'number'), ('discount', 'Early-payment discount', 'number'), ('pay_by', 'Pay by', 'date')]
+            return (cols, rows, {'no_totals': ('days', 'open'), 'filters': ['partner', 'currency'],
+                                 'notes': [f'The instalments of the payment terms due up to {on:%d/%m/%Y} (from {run.date_from:%d/%m/%Y} the early-payment discounts still to take). '
+                                           + ('Use it as the payment run: pay what is due and take the discounts by their date.' if not sale else
+                                              'Use it to collect: what each customer owes by its due date.')]})
         return fn
 
     def party_statement(sale):   # v1.79.3 open items only, with the post-dated cheques held under them
@@ -427,26 +613,48 @@ def ledger_reports(a, page):
             rows = []
             on = run.date_to
             pdc_word = 'PDC received' if sale else 'PDC issued'
-            for g in S.open_items(on, sale, branch=br(run), include_pdc=pdc, in_currency=only):
+            hm = ho_mode(run)
+            groups = S.open_items_by_head_office(S.open_items(on, sale, branch=br(run), include_pdc=pdc, in_currency=only), hm)
+            for g in groups:
                 start = len(rows)
                 gc = g['currency']
                 who, trn = pname(g['partner'], gc if only else None), getattr(g['partner'], 'tax_id', '') or ''
-                for r in g['items']:
-                    rows.append({'partner': who, 'trn': trn, 'section': 'Open items', 'type': r['type'], 'number': r['number'], 'date': r['date'], 'due': r['due'],
-                                 'days': r['days'] or None, 'reference': r['reference'], 'currency': r['currency'], 'amount_currency': f(r['open_currency']),
-                                 'outstanding': f(r['open_currency'] if only else r['open']), '_url': page + r['url']})
-                for r in g['pdc']:
-                    rows.append({'partner': who, 'trn': trn, 'section': pdc_word, 'type': f'Cheque {r["cheque_no"]}'.strip(), 'number': r['number'], 'date': r['date'],
-                                 'due': r['cheque_date'], 'reference': ' · '.join(x for x in (r['bank'], f'against {r["against"]}') if x),
+
+                def item(r):
+                    rows.append({'partner': who, 'trn': trn, 'branch': r.get('branch', ''), 'section': 'Open items', 'type': r['type'], 'number': r['number'],
+                                 'date': r['date'], 'due': r['due'], 'days': r['days'] or None, 'reference': r['reference'], 'currency': r['currency'],
+                                 'amount_currency': f(r['open_currency']), 'outstanding': f(r['open_currency'] if only else r['open']), '_url': page + r['url']})
+
+                def cheque(r):
+                    rows.append({'partner': who, 'trn': trn, 'branch': r.get('branch', ''), 'section': pdc_word, 'type': f'Cheque {r["cheque_no"]}'.strip(),
+                                 'number': r['number'], 'date': r['date'], 'due': r['cheque_date'],
+                                 'reference': ' · '.join(x for x in (r['bank'], f'against {r["against"]}', r.get('paid_by') and f'paid by {r["paid_by"]}') if x),
+                                 '_bank': r['bank'] or '', '_against': r['against'] + (f' – paid by {r["paid_by"]}' if r.get('paid_by') else ''),
                                  'currency': r['currency'], 'amount_currency': f(r['amount_currency']), 'pdc': f(r['amount_currency'] if only else r['amount']),
                                  '_url': page + r['url']})
+                if hm == 'branch_wise' and g.get('branches'):   # v1.79.6 a section per branch with its subtotal
+                    for b in g['branches']:
+                        for r in b['items']:
+                            item(r)
+                        for r in b['pdc']:
+                            cheque(r)
+                        rows.append({'partner': who, 'trn': trn, 'branch': b['branch'], 'section': 'Branch total', 'type': 'Branch total', 'date': on,
+                                     '_out': f(b['outstanding']), '_pdct': f(b['pdc_total']),
+                                     'reference': f'{b["branch"]}: outstanding {b["outstanding"]:,.2f}' + (f' − {pdc_word} {b["pdc_total"]:,.2f}' if b['pdc'] else ''),
+                                     'currency': gc, 'net': f(b['net'])})
+                else:
+                    for r in g['items']:
+                        item(r)
+                    for r in g['pdc']:
+                        cheque(r)
                 rows.append({'partner': who, 'trn': trn, 'section': 'Balance', 'type': 'Net balance after PDC' if g['pdc'] else 'Balance due', 'date': on,
                              'reference': (f'Outstanding {g["outstanding"]:,.2f} − {pdc_word} {g["pdc_total"]:,.2f} = {g["net"]:,.2f}' if g['pdc']
                                            else f'Outstanding {g["outstanding"]:,.2f}') + (f' {gc}' if only else ''),
                              'currency': gc, 'net': f(g['net'])})
                 tag(rows, start, g)
             cur = 'currency' if only else S.base_currency()
-            cols = [('partner', 'Customer' if sale else 'Supplier', 'text'), ('trn', 'TRN', 'text'), ('section', 'Section', 'text'), ('type', 'Document', 'text'),
+            cols = [('partner', 'Customer' if sale else 'Supplier', 'text'), ('trn', 'TRN', 'text')] + ([('branch', 'Branch', 'text')] if hm != 'each' else []) + [
+                    ('section', 'Section', 'text'), ('type', 'Document', 'text'),
                     ('number', 'Number', 'text'), ('date', 'Date', 'date'), ('due', 'Due / cheque date' if pdc else 'Due date', 'date'),
                     ('days', 'Overdue (days)', 'number'), ('reference', 'Reference', 'text')]
             if fc in ('show', 'only'):
@@ -458,9 +666,10 @@ def ledger_reports(a, page):
                 cols.append(('pdc', f'{pdc_word} ({cur})', 'number'))
             cols.append(('net', f'Net balance ({cur})', 'number'))
             return (cols, rows,
-                    {'no_totals': ('days', 'amount_currency') + (('outstanding', 'pdc', 'net') if only else ()), 'filters': ['partner', 'section', 'currency'],
-                     'options': options(pdc, fc, sale),
-                     'notes': [opt_note(pdc, fc, sale),
+                    {'no_totals': ('days', 'amount_currency') + (('outstanding', 'pdc', 'net') if only else ()) + (('net',) if hm == 'branch_wise' else ()),
+                     'filters': ['partner'] + (['branch'] if hm != 'each' else []) + ['section', 'currency'],
+                     'options': options(pdc, fc, sale) + [ho_option(hm, sale)],
+                     'notes': [opt_note(pdc, fc, sale), ho_note(hm, sale),
                                f'Statement of account at {on:%d/%m/%Y} (the end date of the period): only what is still open – '
                                f'{"invoices and credit notes" if sale else "bills and debit notes"} not yet settled and '
                                f'{"receipts" if sale else "payments"} on account.' + (
@@ -538,7 +747,7 @@ def ledger_reports(a, page):
         if field == 'cost_centre_id':
             return {'branch': br(run)}, None
         b = getattr(run, 'branches', None)
-        return {}, (set(b) if b else None)
+        return {}, (set(b) if b is not None else None)   # v1.105.3 an empty list: no branch (not every branch)
 
     def pl_variance_table(run, field=None):
         """this year against last year: a column for each month, quarter and half year of the financial year and the year;
@@ -780,7 +989,783 @@ def ledger_reports(a, page):
                  'notes': [f'Profit and loss figures for the period ({cur["days"]} days); balance sheet figures at the end of the period, averages of the start and the end '
                            'for returns, turnover and days. Blank when a figure needed is zero.'] + ([BRANCH_NOTE] if br(run) else [])})
 
-    return {'gl-trial-balance': ('Trial balance', 'Accounting', 'Opening, debit, credit and closing balance of every account.', tb, 'month', codes),
+    # ---------------------------------------------------------------- v1.83.1 (#148, #149) reports by hierarchy and by dimension
+    from . import dims as DM
+    from .models import DimensionType, Hierarchy
+
+    def qp(run):
+        return getattr(getattr(run, 'request', None), 'query_params', {}) or {}
+
+    def dim_options(q, with_by=True):
+        tps = DM.types()
+        opts = []
+        if with_by:
+            opts.append({'key': 'by', 'label': 'Columns by', 'value': q.get('by') or '',
+                         'choices': [{'value': '', 'label': 'No columns (total only)'}] + [{'value': t.code, 'label': t.name} for t in tps]})
+            bt = DM.type_of(q.get('by')) if q.get('by') else None
+            if bt is not None:
+                names = DM.level_names(bt)
+                opts.append({'key': 'by_level', 'label': 'At level', 'value': str(q.get('by_level') or 1),
+                             'choices': [{'value': str(i + 1), 'label': n} for i, n in enumerate(names)]})
+        opts.append({'key': 'dim', 'label': 'Only lines of', 'value': q.get('dim') or '',
+                     'choices': [{'value': '', 'label': 'All'}] + [{'value': f'{v.type.code}:{v.code}', 'label': f'{v.type.name}: {v.code} {v.name}'}
+                                                                  for v in __import__('ZeoLedger.models', fromlist=['DimensionValue']).DimensionValue.objects
+                                                                  .filter(type__is_active=True).select_related('type').order_by('type__slot', 'code')]})
+        return opts
+
+    def parse_dim(q):
+        by = DM.type_of(q.get('by')) if q.get('by') else None
+        lvl = int(q.get('by_level') or 1) if str(q.get('by_level') or '1').isdigit() else 1
+        where = {}
+        if q.get('dim') and ':' in str(q.get('dim')):
+            tc, vc = str(q.get('dim')).split(':', 1)
+            t = DM.type_of(tc)
+            v = DM.find_value(t, vc) if t else None
+            if v is not None:
+                where[t] = v
+        cols, of = DM.column_values(by, lvl) if by else ([], {})
+        return by, lvl, where, cols, of
+
+    def colkey(v):
+        return f'c_{v.pk}'
+
+    def hierarchy_report(run):
+        q = qp(run)
+        hs = list(Hierarchy.objects.filter(is_active=True))
+        if not hs:
+            return [('line', 'Line', 'text')], [], {'notes': ['Make a reporting hierarchy first: Accounting › Setup › Reporting hierarchies.']}
+        h = next((x for x in hs if x.code == q.get('hierarchy')), hs[0])
+        kind = q.get('statement') if q.get('statement') in ('pl', 'bs', 'tb') else 'pl'
+        nodes, kids, depth = DM.tree(h)
+        maxd = max(depth.values() or [1])
+        level = int(q.get('level')) if str(q.get('level') or '').isdigit() else maxd
+        show_acc = str(q.get('accounts') or '') in ('1', 'yes', 'true')
+        by, lvl, where, cols, of = parse_dim(q)
+        figs = DM.figures(run.date_from, run.date_to, kind, by=by, where=where, branch=br(run))
+        m, twice = DM.mapping(h)
+        accs = {a.pk: a for a in GLAccount.objects.all()}
+        # raw Dr − Cr per node (all descendants) and per column
+        raw = defaultdict(lambda: defaultdict(lambda: Decimal(0)))
+        acc_raw = defaultdict(lambda: defaultdict(lambda: Decimal(0)))
+        parent = {n.pk: n.parent_id for n in nodes}
+        unm = defaultdict(lambda: Decimal(0))
+        for (aid, vid), amt in figs.items():
+            if not amt:
+                continue
+            ck = of.get(vid) if by else None
+            leaf = m.get(aid)
+            if leaf is None:
+                unm[ck] += amt
+                unm['_t'] += amt
+                continue
+            acc_raw[aid][ck] += amt
+            acc_raw[aid]['_t'] += amt
+            k = leaf.pk
+            while k is not None:
+                raw[k][ck] += amt
+                raw[k]['_t'] += amt
+                k = parent.get(k)
+        ccols = [(colkey(v), f'{v.code} {v.name}', 'number') for v in cols]
+
+        def row_of(label, lv, rawd, sign, url=''):
+            r = {'line': label, 'level': lv}
+            for v in cols:
+                r[colkey(v)] = f(sign * rawd.get(v.pk, 0))
+            r['total'] = f(sign * rawd.get('_t', 0))
+            if url:
+                r['_url'] = url
+            return r
+        rows = []
+
+        def walk(n):
+            dpt = depth.get(n.pk, 1)
+            if dpt > level:
+                return
+            sign = -1 if n.reverse_sign else 1
+            rows.append(row_of(('    ' * (dpt - 1)) + f'{n.code} {n.name}', dpt, raw.get(n.pk, {}), sign))
+            if show_acc and (not kids[n.pk]) and dpt <= level:
+                for aid in sorted([a for a, nd in m.items() if nd.pk == n.pk and acc_raw.get(a)], key=lambda a: accs[a].code):
+                    rows.append(row_of(('    ' * dpt) + str(accs[aid]), dpt + 1, acc_raw[aid], sign, f'{page}r/account/{aid}'))
+            for c in kids[n.pk]:
+                walk(c)
+        for r_ in kids[None]:
+            walk(r_)
+        notes = [f'{h} – {dict((("pl", "profit and loss: movement of the period"), ("bs", "balance sheet: balances at the end date"), ("tb", "trial balance: closing balances")))[kind]}. '
+                 'Every line is the sum of the accounts under it (a line marked "credit positive" shows credit balances as positive).']
+        if unm.get('_t'):
+            rows.append(row_of('Not in the hierarchy', 1, unm, 1))
+            notes.append(f'Accounts with figures that are in no line of the hierarchy: {f(unm["_t"]):,.2f} – see "Check the mapping" on the hierarchy.')
+        if twice:
+            notes.append(f'{len(twice)} account(s) are in two lines; counted in the first only.')
+        if where:
+            notes.append('Only the lines of ' + ', '.join(f'{t.name} {v}' for t, v in where.items()) + ' (and the values under it).')
+        opts = [{'key': 'hierarchy', 'label': 'Hierarchy', 'value': h.code, 'choices': [{'value': x.code, 'label': str(x)} for x in hs]},
+                {'key': 'statement', 'label': 'Figures', 'value': kind, 'choices': [{'value': 'pl', 'label': 'Profit and loss (period)'},
+                                                                                     {'value': 'bs', 'label': 'Balance sheet (at the end date)'},
+                                                                                     {'value': 'tb', 'label': 'Trial balance (closing)'}]},
+                {'key': 'level', 'label': 'Down to level', 'value': str(level), 'choices': [{'value': str(i), 'label': f'Level {i}'} for i in range(1, maxd + 1)]},
+                {'key': 'accounts', 'label': 'Accounts', 'value': 'yes' if show_acc else 'no', 'choices': [{'value': 'no', 'label': 'Lines only'}, {'value': 'yes', 'label': 'With the accounts'}]}]
+        opts += dim_options(q)
+        return ([('line', 'Line', 'text'), ('level', 'Level', 'number')] + ccols + [('total', 'Total', 'number')], rows,
+                {'no_totals': tuple(['level', 'total'] + [c[0] for c in ccols]), 'options': opts, 'notes': notes})
+
+    def pl_by_dimension(run):
+        q = qp(run)
+        by, lvl, where, cols, of = parse_dim(q)
+        figs = DM.figures(run.date_from, run.date_to, 'pl', by=by, where=where, branch=br(run))
+        accs = {a.pk: a for a in GLAccount.objects.filter(type__in=('income', 'expense'))}
+        per = defaultdict(lambda: defaultdict(lambda: Decimal(0)))
+        tot = {'income': defaultdict(lambda: Decimal(0)), 'expense': defaultdict(lambda: Decimal(0))}
+        for (aid, vid), amt in figs.items():
+            a = accs.get(aid)
+            if a is None or not amt:
+                continue
+            ck = of.get(vid) if by else None
+            sign = -1 if a.type == 'income' else 1
+            per[aid][ck] += sign * amt
+            per[aid]['_t'] += sign * amt
+            tot[a.type][ck] += sign * amt
+            tot[a.type]['_t'] += sign * amt
+        ccols = [(colkey(v), f'{v.code} {v.name}', 'number') for v in cols]
+        none_col = bool(by) and any(per[a].get(None) for a in per)
+        if none_col:
+            ccols.append(('c_none', f'No {by.name.lower()}', 'number'))
+
+        def row(section, label, d_, url=''):
+            r = {'section': section, 'account': label}
+            for v in cols:
+                r[colkey(v)] = f(d_.get(v.pk, 0))
+            if none_col:
+                r['c_none'] = f(d_.get(None, 0))
+            r['total'] = f(d_.get('_t', 0))
+            if url:
+                r['_url'] = url
+            return r
+        rows = []
+        for typ, sec in (('income', 'Income'), ('expense', 'Expenses')):
+            for aid in sorted([a for a in per if accs[a].type == typ], key=lambda a: accs[a].code):
+                rows.append(row(sec, str(accs[aid]), per[aid], f'{page}r/account/{aid}'))
+            rows.append(row(sec, f'Total {sec.lower()}', tot[typ]))
+        net = defaultdict(lambda: Decimal(0))
+        for k in set(tot['income']) | set(tot['expense']):
+            net[k] = tot['income'][k] - tot['expense'][k]
+        rows.append(row('Result', 'Net profit', net))
+        notes = ['Income and expenses of the period' + (f' by {by.name} at level "{DM.level_names(by)[lvl - 1] if lvl - 1 < len(DM.level_names(by)) else lvl}"' if by else '') +
+                 '. A column adds up the values under it; the total column is the sum of the columns.']
+        if where:
+            notes.append('Only the lines of ' + ', '.join(f'{t.name} {v}' for t, v in where.items()) + ' (and the values under it).')
+        return ([('section', 'Section', 'text'), ('account', 'Account', 'text')] + ccols + [('total', 'Total', 'number')], rows,
+                {'no_totals': tuple(['total'] + [c[0] for c in ccols]), 'options': dim_options(q), 'notes': notes, 'filters': ['section']})
+
+    def tb_audit(run):
+        """v1.83.1 part 2 the trial balance at the year end before and after the audit adjustments of period 13"""
+        from django.db.models import Sum as _Sum
+        b = br(run)
+        on = run.date_to
+        qs = S.lines(None, on, branch=b)
+        y = S.fiscal_year_of(on)
+        pre = {r['account']: r for r in qs.filter(entry__audit_period=False).values('account').annotate(d=_Sum('debit'), c=_Sum('credit'))}
+        adj = {r['account']: r for r in qs.filter(entry__audit_period=True).values('account').annotate(d=_Sum('debit'), c=_Sum('credit'))}
+        rows = []
+        for acc in GLAccount.objects.filter(is_heading=False).order_by('code'):
+            p_, a_ = pre.get(acc.pk) or {}, adj.get(acc.pk) or {}
+            before = S.r2((p_.get('d') or 0) - (p_.get('c') or 0))
+            if acc.type in ('income', 'expense') and y:   # income and expenses: this year only
+                o = qs.filter(account=acc, date__lt=y.start).aggregate(d=_Sum('debit'), c=_Sum('credit'))
+                before = S.r2(before - ((o['d'] or 0) - (o['c'] or 0)))
+            ad, ac = S.r2(a_.get('d') or 0), S.r2(a_.get('c') or 0)
+            if before or ad or ac:
+                rows.append({'code': acc.code, 'account': acc.name, 'type': acc.type, 'before': f(before), 'adj_debit': f(ad), 'adj_credit': f(ac),
+                             'after': f(before + ad - ac), '_url': f'{page}r/account/{acc.pk}'})
+        n = Entry_.objects.filter(audit_period=True, status='posted', date__lte=on).count()
+        return ([('code', 'Code', 'text'), ('account', 'Account', 'text'), ('type', 'Type', 'text'), ('before', 'Before audit adjustments', 'number'),
+                 ('adj_debit', 'Audit adjustments – debit', 'number'), ('adj_credit', 'Audit adjustments – credit', 'number'), ('after', 'After audit adjustments', 'number')],
+                rows, {'notes': [f'Balances at {on:%d/%m/%Y}: before and after the {n} audit adjustment(s) of period 13. Both columns total zero when the books balance.'],
+                       'filters': ['type']})
+
+    def equity(run):
+        """v1.83.1 part 2 statement of changes in equity"""
+        from . import closing as CL
+        cols, rows = CL.changes_in_equity(run.date_from, run.date_to, br(run))
+        out = []
+        for label, per, pl in rows:
+            r = {'line': label}
+            tot = Decimal(0)
+            for a in cols:
+                r[f'c_{a.pk}'] = f(per.get(a.pk))
+                tot += per.get(a.pk) or 0
+            r['pl'] = f(pl)
+            r['total'] = f(tot + pl)
+            out.append(r)
+        bs = S.balance_sheet(run.date_to, branch=br(run))
+        cur = S.base_currency()   # the currency in the heading: an account such as "Share capital" is money, not a %
+        return ([('line', 'Line', 'text')] + [(f'c_{a.pk}', f'{a.code} {a.name} ({cur})', 'number') for a in cols] +
+                [('pl', f'Profit not yet closed ({cur})', 'number'), ('total', f'Total equity ({cur})', 'number')], out,
+                {'no_totals': tuple(['total', 'pl'] + [f'c_{a.pk}' for a in cols]),
+                 'notes': [f'Equity from {run.date_from:%d/%m/%Y} to {run.date_to:%d/%m/%Y}. The closing total equals the equity of the balance sheet '
+                           f'({bs["equity"]:,.2f}).']})
+
+    def budget_control(run):
+        """v1.83.1.3 budget against actual against commitments, per budget line of a version (another version to compare)"""
+        from . import group as G
+        from .models import BudgetVersion
+        q = qp(run)
+        vs = list(BudgetVersion.objects.select_related('year'))
+        if not vs:
+            return [('account', 'Account', 'text')], [], {'notes': ['Make a budget version first: Accounting › Setup › Budget versions.']}
+        v = next((x for x in vs if x.code == q.get('version')), None) or next((x for x in vs if x.control), vs[0])
+        cmp_ = next((x for x in vs if x.code == q.get('compare') and x.pk != v.pk), None)
+        y = v.year
+        d0, d1 = max(run.date_from, y.start), min(run.date_to, y.end)
+        months = range(G.month_index(y, d0), G.month_index(y, d1) + 1) if d0 <= d1 else range(0)
+        cur = S.base_currency()
+
+        def part(bl):
+            am = [Decimal(str(x or 0)) for x in (bl.amounts or [])]
+            return S.r2(sum((am[i] for i in months if i < len(am)), Decimal(0)))   # v1.105.1 a line without every month's amount
+        other = {}
+        if cmp_:
+            for bl in cmp_.lines.select_related('account'):
+                other[(bl.account_id, bl.dims_text)] = part(bl)
+        rows = []
+        for bl in v.lines.select_related('account', 'version__year'):
+            b = part(bl)
+            a = G.actual(bl, d0, d1)
+            c = G.commitments(bl, d1)
+            avail = S.r2(b - a - c)
+            r = {'account': f'{bl.account.code} {bl.account.name}', 'dims': bl.dims_text, 'budget': f(b), 'actual': f(a), 'committed': f(c),
+                 'available': f(avail), 'used': f(S.r2((a + c) / b * 100)) if b else 0.0}
+            if cmp_:
+                r['compare'] = f(other.get((bl.account_id, bl.dims_text), Decimal(0)))
+            rows.append(r)
+        cols = [('account', 'Account', 'text'), ('dims', 'Dimensions', 'text'), ('budget', f'Budget {v.code} ({cur})', 'number')]
+        if cmp_:
+            cols.append(('compare', f'Budget {cmp_.code} ({cur})', 'number'))
+        cols += [('actual', f'Actual ({cur})', 'number'), ('committed', f'Committed – open purchase orders ({cur})', 'number'),
+                 ('available', f'Available ({cur})', 'number'), ('used', 'Used %', 'number')]
+        opts = [{'key': 'version', 'label': 'Version', 'choices': [{'value': x.code, 'label': str(x)} for x in vs], 'value': v.code},
+                {'key': 'compare', 'label': 'Compare with', 'choices': [{'value': '', 'label': '–'}] + [{'value': x.code, 'label': str(x)} for x in vs if x.pk != v.pk],
+                 'value': cmp_.code if cmp_ else ''}]
+        return cols, rows, {'options': opts, 'no_totals': ('used',),
+                            'notes': [f'{v} for {d0:%d/%m/%Y}–{d1:%d/%m/%Y}: the budget of those months, the posted actual (a level total takes the values under it) '
+                                      f'and the open purchase orders not yet billed. Available = budget − actual − committed.']}
+
+    def asset_tie(run):
+        """v1.83.1.3 the fixed asset register against the general ledger"""
+        from . import group as G
+        rows = [{'account': r['account'], 'what': r['what'], 'register': f(r['register']), 'gl': f(r['gl']), 'difference': f(r['difference'])}
+                for r in G.register_tie(run.date_to)]
+        bad = [r for r in rows if abs(r['difference']) >= 0.005]
+        cur = S.base_currency()
+        return ([('account', 'Account', 'text'), ('what', 'What', 'text'), ('register', f'Asset register ({cur})', 'number'), ('gl', f'General ledger ({cur})', 'number'),
+                 ('difference', f'Difference ({cur})', 'number')], rows,
+                {'no_totals': ('register', 'gl'),
+                 'notes': [f'At {run.date_to:%d/%m/%Y}: ' + ('the register equals the general ledger.' if not bad else f'{len(bad)} account(s) differ – '
+                           'look for assets or journals posted outside Asset Management.')]})
+
+    def ic_bal(run):
+        """v1.83.1.3 inter-company balances seen from both companies"""
+        from . import group as G
+        cur = S.base_currency()
+        rows = []
+        fo = lambda v: None if v is None else f(v)   # v1.105.1 their side not read (not their user / not on the server): blank, not 0
+        for r in G.ic_balances(run.date_to, user=getattr(getattr(run, 'request', None), 'user', None)):   # v1.105.1 the other side: its users only
+            rows.append({'company': r['company'], 'due_from': f(r['due_from']), 'due_to': f(r['due_to']), 'net_here': f(r['net_here']),
+                         'their_currency': r.get('their_currency', ''), 'net_there': fo(r.get('net_there')), 'net_there_ours': fo(r.get('net_there_ours')),
+                         'difference': fo(r.get('difference')), 'problem': r.get('problem', '')})
+        return ([('company', 'Company', 'text'), ('due_from', f'Due from it ({cur})', 'number'), ('due_to', f'Due to it ({cur})', 'number'),
+                 ('net_here', f'Net here ({cur})', 'number'), ('their_currency', 'Their currency', 'text'), ('net_there', 'Net in their books', 'number'),
+                 ('net_there_ours', f'Net in their books ({cur})', 'number'), ('difference', f'Difference ({cur})', 'number'), ('problem', 'Problem', 'text')],
+                rows, {'no_totals': ('net_there', 'net_there_ours', 'difference'),
+                       'notes': [f'At {run.date_to:%d/%m/%Y}. A difference is a charge posted on one side only, or the rounding of the exchange rate.']})
+
+    def consolidation(run):
+        """v1.83.1.3 consolidated trial balance of a group"""
+        from . import group as G
+        from .models import ConsGroup
+        q = qp(run)
+        gs = list(ConsGroup.objects.filter(is_active=True))
+        if not gs:
+            return [('code', 'Code', 'text')], [], {'notes': ['Make a consolidation group first: Accounting › Setup › Consolidation groups.']}
+        g = next((x for x in gs if x.code == q.get('group')), gs[0])
+        # v1.106.1 the currency of this run (empty: the group's) and how equity is translated
+        gc = str(q.get('currency') or g.currency or 'AED').upper()[:3]
+        eqm = q.get('equity') if q.get('equity') in ('historical', 'closing') else (getattr(g, 'equity_rates', '') or 'historical')
+        try:
+            cols, rows, notes, cta, icd = G.consolidate(g, run.date_from, run.date_to, getattr(getattr(run, 'request', None), 'user', None), currency=gc, equity=eqm)
+        except S.LedgerError as ex:
+            return [('code', 'Code', 'text')], [], {'notes': [ex.message]}
+        out = []
+        for r in rows:
+            x = {'code': r['code'], 'name': r['name'], 'type': r['type'], 'total': f(r['total']), 'elim': f(r['elim']), 'cons': f(r['cons'])}
+            for sc, *_ in cols:
+                x['c_' + sc] = f(r['vals'].get(sc))
+            out.append(x)
+        ccols = [('c_' + sc, f'{label} ({gc})', 'number') for sc, label, *_ in cols]
+        curs = []
+        for c_ in [g.currency, gc, S.base_currency()] + [x[2] for x in cols] + ['AED', 'USD', 'EUR', 'GBP', 'SAR', 'QAR', 'OMR', 'KWD', 'BHD', 'INR']:
+            if c_ and c_ not in curs:
+                curs.append(c_)
+        return ([('code', 'Group account', 'text'), ('name', 'Name', 'text'), ('type', 'Type', 'text')] + ccols +
+                [('total', f'Total ({gc})', 'number'), ('elim', f'Eliminations ({gc})', 'number'), ('cons', f'Consolidated ({gc})', 'number')], out,
+                {'options': [{'key': 'group', 'label': 'Group', 'choices': [{'value': x.code, 'label': str(x)} for x in gs], 'value': g.code},
+                             {'key': 'currency', 'label': 'Consolidate in', 'value': gc,   # v1.106.1
+                              'choices': [{'value': c_, 'label': c_ + (' (group currency)' if c_ == g.currency else '')} for c_ in curs]},
+                             {'key': 'equity', 'label': 'Equity at', 'value': eqm,
+                              'choices': [{'value': 'historical', 'label': 'Historical rates'}, {'value': 'closing', 'label': 'Closing rate'}]}],
+                 'notes': [f'{g} in {gc}: balance sheet at {run.date_to:%d/%m/%Y}, income and expenses {run.date_from:%d/%m/%Y}–{run.date_to:%d/%m/%Y}, '
+                           f'debit positive. Translation reserve {cta:,.2f}; inter-company difference {icd:,.2f}. Every column totals 0.'] + notes,
+                 'filters': ['type']})
+
+    def tb_book(run):
+        """v1.83.1.4 the trial balance of the IFRS book and of the local book side by side"""
+        from . import ifrs as IF
+        a, b = IF.book_tb(run.date_to, 'ifrs'), IF.book_tb(run.date_to, 'local')
+        rows = []
+        for code in sorted(set(a) | set(b)):
+            nm, typ = (a.get(code) or b.get(code))[:2]
+            x, y = (a.get(code) or (0, 0, Decimal(0)))[2], (b.get(code) or (0, 0, Decimal(0)))[2]
+            rows.append({'code': code, 'account': nm, 'type': typ, 'ifrs': f(x), 'local': f(y), 'difference': f(x - y)})
+        cur = S.base_currency()
+        n = Entry_.objects.filter(status='posted').exclude(book='').count()
+        return ([('code', 'Code', 'text'), ('account', 'Account', 'text'), ('type', 'Type', 'text'), ('ifrs', f'IFRS book ({cur})', 'number'),
+                 ('local', f'Local book ({cur})', 'number'), ('difference', f'Difference ({cur})', 'number')], rows,
+                {'notes': [f'Balances at {run.date_to:%d/%m/%Y}. Entries for every book are in both; entries for one book only ({n}) make the difference. '
+                           'Each book totals 0.'], 'filters': ['type']})
+
+    def confirmations(run):
+        """v1.83.1.4 balance confirmations for the auditors"""
+        from . import ifrs as IF
+        q = qp(run)
+        sale = str(q.get('side') or 'customers') != 'suppliers'
+        rows = [{'partner': str(x['partner']), 'currency': x['currency'], 'balance': f(x['balance']), 'items': x['items'], 'text': x['text'], 'text_ar': x['text_ar']}
+                for x in IF.confirmations(run.date_to, sale, branch=br(run))]
+        return ([('partner', 'Partner', 'text'), ('currency', 'Currency', 'text'), ('balance', 'Balance', 'number'), ('items', 'Open items', 'number'),
+                 ('text', 'Confirmation (English)', 'text'), ('text_ar', 'Confirmation (Arabic)', 'text')], rows,
+                {'options': [{'key': 'side', 'label': 'Partners', 'value': 'customers' if sale else 'suppliers',
+                              'choices': [{'value': 'customers', 'label': 'Customers'}, {'value': 'suppliers', 'label': 'Suppliers'}]}],
+                 'no_totals': ('items',),
+                 'notes': [f'Balances at {run.date_to:%d/%m/%Y} from the open items (equal to the control account). Export or e-mail the letters to the partners.']})
+
+    def statements_pack(run):
+        """v1.83.1.4 the statements on a reporting hierarchy with note numbers, this year and last year"""
+        from .models import Hierarchy
+        hs = list(Hierarchy.objects.filter(is_active=True))
+        if not hs:
+            return [('line', 'Line', 'text')], [], {'notes': ['Make a reporting hierarchy first: Accounting › Setup › Reporting hierarchies.']}
+        q = qp(run)
+        h = next((x for x in hs if x.code == q.get('hierarchy')), hs[0])
+        nodes, kids, depth = DM.tree(h)
+        mp, _twice = DM.mapping(h)
+        d1 = run.date_to
+        y = S.fiscal_year_of(d1, make=False)
+        d0 = y.start if y else run.date_from
+        p0, p1 = _year_back(d0), _year_back(d1)
+        rows = []
+        for stmt, kind in (('Statement of profit or loss', 'pl'), ('Statement of financial position', 'bs')):
+            cur_f = DM.figures(d0, d1, kind)
+            pri_f = DM.figures(p0, p1, kind)
+            raw_c, raw_p = defaultdict(lambda: Decimal(0)), defaultdict(lambda: Decimal(0))
+            for (aid, _), amt in cur_f.items():
+                if aid in mp:
+                    raw_c[mp[aid].pk] += amt
+            for (aid, _), amt in pri_f.items():
+                if aid in mp:
+                    raw_p[mp[aid].pk] += amt
+
+            def tot(n, raw):
+                return raw.get(n.pk, Decimal(0)) + sum((tot(k, raw) for k in kids.get(n.pk, [])), Decimal(0))
+            got = False
+            for n in nodes:
+                c, pr = tot(n, raw_c), tot(n, raw_p)
+                if not c and not pr:
+                    continue
+                if not got:
+                    rows.append({'statement': stmt, 'line': stmt, 'note': '', 'this_year': None, 'last_year': None})
+                    got = True
+                sign = -1 if n.reverse_sign else 1
+                rows.append({'statement': stmt, 'line': '    ' * (depth[n.pk] - 1) + n.name, 'note': n.note or '', 'this_year': f(c * sign), 'last_year': f(pr * sign)})
+        cur = S.base_currency()
+        return ([('statement', 'Financial statement', 'text'), ('line', 'Line', 'text'), ('note', 'Note', 'text'), ('this_year', f'{d1:%d/%m/%Y} ({cur})', 'number'),
+                 ('last_year', f'{p1:%d/%m/%Y} ({cur})', 'number')], rows,
+                {'no_totals': ('this_year', 'last_year'),
+                 'options': [{'key': 'hierarchy', 'label': 'Hierarchy', 'value': h.code, 'choices': [{'value': x.code, 'label': str(x)} for x in hs]}],
+                 'notes': [f'{h}: profit or loss for {d0:%d/%m/%Y}–{d1:%d/%m/%Y} and the financial position at {d1:%d/%m/%Y}, with last year. '
+                           'Note numbers come from the hierarchy lines.'], 'filters': ['statement']})
+
+    def lease_maturity(run):
+        """v1.83.1.4 lease liabilities: current and non-current, and the undiscounted payments by year (maturity analysis)"""
+        from . import ifrs as IF
+        from .models import Lease
+        rows = []
+        for l in Lease.objects.exclude(status='draft'):
+            sp = IF.lease_split(l, run.date_to)
+            sch = [r for r in IF.lease_schedule(l) if r['month'] > run.date_to]
+            y1 = sum((r['payment'] for r in sch if r['month'] <= S.add_months(run.date_to, 12)), Decimal(0))
+            y5 = sum((r['payment'] for r in sch if S.add_months(run.date_to, 12) < r['month'] <= S.add_months(run.date_to, 60)), Decimal(0))
+            later = sum((r['payment'] for r in sch if r['month'] > S.add_months(run.date_to, 60)), Decimal(0))
+            rows.append({'lease': f'{l.number} {l.name}', 'liability': f(sp['liability']), 'current': f(sp['current']), 'non_current': f(sp['non_current']),
+                         'y1': f(y1), 'y5': f(y5), 'later': f(later)})
+        cur = S.base_currency()
+        return ([('lease', 'Lease', 'text'), ('liability', f'Liability ({cur})', 'number'), ('current', f'Current ({cur})', 'number'),
+                 ('non_current', f'Non-current ({cur})', 'number'), ('y1', f'Payments within 1 year ({cur})', 'number'),
+                 ('y5', f'Payments 1–5 years ({cur})', 'number'), ('later', f'Payments after 5 years ({cur})', 'number')], rows,
+                {'notes': [f'At {run.date_to:%d/%m/%Y}. Current = the principal of the payments of the next 12 months; the payments are undiscounted.']})
+
+    # ------------------------------------------------------------------ v1.83.2.1 bank and cash
+    def bank_ok(run, j):
+        """v1.105.3 a bank / cash account of the branches chosen (or that the user may see), or one without a branch (shared)"""
+        ids = S.branch_ids(br(run))
+        return ids is None or not j.branch_id or j.branch_id in ids
+
+    def _bank_opt(q, run=None):
+        from .models import Journal as J_
+        js = [x for x in J_.objects.filter(kind__in=('bank', 'cash'), is_active=True).exclude(account__isnull=True).order_by('code') if run is None or bank_ok(run, x)]
+        j = next((x for x in js if x.code == q.get('bank')), js[0] if js else None)
+        return j, js, [{'key': 'bank', 'label': 'Bank / cash account', 'value': j.code if j else '', 'choices': [{'value': x.code, 'label': str(x)} for x in js]}]
+
+    def banking_home(run):
+        from . import banking as BK
+        from .models import BankLine as BL_, BankStatement as BS_
+        cur = S.base_currency()
+        rows = []
+        for x in BK.position(run.date_to):
+            j = x['journal']
+            if not bank_ok(run, j):
+                continue
+            last = BS_.objects.filter(journal=j).order_by('-date', '-id').first()
+            rec = BK.reconcile_at(j, run.date_to)
+            rows.append({'account': str(j), 'kind': j.get_account_kind_display() if j.account_kind else j.get_kind_display(), 'book': f(x['balance']),
+                         'statement': d_(last.date) if last else '', 'bank': f(rec['bank']) if rec['bank'] is not None else None,
+                         'difference': f(rec['difference']) if rec['difference'] is not None else None,
+                         'to_sort': str(BL_.objects.filter(statement__journal=j, matched=False).count()), 'locked': d_(j.recon_locked),
+                         '_url': f'{page}r/journal/{j.pk}'})
+        return ([('account', 'Bank / cash account', 'text'), ('kind', 'Kind', 'text'), ('book', f'Book balance ({cur})', 'number'), ('statement', 'Last statement', 'text'),
+                 ('bank', 'Bank balance', 'number'), ('difference', 'Difference', 'number'), ('to_sort', 'Lines to sort', 'text'), ('locked', 'Reconciled up to', 'text')], rows,
+                {'notes': [f'At {run.date_to:%d/%m/%Y}. Bank balance from the statements read; the difference must be 0 when every line is sorted.'],
+                 'no_totals': ('bank', 'difference')})
+
+    def d_(x):
+        return x.strftime('%d/%m/%Y') if x else ''
+
+    def bank_book(run):
+        from .models import EntryLine as EL_
+        j, js, opts = _bank_opt(qp(run), run)
+        if j is None:
+            return [('date', 'Date', 'text')], [], {'notes': ['Add a bank or cash account first.']}
+        bal = S.balance(j.account, run.date_from - timedelta(days=1))
+        rows = [{'date': d_(run.date_from), 'entry': '', 'description': 'Opening balance', 'partner': '', 'money_in': None, 'money_out': None, 'balance': f(bal), 'bank': ''}]
+        for ln in EL_.objects.filter(posted=True, account=j.account, date__gte=run.date_from, date__lte=run.date_to).select_related('entry', 'partner', 'bank_line').order_by('date', 'id'):
+            bal += ln.debit - ln.credit
+            rows.append({'date': d_(ln.date), 'entry': ln.entry.number, 'description': ln.description or ln.entry.narration, 'partner': str(ln.partner) if ln.partner_id else '',
+                         'money_in': f(ln.debit) or None, 'money_out': f(ln.credit) or None, 'balance': f(bal),
+                         'bank': d_(ln.bank_line.date) if ln.bank_line_id else '', '_url': f'{page}r/entry/{ln.entry_id}'})
+        return ([('date', 'Date', 'text'), ('entry', 'Entry', 'text'), ('description', 'Description', 'text'), ('partner', 'Partner', 'text'), ('money_in', 'Money in', 'number'),
+                 ('money_out', 'Money out', 'number'), ('balance', 'Balance', 'number'), ('bank', 'On the bank statement', 'text')], rows,
+                {'options': opts, 'no_totals': ('balance',), 'notes': [f'{j}: every movement of the account with the running balance.']})
+
+    def bank_rec(run):
+        from . import banking as BK
+        j, js, opts = _bank_opt(qp(run), run)
+        if j is None:
+            return [('line', 'Line', 'text')], [], {'notes': ['Add a bank account first.']}
+        r = BK.reconcile_at(j, run.date_to)
+        if r['bank'] is None:
+            return [('line', 'Line', 'text')], [], {'options': opts, 'notes': [f'{j} has no bank statement yet.']}
+        rows = [{'line': 'Balance in the books', 'detail': '', 'amount': f(r['book'])}]
+        for ln in r['outstanding_lines']:
+            if ln.debit:
+                rows.append({'line': 'Less: received, not yet on the bank', 'detail': f'{d_(ln.date)} {ln.entry.number} {ln.description}', 'amount': -f(ln.debit)})
+        for ln in r['outstanding_lines']:
+            if ln.credit:
+                rows.append({'line': 'Add: paid, not yet on the bank (unpresented)', 'detail': f'{d_(ln.date)} {ln.entry.number} {ln.description}', 'amount': f(ln.credit)})
+        for bl in r['unentered_lines']:
+            rows.append({'line': 'Add: on the bank, not yet in the books', 'detail': f'{d_(bl.date)} {bl.description}', 'amount': f(bl.amount)})
+        if r['opening_gap']:
+            rows.append({'line': 'Less: book balance before the first statement not equal to its opening', 'detail': '', 'amount': -f(r['opening_gap'])})
+        rows += [{'line': 'Balance on the bank statement', 'detail': '', 'amount': f(r['bank'])}, {'line': 'Difference', 'detail': '', 'amount': f(r['difference'])}]
+        return ([('line', 'Line', 'text'), ('detail', 'Detail', 'text'), ('amount', 'Amount', 'number')], rows,
+                {'options': opts, 'no_totals': ('amount',), 'notes': [f'{j} at {run.date_to:%d/%m/%Y}. The difference must be 0.']})
+
+    def cheque_register(run):
+        from .models import ChequeBook as CB_, Payment as P_
+        rows = []
+        for b in CB_.objects.select_related('journal').order_by('journal__code', 'first_no'):
+            pays = {p.cheque_no: p for p in P_.objects.filter(cheque_book=b).select_related('partner')}
+            for n in range(b.first_no, min(b.last_no, (b.next_no or b.first_no) - 1) + 1):
+                no = str(n).zfill(b.digits)
+                p = pays.get(no)
+                if p and not (run.date_from <= (p.cheque_date or p.date) <= run.date_to):
+                    continue
+                st = 'Cancelled' if no in (b.voided or []) else (p.get_status_display() if p else 'Not used')
+                rows.append({'bank': b.journal.code, 'cheque': no, 'date': d_(p.cheque_date or p.date) if p else '', 'payee': str(p.partner or p.reference) if p else '',
+                             'amount': f(p.amount) if p else None, 'status': st, 'printed': 'Yes' if p and p.printed_at else '',
+                             '_url': f'{page}r/payment/{p.pk}' if p else ''})
+        return ([('bank', 'Bank', 'text'), ('cheque', 'Cheque', 'text'), ('date', 'Cheque date', 'text'), ('payee', 'Payee', 'text'), ('amount', 'Amount', 'number'),
+                 ('status', 'Status', 'text'), ('printed', 'Printed', 'text')], rows,
+                {'filters': ['bank', 'status'], 'notes': ['Every leaf of the cheque books used so far: paid, held as a post-dated cheque, cleared, returned or cancelled.']})
+
+    def pdc_register(run):
+        from .models import Payment as P_
+        q = qp(run)
+        side = q.get('side') or 'received'
+        qs = P_.objects.filter(method='cheque', kind='receipt' if side == 'received' else 'payment', cheque_date__gt=F('date'),
+                               cheque_date__gte=run.date_from, cheque_date__lte=run.date_to).select_related('partner', 'journal', 'deposit').order_by('cheque_date')
+        rows = [{'cheque_date': d_(p.cheque_date), 'partner': str(p.partner), 'cheque': p.cheque_no, 'drawn_on': p.cheque_bank, 'bank': p.journal.code, 'receipt': p.number,
+                 'amount': f(p.amount), 'status': p.get_status_display(), 'slip': p.deposit.number if p.deposit_id else '', '_url': f'{page}r/payment/{p.pk}'} for p in qs]
+        return ([('cheque_date', 'Cheque date', 'text'), ('partner', 'Customer' if side == 'received' else 'Supplier', 'text'), ('cheque', 'Cheque', 'text'),
+                 ('drawn_on', 'Drawn on', 'text'), ('bank', 'Bank account', 'text'), ('receipt', 'Voucher', 'text'), ('amount', 'Amount', 'number'), ('status', 'Status', 'text'),
+                 ('slip', 'Deposit slip', 'text')], rows,
+                {'options': [{'key': 'side', 'label': 'Cheques', 'value': side, 'choices': [{'value': 'received', 'label': 'Received'}, {'value': 'issued', 'label': 'Issued'}]}],
+                 'filters': ['status', 'bank'], 'notes': [f'Post-dated cheques dated {run.date_from:%d/%m/%Y}–{run.date_to:%d/%m/%Y} by maturity.']})
+
+    def bounced(run):
+        from .models import Payment as P_
+        qs = P_.objects.filter(status='bounced', date__lte=run.date_to).select_related('partner', 'replaced_by').order_by('-cheque_date')
+        rows = [{'partner': str(p.partner), 'cheque': p.cheque_no, 'cheque_date': d_(p.cheque_date), 'amount': f(p.amount), 'charges': f(p.bounce_charges),
+                 'replaced': (p.replaced_by.cheque_no + ' ' + p.replaced_by.get_status_display()) if p.replaced_by_id else 'Not yet', '_url': f'{page}r/payment/{p.pk}'} for p in qs]
+        return ([('partner', 'Partner', 'text'), ('cheque', 'Cheque', 'text'), ('cheque_date', 'Cheque date', 'text'), ('amount', 'Amount', 'number'),
+                 ('charges', 'Charges', 'number'), ('replaced', 'Replacement', 'text')], rows, {'notes': ['Returned cheques with their charges and replacements.']})
+
+    def cash_position(run):
+        from . import banking as BK
+        cur = S.base_currency()
+        rows = [{'account': str(x['journal']), 'balance': f(x['balance']), 'overdraft': f(x['overdraft']), 'available': f(x['available']), 'pdc_in': f(x['pdc_in']),
+                 'pdc_out': f(x['pdc_out']), 'after': f(x['after'])} for x in BK.position(run.date_to) if bank_ok(run, x['journal'])]
+        return ([('account', 'Bank / cash account', 'text'), ('balance', f'Balance ({cur})', 'number'), ('overdraft', 'Overdraft limit', 'number'),
+                 ('available', 'Available', 'number'), ('pdc_in', 'Cheques received due in 7 days', 'number'), ('pdc_out', 'Cheques issued due in 7 days', 'number'),
+                 ('after', 'Balance after 7 days', 'number')], rows, {'notes': [f'Daily cash position at {run.date_to:%d/%m/%Y}.']})
+
+    # ------------------------------------------------------------------ v1.83.2.2 treasury
+    def loan_maturity(run):
+        from . import treasury as TR
+        from .models import Loan as Ln_
+        cur = S.base_currency()
+        on = run.date_to
+        rows = []
+        for ln in Ln_.objects.exclude(status='draft').select_related('partner'):
+            fut = [x for x in ln.schedule if date.fromisoformat(x['date']) > on]
+            b = lambda a, z: sum((Decimal(x['principal']) for x in fut if S.add_months(on, a) < date.fromisoformat(x['date']) <= S.add_months(on, z)), Decimal(0))   # noqa: E731
+            i = lambda a, z: sum((Decimal(x['interest']) for x in fut if S.add_months(on, a) < date.fromisoformat(x['date']) <= S.add_months(on, z)), Decimal(0))   # noqa: E731
+            sp = TR.split(ln, on)
+            rows.append({'loan': f'{ln.number} {ln.name}', 'direction': ln.get_direction_display(), 'outstanding': f(sp['outstanding']), 'current': f(sp['current']),
+                         'non_current': f(sp['non_current']), 'y1': f(b(0, 12)), 'y5': f(b(12, 60)), 'later': f(b(60, 1200)), 'interest': f(i(0, 1200)),
+                         '_url': f'{page}r/loan/{ln.pk}'})
+        return ([('loan', 'Loan', 'text'), ('direction', 'Kind', 'text'), ('outstanding', f'Outstanding ({cur})', 'number'), ('current', 'Current', 'number'),
+                 ('non_current', 'Non-current', 'number'), ('y1', 'Principal within 1 year', 'number'), ('y5', 'Principal 1–5 years', 'number'),
+                 ('later', 'Principal after 5 years', 'number'), ('interest', 'Interest still to pay', 'number')], rows,
+                {'notes': [f'At {on:%d/%m/%Y}: the principal by when it is due (undiscounted) and the interest of the schedules.']})
+
+    def loan_tie(run):
+        from . import treasury as TR
+        rows = [{'account': str(x['account']), 'schedules': f(x['schedules']), 'gl': f(x['gl']), 'difference': f(x['difference'])} for x in TR.gl_tie(run.date_to)]
+        return ([('account', 'Loan account', 'text'), ('schedules', 'Outstanding by the schedules', 'number'), ('gl', 'General ledger', 'number'),
+                 ('difference', 'Difference', 'number')], rows,
+                {'notes': [f'At {run.date_to:%d/%m/%Y} (loans taken negative, as in the ledger). The difference is 0 when every instalment due is posted.']})
+
+    def deposits_rep(run):
+        from . import treasury as TR
+        from .models import FixedDeposit as FD_
+        rows = [{'deposit': f'{x.number} {x.reference}', 'bank': str(x.journal), 'principal': f(x.principal), 'rate': float(x.rate), 'start': d_(x.start),
+                 'maturity': d_(x.maturity), 'interest': f(TR.fd_interest(x, x.start, x.maturity)), 'accrued': f(x.accrued), 'status': x.get_status_display(),
+                 '_url': f'{page}r/deposit_fd/{x.pk}'} for x in FD_.objects.exclude(status='draft').select_related('journal')]
+        return ([('deposit', 'Deposit', 'text'), ('bank', 'Bank', 'text'), ('principal', 'Principal', 'number'), ('rate', 'Rate %', 'number'), ('start', 'Start', 'text'),
+                 ('maturity', 'Maturity', 'text'), ('interest', 'Interest at maturity', 'number'), ('accrued', 'Accrued', 'number'), ('status', 'Status', 'text')], rows,
+                {'no_totals': ('rate',), 'notes': ['Fixed deposits with the interest at maturity and accrued so far.']})
+
+    def facilities_rep(run):
+        from . import treasury as TR
+        from .models import Facility as F_
+        rows = []
+        for x in F_.objects.filter(is_active=True).select_related('bank'):
+            u = TR.facility_use(x, run.date_to)
+            rows.append({'facility': str(x), 'bank': str(x.bank or ''), 'limit': f(x.limit), 'loans': f(u['loans']), 'lclg': f(u['lclg']), 'overdraft': f(u['overdraft']),
+                         'available': f(u['available']), 'expiry': d_(x.expiry), '_url': f'{page}r/facility/{x.pk}'})
+        return ([('facility', 'Facility', 'text'), ('bank', 'Bank', 'text'), ('limit', 'Limit', 'number'), ('loans', 'Loans', 'number'), ('lclg', 'LC and LG', 'number'),
+                 ('overdraft', 'Overdraft used', 'number'), ('available', 'Available', 'number'), ('expiry', 'Renewal', 'text')], rows,
+                {'notes': [f'Bank limits used at {run.date_to:%d/%m/%Y}.']})
+
+    def lclg_rep(run):
+        from .models import LcLg as X_
+        rows = [{'number': x.number, 'kind': x.get_kind_display(), 'purpose': x.get_purpose_display() if x.purpose else '', 'beneficiary': str(x.partner or ''),
+                 'amount': f(x.amount), 'currency': x.currency or S.base_currency(), 'issued': d_(x.issued), 'expiry': d_(x.expiry), 'status': x.get_status_display(),
+                 '_url': f'{page}r/lclg/{x.pk}'} for x in X_.objects.exclude(status='draft').select_related('partner')]
+        return ([('number', 'Number', 'text'), ('kind', 'Kind', 'text'), ('purpose', 'Purpose', 'text'), ('beneficiary', 'Beneficiary', 'text'), ('amount', 'Amount', 'number'),
+                 ('currency', 'Currency', 'text'), ('issued', 'Issued', 'text'), ('expiry', 'Expiry', 'text'), ('status', 'Status', 'text')], rows,
+                {'filters': ['kind', 'status'], 'notes': ['Letters of credit and guarantee by expiry.']})
+
+    # ------------------------------------------------------------------ v1.94.0 (#227) escrow statement, (#228) card spend, (#229) late fees
+    def escrow_rep(run):
+        from . import escrow as ES
+        rows = []
+        for j in ES.escrow_accounts():
+            x = ES.statement(j, run.date_from, run.date_to)
+            rows.append({'account': str(j), 'kind': j.get_account_kind_display(), 'escrow_ref': x['escrow_ref'], 'project': x['project'], 'opening': f(x['opening']),
+                         'collected': f(x['collected']), 'deposited': f(x['deposited']), 'released': f(x['released']), 'other_out': f(x['other_out']),
+                         'closing': f(x['closing']), 'not_deposited': f(x['not_deposited']), '_url': f'{page}r/journal/{j.pk}'})
+        return ([('account', 'Escrow / trust account', 'text'), ('kind', 'Kind', 'text'), ('escrow_ref', 'Escrow number', 'text'), ('project', 'Property project', 'text'),
+                 ('opening', 'Opening', 'number'), ('collected', 'Collected from buyers (Property)', 'number'), ('deposited', 'Paid in', 'number'),
+                 ('released', 'Released (milestones)', 'number'), ('other_out', 'Other money out', 'number'), ('closing', 'Closing', 'number'),
+                 ('not_deposited', 'Collected, not yet in escrow', 'number')], rows,
+                {'notes': ['Escrow and trust accounts: what buyers of the linked ZEO Property project paid, what reached the escrow account, and the milestone '
+                           'releases. "Other money out" should be 0 – escrow money leaves only by an approved release. "Collected, not yet in escrow" '
+                           'counts from the start.']})
+
+    def card_spend_rep(run):
+        from . import escrow as ES
+        rows = [{'card': x['card'], 'month': x['month'], 'account': x['account'], 'holder': x['holder'], 'amount': f(x['amount']),
+                 '_url': f'{page}r/journal/{x["journal_id"]}'} for x in ES.card_spend(run.date_from, run.date_to)]
+        return ([('card', 'Card', 'text'), ('month', 'Month', 'text'), ('holder', 'Card holder / employee', 'text'), ('account', 'Spent on (account)', 'text'),
+                 ('amount', 'Amount (without VAT)', 'number')], rows,
+                {'filters': ['card', 'holder', 'month'], 'notes': ['Company card spending by card, month, account and person: the employee dimension of the line, '
+                                                                  'else the holder of the card.']})
+
+    def late_fees_rep(run):
+        from . import latefees as LF
+        st = S.settings()
+        rows = [{'invoice': x['doc'].number, 'customer': str(x['doc'].partner), 'due': x['doc'].due_date.strftime('%d/%m/%Y'), 'overdue_days': x['overdue_days'],
+                 'balance': f(x['doc'].balance), 'last': x['last'].strftime('%d/%m/%Y') if x['last'] else '', 'days': x['days'], 'fee': f(x['fee']),
+                 '_url': f'{page}r/doc/{x["doc"].pk}'} for x in LF.overdue(run.date_to)]
+        return ([('invoice', 'Invoice', 'text'), ('customer', 'Customer', 'text'), ('due', 'Due', 'text'), ('overdue_days', 'Days overdue', 'number'),
+                 ('balance', 'Open', 'number'), ('last', 'Last charged', 'text'), ('days', 'Days to charge', 'number'), ('fee', 'Late fee', 'number')], rows,
+                {'no_totals': ('overdue_days', 'days'),
+                 'notes': [f'Late fees at {run.date_to:%d/%m/%Y}: {st.late_fee_rate}% a month from {st.late_fee_grace} days after the due date'
+                           + (f', at least {st.late_fee_min:,.2f}' if st.late_fee_min else '') + '. Select the invoices and use "Charge late fees".'
+                           if st.late_fee_rate else 'Set the late fee rate in the Accounting set-up first.']})
+
+    # ------------------------------------------------------------------ v1.83.2.3 cash forecast
+    def cash_forecast(run):
+        from . import forecast as FC
+        q = qp(run)
+        gran = q.get('granularity') if q.get('granularity') in ('day', 'week', 'month') else 'week'
+        scen = q.get('scenario') if q.get('scenario') in ('firm', 'likely', 'all') else 'likely'
+        n = int(q.get('periods')) if str(q.get('periods') or '').isdigit() else (13 if gran == 'week' else 14 if gran == 'day' else 6)
+        by = q.get('by') == 'account'
+        res = FC.run(run.date_to, gran, min(n, 60), scen)
+        cur = S.base_currency()
+        src = res['accounts'] if by else res['periods']
+        rows = [{'period': f'{t["start"]:%d/%m}–{t["end"]:%d/%m/%Y}', 'account': t.get('account', ''), 'opening': f(t['opening']), 'receipts': f(t['receipts']),
+                 'payments': f(t['payments']), 'closing': f(t['closing'])} for t in src]
+        cols = [('period', 'Period', 'text')] + ([('account', 'Bank / cash account', 'text')] if by else []) + [
+            ('opening', f'Opening ({cur})', 'number'), ('receipts', 'Receipts', 'number'), ('payments', 'Payments', 'number'), ('closing', f'Closing ({cur})', 'number')]
+        return (cols, rows, {'no_totals': ('opening', 'closing'),
+                             'options': [{'key': 'granularity', 'label': 'Periods', 'value': gran, 'choices': [{'value': 'day', 'label': 'Days'}, {'value': 'week', 'label': 'Weeks'},
+                                                                                                                {'value': 'month', 'label': 'Months'}]},
+                                         {'key': 'scenario', 'label': 'Scenario', 'value': scen, 'choices': [{'value': 'firm', 'label': 'Firm only'},
+                                                                                                           {'value': 'likely', 'label': 'Firm and likely'},
+                                                                                                           {'value': 'all', 'label': 'Everything (also possible)'}]},
+                                         {'key': 'by', 'label': 'Show', 'value': 'account' if by else 'total', 'choices': [{'value': 'total', 'label': 'All accounts together'},
+                                                                                                                        {'value': 'account', 'label': 'Each bank / cash account'}]}],
+                             'filters': ['account'] if by else [],
+                             'notes': [f'From the book balance at {run.date_to:%d/%m/%Y}: closing = opening + receipts − payments in each period. '
+                                       'Dates on weekends and public holidays move to the next working day.']})
+
+    def cash_forecast_items(run):
+        from . import forecast as FC
+        q = qp(run)
+        scen = q.get('scenario') if q.get('scenario') in ('firm', 'likely', 'all') else 'likely'
+        res = FC.run(run.date_to, 'week', 13, scen)
+        rows = [{'date': d_(x['date']), 'category': x['category'], 'source': x['source'], 'certainty': x['certainty'].capitalize(), 'money_in': f(x['amount']) if x['amount'] > 0 else None,
+                 'money_out': f(-x['amount']) if x['amount'] < 0 else None, 'overdue': 'Overdue' if x['overdue'] else ''} for x in res['items']]
+        return ([('date', 'Date', 'text'), ('category', 'From', 'text'), ('source', 'Item', 'text'), ('certainty', 'Certainty', 'text'), ('money_in', 'Money in', 'number'),
+                 ('money_out', 'Money out', 'number'), ('overdue', 'Overdue', 'text')], rows,
+                {'filters': ['category', 'certainty'], 'options': [{'key': 'scenario', 'label': 'Scenario', 'value': scen, 'choices': [{'value': 'firm', 'label': 'Firm only'},
+                 {'value': 'likely', 'label': 'Firm and likely'}, {'value': 'all', 'label': 'Everything (also possible)'}]}],
+                 'notes': ['What the forecast is made of for the next 13 weeks.']})
+
+    # ------------------------------------------------------------------ v1.83.2.4 multi-currency
+    def revaluation_rep(run):
+        from . import currency as CU
+        cur = S.base_currency()
+        try:
+            lines = CU.revalue_lines(run.date_to)
+        except S.LedgerError as e:   # v1.105.8 a currency without a rate at the date: say which (it answered a server error)
+            msg = str(getattr(e, 'message', e))
+            return [('note', 'Note', 'text')], [{'note': msg}], {'notes': [msg]}
+        rows = [{'what': x['what'], 'ref': x['ref'], 'partner': str(x['partner'] or ''), 'currency': x['currency'], 'amount_currency': f(x['amount_currency']),
+                 'fx_rate': f'{Decimal(x["rate"]).normalize():f}', 'booked': f(x['booked']), 'revalued': f(x['revalued']), 'difference': f(x['difference'])} for x in lines]
+        return ([('what', 'Item', 'text'), ('ref', 'Number / account', 'text'), ('partner', 'Partner', 'text'), ('currency', 'Currency', 'text'),
+                 ('amount_currency', 'Amount in the currency', 'number'), ('fx_rate', 'Exchange rate', 'text'), ('booked', f'In the books ({cur})', 'number'),
+                 ('revalued', f'At the rate ({cur})', 'number'), ('difference', 'Gain (+) / loss (−)', 'number')], rows,
+                {'no_totals': ('amount_currency',), 'filters': ['currency', 'what'],   # v1.105.4 the rate shows as an exchange rate (it showed "4%")
+                 'notes': [f'What the month-end revaluation at {run.date_to:%d/%m/%Y} posts (the month-end rate when there is one, else the daily rate) – '
+                           'Accounting › Financial years › a period › Exchange revaluation posts it and reverses it the next day.']})
+
+    def ageing_fx_rep(run):
+        from . import currency as CU
+        q = qp(run)
+        sale = q.get('side') != 'suppliers'
+        rows, tie = CU.ageing_fx(run.date_to, sale, branch=br(run))
+        cur = S.base_currency()
+        out = [{'partner': str(x['partner']), 'currency': x['currency'], 'open_currency': f(x['open_currency']), 'b0': f(x['0-30']), 'b1': f(x['31-60']),
+                'b2': f(x['61-90']), 'b3': f(x['90+']), 'booked': f(x['booked']), 'fx_rate': f'{Decimal(x["rate"]).normalize():f}', 'today': f(x['today']), 'unrealised': f(x['unrealised'])}
+               for x in rows]
+        return ([('partner', 'Customer' if sale else 'Supplier', 'text'), ('currency', 'Currency', 'text'), ('open_currency', 'Open in the currency', 'number'),
+                 ('b0', '0–30 days', 'number'), ('b1', '31–60 days', 'number'), ('b2', '61–90 days', 'number'), ('b3', 'Over 90 days', 'number'),
+                 ('booked', f'As booked ({cur})', 'number'), ('fx_rate', 'Exchange rate today', 'text'), ('today', f'At today\'s rate ({cur})', 'number'),
+                 ('unrealised', 'Unrealised gain (+) / loss (−)', 'number')], out,
+                {'no_totals': ('open_currency', 'b0', 'b1', 'b2', 'b3'), 'filters': ['currency'],
+                 'options': [{'key': 'side', 'label': 'Partners', 'value': 'customers' if sale else 'suppliers',
+                              'choices': [{'value': 'customers', 'label': 'Customers'}, {'value': 'suppliers', 'label': 'Suppliers'}]}],
+                 'notes': [f'At {run.date_to:%d/%m/%Y}, after the post-dated cheques held. As booked {tie["booked"]:,.2f} + revaluation {tie["revaluation"]:,.2f} '
+                           f'+ journals to partners {tie["journals"]:,.2f} = control account {tie["gl"]:,.2f}; difference {tie["difference"]:,.2f}.']})
+
+    def tb_reporting_rep(run):
+        from . import currency as CU
+        try:
+            rc, rows = CU.tb_reporting(run.date_to)
+        except S.LedgerError as e:
+            return [('code', 'Code', 'text')], [], {'notes': [e.message]}
+        cur = S.base_currency()
+        out = [{'code': x['code'], 'account': x['name'], 'type': x['type'], 'base': f(x['base']), 'reporting': f(x['reporting']), 'today': f(x['at_today'])} for x in rows]
+        return ([('code', 'Code', 'text'), ('account', 'Account', 'text'), ('type', 'Type', 'text'), ('base', f'Balance ({cur})', 'number'),
+                 ('reporting', f'Balance ({rc}, at the rates of the entries)', 'number'), ('today', f'Balance ({rc}, at the rate of the date)', 'number')], out,
+                {'filters': ['type'], 'notes': [f'At {run.date_to:%d/%m/%Y}. Each line was taken into {rc} at its entry\'s rate, so the {rc} column balances.']})
+
+    _reps = {'gl-revaluation': ('Exchange revaluation', 'Accounting', 'What the month-end revaluation posts: open invoices and bills, foreign bank accounts and other foreign-currency accounts.', revaluation_rep, 'month', codes),
+            'gl-ageing-fx': ('Ageing in both currencies', 'Accounting', 'Open items in their currency and in the company currency as booked and at today\'s rate, tied to the control account.', ageing_fx_rep, 'month', codes),
+            'gl-tb-reporting': ('Trial balance in the reporting currency', 'Accounting', 'Each account in the company currency and in the reporting currency.', tb_reporting_rep, 'month', codes),
+            'gl-cash-forecast': ('Cash forecast', 'Accounting', 'Bank and cash by day, week or month: opening, receipts, payments and closing – all accounts or each account.', cash_forecast, 'month', codes),
+            'gl-cash-forecast-items': ('Cash forecast items', 'Accounting', 'What the cash forecast is made of: cheques, loans, customers, suppliers, VAT, payroll, forecast entries.', cash_forecast_items, 'month', codes),
+            'gl-loan-maturity': ('Loan maturity', 'Accounting', 'Loans outstanding: current and non-current, the principal by when it is due and the interest still to pay.', loan_maturity, 'month', codes),
+            'gl-loan-tie': ('Loans against the ledger', 'Accounting', 'The outstanding principal of the schedules against the loan accounts – difference 0.', loan_tie, 'month', codes),
+            'gl-escrow': ('Escrow and trust accounts', 'Accounting', 'Each escrow / trust account with its property project: collected from buyers, paid in, '
+                          'released against milestones and the balance.', escrow_rep, 'month', codes),
+            'gl-card-spend': ('Company card spending', 'Accounting', 'What was spent on each company card by month, account and card holder.', card_spend_rep, 'month', codes),
+            'gl-late-fees': ('Late fees due', 'Accounting', 'Overdue customer invoices and the late fee due on them today.', late_fees_rep, 'month', codes),
+            'gl-deposits': ('Fixed deposits', 'Accounting', 'Fixed deposits with the interest at maturity and accrued so far.', deposits_rep, 'month', codes),
+            'gl-facilities': ('Bank facilities', 'Accounting', 'Bank limits: loans, LC and LG, overdraft used and available.', facilities_rep, 'month', codes),
+            'gl-lclg': ('Letters of credit and guarantee', 'Accounting', 'Letters of credit and guarantee by expiry with their status.', lclg_rep, 'month', codes),
+            'gl-banking': ('Banking home', 'Accounting', 'Each bank and cash account: book balance, last statement, bank balance, difference and lines to sort.', banking_home, 'month', codes),
+            'gl-bank-book': ('Bank and cash book', 'Accounting', 'Every movement of a bank or cash account with the running balance.', bank_book, 'month', codes),
+            'gl-bank-rec-at': ('Bank reconciliation statement', 'Accounting', 'Book balance to bank balance at any date; the difference must be 0.', bank_rec, 'month', codes),
+            'gl-cheque-register': ('Cheque register', 'Accounting', 'Every cheque leaf used: paid, held, cleared, returned or cancelled.', cheque_register, 'month', codes),
+            'gl-pdc-register': ('Post-dated cheques register', 'Accounting', 'Post-dated cheques received or issued by maturity with their status and deposit slip.', pdc_register, 'month', codes),
+            'gl-bounced': ('Returned cheques', 'Accounting', 'Returned cheques with their charges and replacements.', bounced, 'month', codes),
+            'gl-cash-position': ('Daily cash position', 'Accounting', 'Each bank and cash account: balance, overdraft, available and the cheques due in 7 days.', cash_position, 'month', codes),
+            'gl-trial-balance': ('Trial balance', 'Accounting', 'Opening, debit, credit and closing balance of every account.', tb, 'month', codes),
+            'gl-tb-book': ('Trial balance by book', 'Accounting', 'The IFRS book and the local book side by side and their difference.', tb_book, 'month', codes),
+            'gl-confirmations': ('Balance confirmations', 'Accounting', 'Customer or supplier balances with the confirmation letter in English and Arabic.',
+                                 confirmations, 'month', codes),
+            'gl-statements-pack': ('Financial statements pack', 'Accounting', 'Profit or loss and financial position on a reporting hierarchy, with note '
+                                   'numbers, this year and last year.', statements_pack, 'year', codes),
+            'gl-lease-maturity': ('Lease liabilities', 'Accounting', 'Current and non-current lease liabilities and the maturity of the payments (IFRS 16).',
+                                  lease_maturity, 'month', codes),
+            'gl-budget-control': ('Budget against actual and commitments', 'Accounting', 'Budget, actual, open purchase orders and what is available per account '
+                                  'and dimension – any version, compared with another.', budget_control, 'year', codes),
+            'gl-asset-tie': ('Fixed asset register against the ledger', 'Accounting', 'Cost and accumulated depreciation of the asset register against the '
+                             'general ledger accounts.', asset_tie, 'month', codes),
+            'gl-ic-balances': ('Inter-company balances', 'Accounting', 'What each group company owes and is owed, here and in its own books.', ic_bal, 'month', codes),
+            'gl-consolidation': ('Consolidated trial balance', 'Accounting', 'The group\'s companies on the group chart in the group currency: translated, '
+                                 'inter-company eliminated, the translation reserve.', consolidation, 'year', codes),
+            'gl-tb-audit': ('Trial balance with audit adjustments', 'Accounting', 'The year-end trial balance before and after the audit adjustments of period 13.',
+                            tb_audit, 'year', codes),
+            'gl-equity': ('Statement of changes in equity', 'Accounting', 'Opening equity, profit for the period, contributions, drawings and dividends, '
+                          'the year-end transfer and closing equity – by equity account.', equity, 'year', codes),
+            'gl-hierarchy': ('Report by hierarchy', 'Accounting', 'Profit and loss, balance sheet or trial balance on a reporting hierarchy (IFRS, management, Arabic …): '
+                             'any level with subtotals, by any dimension.', hierarchy_report, 'year', codes),
+            'gl-pl-dimension': ('Profit and loss by dimension', 'Accounting', 'Income and expenses with a column for each value of a dimension at any level '
+                                '(branch, region, department, division, project …).', pl_by_dimension, 'year', codes),
             'gl-pl-monthly': ('Profit and loss by month', 'Accounting', 'Every income and expense account with a column for each month and the total.', pl_monthly, 'year', codes),
             'gl-pl-compare': ('Profit and loss – compared with last year', 'Accounting', 'The period against the same period last year: change and change %.', pl_compare, 'year', codes),
             'gl-pl-variance': ('Profit and loss – this year against last year by month, quarter and half year', 'Accounting',
@@ -811,6 +1796,13 @@ def ledger_reports(a, page):
             'gl-ar-ageing': ('Customer ageing', 'Accounting', 'What every customer owes by age, with payments on account.', age(True), 'month', codes),
             'gl-ap-ageing': ('Supplier ageing', 'Accounting', 'What we owe every supplier by age.', age(False), 'month', codes),
             'gl-vat201': ('VAT 201', 'Accounting', 'The VAT return boxes from the posted books: supplies by emirate, reverse charge, zero rated, exempt, imports, expenses.', vat, 'quarter', mgr),
+            'gl-vat-sa': ('VAT return – Saudi Arabia', 'Accounting', 'The ZATCA VAT return boxes 1 – 16 from the posted books.', gcc_vat('SA'), 'quarter', mgr),
+            'gl-vat-bh': ('VAT return – Bahrain', 'Accounting', 'The NBR VAT return boxes 1 – 17 from the posted books.', gcc_vat('BH'), 'quarter', mgr),
+            'gl-vat-om': ('VAT return – Oman', 'Accounting', 'The Oman Tax Authority VAT return boxes 1(a) – 7(c) from the posted books.', gcc_vat('OM'), 'quarter', mgr),
+            'gl-zakat': ('Zakat computation', 'Accounting', 'The zakat base (additions, deductions, adjusted net profit) and the zakat of the year.', zakat_rep, 'year', mgr),
+            'gl-gstr1': ('GSTR-1 (India)', 'Accounting', 'Outward supplies: B2B, B2C large and small, exports, credit notes and the HSN summary.', gstr1_rep, 'month', mgr),
+            'gl-gstr3b': ('GSTR-3B (India)', 'Accounting', 'Outward supplies, reverse charge and input tax credit by IGST / CGST / SGST, and the tax payable.', gstr3b_rep, 'month', mgr),
+            'gl-tds': ('TDS register (India)', 'Accounting', 'TDS deducted on suppliers\' bills by section of the Income-tax Act 2025.', tds_rep, 'month', mgr),
             'gl-vat-audit': ('VAT audit file', 'Accounting', 'Every line in the VAT return with partner, TRN, box and emirate.', vat_audit, 'quarter', mgr),
             'gl-corporate-tax': ('Corporate tax computation', 'Accounting', 'Accounting profit, the adjustments of each account, taxable income and the tax.', ct, 'year', mgr),
             'gl-budget': ('Budget against actual', 'Accounting', 'Budget, actual and variance per account and cost centre.', budget, 'year', codes),
@@ -824,8 +1816,22 @@ def ledger_reports(a, page):
                                    party_ledger(False), 'month', codes),
             'gl-customer-statement': ('Customer statement', 'Accounting', 'Statement of account: the open invoices and credit notes of every customer, the post-dated cheques received under them and the net balance.',
                                       party_statement(True), 'month', codes),
+            'gl-bills-due': ('Bills due (payment run)', 'Accounting', 'The supplier bill instalments due up to a date with the early-payment discounts to take – the payment run by due date.',
+                             due_list(False), 'month', codes),   # v1.89.0 (#198)
+            'gl-invoices-due': ('Invoices due', 'Accounting', 'The customer invoice instalments due up to a date, with the early-payment discounts offered.',
+                                due_list(True), 'month', codes),
             'gl-supplier-statement': ('Supplier statement', 'Accounting', 'Statement of account: the open bills and debit notes of every supplier, the post-dated cheques issued under them and the net balance.',
                                       party_statement(False), 'month', codes)}
+    # v1.105.3 (multi-branch test) reports of the whole company only (tax returns of the company, corporate tax, the books integrity, the cash
+    # forecast, the two books): with some branches chosen – or for a user allowed some branches – they showed the whole company. They now say
+    # so and show nothing until every branch is chosen
+    for _k in ('gl-cash-forecast', 'gl-cash-forecast-items', 'gl-tb-book', 'gl-vat-sa', 'gl-vat-bh', 'gl-vat-om', 'gl-gstr1', 'gl-gstr3b',
+               'gl-corporate-tax', 'gl-integrity'):
+        if _k in _reps:
+            t = list(_reps[_k])
+            t[3] = whole_company(t[3])
+            _reps[_k] = tuple(t)
+    return _reps
 
 
 # ---------------------------------------------------------------- v1.79.3 helpers of the period-wise, comparative and ratio reports
@@ -883,10 +1889,11 @@ def _pl_split(S, d0, d1, field, **kw):
 
 def _budget_in_branch(b, branch):
     """no branch chosen: every budget; a branch chosen: the budgets whose cost centre belongs to that branch"""
-    if not branch:
+    if branch is None or branch == '':
         return True
+    from .services import branch_ids
     cc = b.cost_centre
-    return bool(cc and cc.branch_id == branch)
+    return bool(cc and cc.branch_id in branch_ids(branch))
 
 
 RATIOS = (

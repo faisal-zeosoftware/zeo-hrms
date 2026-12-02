@@ -438,15 +438,15 @@ def schema_for(name):
     return sf(name)
 
 
-def start_company(acc, name, industry, apps, user, extra=False, country_id=None, grant_creator=True, db='', signup=False):
+def start_company(acc, name, industry, apps, user, extra=False, country_id=None, grant_creator=True, db='', signup=False, sample=''):
     """Create a company for the account in a background thread. Returns (job, schema).
     v1.67.2 (signup): the job keeps what is needed to try again (industry, apps, country) and beats every 5 s."""
     job = uuid.uuid4().hex[:16]
     schema = schema_for(name)
     _job(job, state='running', step=STEPS[0], step_no=1, steps=len(STEPS), account=acc.pk, name=name, schema=schema,
          by=getattr(user, 'pk', None), company_id=None, error='', signup=bool(signup), expected=expected_seconds(),
-         req={'industry': industry or 'OTH', 'apps': list(apps or []), 'country_id': country_id})
-    t = threading.Thread(target=_make_company, args=(job, acc.pk, name, schema, industry, list(apps or []), getattr(user, 'pk', None), extra, country_id, True, grant_creator, db or ''), daemon=True)
+         req={'industry': industry or 'OTH', 'apps': list(apps or []), 'country_id': country_id, 'sample': sample or ''})
+    t = threading.Thread(target=_make_company, args=(job, acc.pk, name, schema, industry, list(apps or []), getattr(user, 'pk', None), extra, country_id, True, grant_creator, db or '', sample or ''), daemon=True)
     t.start()
     return job, schema
 
@@ -518,13 +518,16 @@ def grant_admin(user, comp):
             pass
 
 
-def _make_company(job, acc_id, name, schema, industry, apps, user_id, extra, country_id, own_thread=True, grant_creator=True, db=''):
+def _make_company(job, acc_id, name, schema, industry, apps, user_id, extra, country_id, own_thread=True, grant_creator=True, db='', sample=''):
     from django.db import close_old_connections
     if own_thread:
         close_old_connections()
     from ZeoApps.job_progress import Progress
     # v1.62.1: % and what is being done now; v1.67.2 (signup): learned step seconds, a beat every 5 s
-    P = Progress(lambda **kw: _job(job, **kw), PLAN, learn=learn_name(), heartbeat=True)
+    from DataTools.demo_jobs import sample_level   # v1.106.5 sample data: one more step before Finishing, in the same bar (with its %)
+    lvl = sample_level(sample)
+    plan = PLAN if not lvl else PLAN[:-1] + [('sample', 'Adding the sample data', 60 if lvl == 'simple' else 180)] + PLAN[-1:]
+    P = Progress(lambda **kw: _job(job, **kw), plan, learn=learn_name() + (f':sample-{lvl}' if lvl else ''), heartbeat=True)
     try:
         from UserManagement.models import company as Company, CustomUser
         connection.set_schema_to_public()
@@ -568,6 +571,10 @@ def _make_company(job, acc_id, name, schema, industry, apps, user_id, extra, cou
         people = {u for u in [acc.owner, user if grant_creator else None] if u is not None}   # Adept staff are not added
         for u in people:
             grant_admin(u, comp)
+        if lvl:   # v1.106.5 the sample records of its business, before the company is recorded (and moved to an own database)
+            from DataTools.demo_jobs import fill_sample
+            P.begin('sample', 'Simple sample data' if lvl == 'simple' else 'Full sample data')
+            fill_sample(schema, user, lvl, progress=lambda f, d='': P.sub(f, d))
         P.begin('finish', 'Recording the company on the account')
         moved = ''
         target = db or acc.db_alias   # v1.26.0: the database chosen on Create company, else the account's default one
@@ -696,11 +703,36 @@ def app_licence_state(acc, app):
 TEMPLATE = 'zeo_template'
 
 
+_TPL_OK = {'at': 0.0}
+
+
+def template_complete():
+    """v1.106.5 every migration of this version is applied in the template. A template being made (or made again) – or one whose making
+    was stopped half-way – has its company row and schema at once and its tables a few minutes later: a company copied from it then
+    failed with "relation ZeoApps_appstate does not exist". The check is kept 60 s."""
+    import time as _t
+    if _t.time() - _TPL_OK['at'] < 60:
+        return True
+    try:
+        from django.db.migrations.loader import MigrationLoader
+        leaves = set(MigrationLoader(None, ignore_no_migrations=True).graph.leaf_nodes())
+        with connection.cursor() as cur:
+            cur.execute(f'SELECT app, name FROM "{TEMPLATE}".django_migrations')
+            done = set(cur.fetchall())
+    except Exception:   # noqa: BLE001
+        return False
+    if leaves <= done:
+        _TPL_OK['at'] = _t.time()
+        return True
+    log.warning('company template %s not complete: %d migrations missing – companies are made with the migrations', TEMPLATE, len(leaves - done))
+    return False
+
+
 def template_ready():
-    """The template company (management command cloud_template) exists and is migrated."""
+    """The template company (management command cloud_template) exists and is migrated (v1.106.5: completely)."""
     try:
         from UserManagement.models import company as Company
         from django_tenants.utils import schema_exists
-        return Company.objects.filter(schema_name=TEMPLATE).exists() and schema_exists(TEMPLATE)
+        return Company.objects.filter(schema_name=TEMPLATE).exists() and schema_exists(TEMPLATE) and template_complete()
     except Exception:
         return False

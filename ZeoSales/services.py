@@ -31,7 +31,25 @@ def r2(x):
 
 
 def settings():
-    return SalesSettings.get()
+    return one_warehouse(SalesSettings.get())
+
+
+def one_warehouse(st):
+    """v1.106.6 the only warehouse of the company is the default of the set-up (it was left empty – each order asked for it, a receipt or a
+    delivery stopped with "Choose the warehouse"). Several warehouses: the set-up still says which one."""
+    if st.default_warehouse_id is not None:
+        return st
+    try:
+        from django.apps import apps as _ap
+        W = _ap.get_model('ZeoInventory', 'Warehouse')
+        with transaction.atomic():   # a missing table must not break the caller's transaction
+            ids = list(W.objects.filter(is_active=True, is_transit=False, kind='internal').values_list('pk', flat=True)[:2])
+    except Exception:   # noqa: BLE001 – Inventory not installed / not in this company
+        return st
+    if len(ids) == 1:
+        type(st).objects.filter(pk=st.pk, default_warehouse__isnull=True).update(default_warehouse_id=ids[0])
+        st.default_warehouse_id = ids[0]
+    return st
 
 
 def app():
@@ -187,7 +205,8 @@ def make_doc(**kw):
     rows = schedule(term, on, ti.total, delivery=kw.get('delivery_date'), order_date=None) if kind == 'invoice' else []
     ti.due_date = rows[0]['due'] if rows else on + timedelta(days=0)
     if m == 'export':   # ZEO's own tax invoice numbering – the only series of the company
-        ti.number = app().next_number('tax_credit' if kind == 'credit' else 'tax_invoice', 'CN' if kind == 'credit' else 'INV')
+        from ZeoMasters.docnumbers import free   # v1.106.5 a number no other app (Accounting, Projects billing) issued already
+        ti.number = free(lambda: app().next_number('tax_credit' if kind == 'credit' else 'tax_invoice', 'CN' if kind == 'credit' else 'INV'))
     else:   # the connected accounting gives the number when the invoice reaches it
         ti.number, ti.sync_status = f'ZEO-{ti.pk}', 'sending'
     ti.save()
@@ -252,6 +271,8 @@ def price_line(ln):
     if p is not None:
         if not ln.description:
             ln.description = p.name
+        if not ln.uom_id and p.uom_id:   # v1.106.6 the item's unit, as on a purchase line
+            ln.uom_id = p.uom_id
         if not ln.customer_code:
             ci = customer_item(o.partner_id, product_id=p.pk)
             if ci is not None:
@@ -419,6 +440,9 @@ def needs_approval(o):
 def confirm(o, user=None, manager=False, release=False, reason=''):
     must(o.status in ('quote', 'sent', 'approval', 'hold', 'credit'), 'Only a quotation can be confirmed.')
     must(o.lines.filter(optional=False).exists(), 'Add the lines.' if not o.lines.exists() else 'Every line is optional – add the ones the customer takes.')
+    for ln in o.lines.filter(optional=False):   # v1.106.6 a line without a price was confirmed and delivered, then refused at the invoice ("Add the lines.")
+        if not Decimal(ln.price or 0) and not getattr(ln, 'foc', '') and not getattr(ln, 'is_shipping', False):
+            raise SalesError(f'{ln.description}: enter the price, or mark the line free of charge.', 'lines')
     if o.kind == 'calloff':
         check_calloff(o)
     fill_addresses(o)   # v1.89.0 (#196) the addresses as confirmed
@@ -475,6 +499,7 @@ def confirm(o, user=None, manager=False, release=False, reason=''):
             Quotation.objects.filter(pk=o.crm_quote_id).update(status='accepted')
         except Exception:   # noqa: BLE001
             pass
+    crm_sync(o, user)   # v1.106.5 the CRM order is confirmed, the opportunity won
     if o.kind != 'blanket':   # v1.97.0 the services sold that need people: open shifts in Manufacturing › Resource planning
         try:
             call('ZeoMfg', 'plan_sales', sales_order_id=o.pk, user=user)
@@ -511,6 +536,35 @@ def _status(o):
         return o
     o.status = 'invoiced' if all_inv and all_del else ('delivered' if all_del else ('part_delivered' if any_del else 'confirmed'))
     o.save(update_fields=['status'])
+    crm_sync(o)   # v1.106.5
+    return o
+
+
+# ------------------------------------------------------------------ v1.106.5 CRM follows the Sales order
+# Before, CRM never heard of the Sales order made from its order / quotation: the CRM order stayed "Confirmed" with no invoice number and a
+# won deal had to be closed by hand. Now the order's progress, invoices and deliveries go back to the CRM order, and a quotation made from
+# a CRM opportunity wins it when confirmed and loses it when lost.
+CRM_STATUS = {'confirmed': 'confirmed', 'part_delivered': 'progress', 'delivered': 'delivered', 'invoiced': 'invoiced', 'closed': 'closed',
+              'cancelled': 'cancelled'}
+
+
+def crm_sync(o, user=None, lost_note=''):
+    try:
+        if o.crm_order_id and o.status in CRM_STATUS:
+            invs = ', '.join(x for x in o.invoices.exclude(kind='credit').values_list('doc_number', flat=True) if x)
+            dels = ', '.join(str(x) for x in o.deliveries.values_list('number', flat=True) if x) if hasattr(o, 'deliveries') else ''
+            call('ZeoCRM', 'order_update', sales_order_id=o.crm_order_id, status=CRM_STATUS[o.status], invoice_ref=invs[-60:], delivery_ref=dels[-60:],
+                 user=user)
+        if o.crm_opportunity_id:
+            if o.status in ('confirmed', 'part_delivered', 'delivered', 'invoiced', 'closed'):
+                call('ZeoCRM', 'opportunity_result', opportunity_id=o.crm_opportunity_id, result='won', value=o.net, ref=o.number or o.quote_number, user=user)
+            elif o.status == 'lost':
+                call('ZeoCRM', 'opportunity_result', opportunity_id=o.crm_opportunity_id, result='lost', note=lost_note or o.lost_reason,
+                     ref=o.quote_number, user=user)
+            elif o.status in ('sent',):
+                call('ZeoCRM', 'opportunity_result', opportunity_id=o.crm_opportunity_id, result='proposal', ref=o.quote_number, user=user)
+    except Exception:   # noqa: BLE001 – CRM not installed / not active: Sales works alone
+        log.exception('CRM sync of order %s', getattr(o, 'pk', None))
     return o
 
 
@@ -975,8 +1029,10 @@ def update_commissions():
 
 # ------------------------------------------------------------------ from CRM
 @transaction.atomic
-def from_crm(crm_order=None, crm_quote=None, user=None):
-    """a CRM sales order (or accepted quotation) becomes a Sales order with its lines; the customer is the CRM account's business partner"""
+def from_crm(crm_order=None, crm_quote=None, user=None, confirm_it=False):
+    """a CRM sales order (or accepted quotation) becomes a Sales order with its lines; the customer is the CRM account's business partner.
+    v1.106.5: the customer's own reference only (the CRM number was written into "Customer PO"), the CRM opportunity and the salesperson
+    come along, the history says where it came from, and confirm_it confirms it at once (the customer accepted it already in CRM)"""
     src = crm_order or crm_quote
     must(src is not None, 'Choose the CRM order or quotation.')
     acc = src.account
@@ -985,15 +1041,55 @@ def from_crm(crm_order=None, crm_quote=None, user=None):
     exists = Order.objects.filter(crm_order=crm_order).first() if crm_order else Order.objects.filter(crm_quote=crm_quote).first()
     if exists:
         return exists
-    o = Order.objects.create(partner=partner, date=timezone.localdate(), reference=src.reference or src.number, currency=src.currency if src.currency != 'AED' else '',
+    sp = _salesperson_of(getattr(src, 'owner_id', None))
+    o = Order.objects.create(partner=partner, date=timezone.localdate(), reference=(src.reference or '')[:60], currency=src.currency if src.currency != 'AED' else '',
                              payment_term=src.payment_term, price_book=src.price_book, notes=src.notes, terms=src.terms, branch=src.branch,
-                             crm_order=crm_order, crm_quote=crm_quote, status='quote', quote_number=app().next_number('quote', 'SQ'), created_by=user)
+                             crm_order=crm_order, crm_quote=crm_quote, crm_opportunity_id=getattr(src, 'opportunity_id', None), salesperson=sp,
+                             status='quote', quote_number=app().next_number('quote', 'SQ'), created_by=user if getattr(user, 'pk', None) else None)
     for x in src.lines.all():
         ln = OrderLine(order=o, product=x.product, description=x.description, qty=x.qty, price=x.unit_price, discount=x.discount_pct,
                        tax_code='SR' if Decimal(x.tax_rate or 0) > 0 else 'ZR')
         price_line(ln)
         ln.save()
     totals(o)
+    app().event('order', o.pk, f'Made from CRM {"sales order" if crm_order else "quotation"} {src.number}', user if getattr(user, 'pk', None) else None)
+    if confirm_it:
+        confirm(o, user)   # a credit hold or a sales-manager approval still stops it, as for any order
+    return o
+
+
+def _salesperson_of(emp_id):
+    if not emp_id:
+        return None
+    try:
+        from .models import Salesperson
+        return Salesperson.objects.filter(kind='employee', employee_id=emp_id).order_by('pk').first()
+    except Exception:   # noqa: BLE001
+        return None
+
+
+@transaction.atomic
+def from_opportunity(opp, user=None):
+    """v1.106.5 a Sales quotation for a CRM opportunity (CRM › Opportunity › Quotation in Sales): the account's business partner, the agent as
+    salesperson; confirming it wins the opportunity, losing it loses it"""
+    acc = opp.account
+    partner = getattr(acc, 'partner', None) if acc else None
+    if partner is None and opp.contact_id and opp.contact.partner_id:
+        cp = opp.contact.partner
+        partner = cp.parent if (cp.parent_id and cp.kind == 'individual') else cp
+    must(partner is not None, f'{opp.number}: the account has no business partner – open the account in CRM and save it.')
+    o = Order.objects.filter(crm_opportunity=opp, status__in=('quote', 'sent', 'approval', 'hold')).order_by('-pk').first()
+    if o is not None:
+        return o
+    o = Order.objects.create(partner=partner, date=timezone.localdate(), crm_opportunity=opp, salesperson=_salesperson_of(opp.owner_id),
+                             branch_id=opp.branch_id, notes='', status='quote', quote_number=app().next_number('quote', 'SQ'),
+                             created_by=user if getattr(user, 'pk', None) else None)
+    try:
+        fill_addresses(o)
+        o.save()
+    except Exception:   # noqa: BLE001
+        pass
+    app().event('order', o.pk, f'Quotation for CRM opportunity {opp.number} – {opp.title}', user if getattr(user, 'pk', None) else None)
     return o
 
 
@@ -1572,7 +1668,43 @@ def ship(dv, on=None, user=None, tracking='', serials=None):
         raise
     except Exception:   # noqa: BLE001
         log.exception('warranties')
+    try:   # v1.106.5 the items with a warranty are the customer's equipment in Projects (a ticket for them: warranty, not chargeable)
+        equipment_to_projects(dv, pairs, user)
+    except Exception:   # noqa: BLE001
+        log.exception('equipment in Projects')
     return dv
+
+
+def equipment_to_projects(dv, pairs, user=None):
+    from dateutil.relativedelta import relativedelta
+    from .models import ItemWarranty
+    try:
+        from ZeoApps.services import is_active
+        if not is_active('projects'):
+            return 0
+        from ZeoProjects.services import equipment_from_sale
+    except Exception:   # noqa: BLE001
+        return 0
+    serials = {}
+    if dv.stock_doc_id:
+        try:
+            for mv in _inv_model('StockMove').objects.filter(doc_id=dv.stock_doc_id).exclude(serial=''):
+                serials.setdefault(mv.product_id, []).append(mv.serial)
+        except LookupError:
+            pass
+    n = 0
+    for ln, q in pairs:
+        w = ItemWarranty.objects.filter(product_id=ln.product_id).first() if ln.product_id else None
+        if w is None or not q:
+            continue
+        end = dv.date + relativedelta(months=w.months) - timedelta(days=1)
+        sl = serials.get(ln.product_id) or []
+        if sl:
+            for sn in sl:
+                n += bool(equipment_from_sale(dv.order.partner_id, ln.product, dv.date, end, serial=sn, order_number=dv.order.number, user=user))
+        else:
+            n += bool(equipment_from_sale(dv.order.partner_id, ln.product, dv.date, end, qty=float(q), order_number=dv.order.number, user=user))
+    return n
 
 
 def cancel_delivery(dv):
@@ -1880,6 +2012,33 @@ def cash_discount(inv, paid_on=None, user=None):
     inv.save(update_fields=['discount_doc'])
     o.invoiced -= Decimal(str(res['total']))
     o.save(update_fields=['invoiced'])
+    return res
+
+
+@transaction.atomic
+def credit_note(o, amount, reason, on=None, user=None):
+    """v1.106.6 a credit note on an invoiced order without goods coming back (a price adjustment, an allowance, a short-shipment claim) –
+    with Customer returns off there was no way to credit the customer from Sales"""
+    must_invoicing()
+    inv = o.invoices.filter(kind__in=('invoice', 'milestone', 'recurring')).order_by('-date', '-id').first()
+    must(inv is not None, 'The order is not invoiced yet – a credit note goes against an invoice.')
+    amt = r2(amount)
+    must(amt > 0, 'Enter the amount (before VAT).', 'amount')
+    must(reason, 'Give the reason.', 'reason')
+    on = on or timezone.localdate()
+    lines = [{'description': f'Credit – {reason}'[:255], 'qty': 1, 'price': amt, 'tax_code': _main_tax(o), 'account_code': settings().discount_account or '4100'}]
+    _proj_dims(lines, o.project_id)
+    must(r2(amt * (1 + vat_rate(_main_tax(o)) / 100)) <= r2(o.invoiced) + Decimal('0.01'),
+         f'More than the {o.invoiced:,.2f} invoiced on the order (after earlier credit notes).', 'amount')
+    who, ad = doc_party(o)
+    res = make_doc(kind='credit', partner_id=who, addresses=ad, date=on, currency=o.currency, reference=inv.doc_number or o.number, emirate=o.emirate,
+                   branch_id=o.branch_id, source='sales', source_ref=o.number, original_id=inv.doc_id, user=user, lines=lines)
+    cinv = Invoice.objects.create(order=o, kind='credit', date=on, doc_id=res['id'], doc_number=res['number'], total=-Decimal(str(res['total'])),
+                                  made_in=res.get('made_in', 'ledger'))
+    o.invoiced -= Decimal(str(res['total']))
+    o.save(update_fields=['invoiced'])
+    from . import commission as CM
+    CM.take_back(o, cinv, Decimal(str(res['total'])))
     return res
 
 

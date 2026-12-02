@@ -1105,6 +1105,7 @@ def profile_groups():
             _f('labour_card_no', 'Labour card number'), _f('labour_card_issue_date', 'Labour card issue date', 'date'),
             _f('labour_card_expiry_date', 'Labour card expiry date', 'date'), _f('work_permit_no', 'Work permit number'),
             _f('work_permit_expiry_date', 'Work permit expiry date', 'date'),
+            _f('person_id', 'MOHRE person code (WPS)', 'text', placeholder='14 digits'),   # v1.106.7 on the labour card (stored on the employee)
             _f('mohre_contract_type', 'MOHRE contract type', 'select', options=_choices(EmployeeIdentity, 'mohre_contract_type')),
             _f('mohre_contract_no', 'MOHRE contract number'), _f('mohre_contract_start', 'Contract start', 'date'), _f('mohre_contract_end', 'Contract end', 'date'),
             _f('driving_licence_no', 'Driving licence number'), _f('driving_licence_issue_date', 'Driving licence issue date', 'date'),
@@ -1243,12 +1244,33 @@ class _BankCore(serializers.ModelSerializer):
     class Meta:
         model = None
         fields = ['bank_name', 'branch_name', 'account_number', 'bank_address', 'route_code', 'iban_number', 'is_active']
+        extra_kwargs = {'account_number': {'required': False, 'allow_null': True, 'allow_blank': True}}
 
     def validate_iban_number(self, v):
         try:
             return V.clean_iban(v) or None
         except ValueError as e:
             raise serializers.ValidationError(str(e))
+
+    def validate(self, attrs):
+        """v1.106.7 the IBAN is enough (WPS pays to the IBAN): an empty account number takes the IBAN. It was refused with
+        "account number: This field may not be null" although the form does not mark it required."""
+        attrs = super().validate(attrs)
+        if 'account_number' in attrs or self.instance is None:
+            an = (attrs.get('account_number') or '').strip()
+            if an:
+                attrs['account_number'] = an
+            else:
+                ib = attrs.get('iban_number') or (getattr(self.instance, 'iban_number', None) if self.instance is not None else None)
+                if not ib:
+                    raise serializers.ValidationError({'account_number': tr('Enter the account number or the IBAN.')})
+                qs = self.Meta.model.objects.filter(account_number=ib)
+                if self.instance is not None:
+                    qs = qs.exclude(pk=self.instance.pk)
+                if qs.exists():
+                    raise serializers.ValidationError({'iban_number': tr('This IBAN is already recorded for another bank account.')})
+                attrs['account_number'] = ib
+        return attrs
 
 
 class _QualCore(serializers.ModelSerializer):
@@ -1378,10 +1400,22 @@ def _prepare(employee, group, record_id, data, action=None, user=None):
         if action == 'delete':
             raise ValidationError({'detail': tr('Identity details cannot be deleted – clear the fields instead.')})
         inst = identity_for(employee.pk)
+        # v1.106.7 the MOHRE person code is typed on the labour card but kept on the employee (WPS reads it there)
+        pid_ser = None
+        if 'person_id' in data:
+            from EmpManagement.serializer import EmpSerializer
+            pid = data.pop('person_id')
+            pid = re.sub(r'\s+', '', str(pid)) if pid not in (None, '') else None
+            if pid is not None and not (pid.isdigit() and len(pid) == 14):
+                raise ValidationError({'person_id': tr('The MOHRE person code has 14 digits.')})
+            pid_ser = EmpSerializer(employee, data={'person_id': pid}, partial=True, context={})
+            pid_ser.is_valid(raise_exception=True)
         ser = IdentitySerializer(inst, data=data, partial=True, context={'employee_id': employee.pk})
         ser.is_valid(raise_exception=True)
 
         def run():
+            if pid_ser is not None:
+                pid_ser.save()
             obj = ser.save(employee_id=employee.pk, updated_by_id=uid)
             sync = sync_documents(obj, employee, user)
             d = IdentitySerializer(obj).data

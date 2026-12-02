@@ -28,7 +28,7 @@ app.option('plan-resources', lambda: PlanResource.objects.filter(is_active=True)
            ('name', 'employee__emp_first_name', 'employee__emp_last_name', 'employee__emp_code'), PlanResource)
 app.option('production-orders', lambda: ProductionOrder.objects.exclude(status__in=('closed', 'cancelled')).select_related('product'),
            lambda x: f'{x.number or "Draft"} {x.product}', ('number', 'product__name'), ProductionOrder)
-app.option('bom-operations', lambda: BomOperation.objects.select_related('bom'), lambda x: f'{x.bom.code} {x.seq} {x.name}', ('bom__code', 'name'), BomOperation)
+app.option('bom-operations', lambda: BomOperation.objects.select_related('bom'), lambda x: f'{x.bom.code if x.bom_id else (x.routing.code if x.routing_id else "")} {x.seq} {x.name}', ('bom__code', 'name'), BomOperation)
 app.option('shop-operators', lambda: ShopOperator.objects.filter(is_active=True).select_related('employee'), lambda x: str(x),
            ('employee__emp_first_name', 'employee__emp_last_name', 'employee__emp_code'), ShopOperator)
 try:

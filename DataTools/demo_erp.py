@@ -177,6 +177,9 @@ def add(B, spec, level, today, ctx, rows, months, br, br_of, customers):
     n_po = 2 if big else 1
     n_so = 3 if big else 2
     sold = [k for k, g in enumerate(goods) if g[3]]
+    # v1.106.6 what the purchases bring in: the first three bought items and every item sold that is bought too (an item sold but not among
+    # the first three – the cable of a Trading company – was never bought: "Not enough … 0 available", its invoice and payment refused)
+    buy_list = bought[:3] + [k for k in sold[:2] if k in bought and k not in bought[:3]]
     last_mon = (months[-1][0], months[-1][1])
     bank = _q('ZeoLedger.Journal', code='BNK')
 
@@ -197,7 +200,7 @@ def add(B, spec, level, today, ctx, rows, months, br, br_of, customers):
                 # v1.105.2 (merge test, Only these apps without Inventory): nothing is received, so the bill was refused ("Nothing to bill –
                 # receive first"); the demo orders are billed by what was ordered
                 pur[-1]['@body']['bill_policy'] = 'ordered'
-            for j, ik in enumerate(bought[:3] if ind != 'MFG' else bought):
+            for j, ik in enumerate(buy_list if ind != 'MFG' else bought):
                 qty = buy_qty(ik) if not (ind == 'MFG' and goods[ik][2] >= 10) else 200
                 if ind == 'MFG' and ik in (0, 1):   # the two materials of the bill: enough for the month's largest order, a little over
                     qty = max(1, math.ceil(BOM[ik] * mo_max * 1.05))
@@ -260,8 +263,8 @@ def add(B, spec, level, today, ctx, rows, months, br, br_of, customers):
                 if ind == 'MFG':
                     qty = max(1, round((60 + 10 * ((k + t) % 3)) * scale))   # of the month's production (150–200 a month)
                 else:   # at most what the month's purchases brought in: shared by the orders of the month, a little left in stock
-                    per = max(1, buy_qty(ik) * n_po // (n_so * 2 if ik in bought[:3] else n_so * 4))
-                    qty = max(1, per - (k + t + j) % max(1, per // 4 or 1)) if ik in bought[:3] else max(1, per // 2)
+                    per = max(1, buy_qty(ik) * n_po // (n_so * 2 if ik in buy_list else n_so * 4))
+                    qty = max(1, per - (k + t + j) % max(1, per // 4 or 1)) if ik in buy_list else max(1, per // 2)
                 sal.append({'@month': mo, '@date': _d(y, m, d0), '@endpoint': '/zeo-sales/api/r/line/',
                             '@body': {'order': '{ref:' + ref + '}', 'product': '{ref:ITM' + str(ik) + '}', 'qty': qty, 'price': money(g[3])}})
             if t == 0 or not sold:   # an industry that sells no goods (finance) sells its service on every order

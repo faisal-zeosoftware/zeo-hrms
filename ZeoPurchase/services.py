@@ -43,7 +43,25 @@ def r2(x):
 
 
 def settings():
-    return PurchaseSettings.get()
+    return one_warehouse(PurchaseSettings.get())
+
+
+def one_warehouse(st):
+    """v1.106.6 the only warehouse of the company is the default of the set-up (it was left empty – each order asked for it, a receipt or a
+    delivery stopped with "Choose the warehouse"). Several warehouses: the set-up still says which one."""
+    if st.default_warehouse_id is not None:
+        return st
+    try:
+        from django.apps import apps as _ap
+        W = _ap.get_model('ZeoInventory', 'Warehouse')
+        with transaction.atomic():   # a missing table must not break the caller's transaction
+            ids = list(W.objects.filter(is_active=True, is_transit=False, kind='internal').values_list('pk', flat=True)[:2])
+    except Exception:   # noqa: BLE001 – Inventory not installed / not in this company
+        return st
+    if len(ids) == 1:
+        type(st).objects.filter(pk=st.pk, default_warehouse__isnull=True).update(default_warehouse_id=ids[0])
+        st.default_warehouse_id = ids[0]
+    return st
 
 
 def app():
@@ -232,6 +250,8 @@ def price_line(ln):
     if p is not None:
         if not ln.description:
             ln.description = p.name
+        if not ln.uom_id and p.uom_id:   # v1.106.6 the item's unit (the line was left without one – the receipt then took the base unit silently)
+            ln.uom_id = p.uom_id
         ln.is_service = p.kind in ('service', 'non_stock') or not p.track_stock
         if not ln.tax_code and _feature('reverse_charge'):   # v1.83.3.6
             ln.tax_code = import_tax(o, ln)
@@ -940,9 +960,40 @@ def supplier_performance(date_from, date_to):
              'avg_lead_days': round(sum(v['days']) / len(v['days']), 1) if v['days'] else None, 'returned': float(v['returned'])} for v in agg.values()]
 
 
+def bill_paid_from(doc):
+    """v1.106.6 a supplier bill made in Accounting shows what Accounting paid of it (paid / fully paid on stayed 0 and empty – only a bill
+    kept outside ZEO Accounting had them, by Record payment)"""
+    if doc is None or doc.kind not in ('bill', 'debit') or doc.status in ('draft', 'cancelled'):
+        return 0
+    paid = r2(max(D0, Decimal(doc.total or 0) - Decimal(doc.balance or 0)))
+    n_ = 0
+    for b in Bill.objects.filter(doc_id=doc.pk, made_in='ledger'):
+        if b.paid != paid or bool(b.paid_on) != (doc.balance <= Decimal('0.005')):
+            b.paid = paid
+            b.paid_on = (b.paid_on or timezone.localdate()) if doc.balance <= Decimal('0.005') else None
+            b.save(update_fields=['paid', 'paid_on'])
+            n_ += 1
+    return n_
+
+
+def sync_bills_paid():
+    """v1.106.6 every open bill made in Accounting brought up to date (the daily run; bills paid before this version)"""
+    from django.apps import apps as _ap
+    try:
+        Doc = _ap.get_model('ZeoLedger', 'Document')
+    except LookupError:
+        return 0
+    ids = list(Bill.objects.filter(made_in='ledger', paid_on__isnull=True).exclude(doc_id=None).values_list('doc_id', flat=True))
+    return sum(bill_paid_from(d) for d in Doc.objects.filter(pk__in=ids))
+
+
 def daily():
     from django.utils import timezone as _tz
     out = {}
+    try:
+        out['bills_paid'] = sync_bills_paid()
+    except Exception:   # noqa: BLE001
+        log.exception('purchase bills paid')
     try:
         out['repeat_orders'] = len(repeat_orders(_tz.localdate()))
         out['suppliers_blocked'] = block_expired(_tz.localdate())

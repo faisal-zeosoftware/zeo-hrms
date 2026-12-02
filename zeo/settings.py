@@ -530,10 +530,9 @@ CELERY_IMPORTS = ('EmpManagement.tasks',)
 
 #default email settings
 # Fallback sender (each company can also set its own mail server under Settings → E-mail configuration).
-EMAIL_HOST = env('ZEO_EMAIL_HOST', 'smtp.hostinger.com')
-EMAIL_PORT = int(env('ZEO_EMAIL_PORT', '465'))
-EMAIL_USE_SSL = True
-EMAIL_USE_TLS = env_bool('ZEO_EMAIL_USE_TLS', False)
+EMAIL_HOST = env('ZEO_EMAIL_HOST', 'smtp.gmail.com')
+EMAIL_PORT = int(env('ZEO_EMAIL_PORT', '587'))
+EMAIL_USE_TLS = env_bool('ZEO_EMAIL_USE_TLS', True)
 EMAIL_HOST_USER = env('ZEO_EMAIL_USER')
 EMAIL_HOST_PASSWORD = env('ZEO_EMAIL_PASSWORD')
 DEFAULT_FROM_EMAIL = env('ZEO_DEFAULT_FROM_EMAIL', EMAIL_HOST_USER or 'ZEO Books <notifications@zeosoftware.com>')   # v1.79.5

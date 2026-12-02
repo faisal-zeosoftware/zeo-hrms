@@ -17,7 +17,17 @@ APP_TITLES = {'ZeoCRM': 'CRM', 'ZeoProperty': 'Property', 'ZeoMaintenance': 'Mai
 
 
 def app_of(model_key):
-    return APP_TITLES.get((model_key or '').split('.')[0], 'HRMS')
+    lbl = (model_key or '').split('.')[0]
+    if lbl in APP_TITLES:
+        return APP_TITLES[lbl]
+    try:   # v1.106.7 the apps of the catalogue by their module (Sales, Purchase, Inventory, POS … were all shown as "HRMS")
+        from ZeoApps.services import APPS
+        t = next((a for a in APPS if a[1] == lbl), None)
+        if t is not None:
+            return t[2]
+    except Exception:   # noqa: BLE001
+        pass
+    return 'HRMS'
 
 
 # ------------------------------------------------------------------ recent and starred

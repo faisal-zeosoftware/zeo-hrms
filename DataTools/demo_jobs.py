@@ -308,7 +308,11 @@ def _ensure_template_now(job):
         return
     _job(job, step='Preparing the company template (once, a few minutes)', beat=time.time() + 1800)   # no beat while it runs
     connection.set_schema_to_public()
-    call_command('cloud_template')
+    from UserManagement.models import company as _Co
+    if _Co.objects.filter(schema_name=TEMPLATE).exists():   # v1.106.5 a template whose making was stopped half-way: completed
+        call_command('migrate_schemas', schema_name=TEMPLATE, interactive=False, verbosity=0)
+    else:
+        call_command('cloud_template')
     _set_template_version()
     _job(job, step='')
 
@@ -528,6 +532,7 @@ def context():
         low = n.lower()
         if 'annual' in low and 'annual' not in leave:
             leave['annual'] = n
+            leave['any_branch'] = lt.branch_id is None   # v1.106.6 a new company's leave types are company-wide (no branch): the sample leave names no branch
         elif 'sick' in low and 'sick' not in leave:
             leave['sick'] = n
     pay = _pay_split()
@@ -598,8 +603,9 @@ def _pay_split():
     return out
 
 
-def load(schema, path, user, on_sheet=None):
-    """Run the workbook into the company (as `user`, else the company administrator). → (totals, failed rows)."""
+def load(schema, path, user, on_sheet=None, on_fraction=None, skip=()):
+    """Run the workbook into the company (as `user`, else the company administrator). → (totals, failed rows).
+    v1.106.5 on_fraction(0–1, sheet, month): the share of the workbook's rows done, before each sheet (the progress bar)."""
     from django.core.management.base import CommandError
     from DataTools.management.commands.load_workbook import Loader, read_book, run_book, totals
     from zeo import mailguard
@@ -608,8 +614,31 @@ def load(schema, path, user, on_sheet=None):
         specs, data = read_book(path, L, None)
     except CommandError as e:
         raise ValueError(str(e))
+    if skip:   # v1.106.5 sheets left out (sample data: no logins, the company's apps are on already)
+        specs = [x for x in specs if x['sheet'] not in skip]
+        data = {k: v for k, v in data.items() if k not in skip}
+    if 'Logins' in skip:   # v1.106.5 no logins for the sample people: what one of them does (a manager approving a leave …) is done by the loader
+        _as = L.act_as
+
+        def _act_as(name):
+            try:
+                return _as(name)
+            except Exception:   # noqa: BLE001
+                return L.admin
+        L.act_as = _act_as
+    total, seen = (sum(len(v) for v in data.values()) or 1), [0]
+
+    def _sheet(sheet, month='', n=0):
+        if on_fraction:
+            try:
+                on_fraction(min(1.0, seen[0] / total), sheet, month)
+            except Exception:   # noqa: BLE001 – the progress never stops the loading
+                pass
+        seen[0] += n or 0
+        if on_sheet:
+            on_sheet(sheet, month, n)
     with mailguard.suppressed():
-        run_book(L, specs, data, '', on_sheet=on_sheet)
+        run_book(L, specs, data, '', on_sheet=_sheet)
     return totals(L), [x for x in L.log if x.get('kind') != 'sheet'][:200] + [x for x in L.log if x.get('kind') == 'sheet'][:20]
 
 
@@ -687,3 +716,130 @@ def remove(user=None):
         gone.append(d['name'])
     log.info('demo companies removed by %s: %s', getattr(user, 'username', '?'), gone)
     return gone
+
+
+# ================================================================== v1.106.5 sample data in the new company itself
+SAMPLE_SKIP = ('Logins', 'ERP – apps', 'Expenses')   # sample data makes no logins (users of a trial count; an expense claim is its employee's own), the company's apps are on already
+SAMPLE_LEVELS = {'simple': 'simple', 'full': 'heavy', 'heavy': 'heavy'}   # the form's choice → the demo maker's size ("Full" was "Heavy")
+
+
+def sample_level(value):
+    """'simple' | 'full' from a form value (sample_data / sample; 'heavy' is taken as 'full'), else '' (no sample data)"""
+    v = str(value or '').strip().lower()
+    return {'simple': 'simple', 'full': 'full', 'heavy': 'full'}.get(v, '')
+
+
+def _sample_spec(comp, sub=''):
+    """The demo plan's company of this company's country and business, with this company's name: (key, cc, ind, name, code, cities, sub)."""
+    from .demo_data import COUNTRIES, INDUSTRIES, spec_for
+    from . import demo_subs as DS
+    cname = str(getattr(getattr(comp, 'country', None), 'country_name', '') or '').strip().lower()
+    cc = next((k for k, v in COUNTRIES.items() if str(v['country']).lower() == cname), 'AE')
+    ind = str(getattr(comp, 'industry_type', '') or '').upper()
+    if ind not in INDUSTRIES:   # a service trade (HVAC, MEP …) is the industry type of a services company
+        r_ind, r_sub = DS.resolve('SRV', ind)
+        ind, sub = ('SRV', r_sub or sub) if r_sub else ('SRV' if ind else 'TRD', sub)
+    try:
+        sp = list(spec_for(cc, ind, sub))
+    except ValueError:
+        sp = list(spec_for(cc, ind))
+    while len(sp) < 7:
+        sp.append('')
+    sp[0], sp[3] = f'sample_{comp.schema_name}'[:60], comp.name   # this company, not a demo company
+    # its own code (employee codes, e-mails of the sample people, branch and document codes): two companies of the same business never
+    # share them – the sample e-mails of a second Trading company were refused as "already used"
+    import zlib
+    letters = ''.join(ch for ch in comp.name.upper() if 'A' <= ch <= 'Z')[:2] or 'SD'
+    sp[4] = letters + 'ABCDEFGHJKLMNPQRSTUVWXYZ'[zlib.crc32(comp.schema_name.encode()) % 24] + str(zlib.crc32(comp.schema_name.encode()) % 10)
+    return tuple(sp)
+
+
+def _sample_mark(**kw):
+    from ZeoApps.models import CompanyOption
+    o = CompanyOption.objects.filter(key='sample').first()
+    v = dict((o.value or {}) if o else {})
+    v.update(kw)
+    CompanyOption.objects.update_or_create(key='sample', defaults={'value': v})
+    return v
+
+
+def fill_sample(schema, user=None, level='simple', sub='', progress=None):
+    """v1.106.5 (user request 30 Nov: sample data when a database is created, for trial accounts too) – the sample records of the
+    company's own business loaded into the NEW COMPANY ITSELF (Simple: about 10 employees, last month and this month; Full: about 20,
+    the 6 months before): employees, payroll and the transactions of its active apps. Not a demo company: no demo mark (Choose a company's
+    "Remove demo companies" never touches it), not neutralized, e-mails stay as a new company has them (off until switched on), only the
+    company's own apps and features. → {'rows', 'failed', 'level'}; a failure is recorded on the company (CompanyOption 'sample')."""
+    import datetime
+    from django_tenants.utils import schema_context
+    from UserManagement.models import company as Company
+    from .demo_data import LEVELS, build, months_for
+    level = sample_level(level) or 'simple'
+    size = SAMPLE_LEVELS[level]   # the demo maker's size of the choice
+    t0 = time.time()
+    def step(fraction, detail=''):   # the company job's progress bar: preparing 0–8 %, building 8–15 %, the rows 15–100 %
+        if progress:
+            try:
+                progress(fraction, detail)
+            except Exception:   # noqa: BLE001
+                pass
+    step(0.0, 'Preparing the sample data')
+    connection.set_schema_to_public()
+    comp = Company.objects.get(schema_name=schema)
+    spec = _sample_spec(comp, sub)
+    with schema_context(schema):
+        _sample_mark(on=True, state='running', level=level, started=datetime.datetime.now().isoformat(timespec='seconds'),
+                     by=getattr(user, 'pk', None), error='')
+    try:
+        today = None
+        with schema_context(schema):
+            try:   # transactions before the setup guide is finished – the sample rows are the company's first records
+                from ZeoAdmin.setup_gate import set_allow
+                set_allow(True, user)
+            except Exception:   # noqa: BLE001
+                log.exception('setup gate of %s (sample data)', schema)
+            try:
+                from django.core.management import call_command
+                import io
+                call_command('load_expense_defaults', schema=schema, verbosity=0, stdout=io.StringIO())
+            except Exception:   # noqa: BLE001
+                log.exception('expense defaults of %s (sample data)', schema)
+            months = months_for(_company_today(), LEVELS[size]['months'])
+            try:
+                from django.apps import apps
+                from CountryPack.holidays import seed_calendar
+                from CountryPack.services import pack_code
+                pack = pack_code(schema)
+                for cal in apps.get_model('calendars', 'holiday_calendar').objects.all():
+                    for y in sorted({m[0] for m in months}):
+                        seed_calendar(cal, pack, from_year=y, user=user)
+            except Exception:   # noqa: BLE001
+                log.exception('holidays of %s (sample data)', schema)
+            today = _company_today()
+            ctx = context()
+        from ZeoApps.services import active_keys
+        with schema_context(schema):
+            ctx['only'] = sorted(only_apps(active_keys())) or None   # only the company's own apps
+        step(0.08, 'Building the sample data of your type of business')
+        raw = build(spec, size, today, ctx, _template_path())
+        step(0.15, 'Adding the sample records')
+        fd, path = tempfile.mkstemp(suffix='.xlsx', prefix=f'zeo-sample-{schema}-')
+        with os.fdopen(fd, 'wb') as fh:
+            fh.write(raw)
+        try:
+            tot, failed = load(schema, path, user, on_fraction=lambda f, sh, mo='': step(0.15 + 0.85 * f, f'{sh} {mo}'.strip()),
+                               skip=SAMPLE_SKIP)
+        finally:
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+        with schema_context(schema):
+            v = _sample_mark(state='done', rows=tot.get('ok', 0), failed=tot.get('failed', 0), seconds=int(time.time() - t0),
+                             errors=failed[:50], made=datetime.date.today().isoformat(),
+                             **{'from': f'{months[0][0]}-{months[0][1]:02d}', 'to': f'{months[-1][0]}-{months[-1][1]:02d}'})
+        return {'rows': v['rows'], 'failed': v['failed'], 'level': level}
+    except Exception as e:   # noqa: BLE001 – the company stays; the sample data can be tried again
+        log.exception('sample data of %s', schema)
+        with schema_context(schema):
+            _sample_mark(state='failed', error=str(e)[:300], seconds=int(time.time() - t0))
+        return {'rows': 0, 'failed': 0, 'level': level, 'error': str(e)[:300]}

@@ -29,14 +29,14 @@ def freeze_standards(o):
     if o.kind != 'standard' or o.bom_id is None:
         return
     ru = S.rollup(o.bom)
-    sub = sum((Decimal(op.subcontract_cost or 0) for op in o.bom.operations.all()), D0)
+    sub = sum((Decimal(op.subcontract_cost or 0) for op in S.bom_ops(o.bom)), D0)
     o.std_material, o.std_labour, o.std_overhead, o.std_subcontract = ru['materials'], ru['labour'], ru['overhead'], r2(sub)
     o.unit_cost = r4(Decimal(ru['unit']) + sub)
     for m in o.materials.select_related('component'):
         m.std_price = S.unit_cost(m.component, o.warehouse)
         m.save(update_fields=['std_price'])
     for op in o.operations.all():
-        bop = o.bom.operations.filter(seq=op.seq, name=op.name).first()
+        bop = S.bom_ops(o.bom).filter(seq=op.seq, name=op.name).first()
         if bop is not None and bop.subcontractor_id:
             op.subcontractor_id, op.subcontract_cost = bop.subcontractor_id, bop.subcontract_cost
             op.save(update_fields=['subcontractor', 'subcontract_cost'])

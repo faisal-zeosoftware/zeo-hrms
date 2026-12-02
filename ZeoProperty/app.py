@@ -1163,6 +1163,8 @@ app.features += [
 app.presets['landlord'] = (app.presets['landlord'][0], app.presets['landlord'][1] + ('registrations', 'utility_accounts', 'legal'))
 app.presets['all'] = ('Everything', tuple(f.key for f in app.features))
 
+from . import gaps  # noqa: E402,F401  v1.106.5 the gap review of 30 Nov 2026 (taken-over leases, owner statements, early termination, UAE rules by emirate, AML …)
+
 # ------------------------------------------------------------------ v1.105.3 guided workflows (the status moved only by typing it in the form)
 from zeo.appkit.flows import step as _st, steps as _steps   # noqa: E402
 _steps(app, 'legal_case', [

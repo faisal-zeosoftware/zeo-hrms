@@ -1868,7 +1868,7 @@
           "view_payrollplussettings",
           "change_payrollrun"
          ],
-         "country": "feat:hrms.adv_payroll"
+         "country": ""
         },
         {
          "label": "Legal rates",
@@ -7241,6 +7241,51 @@
           "prop_viewer"
          ],
          "country": "feat:property.vendors"
+        },
+        {
+         "label": "Floors",
+         "link": "/main-sidebar/zeo-property/r/floor",
+         "hint": "",
+         "perms": [
+          "prop_manager",
+          "prop_leasing",
+          "prop_sales",
+          "prop_contracts",
+          "prop_finance",
+          "prop_commission",
+          "prop_viewer"
+         ],
+         "country": "feat:property.projects"
+        },
+        {
+         "label": "Utility accounts",
+         "link": "/main-sidebar/zeo-property/r/utility_account",
+         "hint": "DEWA, SEWA, ADDC … – clearance at move-out",
+         "perms": [
+          "prop_manager",
+          "prop_leasing",
+          "prop_sales",
+          "prop_contracts",
+          "prop_finance",
+          "prop_commission",
+          "prop_viewer"
+         ],
+         "country": "feat:property.utility_accounts"
+        },
+        {
+         "label": "Facilities",
+         "link": "/main-sidebar/zeo-property/r/facility",
+         "hint": "Gym, pool, halls, courts",
+         "perms": [
+          "prop_manager",
+          "prop_leasing",
+          "prop_sales",
+          "prop_contracts",
+          "prop_finance",
+          "prop_commission",
+          "prop_viewer"
+         ],
+         "country": "feat:property.facilities"
         }
        ]
       }
@@ -7414,6 +7459,88 @@
           "prop_viewer"
          ],
          "country": ""
+        },
+        {
+         "label": "Lease registrations",
+         "link": "/main-sidebar/zeo-property/r/registration",
+         "hint": "Ejari, Tawtheeq, municipality – expiry and cancellation",
+         "perms": [
+          "prop_manager",
+          "prop_leasing",
+          "prop_sales",
+          "prop_contracts",
+          "prop_finance",
+          "prop_commission",
+          "prop_viewer"
+         ],
+         "country": "feat:property.registrations"
+        },
+        {
+         "label": "Legal cases",
+         "link": "/main-sidebar/zeo-property/r/legal_case",
+         "hint": "Rent disputes, bounced cheques, evictions",
+         "perms": [
+          "prop_manager",
+          "prop_finance",
+          "prop_leasing",
+          "prop_viewer"
+         ],
+         "country": "feat:property.legal"
+        },
+        {
+         "label": "Holiday home bookings",
+         "link": "/main-sidebar/zeo-property/r/booking",
+         "hint": "Short stays, channel calendars, Tourism Dirham",
+         "perms": [
+          "prop_manager",
+          "prop_leasing",
+          "prop_sales",
+          "prop_contracts",
+          "prop_finance",
+          "prop_commission",
+          "prop_viewer"
+         ],
+         "country": "feat:property.holiday_homes"
+        },
+        {
+         "label": "Channel nights",
+         "link": "/main-sidebar/zeo-property/r/calendar_block",
+         "hint": "Nights taken on the booking channels (imported)",
+         "perms": [
+          "prop_manager",
+          "prop_leasing",
+          "prop_sales",
+          "prop_contracts",
+          "prop_finance",
+          "prop_commission",
+          "prop_viewer"
+         ],
+         "country": "feat:property.holiday_homes"
+        },
+        {
+         "label": "Facility bookings",
+         "link": "/main-sidebar/zeo-property/r/facility_booking",
+         "hint": "",
+         "perms": [
+          "prop_manager",
+          "prop_leasing",
+          "prop_sales",
+          "prop_contracts",
+          "prop_finance",
+          "prop_commission",
+          "prop_viewer"
+         ],
+         "country": "feat:property.facilities"
+        },
+        {
+         "label": "Anti-money laundering",
+         "link": "/main-sidebar/zeo-property/r/aml",
+         "hint": "Cash payments, PEP and sanctions – FIU reports",
+         "perms": [
+          "prop_manager",
+          "prop_finance"
+         ],
+         "country": "feat:property.aml"
         }
        ]
       },
@@ -7609,6 +7736,29 @@
           "prop_viewer"
          ],
          "country": "feat:property.owners"
+        },
+        {
+         "label": "Direct debit mandates",
+         "link": "/main-sidebar/zeo-property/r/mandate",
+         "hint": "Rent collected by the bank",
+         "perms": [
+          "prop_manager",
+          "prop_finance",
+          "prop_leasing",
+          "prop_viewer"
+         ],
+         "country": "feat:property.mandates"
+        },
+        {
+         "label": "Rent earned",
+         "link": "/main-sidebar/zeo-property/r/rent_earned",
+         "hint": "Rent received in advance released month by month",
+         "perms": [
+          "prop_manager",
+          "prop_finance",
+          "prop_viewer"
+         ],
+         "country": ""
         }
        ]
       }
@@ -7834,6 +7984,17 @@
           "prop_viewer"
          ],
          "country": ""
+        },
+        {
+         "label": "Tourism Dirham",
+         "link": "/main-sidebar/report-options/r/prop-tourism",
+         "hint": "Holiday home stays, bedrooms, guests registered",
+         "perms": [
+          "prop_manager",
+          "prop_finance",
+          "prop_viewer"
+         ],
+         "country": "feat:property.holiday_homes"
         }
        ]
       },
@@ -8048,6 +8209,25 @@
           "prop_manager"
          ],
          "country": "feat:property.commissions"
+        },
+        {
+         "label": "UAE rules by emirate",
+         "link": "/main-sidebar/zeo-property/r/emirate_rule",
+         "hint": "Rent increase, notices, transfer fee per emirate",
+         "perms": [
+          "prop_manager"
+         ],
+         "country": "feat:property.uae_rules"
+        },
+        {
+         "label": "Rental index",
+         "link": "/main-sidebar/zeo-property/r/rent_index",
+         "hint": "Average rents per community – used at renewal",
+         "perms": [
+          "prop_manager",
+          "prop_leasing"
+         ],
+         "country": "feat:property.uae_rules"
         },
         {
          "label": "Property setup",
@@ -9530,6 +9710,18 @@
           "mfg_viewer"
          ],
          "country": ""
+        },
+        {
+         "label": "Routings",
+         "link": "/main-sidebar/zeo-manufacturing/r/routing",
+         "hint": "",
+         "perms": [
+          "mfg_manager",
+          "mfg_planner",
+          "mfg_operator",
+          "mfg_viewer"
+         ],
+         "country": "feat:manufacturing.routings"
         },
         {
          "label": "Work centres",

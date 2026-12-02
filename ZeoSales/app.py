@@ -5,7 +5,7 @@ from decimal import Decimal
 
 from django.db.models import F, Q, Sum
 
-from zeo.appkit.engine import Act, App, AppError, Reg, d, in_branches, today
+from zeo.appkit.engine import Act, App, AppError, Reg, d, in_branches, line_map, today
 
 from . import services as S
 from .models import ROLES, Commission, Delivery, DiscountRule, Invoice, Order, OrderLine, Return, SalesEvent, SalesFile, SalesSequence, SalesSettings, Team
@@ -209,6 +209,7 @@ def a_send(o, request, f):
     o.status = 'sent'
     o.save(update_fields=['status'])
     app.event('order', o.pk, 'Quotation sent', request.user)
+    S.crm_sync(o, request.user)   # v1.106.5 the CRM opportunity moves to its proposal stage
     return {'message': f'Quotation {o.quote_number} marked as sent – print it or e-mail it from the record.'}
 
 
@@ -219,7 +220,29 @@ def a_make_project(o, request, f):   # v1.93.0 (#165)
     except EL.LinkError as e:
         raise AppError(e.message)
     app.event('order', o.pk, f'Project made: {p.title}', request.user)
+    if not _feature_on('projects'):   # v1.106.5 the order's Project field shows from now on
+        try:
+            from zeo.appkit import features as FT
+            FT.save(app, {'projects': True}, request.user)
+        except Exception:   # noqa: BLE001
+            pass
     return {'message': f'Project "{p.title}" made – contract value {o.net:,.2f}.'}
+
+
+def _projects_app():
+    try:
+        from ZeoApps.services import is_active
+        return is_active('projects')
+    except Exception:   # noqa: BLE001
+        return False
+
+
+def _crm_app():   # v1.106.5
+    try:
+        from ZeoApps.services import is_active
+        return is_active('crm')
+    except Exception:   # noqa: BLE001
+        return False
 
 
 def a_confirm(o, request, f):
@@ -251,9 +274,55 @@ def _qtys(f):
     return q or None
 
 
+# v1.106.6 the line tables of the actions (the screen could not take a {line id: qty} text)
+def _lf(x):   # (not _f: the name of the feature list further down)
+    return float(Decimal(str(x or 0)))
+
+
+def serial_rows(o):
+    return [{'line': ln.pk, 'item': ln.description, 'left': _lf(max(Decimal(0), Decimal(ln.qty) - ln.delivered - S.pending(ln))), 'serials': ''}
+            for ln in o.lines.filter(optional=False, is_service=False).select_related('product') if ln.product_id and S._tracked_by_serial(ln.product)]
+
+
+def dv_serial_rows(dv):
+    lines = {ln.pk: ln for ln in dv.order.lines.select_related('product')}
+    return [{'line': int(x['line']), 'item': lines[int(x['line'])].description, 'qty': _lf(x['qty']), 'serials': ''} for x in dv.lines or []
+            if int(x['line']) in lines and lines[int(x['line'])].product_id and S._tracked_by_serial(lines[int(x['line'])].product)]
+
+
+def pack_rows(dv):
+    names = dict(dv.order.lines.values_list('pk', 'description'))
+    packed = {}
+    for pk_ in dv.packages.all():
+        for x in pk_.lines or []:
+            packed[int(x['line'])] = packed.get(int(x['line']), Decimal(0)) + Decimal(str(x['qty']))
+    out = []
+    for x in dv.lines or []:
+        q, p_ = Decimal(str(x['qty'])), packed.get(int(x['line']), Decimal(0))
+        out.append({'line': int(x['line']), 'item': names.get(int(x['line']), ''), 'shipped': _lf(q), 'packed': _lf(p_), 'qty': _lf(max(Decimal(0), q - p_))})
+    return out
+
+
+def calloff_rows(o):
+    return [{'line': ln.pk, 'item': ln.description, 'ordered': _lf(ln.qty), 'qty': 0} for ln in o.lines.filter(optional=False)]
+
+
+def consumed_rows(o):
+    return [{'line': ln.pk, 'item': ln.description, 'at_customer': _lf(ln.delivered - ln.used - ln.returned), 'qty': 0}
+            for ln in o.lines.filter(optional=False) if ln.delivered - ln.used - ln.returned > 0]
+
+
+SERIAL_COLS = [('item', 'Item', 'ro'), ('left', 'To deliver', 'ro'), ('serials', 'Serial numbers (comma separated)', 'text')]
+DV_SERIAL_COLS = [('item', 'Item', 'ro'), ('qty', 'Quantity', 'ro'), ('serials', 'Serial numbers (comma separated)', 'text')]
+
+
+def _serials(f):
+    return line_map(f, 'serials', 'serials', listed=True)
+
+
 def a_deliver(o, request, f):
     qtys = _qtys(f)
-    dv = run(lambda: S.deliver(o, qtys, f.dt('date'), request.user, f.j('serials') if f.has('serials') else None))
+    dv = run(lambda: S.deliver(o, qtys, f.dt('date'), request.user, _serials(f)))
     return {'message': f'Delivered{" – " + dv.stock_number if dv.stock_number else ""}; order {o.get_status_display().lower()}.'}
 
 
@@ -300,7 +369,20 @@ def a_invoice_deliveries(objs, request, f):
     return {'message': f'One invoice {invs[0].doc_number} of {sum(i.total for i in invs):,.2f} for {len(objs)} deliveries (' + ', '.join(i.order.number for i in invs) + ').'}
 
 
+def a_credit(o, request, f):
+    res = run(lambda: S.credit_note(o, f.n('amount') or 0, f.s('reason'), f.dt('date'), request.user))
+    app.event('order', o.pk, f'Credit note {res["number"]} {Decimal(str(res["total"])):,.2f} – {f.s("reason")}', request.user)
+    return {'message': f'Credit note {res["number"]} of {Decimal(str(res["total"])):,.2f} made.'}
+
+
 def a_cancel(o, request, f):
+    # v1.106.6 goods delivered and not invoiced: closing dropped them from "To invoice" without a word
+    open_ = [(ln, ln.delivered - ln.invoiced_qty - ln.returned) for ln in o.lines.filter(optional=False) if ln.delivered - ln.invoiced_qty - ln.returned > 0]
+    if open_ and not f.b('uninvoiced'):
+        raise AppError('Delivered and not invoiced: ' + '; '.join(f'{ln.description} {S.num(q)}' for ln, q in open_[:5])
+                       + ' – invoice them first, or tick "Close although delivered goods are not invoiced".', 'uninvoiced')
+    if open_:
+        app.event('order', o.pk, 'Closed with delivered goods not invoiced: ' + '; '.join(f'{ln.description} {S.num(q)}' for ln, q in open_), request.user)
     if o.deliveries.exists() or o.invoices.exists():
         o.status = 'closed'
         msg = 'Closed: what is left is not delivered or invoiced.'
@@ -309,12 +391,14 @@ def a_cancel(o, request, f):
         msg = 'Cancelled.'
     o.save(update_fields=['status'])
     app.event('order', o.pk, f'{msg} {f.s("note")}', request.user)
+    S.crm_sync(o, request.user)   # v1.106.5
     return {'message': msg}
 
 
 def a_lost(o, request, f):
     o.status, o.lost_reason = 'lost', f.s('note')[:120]
     o.save(update_fields=['status', 'lost_reason'])
+    S.crm_sync(o, request.user, f.s('note'))   # v1.106.5 the CRM opportunity is lost too
     return {'message': 'Quotation lost.'}
 
 
@@ -373,6 +457,20 @@ def ret_check(o, request, old):
         raise AppError('A done return is not changed.')
     if not o.date:
         o.date = today()
+    if o.order_id:   # v1.106.6 the lines of the order: everything delivered and not returned when none are given; each line named by its item
+        names = {ln.pk: ln for ln in o.order.lines.all()}
+        rows = [x for x in (o.lines or []) if isinstance(x, dict) and (x.get('line') not in (None, '') or x.get('qty') not in (None, ''))]
+        if not rows:
+            rows = [{'line': ln.pk, 'qty': str(ln.delivered - ln.returned)} for ln in names.values() if ln.delivered > ln.returned]
+        for x in rows:
+            try:
+                ln = names.get(int(x.get('line')))
+            except (TypeError, ValueError):
+                ln = None
+            if ln is None:
+                raise AppError(f'Line {x.get("line")} is not a line of order {o.order.number}.', 'lines')
+            x['item'] = ln.description
+        o.lines = rows
 
 
 def a_ret_done(o, request, f):
@@ -439,7 +537,7 @@ R(Reg('order', Order, 'Quotation / order', 'Quotations and orders', 'Sales',
                Act('release', 'Approve / release', a_release, lambda o, r: o.status in ('approval', 'hold') and app.any(r, *MGR), style='primary', fields=(('note', 'Note', 'text', False),)),
                Act('deliver', 'Deliver', a_deliver, lambda o, r: o.status in ('confirmed', 'part_delivered') and app.any(r, *BILL), style='primary',
                    fields=(('date', 'Delivery date (empty: today)', 'date', False), ('qtys', 'Lines to deliver', 'qtylines', False),
-                           ('serials', 'Serial numbers by line {line id: [serials]}', 'json', False)), rows=S.deliver_rows),
+                           ('serials', 'Serial numbers (serial-numbered items)', 'json', False)), rows=S.deliver_rows, tables={'serials': (SERIAL_COLS, serial_rows, True)}),
                Act('invoice', 'Invoice', a_invoice, lambda o, r: o.status in ('confirmed', 'part_delivered', 'delivered') and app.any(r, *BILL),
                    fields=(('date', 'Invoice date (empty: today)', 'date', False), ('qtys', 'Lines to invoice', 'qtylines', False),
                            ('down_percent', 'Down payment % (instead of the lines)', 'decimal', False)), rows=S.invoice_rows),
@@ -455,14 +553,18 @@ R(Reg('order', Order, 'Quotation / order', 'Quotations and orders', 'Sales',
                    shown=lambda r: _feature_on('returns')),   # v1.82.0 fix: no Return button while Customer returns (Settings › Features) is off
                Act('copy', 'Copy', a_copy, lambda o, r: app.any(r, *USERS)),
                Act('make_project', 'Make project', a_make_project, lambda o, r: not o.project_id and o.status not in ('quote', 'sent', 'approval', 'cancelled', 'lost')
-                   and app.any(r, *MGR), shown=lambda r: _feature_on('projects'),
+                   and app.any(r, *MGR), shown=lambda r: _feature_on('projects') or _projects_app(),   # v1.106.5 also whenever the Projects app is on
                    confirm='A project is made from the order: the contract value is the order before VAT, the cost budget its planned cost, its milestones the '
                            "order's milestones. Purchase, production and stock made for the order carry the project."),   # v1.93.0 (#165)
-               Act('crm', 'Make an order from CRM', a_from_crm, lambda o, r: app.any(r, *USERS),
+               Act('crm', 'Make an order from CRM', a_from_crm, lambda o, r: _crm_app() and not o.crm_order_id and not o.crm_quote_id and app.any(r, *USERS),   # v1.106.5 not on an order that came from CRM
                    fields=(('crm_order', 'CRM sales order', 'opt:crm-orders', False), ('crm_quote', 'CRM quotation', 'opt:crm-quotes', False))),
                Act('lost', 'Lost', a_lost, lambda o, r: o.status in ('quote', 'sent') and app.any(r, *USERS), style='danger', fields=(('note', 'Why', 'text', True),)),
+               Act('credit', 'Credit note', a_credit, lambda o, r: o.invoices.filter(kind__in=('invoice', 'milestone', 'recurring')).exists() and app.any(r, *BILL),
+                   fields=(('amount', 'Amount before VAT', 'decimal', True), ('reason', 'Reason (price adjustment, allowance, claim …)', 'text', True),
+                           ('date', 'Date (empty: today)', 'date', False)),
+                   confirm='A credit note against the last invoice of the order, without goods coming back (goods back: a customer return).'),   # v1.106.6
                Act('cancel', 'Cancel / close', a_cancel, lambda o, r: o.status in ('quote', 'sent', 'approval', 'hold', 'confirmed', 'part_delivered', 'delivered') and app.any(r, *MGR),
-                   style='danger', fields=(('note', 'Why', 'text', False),))],
+                   style='danger', fields=(('note', 'Why', 'text', False), ('uninvoiced', 'Close although delivered goods are not invoiced', 'bool', False)))],
       help='A quotation becomes the sales order when it is confirmed; deliver (Inventory) and invoice (Accounting) all of it or part; returns give the stock back and a credit note.'))
 R(Reg('line', OrderLine, 'Line', 'Lines', 'Sales', cols=('product', 'description', 'qty', 'uom', 'price', 'discount', 'tax_code', 'net', 'vat', 'delivered', 'invoiced_qty', 'returned', 'origin'),
       form=('order', 'row_type', 'product', 'description', 'qty', 'uom', 'price', 'discount', 'tax_code', 'optional'), manage=MGR, view=VIEW, create=USERS, child_of='order', search=('description', 'product__name'),
@@ -471,7 +573,7 @@ R(Reg('line', OrderLine, 'Line', 'Lines', 'Sales', cols=('product', 'description
 R(Reg('return', Return, 'Customer return', 'Customer returns', 'Sales', cols=('number', 'date', 'order', 'reason', 'total', 'stock_number', 'credit_number', 'status'),
       form=('order', 'date', 'reason', 'lines', 'refund', 'restock'), manage=MGR, view=VIEW, create=BILL, search=('number', 'order__number', 'reason'), filters=('status',),
       title='number', subtitle='order', check=ret_check, edit_when=lambda o: o.status == 'draft', info=('stock_number', 'credit_number', 'total'),
-      tables={'lines': [('line', 'Order line id', 'int'), ('qty', 'Quantity', 'decimal')]},
+      tables={'lines': [('item', 'Item', 'ro'), ('line', 'Order line', 'int'), ('qty', 'Quantity', 'decimal')]},
       actions=[Act('done', 'Done', a_ret_done, lambda o, r: o.status == 'draft' and app.any(r, *BILL), style='primary',
                    confirm='The stock comes back (Inventory) and a credit note is made (Accounting).')],
       help='Goods the customer sends back: back to stock and a credit note against the invoice.'))
@@ -681,6 +783,15 @@ app.dashboard, app.my_work, app.daily = dashboard, my_work, S.daily
 
 from ZeoMasters.extensions import attach as _attach_partners  # noqa: E402
 _attach_partners(app)
+# v1.106.5 the customers: not the people of a company (its contacts) – an invoice went to the contact person when picked by mistake
+def _doc_parties():
+    from ZeoMasters.app import active_partners
+    return active_partners().exclude(kind='individual', parent__kind='company')
+
+
+from ZeoMasters.app import partner_label as _pl   # noqa: E402
+from ZeoMasters.models import Partner as _PartnerM   # noqa: E402
+app.option('doc-parties', _doc_parties, _pl, ('name', 'number', 'mobile', 'email', 'tax_id', 'id_number'), _PartnerM)
 
 from zeo.appkit.features import Feature as _F   # noqa: E402
 
@@ -821,7 +932,7 @@ def line_check2(o, request, old):
 
 
 def a_calloff(o, request, f):
-    n = run(lambda: S.call_off(o, f.j('qtys') if f.has('qtys') else {}, f.dt('date'), request.user, f.dt('delivery_date')))
+    n = run(lambda: S.call_off(o, line_map(f, 'qtys') or {}, f.dt('date'), request.user, f.dt('delivery_date')))
     app.event('order', o.pk, f'Call-off {n.number or n.quote_number}', request.user)
     msg = f'Call-off {n.number} confirmed.' if n.status == 'confirmed' else f'Call-off {n.quote_number}: {n.get_status_display().lower()} – {n.hold_reason}'
     return {'message': msg, 'open': f'r/order/{n.pk}'}
@@ -849,8 +960,9 @@ reg_order.cols = tuple(reg_order.cols[:2]) + ('kind',) + tuple(reg_order.cols[2:
 reg_order.filters = tuple(reg_order.filters) + ('kind', 'order_type', 'hold')
 reg_order.actions = list(reg_order.actions) + [
     Act('calloff', 'Call off', a_calloff, lambda o, r: o.kind == 'blanket' and o.status in ('confirmed', 'part_delivered', 'delivered') and app.any(r, *USERS), style='primary',
-        fields=(('qtys', 'Quantities by line {line id: qty}', 'json', True), ('date', 'Order date (empty: today)', 'date', False),
-                ('delivery_date', 'Delivery date', 'date', False))),
+        fields=(('qtys', 'Quantities to call off', 'json', True), ('date', 'Order date (empty: today)', 'date', False),
+                ('delivery_date', 'Delivery date', 'date', False)),
+        tables={'qtys': ([('item', 'Item', 'ro'), ('ordered', 'Blanket quantity', 'ro'), ('qty', 'Call off now', 'number')], calloff_rows)}),
     Act('hold', 'Put on hold', a_hold, lambda o, r: not o.hold_id and o.kind != 'blanket' and o.status in ('confirmed', 'part_delivered', 'delivered') and app.any(r, *ALL[:3]),
         style='danger', fields=(('reason', 'Reason', 'opt:hold-reasons', True), ('note', 'Note', 'text', False))),
     Act('unhold', 'Release the hold', a_unhold, lambda o, r: bool(o.hold_id) and S.may_release(o, _roles(r)), style='primary', fields=(('note', 'Note', 'text', False),))]
@@ -1144,7 +1256,7 @@ def a_deliver_due(o, request, f):
 
 
 def a_consumed(o, request, f):
-    run(lambda: S.consumed(o, f.j('qtys') if f.has('qtys') else {}, f.dt('date'), request.user))
+    run(lambda: S.consumed(o, line_map(f, 'qtys') or {}, f.dt('date'), request.user))
     return {'message': 'Usage recorded – it can be invoiced now.'}
 
 
@@ -1172,7 +1284,8 @@ ro.actions = list(ro.actions) + [
     Act('deliver_due', 'Deliver what is due', a_deliver_due, lambda o, r: o.status in CONF and o.lines.exclude(schedule=[]).exists() and app.any(r, *BILL),
         fields=(('date', 'Due up to (empty: today)', 'date', False),)),
     Act('consumed', 'Customer used', a_consumed, lambda o, r: bool(o.consignment_warehouse_id) and o.status in ('part_delivered', 'delivered', 'invoiced') and app.any(r, *BILL),
-        fields=(('qtys', 'Quantities used by line {line id: qty}', 'json', True), ('date', 'Date (empty: today)', 'date', False))),
+        fields=(('qtys', 'Quantities used', 'json', True), ('date', 'Date (empty: today)', 'date', False)),
+        tables={'qtys': ([('item', 'Item', 'ro'), ('at_customer', 'At the customer', 'ro'), ('qty', 'Used', 'number')], consumed_rows)}),
     Act('cash_sale', 'Counter sale (paid now)', a_cash_sale, lambda o, r: o.status in ('quote', 'sent') and o.kind == 'standard' and app.any(r, *USERS), style='primary',
         fields=(('journal', 'Paid into', 'opt:cash-journals', True), ('method', 'How', 'choice:cash=Cash|card=Card|transfer=Bank transfer', False),
                 ('date', 'Date (empty: today)', 'date', False)),
@@ -1207,7 +1320,12 @@ def a_dv_picked(o, request, f):
 
 
 def a_dv_pack(o, request, f):
-    k = run(lambda: S.add_package(o, f.s('kind') or 'carton', f.s('weight') or None, f.j('lines') if f.has('lines') else None))
+    ls = f.j('lines') if f.has('lines') else None
+    if isinstance(ls, list):   # v1.106.6 the line table: the lines with a quantity in this package
+        ls = [{'line': int(x['line']), 'qty': str(x['qty'])} for x in ls if isinstance(x, dict) and x.get('line') and Decimal(str(x.get('qty') or 0)) > 0]
+        if not ls:
+            raise AppError('Enter the quantity in this package on at least one line.', 'lines')
+    k = run(lambda: S.add_package(o, f.s('kind') or 'carton', f.s('weight') or None, ls or None))
     return {'message': f'Package {k.sscc} ({S.num(k.weight)} kg).'}
 
 
@@ -1219,7 +1337,7 @@ def a_dv_packed(o, request, f):
 def a_dv_ship(o, request, f):
     if f.i('carrier'):
         o.carrier = Carrier.objects.filter(pk=f.i('carrier')).first()
-    run(lambda: S.ship(o, f.dt('date'), request.user, f.s('tracking'), f.j('serials') if f.has('serials') else None))
+    run(lambda: S.ship(o, f.dt('date'), request.user, f.s('tracking'), _serials(f)))
     return {'message': f'Shipped{" – " + o.stock_number if o.stock_number else ""}.'}
 
 
@@ -1253,11 +1371,12 @@ rd.children = (('Packages', 'package', 'delivery'),)
 rd.actions = list(rd.actions) + [Act('picked', 'Picked', a_dv_picked, lambda o, r: o.status == 'picking' and app.any(r, *BILL), style='primary'),
               Act('pack', 'Add a package', a_dv_pack, lambda o, r: o.status in ('packing', 'ready') and app.any(r, *BILL),
                   fields=(('kind', 'Package', 'choice:carton=Carton|pallet=Pallet', False), ('weight', 'Gross weight kg (empty: from the items)', 'decimal', False),
-                          ('lines', 'Contents {line id: qty} (empty: everything not packed)', 'json', False))),
+                          ('lines', 'Contents', 'json', False)),
+                  tables={'lines': ([('item', 'Item', 'ro'), ('shipped', 'On the delivery', 'ro'), ('packed', 'Packed', 'ro'), ('qty', 'In this package', 'number')], pack_rows)}),
               Act('packed', 'Packed', a_dv_packed, lambda o, r: o.status == 'packing' and app.any(r, *BILL), style='primary'),
               Act('ship', 'Ship', a_dv_ship, lambda o, r: o.status in ('ready', 'picking', 'packing') and app.any(r, *BILL), style='primary',
                   fields=(('date', 'Date (empty: the delivery date)', 'date', False), ('carrier', 'Carrier', 'opt:carriers', False), ('tracking', 'Tracking number', 'text', False),
-                          ('serials', 'Serial numbers by line {line id: [serials]}', 'json', False))),
+                          ('serials', 'Serial numbers (serial-numbered items)', 'json', False)), tables={'serials': (DV_SERIAL_COLS, dv_serial_rows, True)}),
               Act('pod', 'Proof of delivery', a_dv_pod, lambda o, r: o.status == 'shipped' and app.any(r, *BILL),
                   fields=(('name', 'Received by', 'text', True), ('note', 'Remarks', 'text', False))),
               Act('packing', 'Packing list (PDF)', a_dv_packing, lambda o, r: o.status != 'cancelled'),

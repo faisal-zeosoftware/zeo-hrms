@@ -8,6 +8,13 @@ log = logging.getLogger(__name__)
 
 
 def _run_saved(sender, instance, **kw):
+    if instance.status == 'paid':   # v1.106.7 ZEO Accounting: the payroll journal is entered when the run is paid
+        try:
+            from .services import on_payroll_paid
+            on_payroll_paid(instance)
+        except Exception:   # noqa: BLE001
+            log.exception('payroll journal into ZEO Accounting for run %s', instance.pk)
+        return
     if instance.status != 'approved':
         return
     try:

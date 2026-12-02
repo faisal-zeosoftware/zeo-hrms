@@ -437,7 +437,7 @@ class WorkspaceRunView(_RunBase):
         tot = defaultdict(lambda: ZERO)
         rows = []
         flags = defaultdict(list)
-        ex = {k: [] for k in ('joiners', 'leavers', 'unpaid', 'zero_net', 'bank', 'salary_change', 'held')}
+        ex = {k: [] for k in ('joiners', 'leavers', 'unpaid', 'no_basic', 'zero_net', 'bank', 'salary_change', 'held')}
         m_start = date(run.year, run.month, 1)
         m_end = date(run.year, run.month, calendar.monthrange(run.year, run.month)[1])
         try:
@@ -469,6 +469,9 @@ class WorkspaceRunView(_RunBase):
                 if short > 0:
                     parts.append(tr('paid {0} of {1} days', ps.days_worked, ps.total_working_days))
                 ex['unpaid'].append({**item, 'detail': ' · '.join(parts)}); flags[ps.pk].append('unpaid')
+            if basic <= 0 and gross > 0:   # v1.106.7 a basic saved inactive (or never given) paid the allowances only, with no warning
+                ex['no_basic'].append({**item, 'detail': tr('No basic salary – check Employee salary (a component switched off is not paid)')})
+                flags[ps.pk].append('no_basic')
             if net <= 0:
                 ex['zero_net'].append({**item, 'detail': tr('Net pay {0}', d2(net))}); flags[ps.pk].append('zero_net')
             bp = _bank_problem(e)
@@ -531,9 +534,9 @@ class WorkspaceRunView(_RunBase):
                  'gross': d2(tot['gross']), 'deductions': d2(tot['ded']), 'net': d2(tot['net']), 'employer': d2(tot['er']),
                  'employer_cost': d2(tot['gross'] + tot['er'])}
         titles = {'joiners': tr('New joiners'), 'leavers': tr('Leavers in the month'), 'unpaid': tr('Unpaid leave / absence'),
-                  'zero_net': tr('Zero or negative net pay'), 'bank': tr('Missing IBAN / bank details for WPS'),
+                  'no_basic': tr('No basic salary'), 'zero_net': tr('Zero or negative net pay'), 'bank': tr('Missing IBAN / bank details for WPS'),
                   'salary_change': tr('Salary changed since last month'), 'held': tr('Payslips rejected / on hold')}
-        sev = {'zero_net': 'error', 'bank': 'warning', 'held': 'warning'}
+        sev = {'zero_net': 'error', 'no_basic': 'error', 'bank': 'warning', 'held': 'warning'}
         exceptions = [{'key': k, 'title': titles[k], 'severity': sev.get(k, 'info'), 'count': len(v), 'items': v} for k, v in ex.items()]
 
         # ---- AI auditor
@@ -575,7 +578,14 @@ class WorkspaceRunView(_RunBase):
         if row.get('calculating'):
             actions = []
         elif str(run.status or '').lower() in ('pending', 'processed'):
-            missing = run.employees.exclude(pk__in=P.objects.filter(payroll_run=run).values('employee_id')).count()
+            _miss = list(run.employees.exclude(pk__in=P.objects.filter(payroll_run=run).values('employee_id')))
+            try:   # v1.106.7 a leaver whose final settlement pays this month gets no payslip on purpose – not a stopped calculation
+                from PayrollManagement.signals import _settlement_pays_salary
+                _ps = date(run.year, run.month, 1)
+                _miss = [e for e in _miss if not _settlement_pays_salary(e, _ps)]
+            except Exception:   # noqa: BLE001
+                pass
+            missing = len(_miss)
         row['missing_payslips'] = missing
         ctl = S.control_for(run)
         control = S.run_control_row(run)
@@ -593,7 +603,7 @@ class WorkspaceRunView(_RunBase):
     # -------------------------------------------------------------- what this user can do now
     def _actions(self, run, row, slips, audit, gate_state, gate_msg, my_pending):
         st = str(run.status or '').lower()
-        sod = S.settings().segregation
+        sod = S.sod_on()
         ctl = S.control_for(run)
         me = self.request.user.pk
         prepared_by_me = bool(sod and ctl and ctl.prepared_by_id == me)
@@ -611,8 +621,14 @@ class WorkspaceRunView(_RunBase):
             st in ('pending', 'processed') and not any_decided,
             tr('Payslips were sent for approval – recalculating is no longer possible.') if any_decided else '',
             unconfirmed=len(unconfirmed))
+        try:   # v1.106.7 the auditor belongs to Advanced payroll / AI assistants (Settings › Features of HRMS): not offered while both are off
+            from ZeoApps.hrfeatures import state as _fs
+            _f = _fs()
+            audit_on = bool(_f.get('adv_payroll') or _f.get('ai')) or audit is not None
+        except Exception:   # noqa: BLE001
+            audit_on = True
         add('audit', tr('Run the AI auditor') if audit is None else tr('Run the AI auditor again'),
-            self.can({'view_payrollrun', 'change_payrollrun', 'view_payslip', 'add_payrollrun'}), st == 'processed' and slips,
+            audit_on and self.can({'view_payrollrun', 'change_payrollrun', 'view_payslip', 'add_payrollrun'}), st == 'processed' and slips,
             '' if st == 'processed' else tr('The run is approved – the audit is closed.'),
             primary=row['stage'] == 'checked')
         send_reason = ''
@@ -639,8 +655,10 @@ class WorkspaceRunView(_RunBase):
             approve_reason = tr('You prepared this payroll run – somebody else must approve it (segregation of duties).')
         elif gate_state != 'ok':
             approve_reason = tr(gate_msg)
-        add('approve_run', tr('Approve the payroll run'), can_change and not prepared_by_me, st == 'processed' and not pending and not unconfirmed and gate_state == 'ok',
-            approve_reason, primary=st == 'processed' and not pending and not unconfirmed)
+        # v1.106.7 not ready for the preparer either: the step was "ready" but not allowed, so the screen hid it and never said why
+        add('approve_run', tr('Approve the payroll run'), can_change and not prepared_by_me,
+            st == 'processed' and not pending and not unconfirmed and gate_state == 'ok' and not prepared_by_me,
+            approve_reason + (S._sod_hint() if prepared_by_me and not pending and not unconfirmed else ''), primary=st == 'processed' and not pending and not unconfirmed)
         add('undo_approval', tr('Undo the approval'), can_change, st == 'approved', '')
         add('wps', tr('Make the WPS file') if not row['wps'].get('done') else tr('Download the WPS file again'),
             self.can({'view_wps', 'export_wps', 'add_wps'}), st in ('approved', 'paid'),

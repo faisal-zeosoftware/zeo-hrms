@@ -84,7 +84,7 @@ def copy_routing(o):
     if o.bom_id is None:
         return
     for op in o.operations.all():
-        b = o.bom.operations.filter(seq=op.seq, name=op.name).first()
+        b = S.bom_ops(o.bom).filter(seq=op.seq, name=op.name).first()
         if b is None:
             continue
         op.queue_min, op.move_min, op.crew_size, op.overlap_pct, op.parallel, op.alt_work_centre_id = (b.queue_min, b.move_min, b.crew_size, b.overlap_pct,

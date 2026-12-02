@@ -393,12 +393,13 @@ def _property(a):
 
     def aged(run):
         t = _zt_today()
-        qs = _branch_pick(run, a.regs['bill'].scope(run.request), 'branch').filter(status__in=('issued', 'part_paid')).select_related('party')
+        qs = _branch_pick(run, a.regs['bill'].scope(run.request), 'branch').filter(status__in=('issued', 'part_paid')).select_related('party', 'owner')
         data = defaultdict(lambda: {'current': 0.0, 'd30': 0.0, 'd60': 0.0, 'd90': 0.0, 'over90': 0.0})
         for b in qs:
             bal = float(getattr(b, 'balance', 0) or (float(b.total or 0) - float(b.paid or 0)))
             days = (t - b.due_date).days if b.due_date else 0
-            k = b.party.name if b.party_id else 'No tenant / buyer'
+            # v1.106.5 an owner's bill (leasing fee, maintenance) shows the owner (was "No tenant / buyer")
+            k = b.party.name if b.party_id else (f'{b.owner.name} (owner)' if b.owner_id else 'No tenant / buyer')
             bucket = 'current' if days <= 0 else 'd30' if days <= 30 else 'd60' if days <= 60 else 'd90' if days <= 90 else 'over90'
             data[k][bucket] += bal
         rows = [{'party': k, **v, 'total': round(sum(v.values()), 2)} for k, v in data.items()]
@@ -407,7 +408,7 @@ def _property(a):
                 ('d90', '61–90 days', 'number'), ('over90', 'Over 90 days', 'number'), ('total', 'Total due', 'number')], rows
 
     # ---------------------------------------------------------------- v1.40.0 property analytics (SRS 24)
-    from ZeoProperty.models import Allocation, Commission, Listing, Meter, MeterReading, MoveOut, PurchaseOrder, Refund
+    from ZeoProperty.models import Allocation, Booking, Commission, Listing, Meter, MeterReading, MoveOut, PurchaseOrder, Receipt, Refund
     fin = [a.code(r) for r in ('prop_manager', 'prop_finance', 'prop_viewer')]
     LIVE = ('active', 'notice')                    # leases occupying the unit now
     OCC = ('active', 'notice', 'ended', 'renewed', 'terminated', 'amended')   # leases that occupied the unit at some time
@@ -571,7 +572,10 @@ def _property(a):
             m = mo.get(l.pk)
             ded = float(m.deductions or 0) if m else 0.0
             refund_due = float(m.refund or 0) if m else 0.0
-            held = round(paid - ded - rf[l.pk]['paid'], 2)
+            # v1.106.5 the deposit held = paid − applied to the bills at move-out − refunded, never below zero (deductions on an unpaid
+            # deposit showed a negative liability)
+            applied = float(Receipt.objects.filter(method='deposit', status='posted', allocations__bill__lease_id=l.pk).distinct().aggregate(s=Sum('amount'))['s'] or 0)
+            held = round(max(0.0, paid - applied - rf[l.pk]['paid']), 2)
             rows.append({'lease': l.number, 'building': l.unit.building.name if l.unit_id else '', 'unit': l.unit.unit_no if l.unit_id else '', 'tenant': l.party.name if l.party_id else '',
                          'status': l.get_status_display(), 'deposit': float(l.deposit or 0), 'billed': billed, 'paid': paid, 'deductions': ded, 'refund_due': refund_due,
                          'refunded': rf[l.pk]['paid'], 'refund_status': rf[l.pk]['status'] or (m.get_status_display() if m else ''), 'held': held,
@@ -713,6 +717,21 @@ def _property(a):
                  ('enquiry_rate', 'Enquiries per 100 views', 'number'), ('price_changes', 'Price changes', 'number'), ('unit_status', 'Unit status', 'text'), ('agent', 'Agent', 'text'),
                  ('channels', 'Channels', 'text')], rows, {'no_totals': ('price', 'days', 'enquiry_rate'), 'filters': ['status', 'kind', 'unit_status', 'agent']})
 
+    def tourism(run):
+        """v1.106.5 holiday homes: the Tourism Dirham per stay of the period (nights × bedrooms × the rate), the guests' registration and the channel commission"""
+        rows = []
+        qs = scope(run, 'booking', Booking).filter(check_in__gte=run.date_from, check_in__lte=run.date_to).exclude(status='cancelled').select_related('unit__building', 'party')
+        for b in qs.order_by('check_in'):
+            rows.append({'booking': b.number, 'unit': b.unit.label if b.unit_id else '', 'building': b.unit.building.name if b.unit_id and b.unit.building_id else '',
+                         'guest': b.party.name if b.party_id else '', 'channel': b.get_channel_display(), 'check_in': b.check_in, 'nights': b.nights, 'rooms': b.rooms,
+                         'room_nights': (b.nights or 0) * (b.rooms or 0), 'tourism_fee': float(b.tourism_fee or 0), 'stay': float(b.total or 0),
+                         'commission': float(b.channel_commission or 0), 'registered': 'Yes' if b.guests_registered_on else 'No', 'status': b.get_status_display(),
+                         '_url': f'{page}r/booking/{b.pk}', '_m': b._meta.label, '_id': b.pk})
+        return ([('booking', 'Booking', 'text'), ('unit', 'Unit', 'text'), ('building', 'Building', 'text'), ('guest', 'Guest', 'text'), ('channel', 'Channel', 'text'),
+                 ('check_in', 'Check-in', 'date'), ('nights', 'Nights', 'number'), ('rooms', 'Bedrooms', 'number'), ('room_nights', 'Bedroom-nights', 'number'),
+                 ('tourism_fee', 'Tourism Dirham', 'number'), ('stay', 'Stay (before VAT)', 'number'), ('commission', 'Channel commission', 'number'),
+                 ('registered', 'Guests registered', 'text'), ('status', 'Status', 'text')], rows, {'filters': ['building', 'channel', 'registered', 'status']})
+
     return {'prop-occupancy': ('Occupancy by building', 'Property', 'Units per building by status and occupancy %.', occupancy, None, codes),
             'prop-rent-roll': ('Rent roll', 'Property', 'Every active lease with tenant, dates and annual rent.', rent_roll, None, codes),
             'prop-aged': ('Aged receivables', 'Property', 'Unpaid billing records per tenant / buyer by days overdue.', aged, None, codes),
@@ -725,6 +744,7 @@ def _property(a):
             'prop-commissions': ('Commission report', 'Property', 'Commissions raised in the period per agent and external broker: pending, approved, paid, reversed.', commissions, 'year',
                                  [a.code(r) for r in ('prop_manager', 'prop_commission', 'prop_finance', 'prop_viewer')]),
             'prop-noi': ('NOI and yield', 'Property', 'Per building: rent collected less owner-side expenses and company purchases = net operating income; annualised and as yield % on the valuation.', noi, 'year', fin),
+            'prop-tourism': ('Tourism Dirham', 'Property', 'Holiday home stays of the period: nights, bedrooms, the Tourism Dirham to pay over, the guests\' registration and the channel commission.', tourism, 'month', fin),   # v1.106.5
             'prop-portfolio': ('Portfolio comparison', 'Property', 'One row per project (or building): units, occupancy, rent roll, collected, overdue, vacancy loss and rent per sq ft.', portfolio, 'year', codes),
             'prop-consumption': ('Utility consumption', 'Property', 'Per meter: readings in the period, consumption, amount billed and unusual readings.', consumption, 'year', codes),
             'prop-listings': ('Listings performance', 'Property', 'Every listing: days published, views, enquiries, price changes and the unit status.', listings, None, codes)}

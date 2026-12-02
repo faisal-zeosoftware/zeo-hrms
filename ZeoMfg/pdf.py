@@ -190,7 +190,8 @@ def bill_of_materials(b):
                       [[str(i), str(ln.component), getattr(ln.component.uom, 'code', '') if ln.component.uom_id else '', _q(ln.qty), _n(ln.scrap) if ln.scrap else '',
                         _n(S.unit_cost(ln.component), 3), _n(Decimal(ln.qty) * (1 + Decimal(ln.scrap or 0) / 100) * S.unit_cost(ln.component))]
                        for i, ln in enumerate(lines, 1)], [8, 70, 14, 26, 16, 22, 22], right=(3, 4, 5, 6)))
-    ops = list(b.operations.select_related('work_centre'))
+    from .services import bom_ops
+    ops = list(bom_ops(b).select_related('work_centre'))
     if ops:
         story += _title(P, 'Operations')
         story.append(grid(P, ['Step', 'Operation', 'Work centre', 'Set-up min', 'Run min / unit', 'Yield %'],

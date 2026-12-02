@@ -125,8 +125,27 @@ def _display(field, raw, instance=None):
     return _plain(raw)
 
 
+# v1.106.7 the employee master has no verbose names: the timeline said "Is ess", "Emp code", "Emp status"
+FIELD_LABELS = {'is_ess': 'Self-service user', 'emp_code': 'Employee code', 'emp_status': 'Status', 'is_active': 'Active',
+                'emp_first_name': 'First name', 'emp_middle_name': 'Middle name', 'emp_last_name': 'Last name', 'emp_gender': 'Gender',
+                'emp_date_of_birth': 'Date of birth', 'emp_nationality': 'Nationality', 'emp_relegion': 'Religion', 'emp_marital_status': 'Marital status',
+                'emp_company_email': 'Company e-mail', 'emp_personal_email': 'Personal e-mail', 'emp_mobile_number_1': 'Mobile number',
+                'emp_mobile_number_2': 'Other number', 'emp_joined_date': 'Joining date', 'emp_date_of_confirmation': 'Confirmation date',
+                'emp_branch_id': 'Branch', 'emp_dept_id': 'Department', 'emp_desgntn_id': 'Designation', 'emp_ctgry_id': 'Category',
+                'emp_reporting_manager': 'Reporting manager', 'emp_ot_applicable': 'Overtime applies', 'person_id': 'MOHRE person code',
+                'barcode_number': 'Card / barcode number', 'attendance_source': 'Attendance', 'created_by': 'Created by', 'users': 'User'}
+_WORDS = {'desgntn': 'designation', 'dept': 'department', 'ctgry': 'category', 'brnch': 'branch', 'cntry': 'country', 'emp': 'employee'}
+
+
 def _label(field):
+    if field.name in FIELD_LABELS and field.model.__name__ == 'emp_master':
+        return FIELD_LABELS[field.name]
     v = str(field.verbose_name or field.name)
+    if v == field.name.replace('_', ' ') and '_' in field.name:   # no verbose name: tidy the column name ("emp_ctgry_id" → "Category")
+        parts = [p for p in field.name.split('_') if p not in ('id',)]
+        if parts and parts[0] in ('emp', 'ef', 'is') and len(parts) > 1:
+            parts = parts[1:]
+        v = ' '.join(_WORDS.get(p, p) for p in parts) or v
     return v[:1].upper() + v[1:].replace('_', ' ')
 
 

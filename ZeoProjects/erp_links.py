@@ -108,7 +108,66 @@ def make_project(order, user=None):
         pass
     order.project = p
     order.save(update_fields=['project'])
+    try:   # v1.106.5 the project is in Projects with its customer and the order as its reference
+        from . import services as PS
+        cust = PS.ensure_customer(order.partner_id, user)
+        prof = PS.ensure_profile(p, customer=cust, billing_method='milestone' if _M('ZeoSales.Milestone').objects.filter(order=order).exists() else 'fixed')
+        if not prof.contract_ref:
+            prof.contract_ref = order.number
+            prof.save(update_fields=['contract_ref'])
+    except Exception:   # noqa: BLE001
+        import logging
+        logging.getLogger(__name__).exception('projects profile of a sales order project')
     return p
+
+
+# ------------------------------------------------------------------ v1.106.5 a project made in Projects and its sales order
+def link_order_by_ref(project_id, ref, partner_id=None, user=None):
+    """the sales order whose number (or quotation number) is the project's contract / sales order reference, of the same customer and
+    not on another project, now carries the project – its invoices count against the project and its costs are the project's.
+    → the order, or None"""
+    ref = (ref or '').strip()
+    if not ref:
+        return None
+    try:
+        SO = _M('ZeoSales.Order')
+    except LookupError:
+        return None
+    from django.db.models import Q
+    o = SO.objects.filter(Q(number__iexact=ref) | Q(quote_number__iexact=ref)).exclude(status='cancelled').order_by('-pk').first()
+    if o is None or (partner_id and o.partner_id != partner_id) or (o.project_id and o.project_id != project_id):
+        return None
+    if o.project_id != project_id:
+        o.project_id = project_id
+        o.save(update_fields=['project'])
+    return o
+
+
+def sales_invoiced_net(project_id):
+    """what Sales invoiced (before VAT, less credit notes) on the orders of the project → (amount, order numbers)"""
+    try:
+        SO, Inv = _M('ZeoSales.Order'), _M('ZeoSales.Invoice')
+    except LookupError:
+        return D0, []
+    orders = list(SO.objects.filter(project_id=project_id).exclude(status='cancelled'))
+    if not orders:
+        return D0, []
+    total = D0
+    for inv in Inv.objects.filter(order__in=orders):
+        net = None
+        try:
+            if inv.made_in == 'ledger' and inv.doc_id:
+                d = _M('ZeoLedger.Document').objects.filter(pk=inv.doc_id).exclude(status='cancelled').first()
+                net = Decimal(d.net or 0) if d is not None else D0
+            elif inv.doc_id:
+                t = _M('ZeoSales.TaxInvoice').objects.filter(pk=inv.doc_id).first()
+                net = Decimal(t.net or 0) if t is not None else D0
+        except LookupError:
+            net = None
+        if net is None:
+            net = Decimal(inv.total or 0) / Decimal('1.05')
+        total += -abs(net) if inv.kind == 'credit' else net
+    return r2(total), [o.number for o in orders]
 
 
 # ------------------------------------------------------------------ budget check on a purchase order

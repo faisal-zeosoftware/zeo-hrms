@@ -1461,11 +1461,61 @@ FIN_TYPE = {'fixed': 'fixed', 'milestone': 'fixed', 'advance': 'fixed', 'time_an
             'non_billable': 'non_billable'}
 
 
+def ensure_customer(partner_id, user=None):
+    """v1.106.5 the Projects customer of a business partner – found, or made from the partner (no second partner): a customer won in CRM or
+    sold to in Sales is a Projects customer without typing it again"""
+    if not partner_id:
+        return None
+    c = Customer.objects.filter(partner_id=partner_id).order_by('pk').first()
+    if c is not None:
+        return c
+    from django.apps import apps as A
+    pt = A.get_model('ZeoMasters', 'Partner').objects.filter(pk=partner_id).first()
+    if pt is None:
+        return None
+    if pt.parent_id and pt.kind == 'individual':   # a person of a company: the company is the customer
+        return ensure_customer(pt.parent_id, user)
+    c = Customer(code=next_number('customer'), name=(pt.name or '')[:200], partner_id=pt.pk, email=(getattr(pt, 'email', '') or '')[:254],
+                 phone=(getattr(pt, 'phone', '') or getattr(pt, 'mobile', '') or '')[:40], trn=(getattr(pt, 'tax_id', '') or '')[:30],
+                 city=(getattr(pt, 'city', '') or '')[:100], created_by=user if getattr(user, 'pk', None) else None)
+    c.save()
+    return c
+
+
+def equipment_from_sale(partner_id, product, start, end, *, serial='', qty=1, order_number='', user=None):
+    """v1.106.5 an item sold with a warranty becomes the customer's equipment in Projects (supplied by us, warranty dates, the serial):
+    a ticket for it is covered by the warranty instead of chargeable. One row per serial number; without serials one row per line."""
+    from django.apps import apps as A
+    from .models import CustomerEquipment, CustomerSite, EquipmentCategory
+    cust = ensure_customer(partner_id, user)
+    if cust is None or product is None:
+        return None
+    if serial and CustomerEquipment.objects.filter(customer=cust, item=product, serial_no=serial).exists():
+        return None
+    site = CustomerSite.objects.filter(customer=cust, is_active=True).order_by('pk').first() if any(
+        f.name == 'is_active' for f in CustomerSite._meta.fields) else CustomerSite.objects.filter(customer=cust).order_by('pk').first()
+    if site is None:
+        site = CustomerSite.objects.create(code=next_number('site'), customer=cust, name=f'{cust.name} – main site'[:150], city=cust.city or '',
+                                           address=(cust.address or '')[:255])
+    cat = EquipmentCategory.objects.filter(code='SOLD').first() or EquipmentCategory.objects.create(code='SOLD', name='Sold by us')
+    name = product.name if qty == 1 or serial else f'{product.name} ×{qty:g}'
+    return CustomerEquipment.objects.create(number=next_number('eqp'), customer=cust, site=site, category=cat, name=name[:150], serial_no=(serial or '')[:100],
+                                            item=product, install_date=start, supplied_by_us=True, warranty_start=start, warranty_end=end,
+                                            warranty_by='us', notes=f'Sold on {order_number}'[:500] if order_number else '',
+                                            created_by=user if getattr(user, 'pk', None) else None)
+
+
 def ensure_profile(project, customer=None, project_type=None, billing_method=None):
     p = ProjectProfile.objects.filter(project_id=project.pk).first()
     if p is None:
+        if not project_type:   # v1.106.5 the first type of the company's industry (implementation for IT)
+            try:
+                from .packs import project_types
+                project_type = project_types()[0][0]
+            except Exception:   # noqa: BLE001
+                project_type = 'implementation'
         p = ProjectProfile.objects.create(project_id=project.pk, number=next_number('project'), customer=customer,
-                                          project_type=project_type or 'implementation', billing_method=billing_method or 'milestone')
+                                          project_type=project_type, billing_method=billing_method or 'milestone')
         sync_finance(p)
     return p
 
@@ -1544,12 +1594,23 @@ def project_profit(project):
     revenue = contract + cr_revenue
     if prof and prof.billing_method == 'time_and_material':
         revenue = q2(s.get('billed') or 0) + cr_revenue
+    material = D0
+    try:   # v1.106.5 the sales orders of the project: their invoices and the goods, purchases and production made for it
+        from .erp_links import profit as _erp, sales_invoiced_net
+        sales_net, _orders = sales_invoiced_net(project.pk)
+        if _orders:
+            invoiced += sales_net
+            e = _erp(project.pk)
+            material = q2(e['materials'] + e['delivered_cost'] + e['purchases'] + e['production_wip'])
+            expenses += material
+    except Exception:   # noqa: BLE001
+        log.exception('project sales orders')
     total_cost = cost + expenses + etc
     margin = q2(revenue - total_cost)
     return {
         'currency': s.get('currency') or 'AED', 'contract_value': contract, 'change_request_revenue': cr_revenue,
         'revenue': q2(revenue), 'invoiced': invoiced, 'paid': paid, 'to_invoice': q2(max(D0, revenue - invoiced)),
-        'employee_cost': cost, 'expenses': expenses, 'estimate_to_complete': etc, 'expected_total_cost': q2(total_cost),
+        'employee_cost': cost, 'expenses': expenses, 'material_cost': material, 'estimate_to_complete': etc, 'expected_total_cost': q2(total_cost),
         'expected_margin': margin, 'margin_pct': float(q2(margin * 100 / revenue)) if revenue else None,
         'budget_hours': budget_hours_total, 'actual_hours': hours, 'remaining_hours': q2(remaining_hours),
         'hours_used_pct': float(q2(hours * 100 / budget_hours_total)) if budget_hours_total else None,

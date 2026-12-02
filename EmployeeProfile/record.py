@@ -39,7 +39,7 @@ DOCS = [
     ('passport', 'Passport', ['passport_no'], 'passport_issue_date', 'passport_expiry_date', ['passport_place_of_issue', 'passport_country_id']),
     ('visa', 'Residence visa', ['visa_number', 'visa_uid'], 'visa_issue_date', 'visa_expiry_date', ['visa_type', 'visa_file_no', 'visa_sponsor']),
     ('emirates_id', 'Emirates ID', ['emirates_id'], 'emirates_id_issue_date', 'emirates_id_expiry_date', []),
-    ('labour_card', 'Labour card / work permit', ['labour_card_no', 'work_permit_no'], 'labour_card_issue_date', 'labour_card_expiry_date', ['work_permit_expiry_date']),
+    ('labour_card', 'Labour card / work permit', ['labour_card_no', 'work_permit_no'], 'labour_card_issue_date', 'labour_card_expiry_date', ['work_permit_expiry_date', 'person_id']),
     ('mohre_contract', 'MOHRE contract', ['mohre_contract_no'], 'mohre_contract_start', 'mohre_contract_end', ['mohre_contract_type']),
     ('insurance', 'Medical insurance', ['insurance_card_no'], 'insurance_issue_date', 'insurance_expiry_date', ['insurance_provider']),   # v1.40.1 issue date
     ('driving_licence', 'Driving licence', ['driving_licence_no'], 'driving_licence_issue_date', 'driving_licence_expiry_date', ['driving_licence_emirate', 'driving_licence_categories']),
@@ -47,7 +47,7 @@ DOCS = [
 
 
 # v1.40.1: the order of the fields on a card's form when it is not number(s), issue, expiry, extra
-FIELD_ORDER = {'labour_card': ['labour_card_no', 'labour_card_issue_date', 'labour_card_expiry_date', 'work_permit_no', 'work_permit_expiry_date']}
+FIELD_ORDER = {'labour_card': ['labour_card_no', 'labour_card_issue_date', 'labour_card_expiry_date', 'work_permit_no', 'work_permit_expiry_date', 'person_id']}
 
 
 def expiry(d, today=None):
@@ -68,6 +68,22 @@ def expiry(d, today=None):
 
 
 LEVEL_ORDER = {'expired': 0, 'red': 1, 'amber': 2, 'valid': 3}
+
+
+# v1.106.7 the nationality list has second names of the same nationality (BAHRAINI / BAHRAINIAN, AZERBAIJANI / AZERI …): the second name
+# is left out of the drop-downs unless an employee has it
+NATIONALITY_ALIASES = {'AZERI', 'BAHRAINIAN', 'BENINOIS', 'BERMUDAN', 'COMORAN', 'EQUATOGUINEAN', 'HONG KONG', 'KAZAKH', 'KIRGHIZ', 'KIRGIZ',
+                       'KYRGYZ', 'LAO', 'LUXEMBOURG', 'MAGYAR', 'MALINESE', 'MARTINIQUAIS', 'MOTSWANA', 'NEPALI', 'NETHERLANDIC', 'NEW ZEALAND',
+                       'PERSIAN', 'HERZEGOVINIAN', 'GUAMBAT', 'MACEDONIAN'}
+
+
+def _nationalities(rows):
+    out = rows('Core.Nationality', 'N_name')
+    try:
+        used = set(M('EmpManagement', 'emp_master').objects.exclude(emp_nationality=None).values_list('emp_nationality_id', flat=True))
+    except Exception:   # noqa: BLE001
+        used = set()
+    return [r for r in out if (r['label'] or '').upper() not in NATIONALITY_ALIASES or r['value'] in used]
 
 
 def doc_cards(ident, emp, allowed=None):
@@ -91,10 +107,10 @@ def doc_cards(ident, emp, allowed=None):
             nums = [n for n in nums if n in allowed]
             issue = issue if issue in allowed else None
             exp = exp if exp in allowed else None
-            extra = [f for f in extra if f in allowed]
+            extra = [f for f in extra if f in allowed or (f == 'person_id' and key == 'labour_card')]
             if not nums and not exp:
                 continue
-        g = (lambda f: getattr(ident, f, None) if ident is not None else None)
+        g = (lambda f: emp.person_id if f == 'person_id' else (getattr(ident, f, None) if ident is not None else None))   # v1.106.7
         number = ' / '.join(str(g(n)) for n in nums if g(n))
         fields = nums + ([issue] if issue else []) + ([exp] if exp else []) + extra
         if key in FIELD_ORDER:   # v1.40.1: number, issue, expiry of each document together (labour card, then work permit)
@@ -106,7 +122,7 @@ def doc_cards(ident, emp, allowed=None):
                 'issue_field': issue, 'expiry_field': exp,
                 'extra': {f: (str(g(f)) if g(f) is not None else '') for f in extra}, 'fields': fields}
         out.append(card)
-    if emp.person_id:
+    if emp.person_id and not any(c['key'] == 'labour_card' for c in out):   # v1.106.7 shown on the labour card when there is one
         out.append({'key': 'person_id', 'label': 'MOHRE person code', 'number': emp.person_id, 'numbers': {'person_id': emp.person_id},
                     'issue_date': None, 'expiry_date': None, 'badge': None, 'extra': {}, 'fields': []})
     return out
@@ -707,7 +723,7 @@ class LookupsView(Base):
             'categories': rows('OrganisationManager.ctgry_master', 'ctgry_title'),
             'managers': sorted(({'value': k, 'label': v, 'employee_id': _emp_of.get(k)} for k, v in users.items()), key=lambda x: x['label'].lower()),
             'managers_note': '' if users else tr('A reporting manager needs a ZEO login – make one in Settings › Users (or Employees › the manager › Login).'),
-            'nationalities': rows('Core.Nationality', 'N_name'), 'religions': rows('Core.ReligionMaster', 'religion'),
+            'nationalities': _nationalities(rows), 'religions': rows('Core.ReligionMaster', 'religion'),
             'countries': rows('Core.cntry_mstr', 'country_name'), 'states': rows('Core.state_mstr', 'state_name'),
             'document_types': rows('EmpManagement.document_type', 'type_name'),
             # v1.28.1: languages and skills are edited on the record (were: classic view only)

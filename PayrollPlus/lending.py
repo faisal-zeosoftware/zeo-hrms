@@ -150,6 +150,13 @@ def settings():
     for sec, vals in out.items():
         if isinstance(cur.get(sec), dict):
             vals.update({k: v for k, v in cur[sec].items() if k in vals})
+    try:   # v1.106.7 with ZEO Accounting as the books the untouched defaults take its chart (1410 is "Stock in transit" there)
+        from ZeoAccounting.services import zeo_code, zeo_books
+        zb = zeo_books()
+        for k in ('loan_receivable', 'advance_receivable'):
+            out['accounts'][k] = zeo_code(k, out['accounts'].get(k), zb)
+    except Exception:   # noqa: BLE001 – the accounting integration is not installed
+        pass
     return out
 
 

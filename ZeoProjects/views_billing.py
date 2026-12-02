@@ -49,6 +49,7 @@ def doc_row(doc, full=False):
          'balance': str(doc.balance), 'from_pi': doc.from_pi_id, 'from_pi_number': doc.from_pi.number if doc.from_pi_id else '',
          'sent_at': d(doc.sent_at), 'sent_to': doc.sent_to, 'cancel_reason': doc.cancel_reason,
          'sync_status': doc.sync_status, 'sync_ref': doc.sync_ref,   # v1.67.14 (billing connectors)
+         **({'sync_status': 'synced', 'sync_ref': 'made in Accounting', 'in_ledger': True} if (doc.sync_ref or '').startswith('ledger:') else {}),   # v1.106.5
          'overdue': bool(doc.kind == 'invoice' and doc.status == 'issued' and doc.due_date and doc.due_date < S.local_today() and doc.balance > 0)}
     if full:
         r.update({'notes': doc.notes, 'terms': doc.terms,
@@ -182,7 +183,9 @@ class DocumentListView(Base):
 class DocumentDetailView(Base):
     @guard
     def get(self, request, pk):
-        return Response(doc_row(_doc(request, pk), True))
+        doc = _doc(request, pk)
+        B.sync_from_ledger(doc, request.user)   # v1.106.5 receipts made in Accounting
+        return Response(doc_row(doc, True))
 
     @guard
     def patch(self, request, pk):

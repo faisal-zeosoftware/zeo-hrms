@@ -57,6 +57,72 @@ def settings():
     return AccountingSettings.get()
 
 
+# v1.106.7 the shipped default accounts are Odoo-style codes. With ZEO Accounting as the books they missed its chart (2110 salaries payable,
+# 1420 advances) or – worse – hit another account of it (2310 = leave salary provision for the gratuity provision, 1410 = stock in transit
+# for staff loans, 2150 = GRNI for reimbursements due, 2190 = commissions payable for deductions). A default nobody changed now takes the
+# matching account of ZEO's chart; an account the company entered itself is kept.
+ZEO_BOOK_DEFAULTS = {
+    'payable_account': ('2110', '2300'), 'settlement_payable_account': ('2115', '2300'), 'rounding_account': ('6999', '6990'),
+    'gratuity_provision_account': ('2310', '2600'), 'leave_expense_account': ('6155', '6160'), 'leave_provision_account': ('2320', '2310'),
+    'default_deduction_account': ('2190', '2200'),
+    # other apps' defaults (zeo_code)
+    'loan_receivable': ('1410', '1330'), 'advance_receivable': ('1420', '1330'), 'expense_payable': ('2150', '2200'),
+    'expense_advance': ('1450', '1330'), 'expense_default': ('6990', '7000'), 'accrual': ('224005', '2200'), 'air_provision': ('2330', '2310'),
+}
+ZEO_BASIC, ZEO_PENSION, ZEO_EMPLOYER = '6000', '2330', '6190'
+
+
+def zeo_books():
+    """ZEO Accounting keeps the books: its chart is there and no Odoo / Zoho Books connection is set."""
+    try:
+        return bool(ledger_chart()) and settings().connector not in ('odoo', 'zoho')
+    except Exception:   # noqa: BLE001
+        return False
+
+
+def zeo_code(key, value, books=None):
+    """The ZEO chart account for a default that was never changed (else the value as it is)."""
+    d = ZEO_BOOK_DEFAULTS.get(key)
+    if d and str(value or '') in ('', d[0]) and (zeo_books() if books is None else books):
+        return d[1]
+    return value
+
+
+class _BookSettings:
+    def __init__(self, st, books):
+        self._st, self.zeo = st, books
+
+    def __getattr__(self, k):
+        v = getattr(self._st, k)
+        return zeo_code(k, v, self.zeo) if k in ZEO_BOOK_DEFAULTS else v
+
+
+def book_settings():
+    """settings() with the default accounts of ZEO's chart when ZEO Accounting keeps the books (journal builders only)."""
+    return _BookSettings(settings(), zeo_books())
+
+
+def _is_pension(c):
+    t = f"{getattr(c, 'code', '') or ''} {getattr(c, 'name', '') or ''}".upper()
+    return any(k in t for k in ('GPSSA', 'ADPF', 'PENSION', 'SSSD', 'GOSI'))
+
+
+def _comp_default(c, st, side):
+    """v1.106.7 the default of a component without its own account, by what it is (ZEO books only): basic → salaries and wages,
+    pension → pension contributions payable, an employer contribution → other staff costs."""
+    if not getattr(st, 'zeo', False):
+        return st.default_expense_account if side in ('debit', 'employer') else st.default_deduction_account
+    if side == 'debit':
+        if getattr(c, 'payroll_category', '') == 'basic' and st._st.default_expense_account == '6100':
+            return ZEO_BASIC
+        return st.default_expense_account
+    if side == 'employer':
+        return ZEO_EMPLOYER if st._st.default_expense_account == '6100' else st.default_expense_account
+    if _is_pension(c) and st._st.default_deduction_account == '2190':
+        return ZEO_PENSION
+    return st.default_deduction_account
+
+
 def logit(batch, action, ok=True, detail='', by=None):
     SyncLog.objects.create(batch=batch, action=action, ok=ok, detail=str(detail)[:4000], by=by if getattr(by, 'pk', None) else None)
 
@@ -146,7 +212,7 @@ class Builder:
     """Collects entries (one per employee / component) and turns them into the journal lines the rules ask for."""
 
     def __init__(self, source, source_id, label, jdate, reference='', doc_date=None):
-        self.st = settings()
+        self.st = book_settings()
         self.dims = Dims()
         self.accts = Accounts()
         self.source, self.source_id, self.label, self.date, self.reference = source, str(source_id), label, jdate, reference or label
@@ -396,9 +462,12 @@ def build_payroll(run_id, user=None):
         raise Refused('Payroll run not found.', 404)
     if run.status not in ('approved', 'paid'):
         raise Refused('Only an approved or paid payroll run can be posted.')
-    st = settings()
+    st = book_settings()
     jdate = run.payment_date or month_end(date(run.year, run.month, 1))
-    label = f'Payroll {run.get_month_display()} {run.year}' + (f' – {run.name}' if run.name else '')
+    _base, _nm = f'{run.get_month_display()} {run.year}', (run.name or '').strip()
+    if _nm.startswith(_base):   # v1.106.7 the run's own name starts with the month: "Payroll November 2026 – November 2026 – …"
+        _nm = _nm[len(_base):].lstrip(' –-')
+    label = f'Payroll {_base}' + (f' – {_nm}' if _nm else '')
     # v1.70.5: the document is the payroll of the month (its last day); the posting date stays the run's payment date when it has one
     b = Builder('payroll', run.pk, label, jdate, f'Payroll {run.year}-{run.month:02d}', doc_date=month_end(date(run.year, run.month, 1)))
     slips = run.payslips.exclude(status='rejected').select_related('employee').prefetch_related('components__component')
@@ -455,7 +524,7 @@ def build_payroll(run_id, user=None):
                     amt -= have
                     if not amt:
                         continue
-                acct, lvl = b.accts.find('component', c.pk, 'debit', e.pk, dept, branch, st.default_expense_account)
+                acct, lvl = b.accts.find('component', c.pk, 'debit', e.pk, dept, branch, _comp_default(c, st, 'debit'))
                 b.add(acct, c.name, amt, 'debit', e.pk, dept, branch, cost=True, level=lvl, group=f'c{c.pk}')
                 adds += amt
             elif c.component_type == 'deduction':
@@ -463,7 +532,7 @@ def build_payroll(run_id, user=None):
                     continue
                 # v1.67.11 (loans, item 117): a loan / advance instalment repays the receivable (Payroll › Loan and advance settings ›
                 # accounts) unless the component has its own account
-                _v16711_def = _v16711_default(getattr(c, 'payroll_category', '')) or st.default_deduction_account
+                _v16711_def = _v16711_default(getattr(c, 'payroll_category', '')) or _comp_default(c, st, 'credit')
                 acct, lvl = b.accts.find('component', c.pk, 'credit', e.pk, dept, branch, _v16711_def)
                 b.add(acct, c.name, amt, 'credit', e.pk, dept, branch, cost=False, level=lvl, group=f'c{c.pk}')
                 deds += amt
@@ -473,10 +542,10 @@ def build_payroll(run_id, user=None):
                 acct, lvl = b.accts.find('component', c.pk, 'credit', e.pk, dept, branch, '')
                 b.add(acct or acc_of[c.pk], f'{c.name} (accrued)', amt, 'credit', e.pk, dept, branch, cost=False, level=lvl, group=f'c{c.pk}l')
             else:   # others – employer contribution / cost: Dr expense, Cr liability; does not change the net pay
-                acct, lvl = b.accts.find('component', c.pk, 'debit', e.pk, dept, branch, st.default_expense_account)
+                acct, lvl = b.accts.find('component', c.pk, 'debit', e.pk, dept, branch, _comp_default(c, st, 'employer'))
                 lbl = c.name if 'employer' in c.name.lower() else f'{c.name} (employer)'
                 b.add(acct, lbl, amt, 'debit', e.pk, dept, branch, cost=True, level=lvl, group=f'c{c.pk}e')
-                acct, lvl = b.accts.find('component', c.pk, 'credit', e.pk, dept, branch, st.default_deduction_account)
+                acct, lvl = b.accts.find('component', c.pk, 'credit', e.pk, dept, branch, _comp_default(c, st, 'credit'))
                 b.add(acct, lbl, amt, 'credit', e.pk, dept, branch, cost=False, level=lvl, group=f'c{c.pk}l')
         net = q2(p.net_salary) if p.net_salary is not None else adds - deds
         acct, lvl = b.accts.find('payable', 'net', 'credit', e.pk, dept, branch, st.payable_account)
@@ -515,7 +584,7 @@ def _accrual_accounts():
         return {}, {}
     acc, pay = {}, {}
     for s in S.objects.all():
-        a = (s.accrual_account or '').strip() or '224005'
+        a = zeo_code('accrual', (s.accrual_account or '').strip() or '224005')
         if s.enabled:
             acc[s.component_id] = a
         if s.payout_component_id:
@@ -560,9 +629,10 @@ def _v1660_air_accounts():
     """v1.66.0 (item 118): (expense, provision) accounts of the air ticket provision (Air ticket rules; a mapping 'provision / air_ticket' wins)."""
     try:
         from PayrollPlus import air_policy as _AP
-        return _AP.accounts()
+        ex, pr = _AP.accounts()
     except ImportError:
-        return '6160', '2330'
+        ex, pr = '6160', '2330'
+    return ex, zeo_code('air_provision', pr)
 
 
 def _v1660_air_posting():
@@ -576,7 +646,7 @@ def _v1660_air_posting():
 def build_provisions(as_of=None, user=None, amounts=None):
     """Month-end provisions: the change since the last posted provision, per employee (Dr expense / Cr provision; a fall is
     the other way round). Employees no longer active fall to zero only through their final settlement."""
-    st = settings()
+    st = book_settings()
     as_of = month_end(as_of or _zt_today())
     amounts = amounts if amounts is not None else provision_amounts(as_of)
     prev = {(p.kind, p.employee_id): p.amount for p in ProvisionBalance.objects.all()}
@@ -614,7 +684,7 @@ def build_cost_allocation(month, rows, user=None):
     """v1.50.0: the month's payroll cost moved from the employee's department to the projects / cost centres it was
     allocated to (Cr the salary cost on the employee's own department, Dr the same account tagged with the project /
     cost centre). rows: PayrollPlus.costalloc.compute()['rows']."""
-    st = settings()
+    st = book_settings()
     b = Builder('cost_allocation', month.strftime('%Y-%m'), f'Payroll cost allocation {month:%B %Y}', month_end(month), f'Cost allocation {month:%Y-%m}')
     base = getattr(st, 'default_expense_account', '') or ''
     for r in rows:
@@ -644,7 +714,7 @@ def build_settlement(settlement_id, user=None):
         raise Refused('Final settlement not found.', 404)
     if s.status not in ('approved', 'paid'):
         raise Refused('Only an approved or paid final settlement can be posted.')
-    st = settings()
+    st = book_settings()
     e = M('EmpManagement', 'emp_master').objects.filter(pk=s.employee_id).first()
     dept, branch = (e.emp_dept_id_id, e.emp_branch_id_id) if e else (None, None)
     b = Builder('settlement', s.pk, f'Final settlement {s.number or s.pk} – {emp_name(e)}', getattr(s, 'accounting_date', None) or s.paid_on or s.last_working_date,
@@ -665,7 +735,8 @@ def build_settlement(settlement_id, user=None):
         if str(key).startswith('recovery_') and ln.get('component_id') and ln['kind'] == 'deduction':   # v1.63.0 (item 28): a recovery's balance – the component's account
             acct, lvl = b.accts.find('settlement', key, 'credit', e and e.pk, dept, branch, '')
             if not acct:
-                acct, lvl = b.accts.find('component', ln['component_id'], 'credit', e and e.pk, dept, branch, st.default_deduction_account)
+                _c = M('PayrollManagement', 'SalaryComponent').objects.filter(pk=ln['component_id']).first()
+                acct, lvl = b.accts.find('component', ln['component_id'], 'credit', e and e.pk, dept, branch, _comp_default(_c, st, 'credit') if _c else st.default_deduction_account)
             b.add(acct, label, amt, 'credit', e and e.pk, dept, branch, cost=False, level=lvl, group=key)
             continue
         if key == 'gratuity_adjustment':   # v1.62.11 (EOS settings): HR's gratuity adjustment – the gratuity expense (mapping first)
@@ -704,13 +775,16 @@ def build_settlement(settlement_id, user=None):
                 rest = amt - have
                 default = {'gratuity': st.gratuity_expense_account, 'leave': st.leave_expense_account}.get(pk) or _v1660_air_accounts()[0]
             else:
-                rest, default = amt, st.default_expense_account
+                rest, default = amt, (ZEO_BASIC if getattr(st, 'zeo', False) and str(key) in ('salary', 'notice') and st._st.default_expense_account == '6100'
+                                      else st.default_expense_account)   # v1.106.7 the final salary and notice pay are salaries and wages
             if rest:
                 acct, lvl = b.accts.find('settlement', key, 'debit', e and e.pk, dept, branch, default)
                 b.add(acct, label, rest, 'debit', e and e.pk, dept, branch, cost=True, level=lvl, group=key)
         else:
             # v1.67.11 (loans, item 117): a loan / advance recovered at exit repays its receivable unless a settlement mapping says otherwise
-            acct, lvl = b.accts.find('settlement', key, 'credit', e and e.pk, dept, branch, _v16711_settle_default(key) or st.default_deduction_account)
+            _sd = _v16711_settle_default(key) or (ZEO_PENSION if getattr(st, 'zeo', False) and str(key).startswith('stat_') and _is_pension(type('c', (), {'code': key, 'name': label})())
+                                                  and st._st.default_deduction_account == '2190' else st.default_deduction_account)   # v1.106.7
+            acct, lvl = b.accts.find('settlement', key, 'credit', e and e.pk, dept, branch, _sd)
             b.add(acct, label, amt, 'credit', e and e.pk, dept, branch, cost=False, level=lvl, group=key)
     acct, lvl = b.accts.find('payable', 'settlement', 'credit', e and e.pk, dept, branch, st.settlement_payable_account)
     b.add(acct, 'Final settlement payable', q2(s.net), 'credit', e and e.pk, dept, branch, cost=False, level=lvl, group='net')
@@ -737,19 +811,19 @@ def build_expenses(date_from, date_to, user=None):
     reps = list(qs.order_by('approved_at', 'id'))
     if not reps:
         raise Refused('No approved expense reports in this period that are not posted yet.')
-    st = settings()
+    st = book_settings()
     b = Builder('expense', f'{date_from:%Y%m%d}-{date_to:%Y%m%d}', f'Expense claims {date_from:%d/%m/%Y} – {date_to:%d/%m/%Y}', date_to,
                 f'Expenses {date_from:%Y-%m-%d}..{date_to:%Y-%m-%d}')
     Emp = M('EmpManagement', 'emp_master')
     emps = {e.pk: e for e in Emp.objects.filter(pk__in={r.employee_id for r in reps})}
     b.dims.emps.update(emps)
-    exp_default = (est.default_expense_account if est else '') or st.default_expense_account
+    exp_default = zeo_code('expense_default', (est.default_expense_account if est else '') or st.default_expense_account)
     # v1.67.22 (pending C12): air ticket claims (Air ticket settings › expense categories that are air tickets) are taken from the employee's
     # air ticket provision first – only with "Post the air ticket provision" on
     try:
         from PayrollPlus.air_policy import claim_provision_split as _v16722_split, accounts as _v16722_air_acc
         _air_take = _v16722_split([(r.employee_id, x.category_id, x.amount_aed) for r in reps for x in r.expenses.exclude(status='rejected')])
-        _air_prov_acc = _v16722_air_acc()[1]
+        _air_prov_acc = zeo_code('air_provision', _v16722_air_acc()[1])
     except ImportError:
         _air_take, _air_prov_acc = {}, ''
     _air_used = {}
@@ -777,9 +851,9 @@ def build_expenses(date_from, date_to, user=None):
             acct, lvl = b.accts.find('expense', x.category_id, 'debit', r.employee_id, dept, branch, x.category.gl_account or exp_default)
             b.add(acct, x.category.name, _amt, 'debit', r.employee_id, dept, branch, cost=True, level=lvl, group=f'cat{x.category_id}')
         if r.advance_applied:
-            b.add(est.advance_account if est else '1450', 'Advances used', r.advance_applied, 'credit', r.employee_id, rdept, branch, group='adv')
+            b.add(zeo_code('expense_advance', est.advance_account if est else '1450'), 'Advances used', r.advance_applied, 'credit', r.employee_id, rdept, branch, group='adv')
         if r.amount_to_reimburse:
-            b.add(est.payable_account if est else '2150', 'Reimbursements due', r.amount_to_reimburse, 'credit', r.employee_id, rdept, branch, group='pay')
+            b.add(zeo_code('expense_payable', est.payable_account if est else '2150'), 'Reimbursements due', r.amount_to_reimburse, 'credit', r.employee_id, rdept, branch, group='pay')
     b.extra = {'reports': [r.pk for r in reps]}
     if _air_used:   # v1.67.22 (C12): taken off ProvisionBalance when the journal is posted / exported
         b.extra['air_provision_used'] = _air_used
@@ -963,12 +1037,19 @@ def build_prop_receipt(pk, user=None):
     liability when the deposit bill was never journalled. Money not allocated yet stays on the receivable (advance)."""
     it = _prop_item('receipts', pk)
     b = PropBuilder('prop_receipt', it['id'], f"Receipt {it['number']} – {it['party']}"[:200], it['date'], it['number'])
+    # v1.106.5 the owners' money (rent of the units managed for them) goes to the trust bank account of Settings › Property
+    trust = q2(it.get('trust_amount') or 0) if (it.get('trust_account') and it['method'] != 'deposit') else ZERO
+    main = q2(it['amount']) - trust
+    if trust > 0:
+        b.add(it['trust_account'], f"{it['number']} owners' money {it.get('reference') or it['method']}".strip(), trust, 'debit', cost=True, group='trust')
     if it['method'] == 'deposit':   # v1.105.2 the held security deposit applied to the tenant's bills at move-out
         b.put('deposit', f"{it['number']} deposit applied – {it['party']}", it['amount'], 'debit', partner=it.get('partner_id'))
+    elif main <= 0:
+        pass
     elif it.get('bank_account'):   # v1.105.2 the bank account of the Ledger bank journal chosen in Settings › Property (bank statement matching)
-        b.add(it['bank_account'], f"{it['number']} {it.get('reference') or it['method']}".strip(), it['amount'], 'debit', cost=True, group='bank')
+        b.add(it['bank_account'], f"{it['number']} {it.get('reference') or it['method']}".strip(), main, 'debit', cost=True, group='bank')
     else:
-        b.put(RECEIPT_ACCOUNT.get(it['method'], 'bank'), f"{it['number']} {it.get('reference') or it['method']}".strip(), it['amount'], 'debit')
+        b.put(RECEIPT_ACCOUNT.get(it['method'], 'bank'), f"{it['number']} {it.get('reference') or it['method']}".strip(), main, 'debit')
     alloc = ZERO
     for a in it.get('bills') or []:
         key = 'deposit' if a.get('deposit') and not _deposit_billed(a['bill']) else 'receivable'
@@ -1008,7 +1089,10 @@ def build_prop_payout(pk, user=None):
     obills = q2(it.get('owner_bills') or 0)   # v1.105.2 the owner's bills (expenses, leasing fees) deducted on the statement are settled by it
     b.put('owner_payable', f"{it['owner']} – {it['number']}", net + fees + fvat + obills, 'debit', partner=it.get('partner_id'))
     b.put('receivable_owner', f"Owner bills deducted – {it['number']}", obills, 'credit', partner=it.get('partner_id'))
-    b.put('bank', f"Payout {it['number']}", net, 'credit')
+    if it.get('bank_account'):   # v1.106.5 paid out of the trust bank account of the owners' money
+        b.add(it['bank_account'], f"Payout {it['number']}", net, 'credit', cost=True, group='trust')
+    else:
+        b.put('bank', f"Payout {it['number']}", net, 'credit')
     # v1.105.2 the management fee is a standard-rated service (5 %), on the company's VAT return
     b.put('income_mgmt', f"Management fees – {it['owner']}", fees, 'credit', tags=vat_tags('SR', em, fees) if fvat else None)
     b.put('vat_output', f"VAT on fees – {it['number']}", fvat, 'credit', tags=vat_tags('SR', em))
@@ -1279,6 +1363,9 @@ def post(batch, user=None):
     pp = period_problem(batch.date)   # v1.70.5: the period may have been closed after the journal was built
     if pp:
         raise Refused(pp['text'], problems=[pp])
+    if batch.connector == 'ledger' or (batch.source != 'reversal' and batch.connector not in ('odoo', 'zoho') and st.connector not in ('odoo', 'zoho')
+                                       and zeo_books()):
+        return post_to_ledger(batch, user)   # v1.106.7 ZEO Accounting keeps the books (a reversal of a journal entered there too)
     if batch.source == 'reversal' and batch.connector and batch.connector != st.connector:
         raise Refused(f'This reversal belongs to {batch.connector.title()} – enter it there and mark it as exported.')
     con = connector(st)
@@ -1310,6 +1397,35 @@ def post(batch, user=None):
     mark_done(b, 'posted', user, ext_id, ext_ref)
     logit(b, 'post', True, f'{st.connector} {ext_ref or ext_id}', user)
     return b
+
+
+def post_to_ledger(batch, user=None):
+    """v1.106.7 the payroll, provision, final settlement and expense journals go into ZEO Accounting like the stock journals (1.106.6):
+    they waited as "Ready to post" until someone pressed "Post the journals of the other apps" in Accounting."""
+    from ZeoLedger import services as LS
+    try:
+        with transaction.atomic():
+            b = JournalBatch.objects.select_for_update().get(pk=batch.pk)
+            if b.status in DONE:
+                return b
+            LS.import_outbox(b, user if getattr(user, 'pk', None) else None, make_missing=False)
+            if getattr(user, 'pk', None):
+                JournalBatch.objects.filter(pk=b.pk).update(posted_by=user)
+    except LS.LedgerError as ex:
+        raise Refused(f'ZEO Accounting refused the journal: {getattr(ex, "message", ex)}', status=409)
+    b.refresh_from_db()
+    logit(b, 'post', True, f'ledger {b.external_ref}', user)
+    hooks_fire('journal.posted', b)
+    return b
+
+
+def _ledger_quiet(pk, user=None):
+    try:
+        b = JournalBatch.objects.filter(pk=pk, status='ready').first()
+        if b is not None:
+            post_to_ledger(b, user)
+    except Refused as ex:
+        log.info('journal %s left ready to post: %s', pk, ex.message)
 
 
 def document_kind(batch, st=None):
@@ -1387,6 +1503,8 @@ def reverse(batch, user=None, on=None):
                            f'connected – enter this reversal there by hand (Excel) and mark it as exported.'}]
             r.status = 'draft'
             r.save(update_fields=['problems', 'status'])
+    elif batch.connector == 'ledger' and batch.external_id:   # v1.106.7 entered in ZEO Accounting: the reversal is entered there too
+        transaction.on_commit(lambda: _ledger_quiet(r.pk, user))
     return r
 
 
@@ -1567,6 +1685,16 @@ def create_accounts(codes):
 
 
 # ------------------------------------------------------------------ automatic steps (signals / Celery)
+def on_payroll_paid(run):
+    """v1.106.7 the payroll journal goes into ZEO Accounting when the run is paid (closed); while it is only approved the approval can
+    still be undone and the run recalculated. Odoo / Zoho Books keep their own rule (auto post)."""
+    st = settings()
+    if run.status != 'paid' or st.connector in ('odoo', 'zoho') or not zeo_books():
+        return
+    for _b in JournalBatch.objects.filter(source='payroll', source_id=str(run.pk), status='ready').values_list('pk', flat=True):
+        transaction.on_commit(lambda pk=_b: _ledger_quiet(pk))
+
+
 def on_payroll_status(run):
     st = settings()
     if run.status == 'paid' and st.auto_build:   # v1.67.22 (pending C3): the salary payments journal of the parts not marked paid yet
@@ -1578,7 +1706,7 @@ def on_payroll_status(run):
         return
     if run.status != 'approved' or not st.auto_build:
         return
-    if JournalBatch.objects.filter(source='payroll', source_id=str(run.pk)).exclude(status__in=('cancelled',)).exists():
+    if JournalBatch.objects.filter(source='payroll', source_id=str(run.pk)).exclude(status__in=('cancelled', 'reversed')).exists():   # v1.106.7 reversed: a new one
         return
     try:
         b = build_payroll(run.pk)
@@ -1603,6 +1731,8 @@ def on_settlement_status(s):
     hooks_fire('journal.ready', b)
     if st.auto_post and b.status == 'ready' and st.connector in ('odoo', 'zoho'):
         transaction.on_commit(lambda: _post_quiet(b.pk))
+    elif b.status == 'ready' and st.connector not in ('odoo', 'zoho') and zeo_books():   # v1.106.7
+        transaction.on_commit(lambda: _ledger_quiet(b.pk))
 
 
 def retry_failed():
@@ -1635,6 +1765,8 @@ def month_end_provisions():
         return None
     if st.auto_post and b.status == 'ready' and st.connector in ('odoo', 'zoho'):
         _post_quiet(b.pk)
+    elif b.status == 'ready' and st.connector not in ('odoo', 'zoho') and zeo_books():   # v1.106.7
+        _ledger_quiet(b.pk)
     return b
 
 

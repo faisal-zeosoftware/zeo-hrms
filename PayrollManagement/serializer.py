@@ -1875,6 +1875,15 @@ class SIFSerializer(serializers.Serializer):
 
             # ✅ IBAN validation – v1.20.2: or the 16-digit salary card of an exchange house (WPS agent), kept as the account number
             _acct = bank_detail.iban_number if bank_detail.iban_number and len(bank_detail.iban_number) == 23 else None
+            if _acct is not None:   # v1.106.7 the check digits too – the bank rejects the whole file for one wrong IBAN (the employee page marked it ✗)
+                try:
+                    from EmployeeProfile.validators import iban_mod97_ok as _ibok
+                    if not _ibok(str(_acct).upper()):
+                        skipped_employees.append({"emp_code": employee.emp_code,
+                                                  "reason": "IBAN check digits are wrong – copy it again from the bank letter"})
+                        continue
+                except (ImportError, ValueError):
+                    pass
             if _acct is None and bank_detail.account_number and str(bank_detail.account_number).isdigit() and len(str(bank_detail.account_number)) == 16:
                 _acct = str(bank_detail.account_number)
             if _acct is None:

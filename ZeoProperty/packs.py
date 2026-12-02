@@ -55,19 +55,20 @@ MT = [{'code': 'REM_BEFORE_EMAIL', 'event': 'reminder_before', 'channel': 'email
 PACKS = {
     'general': {
         'label': 'General', 'description': 'Basic unit types (office, shop, warehouse, apartment) and charges (rent, deposit, service charge, fee).',
-        'highlights': ['4 unit types', '5 charge types', 'Short handover checklist'],
+        'highlights': ['4 unit types', '6 charge types', 'Short handover checklist', 'Lease clauses (EN / AR)'],
         'rows': {
             'unit_type': ut([('APT', 'Apartment', 'residential'), ('OFFICE', 'Office', 'commercial'), ('SHOP', 'Shop', 'commercial'),
                              ('WAREHOUSE', 'Warehouse', 'commercial')]),
             'charge': ch([('RENT', 'Rent', 'rent', 0, False), ('DEPOSIT', 'Security deposit', 'deposit', 0, True), ('SERVICE', 'Service charge', 'service', 5, False),
-                          ('ADMIN', 'Administration fee', 'fee', 5, False), ('MAINT', 'Maintenance recharge', 'maintenance', 5, False)]),
+                          ('ADMIN', 'Administration fee', 'fee', 5, False), ('MAINT', 'Maintenance recharge', 'maintenance', 5, False),
+                          ('MOVEOUT_DEDUCTION', 'Move-out deductions', 'fee', 0, False)]),   # v1.106.5 (deductions were billed as "Administration fee")
             'checklist': cl([('KEYS', 'Keys handed over', 'both'), ('METERS', 'Meter readings recorded', 'both'), ('PHOTOS', 'Condition photos taken', 'both')]),
-            'inspection_template': IT[:1], 'doc_template': DT[:1] + DT[3:], 'message_template': MT[:3],
+            'inspection_template': IT[:1], 'doc_template': DT[:2] + DT[3:], 'message_template': MT[:3],   # v1.106.5 the Arabic lease clauses too
         }},
     'property_management': {
         'label': 'Property management', 'description': 'Residential and commercial unit types, the usual lease and sale charges (deposit, fees, parking, '
                                                        'chiller, bounced-cheque fee …) and move-in / handover checklists. Works with ZEO CRM and Maintenance.',
-        'highlights': ['13 unit types', '19 charge types', 'Move-in and sale handover checklists', 'Inspection templates, lease / SPA clauses (EN / AR), message templates'],
+        'highlights': ['13 unit types', '21 charge types', 'Move-in and sale handover checklists', 'Inspection templates, lease / SPA clauses (EN / AR), message templates'],
         'terms': {'party': 'Tenant / buyer'},
         'rows': {
             'unit_type': ut([('STUDIO', 'Studio', 'residential'), ('APT', 'Apartment', 'residential'), ('PENTHOUSE', 'Penthouse', 'residential'),
@@ -82,7 +83,8 @@ PACKS = {
                           ('MAINT', 'Maintenance recharge', 'maintenance', 5, False), ('INSTALMENT', 'Sale instalment', 'sale', 0, False),
                           ('TRANSFER', 'Title transfer fee', 'fee', 0, False), ('LATE_FEE', 'Late payment fee (automatic)', 'fee', 0, False),
                           ('BOUNCE_FEE', 'Bounced cheque fee (automatic)', 'fee', 0, False), ('LEASING_FEE', 'Leasing fee (owner)', 'fee', 5, False),
-                          ('UTILITY', 'Utility consumption', 'utility', 5, False), ('CANCEL', 'Cancellation fee', 'fee', 0, False)]),
+                          ('UTILITY', 'Utility consumption', 'utility', 5, False), ('CANCEL', 'Cancellation fee', 'fee', 0, False),
+                          ('MOVEOUT_DEDUCTION', 'Move-out deductions', 'fee', 0, False), ('EARLY_TERMINATION', 'Early termination penalty', 'fee', 0, False)]),   # v1.106.5
             'inspection_template': IT, 'doc_template': DT, 'message_template': MT,
             'checklist': cl([('KEYS', 'Keys and access cards handed over', 'both'), ('METERS', 'Water and electricity meter readings recorded', 'both'),
                              ('UTIL', 'Utility account moved to the new occupant', 'both'), ('PHOTOS', 'Condition photos taken', 'both'),

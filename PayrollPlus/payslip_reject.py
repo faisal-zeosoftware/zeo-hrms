@@ -57,6 +57,7 @@ def give_back(payslip):
     note['expenses'] = out.pop('expense_ids', None) or []   # v1.67.15 (C10)
     out['expenses'] = len(note['expenses'])
     note['commissions'] = out.get('commissions') or 0   # v1.89.0 (#199) commission statements payable again
+    note['crm_commissions'] = out.get('crm_commissions') or 0   # v1.106.5 CRM commissions payable again
     try:   # v1.67.15 (C10): deductions carried over – the carry-over this payslip made waits, the ones it took wait again
         from PayrollManagement.payroll_guards import carry_give_back as _v16715_carry_back
         note['carries'] = _v16715_carry_back(payslip)
@@ -210,6 +211,12 @@ def retake(payslip):
         try:
             from ZeoSales.commission import mark_paid_by_payslip as _v1890_comm_retake
             out['commissions'] = _v1890_comm_retake(payslip)
+        except (ImportError, LookupError):
+            pass
+    if n.get('crm_commissions'):   # v1.106.5: the CRM commissions are paid by this payslip again
+        try:
+            from ZeoCRM.payroll import mark_paid_by_payslip as _v11065_crm_retake
+            out['crm_commissions'] = _v11065_crm_retake(payslip)
         except (ImportError, LookupError):
             pass
     if n.get('carries'):   # v1.67.15 (C10)

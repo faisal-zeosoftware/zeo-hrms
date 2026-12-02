@@ -197,10 +197,16 @@ def rights(st, c, user):
     hr = admin or bool({'add_exitsettlement', 'change_exitsettlement'} & codes)
     done_by = set() if st is None else {st.submitted_by_id, st.validated_by_id, st.approved_by_id} - {None}
     status = st.status if st is not None else None
+    try:   # v1.106.7 a company with one payroll user does every step itself (the steps were hidden, the settlement could not be paid)
+        from .services import _payroll_users
+        if _payroll_users() <= 1:
+            done_by = set()
+    except Exception:   # noqa: BLE001
+        pass
     return {'calculate': hr and st is None, 'edit': hr and status == 'draft', 'submit': hr and status == 'draft',
             'validate': status == 'submitted' and (admin or 'validate_exitsettlement' in codes) and user.pk not in done_by,
             'approve': status == 'validated' and (admin or 'approve_exitsettlement' in codes) and user.pk not in done_by,
-            'pay': status == 'approved' and (admin or 'pay_exitsettlement' in codes) and user.pk != (st.approved_by_id if st is not None else None),
+            'pay': status == 'approved' and (admin or 'pay_exitsettlement' in codes) and (not done_by or user.pk != (st.approved_by_id if st is not None else None)),
             'reject': status in ('submitted', 'validated') and (admin or bool({'validate_exitsettlement', 'approve_exitsettlement'} & codes)),
             'new_leaver': hr, 'pdf': st is not None,
             # v1.62.11 (EOS settings): HR's entries (draft), accounting date, reset / cancel / delete

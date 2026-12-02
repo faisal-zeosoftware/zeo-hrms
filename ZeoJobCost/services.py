@@ -31,6 +31,14 @@ class JobError(Exception):
 
 def must(cond, message, field=None):
     if not cond:
+        if message.startswith('Accounting is not active'):   # v1.106.5 say why Accounting refused it (a missing rate, a closed period …)
+            try:
+                from zeo.appkit.engine import last_error
+                why = last_error()
+            except Exception:   # noqa: BLE001
+                why = ''
+            if why:
+                message = f'Accounting refused it: {why}'
         raise JobError(message, field)
 
 
@@ -527,10 +535,12 @@ def revised_budget(job):
 BUDGET_EXTRA = []
 
 
-def spent(job, exclude_po=None):
+def spent(job, exclude_po=None, on=None):
     """{(package id, category id): (actual, committed)}"""
     out = defaultdict(lambda: [D0, D0])
     qs = job.entries.all()
+    if on:   # v1.106.5
+        qs = qs.filter(date__lte=on)
     if exclude_po:
         qs = qs.exclude(source_app='purchase', source_model='order', source_id=exclude_po, kind='commitment')
     for e in qs.values('package_id', 'category_id', 'kind').annotate(s=Sum('amount')):
@@ -583,11 +593,13 @@ def po_budget_check(order, mode=None):
     """v1.94.0 the purchase order (or request) against the job budget by work package and category.
     Returns warnings (Notify) or raises JobError (Block); [] when every line fits."""
     s = settings()
+    closed_job_check(order)   # v1.106.5 whatever the budget control
     mode = mode or s.budget_control
     if mode == 'off' or not features_on('budget_control'):
         return []
     need = defaultdict(lambda: D0)
     jobs = {}
+    rate = _fx_rate(getattr(order, 'currency', ''), getattr(order, 'date', None) or today())   # v1.106.5 a foreign-currency order in the company currency
     for ln in order.lines.all():
         pid = getattr(ln, 'project_id', None) or getattr(order, 'project_id', None)
         job = jobs.get(pid) or job_of_project(pid)
@@ -597,7 +609,7 @@ def po_budget_check(order, mode=None):
         cat_id = getattr(ln, 'cost_category_id', None) or getattr(category_for_item(ln.product_id, getattr(ln, 'is_service', False)), 'pk', None)
         if not cat_id:
             continue
-        net = r2(dec(ln.qty) * dec(ln.price) * (1 - dec(getattr(ln, 'discount', 0)) / 100))
+        net = r2(dec(ln.qty) * dec(ln.price) * (1 - dec(getattr(ln, 'discount', 0)) / 100) * rate)
         need[(job.pk, getattr(ln, 'work_package_id', None), cat_id)] += net
     out = []
     tol = dec(s.tolerance_pct)
@@ -617,6 +629,13 @@ def po_budget_check(order, mode=None):
     return out
 
 
+def closed_job_check(order):
+    """v1.106.5 no new purchase order or request on a closed job (Reopen the job first)"""
+    pids = {getattr(order, 'project_id', None)} | {getattr(ln, 'project_id', None) for ln in order.lines.all()}
+    shut = [j.number for j in JobProfile.objects.filter(project_id__in=[p for p in pids if p], status='closed')]
+    must(not shut, f'Job {", ".join(shut)} is closed – reopen it (Job › Reopen) before ordering for it.')
+
+
 def _notify_over(jobs, order, msgs):
     for job in jobs:
         try:
@@ -630,6 +649,36 @@ def _notify_over(jobs, order, msgs):
 # ------------------------------------------------------------------ the job cost ledger
 def _qty_price(ln):
     return dec(ln.qty), dec(ln.price) * (1 - dec(getattr(ln, 'discount', 0)) / 100)
+
+
+def _fx_rate(cur, on, doc_id=None):
+    """v1.106.5 1 unit of a document's currency in the company currency: the rate of its Accounting document when it has one, else the rate of
+    the day (Accounting › Exchange rates), else the Gulf peg; 1 for the company currency"""
+    try:
+        from ZeoLedger import services as LS
+        base = LS.base_currency()
+    except Exception:   # noqa: BLE001  Accounting not installed
+        return Decimal(1)
+    cur = (cur or '').upper()
+    if not cur or cur == base:
+        return Decimal(1)
+    if doc_id:
+        d = _M('ZeoLedger.Document').objects.filter(pk=doc_id).only('rate', 'currency').first()
+        if d is not None and dec(d.rate) and (d.currency or '').upper() == cur:
+            return dec(d.rate)
+    try:
+        return dec(LS.fx(cur, on or today()))
+    except Exception:   # noqa: BLE001  no rate entered: the peg (AED base), else 1 with the foreign amount kept on the entry
+        peg = {'USD': '3.6725', 'SAR': '0.97933', 'QAR': '1.00890', 'OMR': '9.5500', 'BHD': '9.7676', 'KWD': '11.95'}.get(cur) if base == 'AED' else None
+        return Decimal(peg) if peg else Decimal(1)
+
+
+def _fx(row, cur, rate):
+    """v1.106.5 a row in a foreign currency: amount in the company currency, the original in fx_amount / currency"""
+    if rate != 1:
+        row['fx_amount'], row['currency'] = row['amount'], (cur or '').upper()
+        row['amount'] = r2(dec(row['amount']) * rate)
+    return row
 
 
 def _po_rows(job):
@@ -651,12 +700,16 @@ def _po_rows(job):
         if o.status in ('closed',):
             left = D0
         if left > 0:
-            rows.append(dict(kind='commitment', date=o.date if hasattr(o, 'date') else today(), category=cat, package_id=wp, source_app='purchase',
-                             source_model='order', source_id=o.pk, source_line=ln.pk, document=o.number or '', partner=str(o.supplier)[:150],
-                             description=(ln.description or str(ln.product or ''))[:255], qty=left, amount=r2(left * pr)))
+            od = o.date if hasattr(o, 'date') else today()
+            rows.append(_fx(dict(kind='commitment', date=od, category=cat, package_id=wp, source_app='purchase',
+                                 source_model='order', source_id=o.pk, source_line=ln.pk, document=o.number or '', partner=str(o.supplier)[:150],
+                                 description=(ln.description or str(ln.product or ''))[:255], qty=left, amount=r2(left * pr)),
+                            o.currency, _fx_rate(o.currency, od)))   # v1.106.5 a foreign-currency order in the company currency
     if Bill is not None:
         ids = {x.order_id for x in lines}
-        for b in Bill.objects.filter(order_id__in=ids):
+        for b in Bill.objects.filter(order_id__in=ids).select_related('order'):
+            bcur = getattr(b, 'currency', '') or b.order.currency
+            brate = _fx_rate(bcur, b.date, getattr(b, 'doc_id', None))   # v1.106.5 the bill's own rate in Accounting
             for x in b.lines or []:
                 try:
                     ln = next((l for l in lines if l.pk == int(x.get('line'))), None)
@@ -668,9 +721,10 @@ def _po_rows(job):
                 pr = dec(x.get('price') or ln.price) * (1 - dec(ln.discount) / 100)
                 amt = r2(q * pr) * (-1 if b.kind == 'debit' else 1)
                 cat = CostCategory.objects.filter(pk=x.get('cost_category_id')).first() if x.get('cost_category_id') else _cat_of(ln)
-                rows.append(dict(kind='actual', date=b.date, category=cat, package_id=x.get('work_package_id') or getattr(ln, 'work_package_id', None),
-                                 source_app='purchase', source_model='bill', source_id=b.pk, source_line=ln.pk, document=b.doc_number or b.supplier_ref,
-                                 partner=str(ln.order.supplier)[:150], description=(ln.description or str(ln.product or ''))[:255], qty=q, amount=amt))
+                rows.append(_fx(dict(kind='actual', date=b.date, category=cat, package_id=x.get('work_package_id') or getattr(ln, 'work_package_id', None),
+                                     source_app='purchase', source_model='bill', source_id=b.pk, source_line=ln.pk, document=b.doc_number or b.supplier_ref,
+                                     partner=str(ln.order.supplier)[:150], description=(ln.description or str(ln.product or ''))[:255], qty=q, amount=amt),
+                                bcur, brate))
     return rows
 
 
@@ -833,6 +887,10 @@ def hse_category():
     return CostCategory.objects.filter(code__in=('OH-HSE', 'HSE')).first()
 
 
+# v1.106.5 apps whose supplier documents reach the job through their own rows (not again from Accounting)
+OWN_COST_SOURCES = ('purchase', 'jobcosting', 'inventory', 'expenses', 'expense', 'payroll', 'manufacturing', 'mfg', 'projects', 'pos', 'sales', 'assets')
+
+
 def _journal_rows(job):
     """manual journals and GL payments with the job's project dimension on cost accounts"""
     EL = _M('ZeoLedger.EntryLine')
@@ -847,8 +905,13 @@ def _journal_rows(job):
         return []
     (code, val), = list(dm.items())[:1]
     rows = []
-    qs = EL.objects.filter(posted=True, entry__source__in=('manual', 'payment', 'receipt', 'gl'), dims__contains={code: val},
-                           account__type='expense').select_related('entry', 'account')
+    q = Q(entry__source__in=('manual', 'payment', 'receipt', 'gl'))
+    # v1.106.5 supplier bills and debit notes entered in Accounting (not made by Purchase, Job Costing or another app that brings its own cost)
+    Doc = _M('ZeoLedger.Document')
+    if Doc is not None:
+        own = Doc.objects.filter(kind__in=('bill', 'debit'), entry__isnull=False).exclude(source__in=OWN_COST_SOURCES).values('entry_id')
+        q |= Q(entry_id__in=own)
+    qs = EL.objects.filter(q, posted=True, dims__contains={code: val}, account__type='expense').select_related('entry', 'account')
     acc_cat = {}
     for c in CostCategory.objects.exclude(account=''):
         acc_cat.setdefault(c.account, c)
@@ -870,9 +933,11 @@ def _revenue_rows(job):
         for ln in SL.objects.filter(order=o, optional=False):
             q = dec(ln.qty)
             if q and dec(ln.invoiced_qty):
-                rows.append(dict(kind='revenue', date=getattr(o, 'confirmed_at', None) and o.confirmed_at.date() or o.date, category=None, package_id=None,
-                                 source_app='sales', source_model='order', source_id=o.pk, source_line=ln.pk, document=o.number, partner=str(o.partner)[:150],
-                                 description=(ln.description or '')[:255], qty=dec(ln.invoiced_qty), amount=r2(dec(ln.net) * dec(ln.invoiced_qty) / q)))
+                sd = getattr(o, 'confirmed_at', None) and o.confirmed_at.date() or o.date
+                rows.append(_fx(dict(kind='revenue', date=sd, category=None, package_id=None,
+                                     source_app='sales', source_model='order', source_id=o.pk, source_line=ln.pk, document=o.number, partner=str(o.partner)[:150],
+                                     description=(ln.description or '')[:255], qty=dec(ln.invoiced_qty), amount=r2(dec(ln.net) * dec(ln.invoiced_qty) / q)),
+                                getattr(o, 'currency', ''), _fx_rate(getattr(o, 'currency', ''), sd)))   # v1.106.5 in the company currency
     return rows
 
 
@@ -1029,13 +1094,13 @@ def figures(job, on=None):
     billed = agg.get('revenue', D0)
     rb = revised_budget(job)
     budget = sum(rb.values(), D0)
-    sp = spent(job)
+    sp = spent(job, on=on)   # v1.106.5 as at the date asked for
     eac = D0
     keys = set(rb) | set(sp)
     for k in keys:
         a, c = sp.get(k, (D0, D0))
         eac += max(rb.get(k, D0), a + c)
-    fc = forecast_total(job)
+    fc = forecast_total(job, on=on)
     if fc is not None:
         eac = fc
     contract = r2(job.revised_base)   # v1.96.0 a foreign-currency contract at its contract rate
@@ -1046,11 +1111,14 @@ def figures(job, on=None):
             'budget_used_pct': r2((cost + committed) * 100 / budget) if budget else D0}
 
 
-def forecast_total(job):
-    """the saved forecast at completion (contract management) – None when there is none"""
+def forecast_total(job, on=None):
+    """the saved forecast at completion (contract management) – None when there is none; v1.106.5 on: the last one approved as of that day"""
     try:
         from .models import Forecast
-        f = Forecast.objects.filter(job=job, status='approved').order_by('-as_of', '-id').first()
+        qs = Forecast.objects.filter(job=job, status='approved')
+        if on:
+            qs = qs.filter(as_of__lte=on)
+        f = qs.order_by('-as_of', '-id').first()
         return dec(f.eac) if f is not None else None
     except Exception:   # noqa: BLE001
         return None
@@ -1116,7 +1184,7 @@ def gl_check(job):
     # v1.101.2 a subcontractor's certificate (and its back-charges) is billed in Accounting with the project dimension: it is compared too
     # (it was left out of the job side only, so every job with a billed subcontract showed a difference)
     actual = r2(job.entries.filter(kind__in=('actual',)).exclude(source_app='projects', source_model='timesheet')
-                .exclude(Q(source_app='jobcosting') & ~Q(source_model__in=('subcert', 'backcharge'))).aggregate(s=Sum('amount'))['s'])
+                .exclude(Q(source_app='jobcosting') & ~Q(source_model__in=('subcert', 'backcharge') + (('deployment',) if getattr(settings(), 'deployment_journal', False) else ()))).aggregate(s=Sum('amount'))['s'])
     if EL is None or not dm:
         return {'dimension': False, 'job': actual, 'gl': None, 'difference': None,
                 'note': 'Set up an Accounting dimension whose values are the projects to compare the job with the general ledger.'}
@@ -1154,9 +1222,14 @@ def open_items(job):
                 out.append(f'{m} open HSE incident(s)')
         except Exception:   # noqa: BLE001
             pass
-    c = job.entries.filter(kind='commitment').aggregate(s=Sum('amount'))['s']
+    # v1.106.5 purchase orders and subcontracts apart (the subcontract's commitment was called "purchase orders")
+    com = job.entries.filter(kind='commitment')
+    c = com.filter(source_app='purchase').aggregate(s=Sum('amount'))['s']
     if dec(c):
         out.append(f'{dec(c):,.2f} still committed on purchase orders')
+    c = com.exclude(source_app='purchase').aggregate(s=Sum('amount'))['s']
+    if dec(c):
+        out.append(f'{dec(c):,.2f} still committed on subcontracts and other commitments')
     return out
 
 

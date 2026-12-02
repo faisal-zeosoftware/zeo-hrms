@@ -82,6 +82,35 @@ def guard_account(reg):
 
 
 # ------------------------------------------------------------------ customer 360° figures
+def _invoiced_net(acc):
+    """v1.106.5 invoiced to the account's business partner (and its people / branches) before VAT, less credit notes – Accounting, else
+    the tax invoices of Sales"""
+    pid = getattr(acc, 'partner_id', None)
+    if not pid:
+        return Decimal(0)
+    from django.apps import apps as A
+    try:
+        P = A.get_model('ZeoMasters', 'Partner')
+        ids = [pid] + list(P.objects.filter(parent_id=pid).values_list('pk', flat=True))
+    except LookupError:
+        ids = [pid]
+    tot = Decimal(0)
+    for label, model, flt in (('ZeoLedger', 'Document', {'kind__in': ('invoice', 'credit'), 'status__in': ('posted', 'part_paid', 'paid')}),
+                              ('ZeoSales', 'TaxInvoice', {})):
+        try:
+            M_ = A.get_model(label, model)
+        except LookupError:
+            continue
+        try:
+            for kind, net in M_.objects.filter(partner_id__in=ids, **flt).values_list('kind', 'net'):
+                tot += -abs(_d(net)) if kind == 'credit' else _d(net)
+        except Exception:   # noqa: BLE001
+            continue
+        if tot:
+            break   # one source: Sales' own tax invoices only when Accounting has none
+    return tot
+
+
 def recalc_profile(p, settings=None):
     app = CTX['app']
     s = settings or app.settings()
@@ -90,8 +119,10 @@ def recalc_profile(p, settings=None):
     won = Opportunity.objects.filter(account=acc, status='won')
     p.won_count = won.count()
     won_value = _d(won.aggregate(v=Sum('value'))['v'])
-    orders = _d(SalesOrder.objects.filter(account=acc).exclude(status='cancelled').aggregate(v=Sum('total'))['v'])
-    p.lifetime_value = max(won_value, orders)
+    orders = _d(SalesOrder.objects.filter(account=acc).exclude(status='cancelled').aggregate(v=Sum('total'))['v']) - \
+        _d(SalesOrder.objects.filter(account=acc).exclude(status='cancelled').aggregate(v=Sum('tax_total'))['v'])   # v1.106.5 before VAT
+    invoiced = _invoiced_net(acc)   # v1.106.5 what was really invoiced (Accounting / Sales), less credit notes
+    p.lifetime_value = max(won_value, orders, invoiced)
     p.open_value = _d(Opportunity.objects.filter(account=acc, status='open').aggregate(v=Sum('value'))['v'])
     lw = won.order_by('-closed_at').values_list('closed_at', flat=True).first()
     p.last_won_at = lw.date() if lw else None
@@ -233,7 +264,8 @@ def _quote_saved(sender, instance, created, **kw):
             months = {'monthly': 1, 'quarterly': 3, 'yearly': 12}.get(q.billing, 12)
             c = Contract.objects.create(number=app.next_number('contract', 'CTR'), title=f'Subscription – {q.account.name}'[:150], kind='subscription', account=q.account,
                                         contact=q.contact, opportunity=q.opportunity, quotation=q, sales_order=q.sales_order, owner=q.owner,
-                                        value=q.total * (12 // months if months < 12 else 1), currency=q.currency, billing=q.billing if q.billing != 'once' else 'yearly',
+                                        value=(q.total - q.tax_total) * (12 // months if months < 12 else 1), currency=q.currency,   # v1.106.5 before VAT
+                                        billing=q.billing if q.billing != 'once' else 'yearly',
                                         start=today(), end=add_months(today(), 12) - timedelta(days=1), auto_renew=True, terms=q.terms,
                                         branch_id=q.branch_id, industry=q.industry)
             app.event('contract', c.pk, f'Made from accepted subscription quotation {q.number}', None)
@@ -351,6 +383,52 @@ def document_daily(out):
 
 
 # ------------------------------------------------------------------ commissions
+class _Src:
+    """a Sales invoice as the source of a commission row (territory / branch of the CRM deal)"""
+    def __init__(self, pk, territory_id=None, branch_id=None):
+        self.pk, self.territory_id, self.branch_id = pk, territory_id, branch_id
+
+
+def _sales_invoice_rows(frm, to, paid=False):
+    """[(src, agent, net, date, ref, kind)] – invoices of Sales orders made from CRM (opportunity, quotation or order) dated in the period;
+    paid=True: only invoices paid in full, dated by the payment"""
+    from django.apps import apps as A
+    try:
+        Inv = A.get_model('ZeoSales', 'Invoice')
+    except LookupError:
+        return []
+    out = []
+    qs = Inv.objects.exclude(kind__in=('credit', 'retention')).select_related('order', 'order__crm_opportunity', 'order__crm_quote', 'order__crm_order')
+    qs = qs.filter(order__crm_opportunity__isnull=False) | qs.filter(order__crm_quote__isnull=False) | qs.filter(order__crm_order__isnull=False)
+    for inv in qs.distinct():
+        o = inv.order
+        deal = o.crm_order or o.crm_quote or o.crm_opportunity
+        agent = getattr(deal, 'owner', None) or getattr(o.crm_opportunity, 'owner', None)
+        if agent is None:
+            continue
+        net, on = None, inv.date
+        if inv.made_in == 'ledger' and inv.doc_id:
+            d_ = A.get_model('ZeoLedger', 'Document').objects.filter(pk=inv.doc_id).first()
+            if d_ is None or d_.status == 'cancelled':
+                continue
+            net = Decimal(d_.net or 0)
+            if paid:
+                if d_.status != 'paid':
+                    continue
+                last = d_.allocations.exclude(payment__status__in=('reversed', 'bounced')).order_by('-payment__date').values_list('payment__date', flat=True).first()
+                on = last or inv.date
+        else:
+            if paid:
+                continue   # paid in full is known only for invoices of ZEO Accounting
+            net = Decimal(inv.total or 0) / Decimal('1.05')
+        if not (frm <= on <= to):
+            continue
+        opp = o.crm_opportunity or getattr(deal, 'opportunity', None)
+        out.append((_Src(inv.pk, getattr(opp, 'territory_id', None), o.branch_id), agent, net, on, f'{inv.doc_number} ({o.number})'[:80],
+                    'sales_paid' if paid else 'sales_inv'))   # source is 12 characters at most
+    return out
+
+
 def calculate(plan, frm, to, user=None):
     app = CTX['app']
     made = 0
@@ -360,6 +438,8 @@ def calculate(plan, frm, to, user=None):
     elif plan.basis == 'order_value':
         rows = [(o, o.owner, o.total - o.tax_total, o.date, o.number, 'sales_order')
                 for o in SalesOrder.objects.filter(date__gte=frm, date__lte=to).exclude(status='cancelled').select_related('owner') if o.owner_id]
+    elif plan.basis in ('invoiced', 'collected'):   # v1.106.5 the Sales app's invoices of the CRM deals (the agent of the opportunity / quotation / order)
+        rows = _sales_invoice_rows(frm, to, paid=plan.basis == 'collected')
     else:
         rows = [(o, o.owner, o.total - o.tax_total, o.decided_at.date(), o.number, 'quotation')
                 for o in Quotation.objects.filter(status='accepted', decided_at__date__gte=frm, decided_at__date__lte=to).select_related('owner') if o.owner_id and o.decided_at]
@@ -1142,6 +1222,34 @@ def setup(app, MANAGE, VIEW, can_work, PAGE, SALES):
         app.event('complaint', o.pk, o.maintenance_ref, request.user)
         return res
 
+    def projects_on():   # v1.106.5
+        try:
+            from ZeoApps.services import is_active
+            return is_active('projects')
+        except Exception:   # noqa: BLE001
+            return False
+
+    def a_cmp_ticket(o, request, f):
+        """v1.106.5 a support ticket in Projects for the complaint (its customer is the account's business partner)"""
+        from ZeoProjects import services as PS
+        pid = getattr(o.account, 'partner_id', None) if o.account_id else None
+        if not pid and o.contact_id and o.contact.partner_id:
+            pid = o.contact.partner.parent_id or o.contact.partner_id
+        cust = PS.ensure_customer(pid, request.user)
+        if cust is None:
+            raise AppError('Choose the customer (account) of the complaint first.', 'account')
+        prio = {'urgent': 'critical', 'high': 'high', 'medium': 'medium', 'low': 'low'}.get(o.priority, 'medium')
+        try:
+            t = PS.create_ticket(subject=(f.s('subject') or o.subject)[:255], description=f'{o.description}\n\nCRM complaint {o.number}'.strip(), user=request.user,
+                                 channel='manual', customer=cust, priority=prio)
+        except PS.ProjectsError as e:
+            raise AppError(e.message)
+        if not o.maintenance_ref:   # the reference field of the work done elsewhere
+            o.maintenance_ref = t.number[:40]
+            o.save(update_fields=['maintenance_ref'])
+        app.event('complaint', o.pk, f'Support ticket {t.number} opened in Projects', request.user)
+        return {'message': f'Support ticket {t.number} opened.', 'open': f'/main-sidebar/zeo-projects/tickets/{t.pk}'}
+
     handler = lambda o, r: app.any(r, *MANAGE, 'crm_service', 'crm_director') or getattr(app.my_emp(r), 'pk', 0) == o.owner_id   # noqa: E731
     app.reg(Reg('complaint', Complaint, 'Complaint', 'Complaints', 'Customers',
                 cols=('number', 'subject', 'account', 'category', 'priority', 'owner', 'due_at', 'status'),
@@ -1163,9 +1271,34 @@ def setup(app, MANAGE, VIEW, can_work, PAGE, SALES):
                          Act('reopen', 'Reopen', a_cmp_reopen, lambda o, r: o.status in ('resolved', 'closed') and handler(o, r), fields=(('note', 'Why', 'text', True),)),
                          Act('escalate', 'Escalate', a_cmp_escalate, lambda o, r: o.status in ('new', 'assigned', 'investigating'), fields=(('note', 'Why', 'text', False),)),
                          Act('maintenance', 'Send to Maintenance', a_cmp_maint, lambda o, r: linked(app, 'ZeoMaintenance') and o.status not in ('closed', 'cancelled'),
-                             fields=(('title', 'Request', 'text', True), ('description', 'Details', 'textarea', False)))],
+                             fields=(('title', 'Request', 'text', True), ('description', 'Details', 'textarea', False))),
+                         Act('ticket', 'Open a support ticket', a_cmp_ticket, lambda o, r: o.status not in ('closed', 'cancelled') and handler(o, r),
+                             fields=(('subject', 'Subject (empty: the complaint\'s)', 'text', False),), shown=lambda r: projects_on())],   # v1.106.5
                 help='Customer complaints with SLA by priority (CRM setup): assignment, investigation, resolution, escalation of late ones, customer rating and confirmation.'))
     regs['contact'].children = tuple(regs['contact'].children) + (('Complaints', 'complaint', 'contact'),)
+
+    # v1.106.5 the account in Projects: its support tickets, AMC contracts and projects
+    _acc_extra = regs['account'].extra
+
+    def acc_extra(o, r):
+        out = (_acc_extra(o, r) if _acc_extra else None) or {}
+        if projects_on() and getattr(o, 'partner_id', None):
+            try:
+                from django.apps import apps as A
+                PC = A.get_model('ZeoProjects', 'Customer')
+                cs = list(PC.objects.filter(partner_id=o.partner_id))
+                if cs:
+                    T, AMC, PP = A.get_model('ZeoProjects', 'Ticket'), A.get_model('ZeoProjects', 'AMCContract'), A.get_model('ZeoProjects', 'ProjectProfile')
+                    from ZeoProjects.models import OPEN_STAGES
+                    lk = out.setdefault('links', {})
+                    lk['Customer in Projects'] = ', '.join(c.code for c in cs)
+                    lk['Open support tickets'] = str(T.objects.filter(customer__in=cs, stage__in=OPEN_STAGES).count())
+                    lk['Active AMC contracts'] = str(AMC.objects.filter(customer__in=cs, status__in=('active', 'expiring')).count())
+                    lk['Projects'] = str(PP.objects.filter(customer__in=cs).count())
+            except Exception:   # noqa: BLE001
+                pass
+        return out
+    regs['account'].extra = acc_extra
 
     # ---------------------------------------------------------------- commissions
     def a_calc(o, request, f):
@@ -1352,10 +1485,16 @@ def setup(app, MANAGE, VIEW, can_work, PAGE, SALES):
             app.event('enquiry', e.pk, f'Made from {kind} {o.number}', request.user)
             return {'message': f'Enquiry {e.number} made.', 'created': {'app': 'zeo-crm', 'kind': 'enquiry', 'id': e.pk}}
         return run
+    def _enq_on(r):   # v1.106.5 only with Enquiries on (Setup › Features) – before, it made an enquiry in a hidden screen
+        try:
+            from zeo.appkit import features as FT
+            return FT.on(app, 'enquiries')
+        except Exception:   # noqa: BLE001
+            return True
     oreg.actions.insert(3, Act('enquiry', 'New enquiry', a_new_enquiry('opportunity'), lambda o, r: o.status == 'open' and can_work(o, r),
-                               fields=(('title', 'Title', 'text', False),)))
+                               fields=(('title', 'Title', 'text', False),), shown=_enq_on))
     lreg.actions.insert(2, Act('enquiry', 'New enquiry', a_new_enquiry('lead'), lambda o, r: o.status not in ('converted', 'disqualified') and can_work(o, r),
-                               fields=(('title', 'Title', 'text', False),)))
+                               fields=(('title', 'Title', 'text', False),), shown=_enq_on))
 
     # blocked customers
     for k in ('opportunity', 'quotation', 'sales_order', 'enquiry', 'contract'):

@@ -46,7 +46,7 @@ app = App(
            ('ZeoMfg', 'Manufacturing', 'Production orders made for a job carry their cost to it.')),
     page=PAGE,
 )
-app.settings_fields = ('job_prefix', 'budget_control', 'tolerance_pct', 'cost_lock_date', 'cost_to_wip', 'wip_account', 'asset_account', 'liability_account',
+app.settings_fields = ('job_prefix', 'budget_control', 'tolerance_pct', 'cost_lock_date', 'cost_to_wip', 'deployment_journal', 'recovery_account', 'wip_account', 'asset_account', 'liability_account',
                        'loss_account', 'provision_account', 'risk_margin_pct', 'close_needs_clear')
 
 MGR = ('jc_manager',)
@@ -281,6 +281,18 @@ def a_import_openings(o, request, f):
     rows = f.j('rows') or []
     if isinstance(rows, dict):
         rows = [rows]
+    # v1.106.6 the table on the screen picks the category and the package (ids); the Excel template and the API give their codes
+    rows = [r for r in rows if isinstance(r, dict) and any(r.get(k) not in (None, '') for k in ('category', 'amount', 'billed'))]
+    if not rows:
+        raise AppError('Add the opening lines.', 'rows')
+    for r in rows:
+        if isinstance(r.get('category'), int):
+            r['category'] = CostCategory.objects.filter(pk=r['category']).values_list('code', flat=True).first() or r['category']
+        if isinstance(r.get('package'), int):
+            wp = WorkPackage.objects.filter(pk=r['package']).first()
+            if wp is not None and wp.job_id != o.pk:
+                raise AppError(f'Work package {wp.code} belongs to job {wp.job.number}.', 'rows')
+            r['package'] = wp.code if wp else None
     n = run(lambda: S.import_openings(o, rows, f.dt('as_of') or today()))
     return {'message': f'{n} opening line(s) imported.'}
 
@@ -309,7 +321,9 @@ R(Reg('job', JobProfile, 'Job', 'Jobs', 'Jobs',
                Act('budget', 'New budget version', a_new_budget, lambda o, r: o.status != 'closed' and app.any(r, *MGR)),
                Act('openings', 'Openings to the ledger', a_openings, lambda o, r: o.openings.exists() and app.any(r, *ACC)),
                Act('import_openings', 'Import openings', a_import_openings, lambda o, r: o.status != 'closed' and app.any(r, *ACC),
-                   fields=(('as_of', 'As of', 'date', True), ('rows', 'Rows (category, package, amount, billed)', 'json', True))),
+                   fields=(('as_of', 'As of', 'date', True), ('rows', 'Opening lines', 'json', True)),
+                   tables={'rows': ([('category', 'Cost category', 'opt', 'categories'), ('package', 'Work package', 'opt', 'packages'), ('amount', 'Cost to date', 'number'),
+                                     ('billed', 'Billed to date', 'number'), ('note', 'Note', 'text')],)}),
                Act('hse', 'HSE site', a_hse, lambda o, r: app.any(r, *MGR), shown=lambda r: S.features_on('hse_links')),
                Act('close', 'Close the job', a_close, lambda o, r: o.status != 'closed' and app.any(r, *ACC), style='danger',
                    confirm='Checks open tasks, tickets, HSE actions and commitments; the job ledger is made again first.',

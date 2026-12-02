@@ -44,9 +44,8 @@ DEFAULT_LEAVES = [   # the six of the branch signal (OrganisationManager.signals
 ]
 DEFAULT_COMPONENTS = [   # the seven of the branch signal
     ("Basic", "addition", "BAS", "basic", "fixed", ""),
-    ("HRA", "addition", "HRA", "hra", "fixed", ""),
+    ("Housing Allowance", "addition", "HRA", "hra", "fixed", ""),   # v1.106.7 as the branch signal: the UAE name, no Petty Cash
     ("Air Ticket", "addition", "ATK", "air_ticket", "fixed", ""),
-    ("Petty Cash", "addition", "PC", "other_allowance", "fixed", ""),
     ("Gratuity", "others", "GTY", "gratuity", "variable", "monthly_gratuity_accrual"),   # v1.67.19: a provision, not paid
     ("Loan Deduction", "deduction", "LOAN", "loan", "variable", ""),
     ("Advance Salary Deduction", "deduction", "ADV", "advance_salary", "variable", ""),

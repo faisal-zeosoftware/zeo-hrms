@@ -92,8 +92,8 @@ def record_prepared(run, user):
     RC.objects.get_or_create(run_id=run.pk, defaults={'prepared_by_id': getattr(user, 'pk', None)})
 
 
-def _sod_hint():
-    """v1.26.0 – a new company often has one administrator only: say how to go on instead of a dead end."""
+def _payroll_users():
+    """The users who could prepare / approve / pay a payroll run in this company (v1.73.4 counting, used by the hint since v1.26.0)."""
     try:
         from django.db import connection
         U = M('UserManagement', 'CustomUser')
@@ -111,6 +111,18 @@ def _sod_hint():
         n = len(ids)
     except Exception:
         n = 2
+    return n
+
+
+def sod_on():
+    """v1.106.7 Segregation of duties applies when somebody else can do the other step. A company with one payroll user could not
+    approve or pay its first run at all (the approve button was hidden and the switch is under Advanced payroll, off for a new company)."""
+    return bool(settings().segregation) and _payroll_users() > 1
+
+
+def _sod_hint():
+    """v1.26.0 – a new company often has one administrator only: say how to go on instead of a dead end."""
+    n = _payroll_users()
     if n <= 1:
         return ' ' + tr('This company has only one user: add a second user with payroll approval rights (Settings → Users), '
                         'or switch off "Segregation of duties" in Payroll → Setup → Payroll controls.')
@@ -127,7 +139,7 @@ def check_run_status_change(run, new_status, user):
                 raise Refused(tr(msg), status=409)
         except ImportError:
             pass
-    if not settings().segregation or user is None:
+    if not sod_on() or user is None:
         return
     c = control_for(run)
     if c and c.prepared_by_id and c.prepared_by_id == user.pk and new_status in ('approved', 'paid'):
@@ -154,7 +166,7 @@ def record_status_change(run, new_status, user, payment_ref=''):
 
 def check_payslip_approver(payslip, user):
     """The preparer of the run may not approve its payslips."""
-    if not settings().segregation or user is None:
+    if not sod_on() or user is None:
         return
     c = control_for(payslip.payroll_run) if payslip and payslip.payroll_run_id else None
     if c and c.prepared_by_id and c.prepared_by_id == user.pk:
@@ -685,6 +697,34 @@ def _overtime_due(emp, a, b, add, info):
             'earning', amt, tr('{0}: {1} (as in payroll)', c.name, c.formula), 'overtime')
 
 
+def _stat_on_salary(emp, lines, add, wage, start, lwd):
+    """v1.106.7 the employee's share of the statutory schemes (GPSSA / ADPF pension, ILOE …) on the final salary, as the payslip deducts it:
+    a UAE national's last salary in the settlement had no pension deduction (the monthly payslip deducted 11 %). Only the schemes whose
+    component is in the employee's salary, for the part of the month paid (salary due ÷ monthly wage)."""
+    sal = next((l for l in lines if l['key'] == 'salary' and l['kind'] == 'earning'), None)
+    if not sal or not wage:
+        return
+    try:
+        from . import statutory as _STAT
+        v = _STAT.variables(emp, on=start)
+        ESS = M('PayrollManagement', 'EmployeeSalaryStructure')
+        formulas = [f or '' for f in ESS.objects.filter(employee=emp, is_active=True, component__component_type='deduction')
+                    .values_list('component__formula', flat=True)]
+        names = {sc.code: sc.name for sc in M('PayrollPlus', 'StatutoryScheme').objects.all()}
+    except Exception:   # noqa: BLE001
+        log.debug('statutory on the final salary', exc_info=True)
+        return
+    frac = min(Decimal('1'), Decimal(str(sal['amount'])) / Decimal(str(wage)))
+    for k, monthly in v.items():
+        if not (k.startswith('stat_') and k.endswith('_emp')) or not monthly:
+            continue
+        code = k[5:-4]
+        if not any(k in f for f in formulas):
+            continue
+        add(f'stat_{code}', tr('{0} – employee share on the final salary', names.get(code) or code.upper()), 'deduction', Decimal(str(monthly)) * frac,
+            tr('{0:,.2f} a month × {1:.4f} of the month paid ({2:%d/%m/%Y} – {3:%d/%m/%Y})', Decimal(str(monthly)), frac, start, lwd), 'salary')
+
+
 def compute(st, user=None):
     """(Re)calculate every component of the settlement from the current records. Draft only."""
     E = M('EmpManagement', 'emp_master')
@@ -747,6 +787,7 @@ def compute(st, user=None):
         _uw = _sal['wage'] if _sal is not None else wage   # v1.62.11 (EOS settings): the wage of the final salary (exclusions)
         add('unpaid', tr('Unpaid leave / absence {0:%d/%m/%Y} – {1:%d/%m/%Y} ({2} days)', ua, lwd, q2(unpaid)), 'deduction', _uw / 30 * unpaid,
             tr('wage {0:,.2f} ÷ 30 × days', _uw))
+    _stat_on_salary(emp, lines, add, wage, start, lwd)   # v1.106.7
     # 2. notice period
     notice = int(res.notice_period or 0)
     served = (lwd - res.resigned_on).days if res.resigned_on else 0
@@ -795,7 +836,9 @@ def compute(st, user=None):
             _ll = LL.objects.filter(employee_id=emp.pk, leave_type_id=AL.pk)
             _first = _ll.order_by('date').values_list('date', flat=True).first()
             _j = emp.emp_joined_date
-            if not _ll.filter(kind='opening').exists() and _j and (_first is None or (_first - _j).days > 31):
+            # v1.106.7 not for less than 6 months of service: no annual leave is earned before (Art. 29) – a new hire was told to enter
+            # an opening balance that cannot exist
+            if not _ll.filter(kind='opening').exists() and _j and (_first is None or (_first - _j).days > 31) and (lwd - _j).days >= 183:
                 _msg = tr('No opening leave balance: the leave earned from {0:%d/%m/%Y} to {1} is not in the balance – enter the opening '
                           'balance (Leave › Opening balances) or the balance on this settlement before it is paid.',
                           _j, f'{_first:%d/%m/%Y}' if _first else tr('today'))
@@ -994,9 +1037,10 @@ def act(st, action, user, codes, admin, data=None):
     if need and not admin and not (need & codes):
         raise Refused(tr('You may not do this step.'), status=403)
     done_by = {st.submitted_by_id, st.validated_by_id, st.approved_by_id} - {None}
-    if action in ('validate', 'approve') and user.pk in done_by:
+    sod = _payroll_users() > 1   # v1.106.7 a company with one payroll user does every step itself
+    if sod and action in ('validate', 'approve') and user.pk in done_by:
         raise Refused(tr('Each step must be done by a different person.'), status=403)
-    if action == 'pay' and user.pk == st.approved_by_id:
+    if sod and action == 'pay' and user.pk == st.approved_by_id:
         raise Refused(tr('The approver may not release the payment (segregation of duties).'), status=403)
     now = timezone.now()
     with transaction.atomic():

@@ -301,6 +301,8 @@ class Order(models.Model):
     down_payment = models.DecimalField('down payment invoiced', default=0, **MONEY)
     crm_quote = models.ForeignKey('ZeoCRM.Quotation', null=True, blank=True, on_delete=models.SET_NULL, related_name='+')
     crm_order = models.ForeignKey('ZeoCRM.SalesOrder', null=True, blank=True, on_delete=models.SET_NULL, related_name='+')
+    crm_opportunity = models.ForeignKey('ZeoCRM.Opportunity', null=True, blank=True, on_delete=models.SET_NULL, related_name='+',
+                                        verbose_name='CRM opportunity')   # v1.106.5 quoted from a CRM opportunity
     lost_reason = models.CharField(max_length=120, blank=True)
     revision = models.PositiveSmallIntegerField(default=0)   # v1.105.4 quotation / order revisions
     revise_reason = models.CharField('revision reason', max_length=200, blank=True)

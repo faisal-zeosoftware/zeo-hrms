@@ -3,6 +3,7 @@ from django.urls import path
 from . import portal as P
 from .app import app
 from .pdf import RecordPdfView
+from .gaps import IcalView, PayCallbackView   # v1.106.5
 
 urlpatterns = [
     path('api/r/<str:kind>/<int:pk>/pdf/', RecordPdfView.as_view(app=app)),           # v1.40.0 printed documents
@@ -10,6 +11,8 @@ urlpatterns = [
     path('api/public/listings/feed.xml', P.ListingFeedView.as_view()),                 # v1.40.0 Bayut / Property Finder feed
     path('api/public/listings/photo/<int:pk>/', P.PublicPhotoView.as_view()),
     path('public/listings/', P.public_listings_page),                                  # v1.40.0 public listing page (HTML)
+    path('api/public/pay/callback/', PayCallbackView.as_view()),                      # v1.106.5 the payment provider confirms a payment
+    path('api/public/ical/<str:token>.ics', IcalView.as_view()),                       # v1.106.5 a holiday home's calendar for the booking channels
     path('api/portal/announcements/', P.AnnouncementsView.as_view()),
     path('api/portal/requests/', P.PortalRequestsView.as_view()),
     path('api/portal/deposit/', P.DepositView.as_view()),

@@ -152,7 +152,7 @@ class RunPaymentFileView(_R):
 def _sod_paid(run, user):
     """v1.67.19: Payroll controls › Segregation of duties – whoever prepared or approved the run may not mark its salaries paid
     (before, Payments › Mark all paid let the approver do what the run's own "Mark as paid" refuses)."""
-    if not S.settings().segregation or user is None:
+    if not S.sod_on() or user is None:
         return
     c = S.control_for(run)
     if c and c.prepared_by_id and c.prepared_by_id == user.pk:

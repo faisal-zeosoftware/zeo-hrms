@@ -244,7 +244,7 @@ def backorder(o, user=None):
 def apply_capacity(o):
     """at release: the minutes of each operation from the work centre's capacity for the item, plus its clean-up"""
     caps = {c.work_centre_id: c for c in WorkCentreCapacity.objects.filter(product=o.product)}
-    bops = {(b.seq, b.name): b for b in o.bom.operations.all()} if o.bom_id else {}
+    bops = {(b.seq, b.name): b for b in S.bom_ops(o.bom)} if o.bom_id else {}
     for op in o.operations.select_related('work_centre'):
         c = caps.get(op.work_centre_id)
         b = bops.get((op.seq, op.name))
@@ -561,7 +561,7 @@ def bom_op(op):
     o = op.order
     if not o.bom_id:
         return None
-    return o.bom.operations.filter(seq=op.seq, name=op.name).first()
+    return S.bom_ops(o.bom).filter(seq=op.seq, name=op.name).first()
 
 
 def steps_of(op):

@@ -99,7 +99,12 @@ INVOICE_STATUS = (('planned', 'Planned'), ('pi_to_create', 'PI to create'), ('pi
                   ('cancelled', 'Cancelled'))   # v1.67.13 (billing): PI stages and part payment added
 PROJECT_TYPES = (('implementation', 'Implementation'), ('customization', 'Customization'), ('migration', 'Migration'),
                  ('integration', 'Integration'), ('infrastructure', 'Infrastructure'), ('consulting', 'Consulting'),
-                 ('internal', 'Internal product development'))
+                 ('internal', 'Internal product development'),
+                 # v1.106.5 the project types of the other industries (the IT ones above are offered to IT companies only)
+                 ('supply_install', 'Supply and installation'), ('installation', 'Installation'), ('fitout', 'Fit-out / construction'),
+                 ('service', 'Service / maintenance work'), ('study', 'Study / design'), ('other', 'Other'))
+IT_PROJECT_TYPES = ('implementation', 'customization', 'migration', 'integration', 'infrastructure', 'consulting', 'internal')
+GENERAL_PROJECT_TYPES = ('supply_install', 'installation', 'fitout', 'service', 'study', 'consulting', 'internal', 'other')
 BILLING_METHODS = (('fixed', 'Fixed price'), ('milestone', 'Milestone based'), ('time_and_material', 'Time and material'),
                    ('advance', 'Advance + milestones'), ('non_billable', 'Not billable'))
 MILESTONE_STATUS = (('planned', 'Planned'), ('in_progress', 'In progress'), ('ready', 'Ready for acceptance'),

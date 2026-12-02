@@ -237,6 +237,71 @@ def _dep_rows(job):
 S.EXTRA_SOURCES.append(_dep_rows)
 
 
+def _dims(job):
+    try:
+        from ZeoProjects.erp_links import dims_for
+        return dims_for(job.project_id) or {}
+    except Exception:   # noqa: BLE001
+        return {}
+
+
+# v1.106.5 deployment charges reach the general ledger (before, only the job cost ledger had them: the job and the books never agreed)
+def post_deployments(job=None, user=None):
+    """for each deployment: the cost so far by month against what was posted; the difference is journalled (debit the category's cost account
+    with the job's project, credit the recovery account). Returns the number of journals."""
+    from .models import JobCostSettings
+    st = JobCostSettings.get()
+    if not st.deployment_journal:
+        return 0
+    rec_acct = (st.recovery_account or '5990').strip()
+    _ensure(rec_acct, 'Recovery of internal plant and staff charges', 'cost_of_sales', 'استرداد تكاليف المعدات والموظفين الداخلية')
+    qs = Deployment.objects.filter(daily_cost__gt=0).select_related('job')
+    if job is not None:
+        qs = qs.filter(job=job)
+    n = 0
+    for x in qs:
+        want = {}
+        for r in _dep_rows(x.job):
+            if r['source_id'] == x.pk:
+                want[str(r['source_line'])] = want.get(str(r['source_line']), D0) + dec(r['amount'])
+        done = {k: dec(v) for k, v in (x.posted or {}).items()}
+        cat = S.default_category('equipment' if x.kind == 'equipment' else 'labour')
+        acct = S.category_account(cat) or ('5400' if x.kind == 'equipment' else '5200')
+        _ensure(acct, getattr(cat, 'name', '') or 'Job cost', 'cost_of_sales')
+        dm = _dims(x.job)
+        changed = False
+        for month in sorted(set(want) | set(done)):
+            diff = r2(want.get(month, D0) - done.get(month, D0))
+            if not diff:
+                continue
+            y, m_ = int(month[:4]), int(month[4:])
+            on_ = min(month_end(date(y, m_, 1)), today())
+            who = x.resource or (S._emp(x.employee) if x.employee_id else '') or 'deployment'
+            what = f'{x.job.number} {who} {m_:02d}/{y}'[:200]
+            dr = {'account_code': acct, 'debit': str(max(diff, D0)), 'credit': str(max(-diff, D0)), 'description': f'{what} – deployment charge'}
+            if dm:
+                dr['dims'] = dm
+            cr = {'account_code': rec_acct, 'debit': str(max(-diff, D0)), 'credit': str(max(diff, D0)), 'description': f'{what} – recovered'}
+            res = _call('journal', date=on_, lines=[dr, cr], narration=f'Deployment charge {what}', reference=f'DEP {x.pk}',
+                        source_ref=f'DEP-{x.pk}-{month}', branch_id=x.job.branch_id, user=user)
+            must(res is not None, 'Accounting is not active (or the link to it is off) – the deployment charges cannot be posted.')
+            done[month] = want.get(month, D0)
+            changed = True
+            n += 1
+        if changed:
+            x.posted = {k: str(v) for k, v in done.items() if v}
+            x.save(update_fields=['posted'])
+    return n
+
+
+def a_post_deployments(o, request, f):
+    n = run(lambda: post_deployments(o, request.user))
+    return {'message': f'{n} journal(s) posted for the deployments.' if n else 'The deployment charges are up to date in Accounting.'}
+
+
+S.DAILY_EXTRA.append(lambda: post_deployments())
+
+
 def dep_saver(o, request, creating, old):
     o.save()
     S.rebuild(o.job)
@@ -247,6 +312,8 @@ R(Reg('deployment', Deployment, 'Deployment', 'Resource deployment', 'Building b
       form=('job', 'kind', 'employee', 'resource', 'asset_id', 'package', 'date_from', 'date_to', 'daily_cost', 'note'), manage=MGR, view=ALL, create=MGR,
       search=('resource', 'employee__emp_first_name', 'job__number'), filters=('kind', 'job'), title='resource', subtitle='job', check=dep_check, saver=dep_saver,
       deletable=True, files=False, links={'asset_id': 'jobcosting.assets'},
+      actions=[Act('post_charges', 'Post the charges to Accounting', a_post_deployments, lambda o, r: app.any(r, *ACC),
+                   confirm='The cost so far is journalled month by month (job cost with the project against the recovery account); only differences are posted again.')],
       help='People and equipment deployed on a job for a period at a daily cost; the cost so far is job cost; one resource is never on two jobs at once.'))
 try:
     from ZeoAssets.models import Asset as _AS

@@ -1,12 +1,13 @@
 """ZEO Manufacturing on the app kit (v1.79.0): bills of materials and operations on work centres, production orders (also from Sales
 orders and from planning), issue and backflush through Inventory, operation time with labour and overhead absorbed, output into stock,
 scrap, closing with the production variance in Accounting, planning of what to make and what to buy, cost roll-up."""
+import re
 from decimal import Decimal
 
 from zeo.appkit.engine import Act, App, AppError, Reg, d, in_branches, today
 
 from . import services as S
-from .models import (ROLES, Bom, BomLine, BomOperation, BomOutput, BomSubstitute, Downtime, EngineeringChange, Forecast, ItemPlan, Machine, MaterialLine, MfgEvent,
+from .models import (ROLES, Routing, Bom, BomLine, BomOperation, BomOutput, BomSubstitute, Downtime, EngineeringChange, Forecast, ItemPlan, Machine, MaterialLine, MfgEvent,
                      MfgFile, MfgSequence, MfgSettings, Movement, MpsEntry, MrpMessage, MrpRun, OperationLine, OperatorSkill, PieceRun, Plan, ProductionOrder, Proposal, TimeLog,
                      Tool, WorkCentre)
 from .packs import PACKS
@@ -56,6 +57,11 @@ try:
 except Exception:   # noqa: BLE001
     pass
 try:
+    from ZeoMasters.models import UOM as _UOM   # v1.106.5 the unit of a component line
+    app.option('units', lambda: _UOM.objects.filter(is_active=True), lambda x: f'{x.code} – {x.name}', ('code', 'name'), _UOM)
+except Exception:   # noqa: BLE001
+    pass
+try:
     from ZeoMasters.models import Product as _Product
     app.option('items', lambda: _Product.objects.filter(is_active=True), lambda x: f'{x.number} {x.name}', ('number', 'name', 'code', 'barcode'), _Product)
 except Exception:   # noqa: BLE001
@@ -80,6 +86,7 @@ app.option('machines', lambda: Machine.objects.filter(is_active=True), lambda x:
 app.option('tools', lambda: Tool.objects.exclude(status='retired'), lambda x: str(x), ('code', 'name'), Tool)
 app.option('bom-lines', lambda: BomLine.objects.select_related('bom', 'component'), lambda x: f'{x.bom.code} – {x.component}', ('bom__code', 'component__name'), BomLine)
 app.option('work-centres', lambda: WorkCentre.objects.filter(is_active=True), lambda x: str(x), ('code', 'name'), WorkCentre)
+app.option('routings', lambda: Routing.objects.filter(is_active=True), lambda x: str(x), ('code', 'name'), Routing)   # v1.106.5
 app.option('boms', lambda: Bom.objects.filter(is_active=True).select_related('product'), lambda x: str(x), ('code', 'product__name'), Bom)
 app.provide('manufacturing.orders', lambda: ProductionOrder.objects.all(), lambda x: f'{x.number} {x.product}', ('number',))
 
@@ -123,6 +130,32 @@ def _roll(bom):
         bom.unit_cost = S.rollup(bom)['unit']
     except S.MfgError:
         pass
+
+
+def routing_check(o, request, old):   # v1.106.5
+    o.code = (o.code or '').strip().upper()
+    if not o.code:
+        raise AppError('Enter the code.', 'code')
+    if Routing.objects.filter(code=o.code).exclude(pk=o.pk).exists():
+        raise AppError(f'The routing {o.code} exists already.', 'code')
+
+
+def routing_saver(o, request, creating, old):
+    o.save()
+    for b in o.boms.all():
+        _roll(b)
+        b.save(update_fields=['unit_cost'])
+    return o
+
+
+def routingop_saver(o, request, creating, old):
+    """an operation of a routing: the bills that use the routing are costed again"""
+    o.save()
+    if o.routing_id:
+        for b in o.routing.boms.all():
+            _roll(b)
+            b.save(update_fields=['unit_cost'])
+    return o
 
 
 def child_saver(o, request, creating, old):
@@ -183,23 +216,37 @@ def bom_extra(o, request):
 def bomline_check(o, request, old):
     if o.component_id and o.component_id == o.bom.product_id:
         raise AppError('An item is not a component of itself.', 'component')
+    if o.unit_id and o.component_id and o.unit_id != o.component.uom_id:   # v1.106.5 the quantity typed in another unit
+        if Decimal(o.unit_qty or 0) <= 0:
+            raise AppError(f'Enter the quantity in {o.unit.code}.', 'unit_qty')
+        o.qty = Decimal(o.unit_qty) * _factor(o.component, o.unit)
+    elif o.unit_id:
+        o.unit_qty = o.qty
     if Decimal(o.qty or 0) <= 0:
         raise AppError('Enter the quantity.', 'qty')
 
 
+def _factor(product, unit):
+    """stock units of the component in one `unit` (the item's own units in Inventory, else the shared units of the same kind)"""
+    try:
+        from ZeoInventory import services as IS
+        return Decimal(IS.unit_factor(product, unit))
+    except ImportError:
+        pass
+    except Exception as e:   # noqa: BLE001 InvError: the unit cannot be turned into the stock unit
+        raise AppError(getattr(e, 'message', str(e)), 'unit')
+    st = product.uom
+    if st is None or (unit.base_id or unit.pk) != (st.base_id or st.pk):
+        raise AppError(f'{unit.code} cannot be turned into the stock unit of {product}.', 'unit')
+    return Decimal(unit.factor if unit.base_id else 1) / Decimal(st.factor if st.base_id else 1)
+
+
 def a_bom_copy(o, request, f):
     n = Bom.objects.create(product=o.product, qty=o.qty, version=f.s('version') or '', is_default=False, note=o.note, code=app.next_number('bom', 'BOM'),
-                           kind=o.kind, yield_pct=o.yield_pct, cost_split=o.cost_split, main_share=o.main_share, main_weight=o.main_weight)
-    for ln in o.lines.all():
-        nl = BomLine.objects.create(bom=n, component=ln.component, qty=ln.qty, scrap=ln.scrap, note=ln.note, potency=ln.potency)
-        for sb in ln.substitutes.all():
-            BomSubstitute.objects.create(line=nl, product=sb.product, ratio=sb.ratio, priority=sb.priority, note=sb.note)
-    for op in o.operations.all():
-        BomOperation.objects.create(bom=n, seq=op.seq, name=op.name, work_centre=op.work_centre, setup_min=op.setup_min, run_min=op.run_min, code=op.code,
-                                    yield_pct=op.yield_pct, machine=op.machine, tool=op.tool, tool_cycles=op.tool_cycles)
-    for x in o.outputs.all():
-        BomOutput.objects.create(bom=n, product=x.product, name=x.name, kind=x.kind, qty=x.qty, share=x.share, weight=x.weight, price=x.price, by_method=x.by_method,
-                                 value=x.value, cost_to_sell=x.cost_to_sell)
+                           kind=o.kind, yield_pct=o.yield_pct, cost_split=o.cost_split, main_share=o.main_share, main_weight=o.main_weight,
+                           routing=o.routing, yield_tolerance=o.yield_tolerance, secret=o.secret, secret_codes=o.secret_codes)   # v1.106.5 every field
+    n.secret_users.set(o.secret_users.all())
+    S.copy_bom_parts(o, n)
     return {'message': f'Copied as {n.code} – change it and make it the default when it is ready.'}
 
 
@@ -287,8 +334,30 @@ def a_potency(o, request, f):
     return {'message': f'{m.component}: {S.n(m.planned)} for a lot of {S.n(m.actual_potency)} % (standard {S.n(m.potency)} %).'}
 
 
+def issue_rows(o):
+    """v1.106.6 the line table of Issue materials: each material with what is still to issue"""
+    out = []
+    for m in o.materials.select_related('component'):
+        left = max(Decimal(0), Decimal(m.planned) - Decimal(m.issued))
+        out.append({'line': m.pk, 'item': str(m.component), 'planned': float(m.planned), 'issued': float(m.issued), 'left': float(left), 'qty': float(left),
+                    'lot': '', 'serials': ''})
+    return out
+
+
 def a_issue(o, request, f):
     qtys = f.j('qtys') if f.has('qtys') else None
+    if isinstance(qtys, list):   # v1.106.6 the line table: {material id: {qty, lot, serials}}
+        m_ = {}
+        for x in qtys:
+            if not isinstance(x, dict) or not x.get('line'):
+                continue
+            sn = [v.strip() for v in re.split(r'[,;\n]+', str(x.get('serials') or '')) if v.strip()]
+            q = Decimal(str(x.get('qty') or 0))
+            if q > 0 or sn:
+                m_[str(x['line'])] = {'qty': str(q) if q > 0 else None, 'lot': str(x.get('lot') or '').strip(), 'serials': sn}
+        if not m_:
+            raise AppError('Enter the quantity now on at least one line.', 'qtys')
+        qtys = m_
     v = run(lambda: S.issue(o, qtys or None, f.dt('date'), request.user))
     return {'message': f'Materials issued to work in progress: {v:,.2f}.'}
 
@@ -368,13 +437,47 @@ def a_produce(o, request, f):
 
 
 def a_close(o, request, f):
-    v = run(lambda: S.close(o, f.dt('date'), request.user))
-    return {'message': f'{o.number} closed – production variance {v:,.2f} ' + ('(unfavourable).' if v > 0 else '(favourable).' if v < 0 else '(none).')}
+    run(lambda: S.close(o, f.dt('date'), request.user, return_unused=f.b('return_unused')))
+    o.refresh_from_db()
+    v = Decimal(o.variance)
+    back = o.movements.filter(kind='return', note__icontains='at closing').first()
+    stock = o.movements.filter(kind='close').order_by('-id').first()
+    into = ''
+    if stock and stock.note.startswith('Into the stock value'):
+        into = ' ' + stock.note.split(';')[0] + '.'
+    return {'message': f'{o.number} closed – production variance {v:,.2f} ' + ('(unfavourable).' if v > 0 else '(favourable).' if v < 0 else '(none).')
+            + (f' Unused components back to stock: {back.value:,.2f} ({back.document}).' if back else '') + into}
+
+
+def a_return(o, request, f):   # v1.106.5
+    from . import gaps3 as G3
+    qtys = f.j('qtys') if f.has('qtys') else None   # the table {material line: qty}; an API call may give {qty, lot, serials} on a line
+    if not qtys and f.i('material'):
+        qtys = {str(f.i('material')): f.s('qty') or '0'}
+    if isinstance(qtys, dict):
+        qtys = {k: x for k, x in qtys.items() if isinstance(x, dict) or float(x or 0) > 0}
+    v, docno = run(lambda: G3.return_materials(o, qtys or None, f.dt('date'), request.user, finished=True if f.b('finished') else None))
+    return {'message': f'Components back to stock from work in progress: {v:,.2f}' + (f' ({docno}).' if docno else '.')}
+
+
+def a_stop(o, request, f):   # v1.106.5
+    from . import gaps3 as G3
+    back, took = run(lambda: G3.stop(o, f.dt('date'), request.user, f.s('reason')))
+    return {'message': f'{o.number} stopped and cancelled – components {back:,.2f} back to stock, time and overhead {took:,.2f} taken back; '
+                       'nothing is left in work in progress.'}
+
+
+def a_undo_output(o, request, f):   # v1.106.5
+    from . import gaps3 as G3
+    sns = [x.strip() for x in (f.s('serials') or '').replace(',', '\n').splitlines() if x.strip()]
+    v, docno = run(lambda: G3.undo_output(o, f.s('qty'), f.dt('date'), request.user, sns, f.s('lot')))
+    return {'message': f'Output taken back into work in progress: {v:,.2f}' + (f' ({docno})' if docno else '') + '. Report the right quantity, '
+                       'or return the components the output used.'}
 
 
 def a_cancel(o, request, f):
     if o.movements.exists():
-        raise AppError('Materials or output are reported on this order – close it instead.')
+        raise AppError('Materials or time are reported on this order – Stop the order (everything back), or close it when something was made.')
     o.status = 'cancelled'
     o.save(update_fields=['status'])
     return {'message': 'Cancelled.'}
@@ -423,7 +526,9 @@ R(Reg('order', ProductionOrder, 'Production order', 'Production orders', 'Produc
       actions=[Act('release', 'Release', a_release, lambda o, r: o.status == 'draft' and app.any(r, *PLAN), style='primary',
                    confirm='The materials and the operations of the bill are copied to the order; the cost per unit is rolled up.'),
                Act('issue', 'Issue materials', a_issue, lambda o, r: o.status in OPEN and app.any(r, *FLOOR),
-                   fields=(('date', 'Date (empty: today)', 'date', False), ('qtys', 'Quantities by line {material id: qty, or {qty, lot, serials}} (empty: everything left; serial numbers: the oldest in stock)', 'json', False))),
+                   fields=(('date', 'Date (empty: today)', 'date', False), ('qtys', 'Materials to issue (serial numbers empty: the oldest in stock)', 'json', False)),
+                   tables={'qtys': ([('item', 'Material', 'ro'), ('planned', 'Planned', 'ro'), ('issued', 'Issued', 'ro'), ('left', 'Left', 'ro'), ('qty', 'Quantity now', 'number'),
+                                     ('lot', 'Lot', 'text'), ('serials', 'Serial numbers (comma separated)', 'text')], issue_rows)}),
                Act('time', 'Report time', a_time, lambda o, r: o.status in OPEN and o.operations.exists() and app.any(r, *FLOOR),
                    fields=(('operation', 'Operation id (empty: every open operation)', 'int', False), ('minutes', 'Minutes (empty: the planned minutes)', 'decimal', False),
                            ('date', 'Date (empty: today)', 'date', False), ('machine', 'Machine', 'opt:machines', False), ('operator', 'Operator', 'opt:employees', False),
@@ -437,8 +542,19 @@ R(Reg('order', ProductionOrder, 'Production order', 'Production orders', 'Produc
                    fields=(('material', 'Material line id', 'int', True), ('potency', 'Potency of the lot %', 'decimal', True))),
                Act('produce', 'Report output', a_produce, lambda o, r: o.status in OPEN and app.any(r, *FLOOR), style='primary',
                    fields=(('qty', 'Quantity made', 'decimal', True), ('scrap', 'Quantity scrapped', 'decimal', False), ('date', 'Date (empty: today)', 'date', False))),
+               Act('return', 'Return components', a_return, lambda o, r: o.status in OPEN + ('done',) and o.materials.filter(issued__gt=0).exists() and app.any(r, *FLOOR),
+                   fields=(('date', 'Date (empty: today)', 'date', False), ('qtys', 'Components back to stock (proposed: what is not needed)', 'qtylines', False)),
+                   rows=lambda o: __import__('ZeoMfg.gaps3', fromlist=['x']).return_rows(o)),   # v1.106.5
+               Act('undo_output', 'Undo output', a_undo_output, lambda o, r: o.status in ('in_progress', 'done') and o.kind == 'standard' and o.done_qty > 0
+                   and app.any(r, *MGR, 'mfg_planner'), style='danger',
+                   fields=(('qty', 'Quantity to take back', 'decimal', True), ('date', 'Date (empty: today)', 'date', False), ('lot', 'Lot (empty: the order\'s)', 'text', False),
+                           ('serials', 'Serial numbers (one per line; serial-numbered items)', 'textarea', False))),   # v1.106.5
+               Act('stop', 'Stop the order', a_stop, lambda o, r: o.status in OPEN and not o.done_qty and not o.scrap_qty and o.movements.exists() and app.any(r, *PLAN),
+                   style='danger', confirm='The components come back to stock, the time and overhead booked are taken back and the order is cancelled.',
+                   fields=(('date', 'Date (empty: today)', 'date', False), ('reason', 'Why', 'text', False))),   # v1.106.5
                Act('close', 'Close', a_close, lambda o, r: o.status in ('done', 'in_progress') and (o.done_qty or o.scrap_qty) and app.any(r, *MGR), style='primary',
-                   confirm='What is left in work in progress for this order goes to the production variance in Accounting.', fields=(('date', 'Date (empty: today)', 'date', False),)),
+                   confirm='What is left in work in progress for this order goes to the production variance in Accounting.',
+                   fields=(('date', 'Date (empty: today)', 'date', False), ('return_unused', 'Return the unused components to stock first', 'bool', False))),
                Act('from_sales', 'Orders for a sales order', a_from_sales, lambda o, r: app.any(r, *PLAN) and S.active('sales', 'ZeoSales'),
                    fields=(('sales_order', 'Sales order', 'opt:sales-orders', True),)),
                Act('plan', 'Run planning', a_plan, lambda o, r: app.any(r, *PLAN)),
@@ -448,7 +564,7 @@ R(Reg('order', ProductionOrder, 'Production order', 'Production orders', 'Produc
                Act('cancel', 'Cancel', a_cancel, lambda o, r: o.status in ('draft', 'released') and app.any(r, *PLAN), style='danger')],
       help='Release copies the bill; issue the materials (or let the output take them – backflush), report the time and the output; close moves what is left in work in progress to the variance.'))
 R(Reg('bom', Bom, 'Bill of materials', 'Bills of materials', 'Production', cols=('code', 'product', 'qty', 'version', 'unit_cost', 'is_default', 'status', 'is_active'),
-      form=('product', 'qty', 'version', 'is_default', 'is_active', 'kind', 'yield_pct', 'valid_from', 'valid_to', 'cost_split', 'main_share', 'main_weight', 'note'),
+      form=('product', 'qty', 'version', 'is_default', 'is_active', 'kind', 'yield_pct', 'valid_from', 'valid_to', 'cost_split', 'main_share', 'main_weight', 'routing', 'note'),
       manage=MGR, view=ALL, create=PLAN, search=('code', 'product__name', 'version'),
       filters=('is_active', 'is_default', 'status', 'kind'), title='code', subtitle='product', check=bom_check, saver=bom_saver, extra=bom_extra, deletable=True,
       info=('unit_cost', 'status'), children=(('Components', 'bomline', 'bom'), ('Operations', 'bomop', 'bom'), ('Co-products, by-products and waste', 'bomoutput', 'bom'),
@@ -456,13 +572,20 @@ R(Reg('bom', Bom, 'Bill of materials', 'Bills of materials', 'Production', cols=
       actions=[Act('rollup', 'Roll up the cost', a_bom_rollup, lambda o, r: app.any(r, *PLAN)),
                Act('copy', 'New version', a_bom_copy, lambda o, r: app.any(r, *PLAN), fields=(('version', 'Version', 'text', False),))],
       help='What one batch of the item is made of (components with scrap %) and the operations on the work centres; the default bill is used by new orders.'))
-R(Reg('bomline', BomLine, 'Component', 'Components', 'Production', cols=('component', 'qty', 'scrap', 'potency', 'note'),
-      form=('bom', 'component', 'qty', 'scrap', 'potency', 'note'),
+R(Reg('bomline', BomLine, 'Component', 'Components', 'Production', cols=('component', 'qty', 'unit_qty', 'unit', 'scrap', 'potency', 'note'),
+      form=('bom', 'component', 'qty', 'unit', 'unit_qty', 'scrap', 'potency', 'note'),
       manage=MGR, view=ALL, create=PLAN, child_of='bom', search=('component__name',), filters=(), title='component', check=bomline_check, saver=child_saver, files=False, deletable=True,
       children=(('Substitutes', 'bomsub', 'line'),)))
 R(Reg('bomop', BomOperation, 'Operation', 'Operations', 'Production', cols=('seq', 'code', 'name', 'work_centre', 'machine', 'tool', 'setup_min', 'run_min', 'yield_pct'),
       form=('bom', 'seq', 'code', 'name', 'work_centre', 'machine', 'tool', 'tool_cycles', 'setup_min', 'run_min', 'yield_pct'), manage=MGR, view=ALL, create=PLAN,
       child_of='bom', search=('name', 'code'), filters=(), title='name', check=lambda o, r, old: bomop_check(o), saver=child_saver, files=False, deletable=True))
+R(Reg('routing', Routing, 'Routing', 'Routings', 'Production', cols=('code', 'name', 'is_active'), form=('code', 'name', 'is_active', 'note'),
+      manage=MGR, view=ALL, create=PLAN, search=('code', 'name'), filters=('is_active',), title='code', subtitle='name', check=routing_check, deletable=True,
+      saver=routing_saver, children=(('Operations', 'routingop', 'routing'),),
+      help='Operations shared by several bills of materials: a bill with no operations of its own uses the operations of its routing.'))   # v1.106.5
+R(Reg('routingop', BomOperation, 'Operation', 'Operations', 'Production', cols=('seq', 'code', 'name', 'work_centre', 'machine', 'tool', 'setup_min', 'run_min', 'yield_pct'),
+      form=('routing', 'seq', 'code', 'name', 'work_centre', 'machine', 'tool', 'tool_cycles', 'setup_min', 'run_min', 'yield_pct'), manage=MGR, view=ALL, create=PLAN,
+      child_of='routing', search=('name', 'code'), filters=(), title='name', check=lambda o, r, old: bomop_check(o), saver=routingop_saver, files=False, deletable=True))
 R(Reg('material', MaterialLine, 'Material', 'Materials', 'Production', cols=('order', 'component', 'planned', 'issued', 'value'), form=(), manage=MGR, view=ALL,
       create='none', search=('order__number', 'component__name'), filters=(), title='component', files=False))
 R(Reg('movement', Movement, 'Shop floor entry', 'Shop floor', 'Production', cols=('date', 'order', 'kind', 'qty', 'value', 'document', 'note'), form=(), manage=MGR,
@@ -1711,3 +1834,14 @@ _steps(app, 'sample', [
     _st('tested', 'Tested', 'tested', ('kept',), style='primary', fields=(('note', 'Result', 'text', True),)),
     _st('dispose', 'Disposed', 'disposed', ('kept', 'tested'), style='danger', fields=(('note', 'How / why', 'text', False),)),
 ])
+
+
+# ------------------------------------------------------------------ v1.106.5 shared routings and the actual cost of the output
+app.features += [
+    _F('routings', 'Shared routings', 'Production', 'Operations kept once in a routing and used by several bills of materials: a bill with no operations of its own '
+       'uses its routing\'s – a change to the routing is costed again in every bill that uses it.', regs=('routing', 'routingop'), fields={'bom': ('routing',)},
+       needs=('routing',), in_use=lambda: Routing.objects.count()),
+    _F('actual_cost', 'Actual cost of the output', 'Costing', 'At closing, the normal production variance of the output still in stock goes into its stock '
+       'value (FIFO and average items); the scrap variance, standard-cost items and what was sold already stay in the variance accounts.',
+       settings=('variance_to_stock',), in_use=lambda: int(bool(S.settings().variance_to_stock))),
+]

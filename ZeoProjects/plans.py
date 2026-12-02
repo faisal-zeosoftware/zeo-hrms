@@ -354,18 +354,44 @@ IT_IMPLEMENTATION = [
     ('Hyper-care', 'Post go-live support (hyper-care)', 48, 10, 40, 'Functional consultant', 0, False),
     ('Hyper-care', 'Project closure and handover to support / AMC', 58, 1, 4, 'Project manager', 10, True),
 ]
+SUPPLY_INSTALL = [   # v1.106.5 a plan for the other industries (HVAC, MEP, fit-out, CCTV, kitchens, solar …)
+    ('Start', 'Kick-off with the customer – scope, site access and contacts', 0, 1, 4, 'Project manager', 0, True),
+    ('Start', 'Site survey and measurements', 1, 2, 8, 'Site engineer', 0, False),
+    ('Design and approvals', 'Shop drawings / design and material submittals', 3, 5, 24, 'Design engineer', 0, False),
+    ('Design and approvals', 'Customer / consultant approval of the drawings and materials', 8, 3, 4, 'Project manager', 10, True),
+    ('Procurement', 'Purchase orders for materials and equipment', 11, 2, 6, 'Procurement', 0, False),
+    ('Procurement', 'Delivery of materials to site', 13, 10, 8, 'Store keeper', 30, True),
+    ('Installation', 'Mobilisation – team, tools, permits and HSE induction', 20, 2, 8, 'Site engineer', 0, False),
+    ('Installation', 'Installation works', 22, 15, 120, 'Technician', 0, False),
+    ('Installation', 'Installation complete – progress certified', 37, 1, 4, 'Project manager', 30, True),
+    ('Testing and handover', 'Testing and commissioning', 38, 3, 16, 'Site engineer', 0, False),
+    ('Testing and handover', 'Snag list and rectification', 41, 3, 16, 'Technician', 0, False),
+    ('Testing and handover', 'Handover, as-built drawings, manuals and training', 44, 2, 8, 'Project manager', 20, True),
+    ('Closure', 'Final account and warranty start', 46, 1, 4, 'Project manager', 10, True),
+]
 DEFAULT_TEMPLATES = [
     ('IT implementation – System study to Go-live', 'implementation',
      'Standard plan for an ERP / business software implementation: system study, solution design, configuration, '
      'development, data migration, UAT, training, go-live and hyper-care. Milestones: study 10 %, design 15 %, '
      'CRP 20 %, UAT 25 %, go-live 20 %, closure 10 %. About 12 weeks – change it to each project.', IT_IMPLEMENTATION),
+    ('Supply and installation – Survey to Handover', 'supply_install',
+     'Standard plan for supplying and installing a system on a customer site: survey, drawings and approvals, materials, installation, '
+     'testing and commissioning, snags, handover. Milestones: approvals 10 %, materials on site 30 %, installation 30 %, handover 20 %, '
+     'final account 10 %. About 10 weeks – change it to each project.', SUPPLY_INSTALL),
 ]
 
 
 def install_default_templates():
     """Create the default templates that do not exist yet (by name). Returns the names created."""
     made = []
+    try:   # v1.106.5 each company the template of its industry (IT: the IT implementation one, the others: supply and installation)
+        from .packs import main_industry
+        it = main_industry() == 'it'
+    except Exception:   # noqa: BLE001
+        it = True
     for name, ptype, desc, lines in DEFAULT_TEMPLATES:
+        if (ptype == 'supply_install') == it:
+            continue
         if PlanTemplate.objects.filter(name__iexact=name).exists():
             continue
         save_template(PlanTemplate(), {

@@ -1550,7 +1550,38 @@ def post_to_gl(st=None, up_to=None, user=None):
             jid = b.pk
             made.append(b.pk)
         StockValue.objects.filter(pk__in=[v.pk for v in rows]).update(gl='posted', journal_id=jid)
+    to_ledger(made, user)
     return made
+
+
+def to_ledger(ids, user=None):
+    """v1.106.6 the stock journals entered in ZEO Accounting at once when the company keeps its books there – before, they waited in the
+    outbox until someone pressed "Post the journals of the other apps", so the ledger's stock account was behind the stock value. A journal
+    whose account is not in the chart stays waiting (and is posted by that action as before); Odoo / Zoho Books send it themselves."""
+    if not ids:
+        return 0
+    import logging
+    try:
+        from ZeoApps.services import is_active
+        from zeo.appkit.engine import REGISTRY
+        if 'ZeoLedger' not in REGISTRY or not is_active('accounting'):
+            return 0
+        from ZeoAccounting.services import settings as acc_settings
+        if acc_settings().connector in ('odoo', 'zoho'):
+            return 0
+        from ZeoLedger import services as LS
+    except Exception:   # noqa: BLE001 – Accounting not installed in this company
+        return 0
+    JB, _ = _jb()
+    n = 0
+    for b in JB.objects.filter(pk__in=ids, status='ready').order_by('date', 'id'):
+        try:
+            with transaction.atomic():
+                LS.import_outbox(b, user if getattr(user, 'is_authenticated', False) else None, make_missing=False)
+            n += 1
+        except LS.LedgerError as e:
+            logging.getLogger(__name__).info('stock journal %s left in the outbox: %s', b.number, getattr(e, 'message', e))
+    return n
 
 
 def journals_of(doc=None, landed=None):
@@ -2135,6 +2166,9 @@ def _sync_products(pids):
         if q > 0:   # v1.75.0 the cost shown in Masters (read-only there while Inventory is on) is the Inventory cost
             upd['cost_price'] = q2(v / q)
         P.objects.filter(pk=pid).update(**upd)
+    # v1.106.6 an item that moved in Inventory is a stock item for Purchase and Sales too (they took a goods item without "track stock" as a
+    # service: received and delivered nothing while Inventory held its stock)
+    P.objects.filter(pk__in=list(pids), track_stock=False, kind__in=('goods', 'spare_part', 'consumable')).update(track_stock=True)
 
 
 def daily():

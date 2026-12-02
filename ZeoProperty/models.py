@@ -1364,3 +1364,156 @@ class FacilityBooking(models.Model):
 
     class Meta:
         ordering = ['-date', 'time_from']
+
+
+# ================================================================== v1.106.5 – the gap review of 30 Nov 2026 (faults F1–F8, gaps G1–G8)
+Receipt._meta.get_field('method').choices = list(Receipt._meta.get_field('method').choices) + [
+    ('opening', 'Paid before go-live (taken over)'), ('virtual', 'Virtual assets')]
+Bill._meta.get_field('source').choices = list(Bill._meta.get_field('source').choices) + [('opening', 'Taken over at go-live'), ('termination', 'Early termination')]
+PropertySettings._meta.get_field('deduction_approval_above').verbose_name = 'deposit deductions need approval above (0 = every deduction)'
+
+_NEW_FIELDS_2 = {
+    Lease: [
+        ('taken_over', models.BooleanField('running lease taken over at go-live', default=False,
+                                           help_text='The lease started before ZEO: the instalments up to "paid up to" are shown as paid and are not posted to Accounting')),
+        ('paid_up_to', models.DateField('rent paid up to (before go-live)', null=True, blank=True)),
+        ('deposit_held', models.DecimalField('security deposit already held', null=True, blank=True, **MONEY)),
+        ('penalty', models.DecimalField('early termination penalty', default=0, **MONEY)),
+    ],
+    Party: [
+        ('kyc_done', models.BooleanField('KYC documents checked', default=False)),
+        ('kyc_on', models.DateField('KYC checked on', null=True, blank=True)),
+        ('pep', models.BooleanField('politically exposed person (PEP)', default=False)),
+        ('sanctions', models.CharField('sanctions screening', max_length=10, blank=True,
+                                       choices=(('', 'Not screened'), ('no_match', 'No match'), ('match', 'Possible match'), ('confirmed', 'Confirmed match')))),
+        ('sanctions_on', models.DateField('screened against the sanctions lists on', null=True, blank=True)),
+        ('source_of_funds', models.CharField('source of funds', max_length=200, blank=True)),
+    ],
+    Unit: [
+        ('ical_token', models.CharField('calendar link key', max_length=40, blank=True, editable=False)),
+        ('ical_import', models.URLField('channel calendar to import (iCal address)', max_length=500, blank=True)),
+    ],
+    Booking: [
+        ('guest_id_type', models.CharField("guest's ID", max_length=12, blank=True, choices=(('', '–'), ('eid', 'Emirates ID'), ('passport', 'Passport'), ('gcc', 'GCC ID')))),
+        ('guest_id_no', models.CharField("guest's ID no.", max_length=40, blank=True)),
+        ('guest_nationality', models.CharField("guest's nationality", max_length=60, blank=True)),
+        ('guests_registered_on', models.DateField('guests registered with DET on', null=True, blank=True)),
+        ('guests_ref', models.CharField('guest registration ref.', max_length=60, blank=True)),
+    ],
+    PropertySettings: [
+        ('aml_on', models.BooleanField('anti-money laundering checks on sales', default=False)),
+        ('aml_cash_threshold', models.DecimalField('cash or virtual-asset payment to report from', default=55000, **MONEY)),
+        ('termination_penalty_months', models.DecimalField('early termination penalty (months of rent)', default=0, max_digits=5, decimal_places=2)),
+        ('ledger_trust_journal', models.IntegerField("bank account for the owners' money (trust account, Accounting)", null=True, blank=True)),
+        ('payment_key', models.CharField('payment callback key (new)', max_length=200, blank=True,
+                                         help_text='Type a new key to change it; it is kept encrypted and never shown again')),
+        ('payment_secret', models.TextField(blank=True, editable=False)),
+    ],
+}
+for _m, _fs in _NEW_FIELDS_2.items():
+    for _n, _f in _fs:
+        _m.add_to_class(_n, _f)
+
+
+class EmirateRule(models.Model):
+    """v1.106.5 (G1) the lease and sale rules of one emirate: the rent increase rule, the notices, the transfer fee. A building takes the
+    rule of its emirate; an emirate without a rule uses Settings › Property."""
+    emirate = models.CharField(max_length=2, unique=True, choices=EMIRATES)
+    rent_cap = models.CharField('rent increase rule', max_length=8, default='none',
+                                choices=(('none', 'No limit'), ('index', 'Rental index (Dubai Decree 43 of 2013)'), ('percent', 'At most a % per renewal')))
+    cap_percent = models.DecimalField('largest increase per renewal %', null=True, blank=True, max_digits=5, decimal_places=2)
+    years_before_increase = models.PositiveSmallIntegerField('no increase in the first … years of the tenancy', default=0)
+    terms_notice_days = models.PositiveSmallIntegerField('notice of new terms before the lease ends (days)', default=90)
+    eviction_notice_months = models.PositiveSmallIntegerField('eviction notice (months)', default=12)
+    transfer_fee_percent = models.DecimalField('transfer fee on a sale %', default=0, max_digits=5, decimal_places=2)
+    transfer_fee_name = models.CharField('transfer fee name', max_length=60, blank=True)
+    law = models.CharField('law quoted in the messages', max_length=120, blank=True)
+    note = models.CharField(max_length=200, blank=True)
+    is_active = models.BooleanField(default=True)
+
+    class Meta:
+        ordering = ['emirate']
+
+    def __str__(self):
+        return self.get_emirate_display()
+
+
+class RentIndex(models.Model):
+    """v1.106.5 (G7) the average rent of the rental index for a community, unit type and bedrooms – taken at renewal when the lease has none."""
+    emirate = models.CharField(max_length=2, default='DU', choices=EMIRATES)
+    community = models.CharField('community / area', max_length=100, blank=True)
+    unit_type = models.ForeignKey(UnitType, null=True, blank=True, on_delete=models.SET_NULL)
+    bedrooms = models.PositiveSmallIntegerField(null=True, blank=True)
+    average_rent = models.DecimalField('average annual rent', **MONEY)
+    valid_from = models.DateField(null=True, blank=True)
+    valid_to = models.DateField(null=True, blank=True)
+    source = models.CharField('source / reference', max_length=120, blank=True)
+    is_active = models.BooleanField(default=True)
+
+    class Meta:
+        ordering = ['emirate', 'community', 'bedrooms']
+
+    def __str__(self):
+        return f'{self.get_emirate_display()} {self.community} {self.bedrooms if self.bedrooms is not None else ""} – {self.average_rent}'
+
+
+class AmlCase(models.Model):
+    """v1.106.5 (G2) an anti-money laundering item of a sale: a cash or virtual-asset payment from the reporting threshold, a buyer who is a
+    PEP or has a sanctions match – reviewed and reported to the FIU (goAML) or closed as not required."""
+    branch = models.ForeignKey('OrganisationManager.brnch_mstr', **BR)
+    number = models.CharField(max_length=20, unique=True, blank=True)
+    kind = models.CharField(max_length=10, default='cash', choices=(('cash', 'Cash payment'), ('virtual', 'Virtual-asset payment'), ('pep', 'PEP buyer'),
+                                                                    ('sanctions', 'Sanctions match'), ('other', 'Other suspicion')))
+    party = models.ForeignKey(Party, on_delete=models.PROTECT, related_name='aml_cases')
+    sale = models.ForeignKey(SaleContract, null=True, blank=True, on_delete=models.SET_NULL, related_name='aml_cases')
+    receipt = models.ForeignKey(Receipt, null=True, blank=True, on_delete=models.SET_NULL, related_name='+')
+    amount = models.DecimalField(default=0, **MONEY)
+    found_on = models.DateField(default=_company_today)
+    status = models.CharField(max_length=12, default='to_review', choices=(('to_review', 'To review'), ('reported', 'Reported'), ('not_required', 'Not required')))
+    report_ref = models.CharField('FIU (goAML) report no.', max_length=60, blank=True)
+    reported_on = models.DateField(null=True, blank=True)
+    note = models.TextField(blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ['-found_on', '-id']
+
+    def __str__(self):
+        return self.number or f'AML {self.pk}'
+
+
+class Mandate(models.Model):
+    """v1.106.5 (G4) a direct debit mandate of a tenant: the bank collects the rent on the due dates up to the limit."""
+    branch = models.ForeignKey('OrganisationManager.brnch_mstr', **BR)
+    number = models.CharField(max_length=20, unique=True, blank=True)
+    party = models.ForeignKey(Party, on_delete=models.PROTECT, related_name='mandates')
+    lease = models.ForeignKey(Lease, null=True, blank=True, on_delete=models.SET_NULL, related_name='mandates')
+    bank = models.CharField(max_length=80)
+    account_holder = models.CharField(max_length=120, blank=True)
+    account_last4 = models.CharField('account no. (last 4 digits)', max_length=4, blank=True)
+    mandate_ref = models.CharField('mandate reference', max_length=60, blank=True)
+    max_amount = models.DecimalField('largest collection', null=True, blank=True, **MONEY)
+    start = models.DateField(null=True, blank=True)
+    end = models.DateField(null=True, blank=True)
+    status = models.CharField(max_length=10, default='draft', choices=(('draft', 'Draft'), ('active', 'Active'), ('cancelled', 'Cancelled')))
+    note = models.CharField(max_length=200, blank=True)
+
+    class Meta:
+        ordering = ['-id']
+
+    def __str__(self):
+        return self.number or f'Mandate {self.pk}'
+
+
+class CalendarBlock(models.Model):
+    """v1.106.5 (G6) nights of a holiday home taken on a booking channel, imported from the channel's calendar (iCal)."""
+    unit = models.ForeignKey(Unit, on_delete=models.CASCADE, related_name='calendar_blocks')
+    uid = models.CharField(max_length=200)
+    start = models.DateField()
+    end = models.DateField(help_text='the check-out day')
+    summary = models.CharField(max_length=200, blank=True)
+    imported_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ['start']
+        unique_together = [('unit', 'uid')]

@@ -141,9 +141,9 @@ def create_tenant_defaults(sender, tenant, **kwargs):
             # Default salary components - PASSING branch EXPLICITLY
             default_salary_components = [
                 ("Basic", "addition", "BAS", "basic", "fixed", "", False, True, False, False),
-                ("HRA", "addition", "HRA", "hra", "fixed", "", False, True, False, False),
+                # v1.106.7 the UAE name (the country pack added "Housing Allowance" next to "HRA"); no "Petty Cash" – it is no salary item
+                ("Housing Allowance", "addition", "HRA", "hra", "fixed", "", False, True, False, False),
                 ("Air Ticket", "addition", "ATK", "air_ticket", "fixed", "", False, True, False, True),
-                ("Petty Cash", "addition", "PC", "other_allowance", "fixed", "", False, True, False, False),
                 ("Gratuity", "others", "GTY", "gratuity", "variable", "monthly_gratuity_accrual", False, False, False, True),   # v1.67.19: a provision (employer cost), never paid on the payslip
                 # deductions used automatically by payroll for approved loans and salary advances
                 ("Loan Deduction", "deduction", "LOAN", "loan", "variable", "", True, True, False, False),

@@ -5,7 +5,7 @@ from decimal import Decimal
 
 from django.db.models import F, Q
 
-from zeo.appkit.engine import Act, App, AppError, Reg, d, in_branches, today
+from zeo.appkit.engine import Act, App, AppError, Reg, d, in_branches, line_map, today
 
 from . import services as S
 from .models import ROLES, Bill, Order, OrderLine, PurchaseEvent, PurchaseFile, PurchaseSequence, PurchaseSettings, Quote, Receipt, Request, Return, Rfq, SupplierPrice
@@ -89,6 +89,9 @@ except Exception:   # noqa: BLE001
     pass
 app.option('orders', lambda: Order.objects.exclude(status__in=('draft', 'cancelled')), lambda x: f'{x.number} {x.supplier}', ('number', 'supplier_ref', 'supplier__name'), Order)
 app.option('open-orders', lambda: Order.objects.filter(status__in=OPEN_PO), lambda x: f'{x.number} {x.supplier}', ('number', 'supplier__name'), Order)
+# v1.106.6 a supplier return: an order with goods received – billed and closed ones too (the picker took the open orders only)
+app.option('returnable-orders', lambda: Order.objects.filter(status__in=('part_received', 'received', 'billed', 'closed')), lambda x: f'{x.number} {x.supplier}',
+           ('number', 'supplier__name'))
 app.option('quotes', lambda: Quote.objects.select_related('supplier', 'rfq'), lambda x: f'{x.rfq} – {x.supplier} ({x.total:,.2f})', ('supplier__name', 'reference'), Quote)
 app.provide('purchase.orders', lambda: Order.objects.all(), lambda x: f'{x.number} {x.supplier}', ('number', 'supplier_ref'))
 
@@ -367,10 +370,59 @@ def a_send(o, request, f):
     return {'message': f'{o.number} marked as sent – print it or e-mail it from the record.'}
 
 
+# v1.106.6 the line tables of the actions: the order's lines with what is left – the user types the quantity now (and lot / serial numbers)
+# instead of a {line id: qty} text that the screen could not take
+def _num(x):
+    return float(Decimal(str(x or 0)))
+
+
+def receive_rows(o):
+    out = []
+    for ln in o.lines.all():
+        left = max(Decimal(0), Decimal(ln.qty) - ln.received - S.pending(ln))
+        out.append({'line': ln.pk, 'item': ln.description, 'ordered': _num(ln.qty), 'received': _num(ln.received), 'left': _num(left), 'qty': _num(left),
+                    'lot': '', 'serials': ''})
+    return out
+
+
+def bill_rows(o):
+    pol = S.policy(o)
+    out = []
+    for ln in o.lines.all():
+        can = (Decimal(ln.qty) if (pol == 'ordered' or ln.is_service) else ln.received) - ln.billed_qty - (ln.returned if pol != 'ordered' else 0)
+        out.append({'line': ln.pk, 'item': ln.description, 'billable': _num(max(Decimal(0), can)), 'qty': _num(max(Decimal(0), can)), 'price': _num(ln.price)})
+    return out
+
+
+def release_rows(o):
+    return [{'line': ln.pk, 'item': ln.description, 'ordered': _num(ln.qty), 'qty': 0} for ln in o.lines.all()]
+
+
+RECEIVE_COLS = [('item', 'Item', 'ro'), ('ordered', 'Ordered', 'ro'), ('received', 'Received', 'ro'), ('left', 'Left', 'ro'), ('qty', 'Quantity now', 'number'),
+                ('lot', 'Lot (empty: numbered by Inventory)', 'text'), ('serials', 'Serial numbers (comma separated)', 'text')]
+BILL_COLS = [('item', 'Item', 'ro'), ('billable', 'Not billed', 'ro'), ('qty', 'Quantity billed', 'number'), ('price', 'Price billed', 'number')]
+
+
+def _picked(m, k):
+    if m is not None and not m:
+        raise AppError('Enter the quantity now on at least one line.', k)
+    return m
+
+
+def receive_input(f):
+    """v1.106.6 the quantities, lots and serial numbers of Receive – from the line table or from the separate maps (the API)"""
+    qtys = _picked(line_map(f, 'qtys'), 'qtys')
+    # v1.106.7 the lot and serial columns come only from the line table (a list of rows); a {line id: quantity} map of the API holds the
+    # quantities alone – read as serial numbers, "70" became one serial number and the receipt was refused
+    table = isinstance(f.j('qtys') if f.has('qtys') else None, list)
+    lots = line_map(f, 'lots') if f.has('lots') else (line_map(f, 'qtys', 'lot') if table else None)
+    serials = line_map(f, 'serials', listed=True) if f.has('serials') else (line_map(f, 'qtys', 'serials', listed=True) if table else None)
+    return qtys, lots, serials
+
+
 def a_receive(o, request, f):
-    qtys = f.j('qtys') if f.has('qtys') else None
-    rc = run(lambda: S.receive(o, qtys or None, f.dt('date'), request.user, f.s('delivery_note'),
-                               serials=f.j('serials') if f.has('serials') else None, lots=f.j('lots') if f.has('lots') else None))   # v1.105.3
+    qtys, lots, serials = receive_input(f)
+    rc = run(lambda: S.receive(o, qtys or None, f.dt('date'), request.user, f.s('delivery_note'), serials=serials, lots=lots))   # v1.105.3
     return {'message': f'Received{" – " + rc.stock_number if rc.stock_number else ""}; order {o.get_status_display().lower()}.'}
 
 
@@ -378,7 +430,13 @@ def a_bill(o, request, f):
     force = f.b('force') and app.any(request, *MGR)
     if f.b('force') and not force:
         raise AppError('Only the purchase manager accepts a bill that does not match.')
-    b = run(lambda: S.bill(o, f.s('supplier_ref'), f.j('lines') if f.has('lines') else None, f.dt('date'), request.user, force))
+    lines = f.j('lines') if f.has('lines') else None
+    if isinstance(lines, list):   # v1.106.6 the line table: the lines with a quantity
+        lines = [{'line': x['line'], 'qty': str(x.get('qty')), 'price': str(x.get('price') or '')} for x in lines
+                 if isinstance(x, dict) and x.get('line') and Decimal(str(x.get('qty') or 0)) > 0]
+        if not lines and f.j('lines'):
+            raise AppError('Enter the quantity billed on at least one line.', 'lines')
+    b = run(lambda: S.bill(o, f.s('supplier_ref'), lines or None, f.dt('date'), request.user, force))
     return {'message': f'Bill {b.doc_number} of {b.total:,.2f} made in Accounting (supplier invoice {b.supplier_ref}).'}
 
 
@@ -437,6 +495,20 @@ def ret_check(o, request, old):
         raise AppError('A done return is not changed.')
     if not o.date:
         o.date = today()
+    if o.order_id:   # v1.106.6 the lines of the order: everything received and not returned when none are given; each line named by its item
+        names = {ln.pk: ln for ln in o.order.lines.all()}
+        rows = [x for x in (o.lines or []) if isinstance(x, dict) and (x.get('line') not in (None, '') or x.get('qty') not in (None, ''))]
+        if not rows:
+            rows = [{'line': ln.pk, 'qty': str(ln.received - ln.returned)} for ln in names.values() if ln.received > ln.returned]
+        for x in rows:
+            try:
+                ln = names.get(int(x.get('line')))
+            except (TypeError, ValueError):
+                ln = None
+            if ln is None:
+                raise AppError(f'Line {x.get("line")} is not a line of order {o.order.number}.', 'lines')
+            x['item'] = ln.description
+        o.lines = rows
 
 
 def a_ret_done(o, request, f):
@@ -493,15 +565,13 @@ R(Reg('order', Order, 'Purchase order', 'Purchase orders', 'Purchase',
                Act('send', 'Mark as sent', a_send, lambda o, r: o.status == 'approved' and app.any(r, *BUY)),
                Act('receive', 'Receive', a_receive, lambda o, r: o.status in ('approved', 'sent', 'part_received') and app.any(r, *AP), style='primary',
                    fields=(('date', 'Receipt date (empty: today)', 'date', False), ('delivery_note', "Supplier's delivery note", 'text', False),
-                           ('qtys', 'Quantities by line {line id: qty} (empty: everything left)', 'json', False),
-                           ('lots', 'Lots by line {line id: lot} (empty: numbered by Inventory)', 'json', False),
-                           ('serials', 'Serial numbers by line {line id: [serials]}', 'json', False))),
+                           ('qtys', 'Lines to receive', 'json', False)), tables={'qtys': (RECEIVE_COLS, receive_rows)}),
                Act('bill', 'Enter the bill', a_bill, lambda o, r: o.status in OPEN_PO and app.any(r, *AP),
                    fields=(('supplier_ref', "Supplier's invoice number", 'text', True), ('date', 'Bill date (empty: today)', 'date', False),
-                           ('lines', 'Lines [{line, qty, price}] (empty: everything received and not billed)', 'json', False),
-                           ('force', 'Accept although it does not match (purchase manager)', 'bool', False))),
+                           ('lines', 'Lines to bill', 'json', False),
+                           ('force', 'Accept although it does not match (purchase manager)', 'bool', False)), tables={'lines': (BILL_COLS, bill_rows)}),
                Act('return', 'Return to the supplier', a_return, lambda o, r: o.status in ('part_received', 'received', 'billed', 'closed') and app.any(r, *AP),
-                   fields=(('note', 'Reason', 'text', False),)),
+                   fields=(('note', 'Reason', 'text', False),), shown=lambda r: S._feature('returns')),   # v1.106.6 not while Supplier returns is off
                Act('copy', 'Copy', a_copy, lambda o, r: app.any(r, *BUY)),
                Act('cancel', 'Cancel / close', a_cancel, lambda o, r: o.status in ('draft', 'approval', 'approved', 'sent', 'part_received', 'received') and app.any(r, *MGR),
                    style='danger', fields=(('note', 'Why', 'text', False),))],
@@ -514,10 +584,11 @@ R(Reg('line', OrderLine, 'Line', 'Lines', 'Purchase', cols=('product', 'descript
 R(Reg('return', Return, 'Supplier return', 'Supplier returns', 'Purchase', cols=('number', 'date', 'order', 'reason', 'total', 'stock_number', 'debit_number', 'status'),
       form=('order', 'date', 'reason', 'lines', 'debit_note'), manage=MGR, view=VIEW, create=AP, search=('number', 'order__number', 'reason'), filters=('status',),
       title='number', subtitle='order', check=ret_check, edit_when=lambda o: o.status == 'draft', info=('stock_number', 'debit_number', 'total'),
-      tables={'lines': [('line', 'Order line id', 'int'), ('qty', 'Quantity', 'decimal')]},
+      tables={'lines': [('item', 'Item', 'ro'), ('line', 'Order line', 'int'), ('qty', 'Quantity', 'decimal')]},
       actions=[Act('done', 'Done', a_ret_done, lambda o, r: o.status == 'draft' and app.any(r, *AP), style='primary',
                    confirm='The stock goes out (Inventory) and a debit note is made against the bill (Accounting).')],
       help='Goods sent back to the supplier: out of stock and a debit note.'))
+app.regs['return'].field_options = {'order': 'returnable-orders'}   # v1.106.6
 R(Reg('receipt', Receipt, 'Receipt', 'Receipts', 'Purchase', cols=('order', 'date', 'stock_number', 'delivery_note', 'value', 'on_time'), form=(), manage=MGR, view=ALL,
       create='none', search=('order__number', 'stock_number', 'delivery_note'), filters=('on_time',), title='stock_number', files=False))
 def bill_paid(o, request, f):   # v1.92.0
@@ -596,6 +667,15 @@ app.dashboard, app.my_work, app.daily = dashboard, my_work, S.daily
 
 from ZeoMasters.extensions import attach as _attach_partners  # noqa: E402
 _attach_partners(app)
+# v1.106.5 the suppliers: not the people of a company (its contacts) – an invoice went to the contact person when picked by mistake
+def _doc_parties():
+    from ZeoMasters.app import active_partners
+    return active_partners().exclude(kind='individual', parent__kind='company')
+
+
+from ZeoMasters.app import partner_label as _pl   # noqa: E402
+from ZeoMasters.models import Partner as _PartnerM   # noqa: E402
+app.option('doc-parties', _doc_parties, _pl, ('name', 'number', 'mobile', 'email', 'tax_id', 'id_number'), _PartnerM)
 
 from zeo.appkit.features import Feature as _F   # noqa: E402
 
@@ -683,7 +763,7 @@ def a_amend(o, request, f):
 
 
 def a_release(o, request, f):
-    n_ = run(lambda: S.release(o, f.j('qtys') if f.has('qtys') else {}, f.dt('date'), request.user, f.dt('expected')))
+    n_ = run(lambda: S.release(o, line_map(f, 'qtys') or {}, f.dt('date'), request.user, f.dt('expected')))
     app.event('order', o.pk, f'Release {n_.number}', request.user)
     return {'message': f'Release {n_.number} approved ({n_.total:,.2f}).', 'open': f'r/order/{n_.pk}'}
 
@@ -697,7 +777,8 @@ ro.actions = list(ro.actions) + [
     Act('amend', 'Amend', a_amend, lambda o, r: o.status in ('approved', 'sent', 'part_received') and app.any(r, *BUY), fields=(('reason', 'Why', 'text', True),),
         confirm='The order as it is now is kept as a version; it goes back to draft as the next version.'),
     Act('release', 'Release', a_release, lambda o, r: o.kind == 'blanket' and o.status in ('approved', 'sent', 'part_received') and app.any(r, *BUY), style='primary',
-        fields=(('qtys', 'Quantities by line {line id: qty}', 'json', True), ('date', 'Date (empty: today)', 'date', False), ('expected', 'Expected delivery', 'date', False)))]
+        fields=(('qtys', 'Quantities to release', 'json', True), ('date', 'Date (empty: today)', 'date', False), ('expected', 'Expected delivery', 'date', False)),
+        tables={'qtys': ([('item', 'Item', 'ro'), ('ordered', 'Blanket quantity', 'ro'), ('qty', 'Release now', 'number')], release_rows)})]
 rl = app.regs['line']
 _lcheck0 = rl.check
 
@@ -839,6 +920,17 @@ def tender_extra(o, request):
     return out
 
 
+def tender_rows(t):
+    from ZeoMasters.models import Product
+    names = dict(Product.objects.filter(pk__in=[x.get('product') for x in t.lines or [] if x.get('product')]).values_list('pk', 'name'))
+    return [{'line': i + 1, 'item': names.get(x.get('product')) or x.get('description') or f'Line {i + 1}', 'qty': _num(x.get('qty')), 'price': None}
+            for i, x in enumerate(t.lines or [])]
+
+
+def criteria_rows(t):
+    return [{'line': i + 1, 'name': c.get('name'), 'weight': _num(c.get('weight')), 'score': None} for i, c in enumerate(t.criteria or [])]
+
+
 def a_t_bid(o, request, f):
     from ZeoMasters.models import Partner
     sup = Partner.objects.filter(pk=f.i('supplier')).first()
@@ -847,7 +939,12 @@ def a_t_bid(o, request, f):
     if o.suppliers.exists() and not o.suppliers.filter(pk=sup.pk).exists():
         raise AppError(f'{sup} is not invited to this tender.', 'supplier')
     b, _ = TenderBid.objects.get_or_create(tender=o, supplier=sup)
-    run(lambda: S.seal_bid(b, f.j('prices') if f.has('prices') else [], f.i('lead_days')))
+    prices = f.j('prices') if f.has('prices') else []
+    if prices and isinstance(prices[0], dict):   # v1.106.6 the line table – a price per tender line, in their order
+        prices = [x.get('price') for x in sorted(prices, key=lambda x: int(x.get('line') or 0))]
+        if any(p in (None, '') for p in prices):
+            raise AppError('Enter a price on each line.', 'prices')
+    run(lambda: S.seal_bid(b, prices, f.i('lead_days')))
     return {'message': f'Bid of {sup} received and sealed.'}
 
 
@@ -861,7 +958,13 @@ def a_t_score(o, request, f):
     b = TenderBid.objects.filter(tender=o, supplier_id=f.i('supplier')).first()
     if b is None:
         raise AppError('No bid from this supplier.', 'supplier')
-    b.scores = f.j('scores') if f.has('scores') else {}
+    sc = f.j('scores') if f.has('scores') else {}
+    if isinstance(sc, list):   # v1.106.6 the criteria table: {criterion: score}
+        sc = {x['name']: x.get('score') for x in sc if isinstance(x, dict) and x.get('name') and x.get('score') not in (None, '')}
+    for k_, v_ in (sc or {}).items():
+        if not (0 <= Decimal(str(v_)) <= 10):
+            raise AppError(f'{k_}: score 0 to 10.', 'scores')
+    b.scores = sc
     b.save(update_fields=['scores'])
     run(lambda: S.score_tender(o))
     b.refresh_from_db()
@@ -894,11 +997,13 @@ R(Reg('tender', Tender, 'Tender', 'Sealed tenders', 'Purchase', cols=('number', 
       title='title', subtitle='number', saver=tender_saver, check=tender_check, extra=tender_extra, edit_when=lambda o: o.status == 'open' and not o.bids.exists(),
       tables={'lines': [('product', 'Item id', 'int'), ('qty', 'Quantity', 'decimal')], 'criteria': [('name', 'Criterion', 'text'), ('weight', 'Weight %', 'decimal')]},
       actions=[Act('bid', 'Enter a sealed bid', a_t_bid, lambda o, r: o.status == 'open' and app.any(r, *BUY),
-                   fields=(('supplier', 'Supplier', 'opt:partners', True), ('prices', 'Prices [one per line]', 'json', True), ('lead_days', 'Delivery (days)', 'int', False))),
+                   fields=(('supplier', 'Supplier', 'opt:partners', True), ('prices', 'Prices', 'json', True), ('lead_days', 'Delivery (days)', 'int', False)),
+                   tables={'prices': ([('item', 'Item', 'ro'), ('qty', 'Quantity', 'ro'), ('price', 'Unit price', 'number')], tender_rows)}),
                Act('open', 'Open the bids', a_t_open, lambda o, r: o.status == 'open' and app.any(r, *MGR), style='primary',
                    confirm='The sealed bids are opened and scored – they cannot be changed afterwards.'),
                Act('score', 'Score a bid', a_t_score, lambda o, r: o.status == 'opened' and app.any(r, *BUY),
-                   fields=(('supplier', 'Supplier', 'opt:partners', True), ('scores', 'Scores {criterion: 0–10}', 'json', True))),
+                   fields=(('supplier', 'Supplier', 'opt:partners', True), ('scores', 'Scores', 'json', True)),
+                   tables={'scores': ([('name', 'Criterion', 'ro'), ('weight', 'Weight %', 'ro'), ('score', 'Score (0–10)', 'number')], criteria_rows)}),
                Act('award', 'Award', a_t_award, lambda o, r: o.status == 'opened' and app.any(r, *MGR), style='primary',
                    fields=(('supplier', 'Supplier (empty: the best score)', 'opt:partners', False),))],
       help='Bids are sealed (encrypted) until the tender is opened after its closing date, then scored: the price (lowest total = full weight) and the other criteria.'))
@@ -940,9 +1045,9 @@ app.settings_fields = tuple(app.settings_fields) + ('receive_steps', 'variance_a
 
 
 def a_receive2(o, request, f):
-    qtys = f.j('qtys') if f.has('qtys') else None
+    qtys, lots, serials = receive_input(f)   # v1.106.6 the line table; the lots and serial numbers were dropped here
     asn = Asn.objects.filter(pk=f.i('asn')).first() if f.i('asn') else None
-    rc = run(lambda: S.receive(o, qtys or None, f.dt('date'), request.user, f.s('delivery_note'), asn))
+    rc = run(lambda: S.receive(o, None if asn else (qtys or None), f.dt('date'), request.user, f.s('delivery_note'), asn, serials=serials, lots=lots))
     if rc.status == 'quality':
         return {'message': 'Received for the quality check – accept it to bring it into stock.', 'open': f'r/receipt/{rc.pk}'}
     return {'message': f'Received{" – " + rc.stock_number if rc.stock_number else ""}; order {o.get_status_display().lower()}.'}
@@ -978,8 +1083,19 @@ def rc_extra(o, request):
                             for x in o.inspection])]}
 
 
+def quality_rows(rc):
+    names = dict(rc.order.lines.values_list('pk', 'description'))
+    return [{'line': int(x['line']), 'item': names.get(int(x['line']), ''), 'received': _num(x['qty']), 'accepted': _num(x['qty']), 'reason': ''} for x in rc.lines or []]
+
+
 def a_rc_quality(o, request, f):
-    run(lambda: S.quality(o, f.j('accepted') if f.has('accepted') else None, f.j('reasons') if f.has('reasons') else None, request.user))
+    acc = f.j('accepted') if f.has('accepted') else None
+    if isinstance(acc, list):   # v1.106.6 the line table: accepted (0 too) and why rejected
+        rs = {str(x['line']): x.get('reason') or '' for x in acc if isinstance(x, dict) and x.get('line')}
+        acc = {str(x['line']): x.get('accepted') if x.get('accepted') not in (None, '') else x.get('received') for x in acc if isinstance(x, dict) and x.get('line')}
+    else:
+        rs = f.j('reasons') if f.has('reasons') else None
+    run(lambda: S.quality(o, acc, rs, request.user))
     rej = sum((Decimal(x['rejected']) for x in o.inspection), Decimal(0))
     return {'message': 'Accepted into stock' + (f' – {o.stock_number}' if o.stock_number else '') + (f'; {S.n(rej)} rejected' if rej else '') + '.'}
 
@@ -995,7 +1111,8 @@ rr.filters = tuple(rr.filters) + ('status',)
 rr.extra = rc_extra
 rr.actions = list(rr.actions) + [
     Act('quality', 'Quality check', a_rc_quality, lambda o, r: o.status == 'quality' and app.any(r, *AP), style='primary',
-        fields=(('accepted', 'Accepted by line {line id: qty} (empty: everything)', 'json', False), ('reasons', 'Why rejected {line id: reason}', 'json', False))),
+        fields=(('accepted', 'Quality check by line', 'json', False),),
+        tables={'accepted': ([('item', 'Item', 'ro'), ('received', 'Received', 'ro'), ('accepted', 'Accepted', 'number'), ('reason', 'Why rejected', 'text')], quality_rows)}),
     Act('putaway', 'Put away', a_rc_putaway, lambda o, r: o.status == 'putaway' and app.any(r, *AP), fields=(('location', 'Where (bin, rack …)', 'text', True),))]
 
 
@@ -1022,16 +1139,20 @@ rb.actions = list(rb.actions) + [
 
 # ---- shipping notices
 def asn_check(o, request, old):
+    if o.order_id and not [x for x in o.lines or [] if isinstance(x, dict) and x.get('line') not in (None, '')]:   # v1.106.6 everything still to come
+        o.lines = [{'line': ln.pk, 'qty': str(max(Decimal(0), Decimal(ln.qty) - ln.received - S.pending(ln)))} for ln in o.order.lines.all()
+                   if Decimal(ln.qty) - ln.received - S.pending(ln) > 0]
     for x in o.lines or []:
         ln = o.order.lines.filter(pk=int(x.get('line') or 0)).first()
         if ln is None:
             raise AppError(f'Line {x.get("line")} is not on the order.', 'lines')
+        x['item'] = ln.description   # v1.106.6 named by its item
 
 
 R(Reg('asn', Asn, 'Shipping notice', 'Shipping notices', 'Purchase', cols=('order', 'number', 'ship_date', 'eta', 'carrier', 'tracking', 'status'),
       form=('order', 'number', 'ship_date', 'eta', 'carrier', 'tracking', 'lines'), manage=MGR, view=ALL, create=AP, child_of='order', search=('number', 'order__number', 'tracking'),
       filters=('status',), title='number', subtitle='order', check=asn_check, deletable=True, edit_when=lambda o: o.status == 'expected',
-      tables={'lines': [('line', 'Order line id', 'int'), ('qty', 'Quantity', 'decimal')]},
+      tables={'lines': [('item', 'Item', 'ro'), ('line', 'Order line', 'int'), ('qty', 'Quantity', 'decimal')]},
       help="The supplier's advance shipping notice: what is coming, when and how. Receiving from it fills the quantities."))
 
 
@@ -1075,7 +1196,8 @@ def a_sh_receive(o, request, f):
 
 
 def a_sh_actual(o, request, f):
-    lc = run(lambda: S.actual_costs(o, f.j('charges') if f.has('charges') else [], f.dt('date'), request.user))
+    ch = [x for x in (f.j('charges') if f.has('charges') else []) or [] if isinstance(x, dict) and any(x.get(k) not in (None, '') for k in ('charge', 'amount', 'invoice'))]
+    lc = run(lambda: S.actual_costs(o, ch, f.dt('date'), request.user))
     return {'message': f'The bills are entered; the actual landed cost {lc.number} ({lc.total:,.2f}) settles the estimate.'}
 
 
@@ -1094,7 +1216,10 @@ R(Reg('shipment', Shipment, 'Import shipment', 'Import shipments', 'Purchase',
                Act('receive', 'Receive the shipment', a_sh_receive, lambda o, r: o.status in ('arrived', 'cleared') and app.any(r, *AP), style='primary',
                    fields=(('date', 'Date (empty: today)', 'date', False),), confirm='Its orders are received and the landed cost estimate is posted on the receipts.'),
                Act('actual', 'Actual costs', a_sh_actual, lambda o, r: o.status == 'received' and not o.actual_doc and app.any(r, *AP),
-                   fields=(('charges', 'Bills [{charge, amount, partner, invoice, basis}]', 'json', True), ('date', 'Date (empty: today)', 'date', False)))],
+                   fields=(('charges', 'Bills', 'json', True), ('date', 'Date (empty: today)', 'date', False)),
+                   tables={'charges': ([('charge', 'Charge (freight, insurance, duty, clearing …)', 'text'), ('amount', 'Amount', 'number'),
+                                        ('partner', 'Supplier', 'opt', 'partners'), ('invoice', "Supplier's invoice no.", 'text'),
+                                        ('basis', 'Split by', 'choice', 'value=Value|quantity=Quantity|weight=Weight')],)})],
       help='Several purchase orders in one container or waybill: tracked to the warehouse, cleared through customs, the landed cost estimated at receipt and settled by the actual bills.'))
 
 
@@ -1523,3 +1648,23 @@ _steps(app, 'asn', [
 
 
 from . import app3  # noqa: E402,F401  v1.105.4 advances, e-invoices received, RFQ links, chasing, letters of credit, WhatsApp
+
+
+# v1.106.6 a supplier bill made in Accounting follows its payments there (paid / fully paid on)
+from django.db import transaction as _tx   # noqa: E402
+from django.db.models.signals import post_save as _post_save   # noqa: E402
+
+
+def _ledger_doc_saved(sender, instance, update_fields=None, **kw):
+    if update_fields is not None and not ({'balance', 'status'} & set(update_fields)):
+        return
+    if getattr(instance, 'kind', '') not in ('bill', 'debit'):
+        return
+    try:
+        with _tx.atomic():
+            S.bill_paid_from(instance)
+    except Exception:   # noqa: BLE001 – Purchase not in this company: nothing to follow
+        pass
+
+
+_post_save.connect(_ledger_doc_saved, sender='ZeoLedger.Document', dispatch_uid='zeo_purchase_bill_paid')

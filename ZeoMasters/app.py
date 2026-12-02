@@ -440,6 +440,9 @@ class _CostLock(tuple):
         return n in COST_LOCK and _inv_on()
 
 
+STOCK_KINDS = ('goods', 'spare_part', 'consumable')   # v1.106.6 the kinds of item that are stock by default
+
+
 def item_check(o, request, old):
     if old is not None and old.track_stock and _inv_on():   # v1.75.0 a direct change (screen, API, import) is refused
         data = getattr(request, 'data', None) or {}
@@ -474,6 +477,12 @@ def item_check(o, request, old):
                                    data={'duplicate': {'id': dup.pk, 'number': dup.number or dup.code, 'name': dup.name}})
     if o.kind == 'service':
         o.track_stock = False
+    elif old is None and o.kind in STOCK_KINDS and _inv_on():
+        # v1.106.6 a new goods item tracks its stock while Inventory is on (before: off unless ticked – Purchase and Sales then took it as a
+        # service and received / delivered nothing, while Inventory took it as stock); an explicit "no" on the form or import stays
+        data = getattr(request, 'data', None) or {}
+        if not (hasattr(data, 'get') and 'track_stock' in data and str(data.get('track_stock')).lower() in ('false', '0', 'no', '')):
+            o.track_stock = True
 
 
 def item_defaults(o, request):
@@ -520,6 +529,7 @@ ireg = app.reg(Reg('item', Product, 'Item', 'Items', 'Items',
                          confirm='Every spare part, charge type, quotation line and price of this item moves to the item you keep.')],
             help='Goods, services, spare parts, consumables, asset models, charges and fees – one list for every app (Odoo: products). '
                  'Stock stays in the apps that keep stores; costs are restricted to managers.'))
+app.regs['item'].form_defaults = lambda request: {'track_stock': True} if _inv_on() else {}   # v1.106.6
 app.reg(Reg('uom', UOM, 'Unit of measure', 'Units of measure', 'Items', cols=('code', 'name', 'category', 'base', 'factor', 'unece_code', 'is_active'),
             form=('code', 'name', 'category', 'base', 'factor', 'unece_code', 'is_active'), manage=EDIT, view=VIEW, search=('code', 'name'),
             filters=('category', 'is_active'), title='name', subtitle='code', files=False))

@@ -147,7 +147,11 @@ def fill(schema, n=10, start=None, end=None, seed=9):
                 cl = client
                 if extra.get('@as_emp'):   # an employee's own request (grievance): as that employee
                     from EmpManagement.models import emp_master
-                    e = emp_master.objects.filter(users__isnull=False).order_by('pk')[i % max(1, emp_master.objects.filter(users__isnull=False).count())]
+                    with_login = emp_master.objects.filter(users__isnull=False).order_by('pk')
+                    if not with_login.exists():   # v1.106.6 sample data has no employee logins: an employee's own request is left out
+                        rec['why'] = rec['why'] or 'no employee with a login'
+                        break
+                    e = with_login[i % with_login.count()]
                     cl = APIClient(HTTP_HOST='localhost')
                     cl.force_authenticate(e.users)
                 st, res = _call(cl, schema, 'post', path, dict(body), model, rec['screen'])

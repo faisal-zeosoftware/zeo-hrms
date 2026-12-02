@@ -237,7 +237,7 @@ class LookupsView(Base):
             'channels': choices(CHANNELS), 'billable': choices(BILLABLE), 'contract_types': choices(CONTRACT_TYPES),
             'billing_frequencies': choices(BILLING_FREQ), 'contract_status': choices(CONTRACT_STATUS),
             'renewal_status': choices(RENEWAL_STATUS), 'support_timing': choices(SUPPORT_TIMING),
-            'invoice_status': choices(INVOICE_STATUS), 'project_types': choices(PROJECT_TYPES),
+            'invoice_status': choices(INVOICE_STATUS), 'project_types': _project_types(), 'erp_phases': _is_it(),   # v1.106.5 by industry
             'billing_methods': choices(BILLING_METHODS), 'milestone_status': choices(MILESTONE_STATUS),
             'cr_status': choices(CR_STATUS), 'dev_status': choices(DEV_STATUS), 'risk_kinds': choices(RISK_KIND),
             'levels': choices(LEVEL), 'risk_status': choices(RISK_STATUS),
@@ -511,6 +511,16 @@ class MasterDetailView(Base):
         return Response(status=status.HTTP_204_NO_CONTENT)
 
 
+def _project_types():   # v1.106.5
+    from .packs import project_types
+    return [{'value': k, 'label': v} for k, v in project_types()]
+
+
+def _is_it():
+    from .packs import main_industry
+    return main_industry() == 'it'
+
+
 # ------------------------------------------------------------------ customers and contacts
 def save_customer(c, f, user, request=None):
     for k in ('name', 'trn', 'email', 'phone', 'website', 'address', 'city', 'country', 'notes', 'email_domains'):
@@ -548,10 +558,61 @@ def save_customer(c, f, user, request=None):
         c.branch = brnch_mstr.objects.filter(pk=bid).first() if bid else None
     if f.has('is_active'):
         c.is_active = f.b('is_active', True)
+    _pick_partner(c, f)   # v1.106.5
     if not c.pk:
         c.created_by = user
     c.save()
     return c
+
+
+def _pick_partner(c, f):
+    """v1.106.5 the customer's business partner: the one picked on the form (a customer won in CRM or sold to in Sales), else – for a new
+    customer – a refusal when a company partner has the same name, e-mail or TRN (before, a second partner was made without a word),
+    unless "make a new business partner" is ticked"""
+    from django.apps import apps as djapps
+    P = djapps.get_model('ZeoMasters', 'Partner')
+    if f.has('partner') and f.i('partner'):
+        p = P.objects.filter(pk=f.i('partner'), merged_into__isnull=True).first()
+        if p is None:
+            raise S.ProjectsError('Choose the business partner again.', 'partner')
+        other = Customer.objects.filter(partner=p).exclude(pk=c.pk).first()
+        if other is not None:
+            raise S.ProjectsError(f'{p.name} ({p.number}) is already the customer {other.name} ({other.code}).', 'partner')
+        if c.partner_id != p.pk:
+            # the picked partner's name is the customer's name – a shorter name typed on the form would otherwise rename the partner
+            c.name = p.name[:Customer._meta.get_field('name').max_length or 200]
+        c.partner = p
+        for k, pk_ in (('email', 'email'), ('phone', 'phone'), ('trn', 'tax_id'), ('city', 'city'), ('website', 'website')):
+            if not getattr(c, k, '') and getattr(p, pk_, ''):
+                setattr(c, k, str(getattr(p, pk_))[:Customer._meta.get_field(k).max_length or 200])
+        return
+    if c.pk or c.partner_id or f.b('new_partner'):
+        return
+    q = Q(name__iexact=c.name.strip())
+    if c.email:
+        q |= Q(email__iexact=c.email.strip())
+    if c.trn and len(c.trn.strip()) >= 5:
+        q |= Q(tax_id__iexact=c.trn.strip())
+    hit = P.objects.filter(q, merged_into__isnull=True).exclude(kind='individual').order_by('pk').first()
+    if hit is not None:
+        raise S.ProjectsError(f'{hit.name} ({hit.number}) is already a business partner with the same name, e-mail or TRN – pick it under '
+                              f'"Business partner", or tick "Make a new business partner".', 'partner')
+
+
+class PartnerSearchView(Base):
+    """v1.106.5 business partners (companies) for the customer form's picker"""
+    @guard
+    def get(self, request):
+        A.need(request, 'customer_view')
+        from django.apps import apps as djapps
+        P = djapps.get_model('ZeoMasters', 'Partner')
+        s = (request.query_params.get('q') or '').strip()
+        qs = P.objects.filter(merged_into__isnull=True).exclude(kind='individual')
+        if s:
+            qs = qs.filter(Q(name__icontains=s) | Q(number__icontains=s) | Q(email__icontains=s) | Q(tax_id__icontains=s))
+        linked = dict(Customer.objects.filter(partner__isnull=False).values_list('partner_id', 'code'))
+        return Response([{'id': p.pk, 'number': p.number, 'name': p.name, 'email': p.email or '', 'customer': linked.get(p.pk, ''),
+                          'label': f'{p.name} ({p.number})'} for p in qs.order_by('name')[:25]])
 
 
 class CustomerListView(Base):

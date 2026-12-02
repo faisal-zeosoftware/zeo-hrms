@@ -538,7 +538,8 @@ def post_doc(doc, user=None):
     """invoice: Dr receivable / Cr revenue + VAT output; bill: Dr expense + VAT input / Cr payable; reverse charge: Dr VAT input / Cr VAT output (notional)"""
     must(doc.status == 'draft', 'Only a draft can be posted.')
     calc_doc(doc)
-    must(doc.lines.exists() and doc.total, 'Add the lines.')
+    must(doc.lines.exists(), 'Add the lines.')
+    must(doc.total, 'The total is 0 – enter the prices of the lines.')   # v1.106.6 it said "Add the lines." on a document that has them
     set_schedule(doc)   # v1.89.0 (#198)
     sale = doc.sale
     sign = doc_sign(doc)
@@ -626,7 +627,11 @@ def post_doc(doc, user=None):
                    'description': f'{doc.get_kind_display()} {doc.supplier_ref or ""}'.strip(), 'currency': cur, 'amount_currency': r2((doc.total + wh / (rate or 1)) * sign)})
     if not doc.number:
         prefix = {'invoice': 'INV', 'credit': 'CN', 'bill': 'BILL', 'debit': 'DBN'}[doc.kind]
-        doc.number = next_number(prefix)
+        if doc.kind in ('invoice', 'credit'):   # v1.106.5 a number no other app (Sales, Projects billing) issued already
+            from ZeoMasters.docnumbers import free
+            doc.number = free(lambda: next_number(prefix))
+        else:
+            doc.number = next_number(prefix)
     j = doc.journal or journal_of(doc.kind)
     e = make_entry(j, doc.date, out, narration=f'{doc.get_kind_display()} {doc.number} – {doc.partner}', reference=doc.number, source='invoice',
                    source_ref=doc.pk, partner=doc.partner, branch=doc.branch, currency=cur if cur != base_currency() else '', rate=doc.rate, user=user)
@@ -1392,6 +1397,11 @@ def import_outbox(batch, user=None, make_missing=True):
                    source='outbox', source_ref=batch.pk, user=user)
     batch.status, batch.connector, batch.external_id, batch.external_ref, batch.posted_at = 'posted', 'ledger', str(e.pk), e.number, timezone.now()
     batch.save(update_fields=['status', 'connector', 'external_id', 'external_ref', 'posted_at'])
+    try:   # v1.106.7 provision balances and the air ticket provision used follow the posting (as when Odoo / Zoho Books post it)
+        from ZeoAccounting.services import _apply_provisions
+        _apply_provisions(batch)
+    except Exception:   # noqa: BLE001 – never block the posting
+        log.exception('apply provisions %s', batch.pk)
     try:   # v1.105.2 the Property document gets the entry number (it stayed "Not sent" after the Ledger posted it)
         from ZeoAccounting.services import property_posted
         property_posted(batch, 'posted')

@@ -457,6 +457,7 @@ def _line(sale, x, store, cashier, st, approve_pin=None):
     must(p is not None or is_gc or x.get('name'), 'A line has no item.')
     if p is not None:
         must(p.is_active and p.is_sold, f'{p.name} is not for sale.')
+        must(p.kind not in NOT_AT_TILL, f'{p.name} is a {p.get_kind_display().lower()} – it is not sold at the till.')   # v1.106.6
     qty = dec(x.get('qty') or 1)
     must(qty != 0, f'{x.get("name") or p}: the quantity is 0.')
     cust = sale.customer if sale.customer_id else None
@@ -1293,6 +1294,12 @@ def post_shift(shift, user=None):
         if original is not None:
             doc.original = None   # the credit note is settled by the refunds below, not against the invoice (paid by the takings)
             doc.save(update_fields=['original'])
+        if not doc.number:   # v1.106.6 the shift summary has its own series (POSI- / POSC-): it took the next INV- / CN- number of the customer
+            # invoices, so the tax-invoice series had gaps a reader could not explain; each receipt is the simplified tax invoice
+            from ZeoMasters.docnumbers import free
+            pre = 'POSI' if kind == 'invoice' else 'POSC'
+            doc.number = free(lambda: LS.next_number(pre))
+            doc.save(update_fields=['number'])
         LS.post_doc(doc, user)
         doc.refresh_from_db()
         posting.append({'what': 'invoice' if kind == 'invoice' else 'credit note', 'number': doc.number, 'amount': float(doc.total)})
@@ -1407,13 +1414,17 @@ def ensure_accounts():
 
 
 # ------------------------------------------------------------------ the offline catalogue and the sync (light offline, phase 1; register and hub, phase 2)
+# v1.106.6 items that are not sold at a till: Property rent / fees / utility charges, subscriptions and asset models (the till listed them)
+NOT_AT_TILL = ('charge', 'fee', 'asset_model')
+
+
 def catalogue(store, since=None):
     """everything a register needs to sell offline: items with their barcodes, store prices, VAT, categories, customers, PINs (hashed),
     payment methods, reasons, receipt texts"""
     from ZeoMasters.models import Partner, Product, ProductCategory
     st = settings()
     items = []
-    qs = Product.objects.filter(is_active=True, is_sold=True).select_related('tax', 'category', 'uom')
+    qs = Product.objects.filter(is_active=True, is_sold=True).exclude(kind__in=NOT_AT_TILL).select_related('tax', 'category', 'uom')
     units = {}
     try:
         from ZeoInventory.models import ItemUnit
@@ -1493,7 +1504,7 @@ def register_prices(register):
     from ZeoMasters.models import Product
     out = {}
     md = set(StoreItem.objects.filter(store=register.store, markdown_price__isnull=False).values_list('product_id', flat=True))
-    for p in Product.objects.filter(is_active=True, is_sold=True):
+    for p in Product.objects.filter(is_active=True, is_sold=True).exclude(kind__in=NOT_AT_TILL):
         if p.pk in md:
             continue   # a markdown beats every price list
         x = _book_price(register.price_book, p, 1)
@@ -1697,7 +1708,7 @@ def labels_for(store, items=None, doc=None, changed=False):
                 qty[ln.product_id] = qty.get(ln.product_id, D0) + dec(n)
     if changed:
         printed = {si.product_id: si for si in StoreItem.objects.filter(store=store)}
-        for p in Product.objects.filter(is_active=True, is_sold=True).only('pk', 'updated_at'):
+        for p in Product.objects.filter(is_active=True, is_sold=True).exclude(kind__in=NOT_AT_TILL).only('pk', 'updated_at'):
             si = printed.get(p.pk)
             if si is None or si.label_printed is None:
                 if si is not None and si.markdown_price is not None and p.pk not in ids:

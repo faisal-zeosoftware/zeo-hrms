@@ -768,7 +768,15 @@ def make_commission2(agent, base, pct, lease=None, sale=None, user=None):
     if party.broker_id:
         broker_amt = money(total * (rule.broker_percent or 0) / 100)
     agents_amt = total - broker_amt
-    split = [x for x in (rule.split or []) if x.get('agent') and x.get('percent')] or ([{'agent': agent.pk, 'percent': 100}] if agent else [])
+    def _agent_id(v):   # v1.106.6 a split row holds the employee's id; a name typed into it (an old rule) stopped the lease's activation
+        try:
+            return int(v)
+        except (TypeError, ValueError):
+            return None
+    split = [dict(x, agent=_agent_id(x.get('agent'))) for x in (rule.split or []) if _agent_id(x.get('agent')) and x.get('percent')]
+    from EmpManagement.models import emp_master as _E
+    _ok = set(_E.objects.filter(pk__in=[x['agent'] for x in split]).values_list('pk', flat=True))
+    split = [x for x in split if x['agent'] in _ok] or ([{'agent': agent.pk, 'percent': 100}] if agent else [])
     status = 'waiting' if rule.trigger == 'collection' else 'pending'
     for x in split:
         amt = money(agents_amt * Decimal(str(x['percent'])) / 100)

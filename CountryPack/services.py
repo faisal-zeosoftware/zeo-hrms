@@ -803,7 +803,8 @@ def apply_defaults(user=None, schema_name=None):
             if p['pack'] == 'AE':
                 SC = M('PayrollManagement', 'SalaryComponent')
                 for name, code, cat in UAE_COMPONENTS:
-                    if SC.objects.filter(code=code).exists() or SC.objects.filter(name__iexact=name).exists():
+                    if SC.objects.filter(code=code).exists() or SC.objects.filter(name__iexact=name).exists() \
+                            or (cat == 'housing_allowance' and SC.objects.filter(payroll_category__in=('hra', 'housing_allowance')).exists()):   # v1.106.7 HRA = housing
                         kept.append({'kind': 'Salary component', 'name': name, 'detail': 'already there'})
                         continue
                     SC.objects.create(name=name, code=code, component_type='addition', payroll_category=cat, component_value_type='fixed',

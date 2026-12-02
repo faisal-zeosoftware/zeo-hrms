@@ -1077,7 +1077,10 @@ class LoanApplicationviewset(viewsets.ModelViewSet):
                 # ✅ Auto-generate
                 document_number = doc_config.next_unused(LoanApplication)   # v1.37.1: skips numbers already used
 
-            serializer.save(document_number=document_number)
+            # v1.106.7 the HR user who records the loan is its creator: the auto-approval of a loan without approval levels fell back
+            # to the creator and refused "Employee does not have a system user assigned" for every employee without a login
+            _u = getattr(self.request, 'user', None)
+            serializer.save(document_number=document_number, **({'created_by': _u} if getattr(_u, 'pk', None) else {}))
             # v1.67.11 (loans, items 112, 114): the amount asked, principal and profit, guarantor and consent of the new loan
             _v = getattr(serializer, '_v16711', None)
             if _v and _v.get('principal') is not None:

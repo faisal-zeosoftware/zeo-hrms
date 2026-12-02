@@ -56,6 +56,11 @@ class JobCostSettings(AppSettingsBase):
     tolerance_pct = models.DecimalField('tolerance before the control acts (%)', max_digits=6, decimal_places=2, default=0)
     cost_lock_date = models.DateField('cost lock date (no re-tag on or before)', null=True, blank=True)
     cost_to_wip = models.BooleanField('costs to work in progress (moved to cost of sales with the revenue)', default=False)
+    # v1.106.5 people and equipment deployed at a daily cost reach the general ledger: job cost account (with the project) against a recovery account
+    deployment_journal = models.BooleanField('post deployment charges to Accounting', default=True,
+                                             help_text='Each month (and every night for the month so far): debit the job cost, credit the recovery account')
+    recovery_account = models.CharField('recovery account for deployment charges', max_length=20, default='5990',
+                                        help_text='Credited with the internal charge of own equipment and staff deployed on jobs (reduces overheads)')
     wip_account = models.CharField('work in progress (GL account)', max_length=20, default='1450')
     asset_account = models.CharField('contract asset – earned not billed (GL account)', max_length=20, default='1260')
     liability_account = models.CharField('contract liability – billed not earned (GL account)', max_length=20, default='2410')
@@ -1329,6 +1334,7 @@ class Deployment(models.Model):
     date_to = models.DateField()
     daily_cost = models.DecimalField(default=0, **COST)
     note = models.CharField(max_length=255, blank=True)
+    posted = models.JSONField('charged to Accounting', default=dict, blank=True, help_text='v1.106.5 {month: amount posted}')
 
     class Meta:
         ordering = ['-date_from']

@@ -147,8 +147,15 @@ def _make(job, data, apps, user_id, own_thread=True, copy=None):
     schema = data['schema_name']
     from ZeoApps.job_progress import Progress
     # v1.62.1: % and what is being done now; v1.67.2 (signup): learned step seconds (honest time left), a beat every 5 s
-    P = Progress(lambda **kw: _job(job, **kw), PLAN_COPY if copy else PLAN,
-                 learn=('companyjob:copy:' if copy else 'companyjob:') + ('clone' if _template_ready() else 'migrate'), heartbeat=True)
+    # v1.106.5 "Sample data" on the form: one more step before Finishing, in the same progress bar (with its %)
+    from DataTools.demo_jobs import sample_level
+    lvl = sample_level(next((str(k)[7:] for k in (apps or []) if str(k).startswith('sample:')), ''))
+    plan = PLAN_COPY if copy else PLAN
+    if lvl:
+        plan = plan[:-1] + [('sample', 'Adding the sample data', 60 if lvl == 'simple' else 180)] + plan[-1:]
+    P = Progress(lambda **kw: _job(job, **kw), plan,
+                 learn=('companyjob:copy:' if copy else 'companyjob:') + ('clone' if _template_ready() else 'migrate') + (f':sample-{lvl}' if lvl else ''),
+                 heartbeat=True)
     tok = None
     if copy:   # v1.62.1: the first branch is made with the name and code of the form (OrganisationManager.signals)
         from OrganisationManager.signals import FIRST_BRANCH
@@ -246,6 +253,11 @@ def _make(job, data, apps, user_id, own_thread=True, copy=None):
                     log.exception('access of %s to %s', getattr(u, 'username', '?'), schema)
         except Exception:
             log.exception('access to %s', schema)
+        if lvl:   # v1.106.5 the sample records of its business into this company – the bar goes on with their share done
+            from DataTools.demo_jobs import fill_sample
+            P.begin('sample', 'Simple sample data' if lvl == 'simple' else 'Full sample data')
+            fill_sample(schema, user, lvl, sub=next((str(k)[4:] for k in (apps or []) if str(k).startswith('sub:')), ''),
+                        progress=lambda f, d='': P.sub(f, d))
         P.begin('finish', 'Opening the company')
         P.finish('done', company_id=comp.pk)
     except Exception as e:

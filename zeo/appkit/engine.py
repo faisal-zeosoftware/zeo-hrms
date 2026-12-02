@@ -626,6 +626,10 @@ def link_exists(name, pk):
     return bool(got and got[0].model.objects.filter(pk=pk).exists())
 
 
+import threading as _threading
+_LAST = _threading.local()
+
+
 def call(app, label, name, *a, **kw):
     """Ask the other app `label` to do `name` – only when the link from `app` is on. Returns None when it is not."""
     if not linked(app, label):
@@ -633,14 +637,21 @@ def call(app, label, name, *a, **kw):
     fn = REGISTRY[label].hooks.get(name)
     if fn is None:
         return None
+    _LAST.error = ''
     try:
         with transaction.atomic():
             return fn(*a, **kw)
     except AppError:
         raise
-    except Exception:
+    except Exception as e:
         log.exception('%s → %s.%s failed', app.label, label, name)
+        _LAST.error = str(getattr(e, 'message', '') or e)[:400]   # v1.106.5 the reason, for the caller's message
         return None
+
+
+def last_error():
+    """v1.106.5 why the last call() to another app failed on this thread ('' when it did not, or when the link was off)"""
+    return getattr(_LAST, 'error', '')
 
 
 def safe(fn):
@@ -927,16 +938,64 @@ def company_industry():
 class Act:
     """A workflow action. v1.82.0: many=True – an action on several selected rows of the list that runs ONCE with all of them
     (run(objs, request, f): merge quotations, deliver or invoice together); shown=fn(request) – offered at all (a set-up switch);
-    rows=fn(obj) – the starting rows of a "qtylines" field (ordered / done / left / quantity now per line)."""
-    def __init__(self, name, label, run, allowed=None, fields=(), style='', confirm='', many=False, shown=None, rows=None):
+    rows=fn(obj) – the starting rows of a "qtylines" field (ordered / done / left / quantity now per line).
+    v1.106.6 tables={field: (columns, rows_fn)}: a "json" field of the action shown as a line table that starts with the record's lines –
+    columns [(key, label, type[, options])], type 'ro' shown only; rows_fn(obj) → [{line, …}]; the user only fills the open columns (no
+    rows added or removed); a third item True: the field is left off when the record has no rows for it. The action reads it with line_map(f, field, key) – {line id: value}."""
+    def __init__(self, name, label, run, allowed=None, fields=(), style='', confirm='', many=False, shown=None, rows=None, tables=None):
         self.name, self.label, self.run, self.allowed, self.fields, self.style, self.confirm = name, label, run, allowed, fields, style, confirm
         self.many, self.shown, self.rows = many, shown, rows
+        self.tables = dict(tables or {})
+
+    def field_meta(self, n, t, obj):
+        """v1.106.6 what the screen needs to show a field of the action for this record"""
+        if t == 'qtylines' and self.rows:
+            return {'rows': jsonable(self.rows(obj))}
+        tb = self.tables.get(n)
+        if not tb:
+            return {}
+        cols, fn = tb[0], (tb[1] if len(tb) > 1 else None)
+        out = {'columns': [dict({'key': c[0], 'label': c[1], 'type': c[2]}, **({'options': c[3]} if len(c) > 3 else {})) for c in cols]}
+        if fn is not None:
+            out['rows'], out['fixed'] = jsonable(fn(obj)), True
+        return out
+
+    def optional_table(self, n):
+        """v1.106.6 a line table left off the dialog when the record has no line for it (serial numbers: no serial-numbered item)"""
+        tb = self.tables.get(n)
+        return bool(tb and len(tb) > 2 and tb[2])
 
     def offered(self, request):
         try:
             return self.shown is None or bool(self.shown(request))
         except Exception:   # noqa: BLE001
             return False
+
+
+def line_map(f, k, key='qty', listed=False):
+    """v1.106.6 {line id: value} from an action's line table [{line, <key>: …}] (the screen) or a {line id: value} map (the API);
+    empty and zero values are left out. listed=True: the value is a list (serial numbers typed as "A1, A2" or one per line)."""
+    import re
+    v = f.j(k) if f.has(k) else None
+    if v in (None, '', [], {}):
+        return None
+    if isinstance(v, dict):
+        pairs = v.items()
+    elif isinstance(v, list):
+        pairs = [(x.get('line'), x.get(key)) for x in v if isinstance(x, dict) and x.get('line') not in (None, '')]
+    else:
+        raise AppError('Give the values line by line.', k)
+    out = {}
+    for ln, val in pairs:
+        if listed:
+            if isinstance(val, str):
+                val = [x.strip() for x in re.split(r'[,;\n]+', val) if x.strip()]
+            val = [str(x).strip() for x in (val or []) if str(x).strip()]
+            if val:
+                out[str(ln)] = val
+        elif val not in (None, '') and str(val).strip() not in ('', '0', '0.0', '0.00'):
+            out[str(ln)] = val.strip() if isinstance(val, str) else val
+    return out
 
 
 def st(*s):
@@ -1305,6 +1364,9 @@ def fmeta(r, name):
         rm = f.related_model.__name__
         m['options'] = 'employees' if rm == 'emp_master' else ('users' if rm in ('CustomUser', 'User') else
                                                               ('branches' if rm == 'brnch_mstr' else r.app.model_options.get(rm, '')))
+        fo = getattr(r, 'field_options', None)   # v1.106.6 a register's own list for a picker (a supplier return: the received and billed orders)
+        if fo and name in fo:
+            m['options'] = fo[name]
     if t == 'choice':
         m['choices'] = [{'value': k, 'label': str(v)} for k, v in f.choices if k != '']
     m['required'] = bool(not f.blank and t not in ('bool', 'bool3', 'json', 'm2m') and f.default is M.NOT_PROVIDED)
@@ -1497,13 +1559,17 @@ def detail(r, obj, request):
                 shown.append(rr)
             out['tables'].append({'name': n, 'label': label_of(field_of(r.model, n)), 'columns': fmeta(r, n)['columns'], 'rows': shown})
     out['actions'] = [{'name': a.name, 'label': a.label, 'style': a.style, 'confirm': a.confirm,
-                       'fields': [dict({'name': n, 'label': l, 'type': t, 'required': req}, **({'rows': jsonable(a.rows(obj))} if t == 'qtylines' and a.rows else {}))
-                                  for n, l, t, req in a.fields]}
+                       'fields': [x for x in (dict({'name': n, 'label': l, 'type': t, 'required': req}, **a.field_meta(n, t, obj)) for n, l, t, req in a.fields)
+                                  if not (x.get('fixed') and not x.get('rows') and a.optional_table(x['name']))]}
                       for a in r.actions if not getattr(a, 'many', False) and a.offered(request) and action_ok(r, a, obj, request)]
     out['children'] = []
+    hid = set()
+    if getattr(r.app, 'features', None):   # v1.106.6 a panel of a feature that is off is not shown (a manager saw "Supplier returns" with returns off)
+        from . import features as FT
+        hid = FT.hidden_regs(r.app)
     for label, ck, fk in r.children:
         cr = r.app.regs[ck]
-        if not cr.can_open(request) and not r.manages(request):
+        if ck in hid or (not cr.can_open(request) and not r.manages(request)):
             continue
         from . import docrows as DR
         if DR.has_rows(cr.model):   # v1.86.0 (#222) document rows: every row in its place, sections, optional rows, margins

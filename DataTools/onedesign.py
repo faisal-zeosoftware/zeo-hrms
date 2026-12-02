@@ -100,6 +100,9 @@ def builtin_fields(form):
             for f in groups.get(gk, {}).get('fields', []):
                 add(f['label'], 'EmpManagement.emp_master', f['key'], 'pk', groups[gk]['label'])
         for f in groups.get('identity', {}).get('fields', []):
+            if f['key'] == 'person_id':   # v1.106.7 shown with the labour card, stored on the employee
+                add(f['label'], 'EmpManagement.emp_master', 'person_id', 'pk', groups['identity']['label'])
+                continue
             add(f['label'], 'EmployeeProfile.EmployeeIdentity', f['key'], 'employee_id', groups['identity']['label'])
         from .forms import BUILTIN_MANDATORY
         from .models import FormSetting

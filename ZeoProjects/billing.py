@@ -32,6 +32,149 @@ STAGE_LABEL = {'planned': 'Planned', 'pi_to_create': 'PI to create', 'pi_created
 PAGE = '/main-sidebar/zeo-projects/billing'
 
 
+# ------------------------------------------------------------------ v1.106.5 tax invoices in Accounting
+# Before, a Projects tax invoice had its own counter (INV-00001 …) beside Accounting's and Sales' – two tax invoices with one number –
+# and its journal waited in the accounting outbox until someone imported it. With the Accounting app on, the tax invoice is made in
+# Accounting (its number, the customer's balance, statements, ageing and the VAT return) and the payments are receipts there.
+VAT_CODE = {'standard': 'SR', 'zero': 'ZR', 'exempt': 'EX'}
+
+
+def ledger_on():
+    try:
+        from zeo.appkit.engine import REGISTRY
+        from ZeoApps.services import is_active
+        return 'ZeoLedger' in REGISTRY and is_active('accounting')
+    except Exception:   # noqa: BLE001
+        return False
+
+
+def ledger_id(doc):
+    """the Accounting document of a Projects tax invoice made there, else None"""
+    ref = doc.sync_ref or ''
+    return int(ref[7:]) if ref.startswith('ledger:') and ref[7:].isdigit() else None
+
+
+def _income_code(key):
+    """the income account of Accounting integration › Accounts (Projects billing), when it is in the chart of accounts"""
+    code = ''
+    try:
+        from ZeoAccounting.projects_billing import DEFAULT
+        from ZeoAccounting.services import Accounts
+        code, _lvl = Accounts().find('projects', key, 'credit', None, None, None, DEFAULT.get(key, ''))
+    except Exception:   # noqa: BLE001
+        code = ''
+    if code:
+        from django.apps import apps as A
+        if A.get_model('ZeoLedger', 'GLAccount').objects.filter(code=code).exists():
+            return code
+    return None
+
+
+def _invoice_number():
+    """the Projects counter – a number no other app (Accounting, Sales) issued already"""
+    from ZeoMasters.docnumbers import free
+    return free(lambda: S.next_number('inv'))
+
+
+def _to_ledger(doc, user=None):
+    """make the tax invoice in Accounting from the Projects lines → its number"""
+    cust = doc.customer
+    if not cust.partner_id:
+        raise BillingError(f'{cust.name} has no business partner – open the customer and save it again (or link the partner).')
+    lines, projects = [], set()
+    for ln in doc.lines.select_related('milestone', 'amc_billing').order_by('sequence', 'id'):
+        key = 'income_project' if ln.milestone_id else ('income_amc' if ln.amc_billing_id else 'income_other')
+        x = {'description': ln.description, 'qty': ln.quantity, 'price': ln.unit_price, 'tax_code': VAT_CODE.get(ln.vat_type, 'SR')}
+        acc = _income_code(key)
+        if acc:
+            x['account_code'] = acc
+        lines.append(x)
+        if ln.milestone_id:
+            projects.add(ln.milestone.project_id)
+    if len(projects) == 1:   # the project dimension on the lines (when Accounting has a Projects dimension)
+        try:
+            from .erp_links import with_dims
+            with_dims(lines, projects.pop())
+        except Exception:   # noqa: BLE001
+            pass
+    return _ledger_hook('make_doc', kind='invoice', partner_id=cust.partner_id, date=doc.date, currency=doc.currency or '',
+                        reference=(doc.client_ref or '')[:60], source='projects', source_ref=str(doc.pk), user=user if getattr(user, 'pk', None) else None,
+                        lines=lines, delivery_date=doc.supply_date)
+
+
+def check_overbilling(doc):
+    """v1.106.5 a project is not billed for more than its value (with approved change requests): before, an order invoiced in Sales
+    could be billed again as project milestones and nothing warned"""
+    from django.db.models import Sum
+    from .erp_links import sales_invoiced_net
+    from .models import ChangeRequest
+    pids = {ln.milestone.project_id for ln in doc.lines.select_related('milestone') if ln.milestone_id}
+    for pid in pids:
+        fin = S.finance(pid)
+        value = r2(Decimal(getattr(fin, 'contract_value', 0) or 0)) + r2(ChangeRequest.objects.filter(
+            project_id=pid, status__in=('customer_approved', 'done')).aggregate(s=Sum('extra_amount'))['s'] or 0)
+        if value <= 0:
+            continue
+        here = r2(BillLine.objects.filter(milestone__project_id=pid, document__kind='invoice').exclude(document__status='cancelled')
+                  .aggregate(s=Sum('amount'))['s'] or 0)
+        prof = ProjectProfile.objects.filter(project_id=pid).first()
+        here += r2(prof.invoiced_amount if prof else 0)
+        sales, orders = sales_invoiced_net(pid)
+        if sales and here + sales > value + C2:
+            raise BillingError(f'{project_title(pid)}: {", ".join(orders)} invoiced {sales:,.2f} in Sales and the project invoices come to {here:,.2f} '
+                               f'– together more than the project value {value:,.2f} (before VAT). Lower the amount, or raise the value with a change request.')
+
+
+def _ledger_hook(name, **kw):
+    """an Accounting hook (make_doc, receive) – its refusal becomes the billing message"""
+    from zeo.appkit.engine import REGISTRY
+    fn = REGISTRY['ZeoLedger'].hooks.get(name) if 'ZeoLedger' in REGISTRY else None
+    if fn is None:
+        raise BillingError('The Accounting app is not available.')
+    try:
+        with transaction.atomic():
+            return fn(**kw)
+    except BillingError:
+        raise
+    except Exception as ex:   # noqa: BLE001 – AppError / LedgerError: their message on the screen
+        raise BillingError(f'Accounting: {getattr(ex, "message", None) or ex}')
+
+
+def _ledger_journal(method):
+    """the cash journal for cash, else the bank journal of Accounting (the first active one)"""
+    from django.apps import apps as A
+    J = A.get_model('ZeoLedger', 'Journal')
+    q = J.objects.filter(is_active=True) if any(f.name == 'is_active' for f in J._meta.fields) else J.objects.all()
+    j = (q.filter(kind='cash').order_by('id').first() if method == 'cash' else None) or q.filter(kind='bank').order_by('id').first() \
+        or q.filter(kind='cash').order_by('id').first()
+    if j is None:
+        raise BillingError('Add a bank or cash account in Accounting first – the payment is a receipt there.')
+    return j
+
+
+def sync_from_ledger(doc, user=None):
+    """receipts made in Accounting for a Projects tax invoice (bank, cheque, a receipt allocated there) become its payments here"""
+    lid = ledger_id(doc)
+    if lid is None or doc.status == 'cancelled':
+        return doc
+    from django.apps import apps as A
+    Alloc = A.get_model('ZeoLedger', 'Allocation')
+    known = set(doc.payments.values_list('reference', flat=True))
+    added = False
+    for a in Alloc.objects.filter(doc_id=lid).exclude(payment__status__in=('reversed', 'bounced', 'cancelled', 'draft')).select_related('payment'):
+        p = a.payment
+        if p.number in known:
+            continue
+        BillPayment.objects.create(document=doc, amount=r2(a.amount), date=p.date, method=p.method if p.method in ('transfer', 'cheque', 'cash', 'card') else 'other',
+                                   reference=p.number[:100], note='Receipt made in Accounting')
+        known.add(p.number)
+        added = True
+    if added:
+        recalc(doc)
+        _refresh_items(doc, user)
+    return doc
+
+
 def r2(v):
     return Decimal(v or 0).quantize(C2, rounding=ROUND_HALF_UP)
 
@@ -265,7 +408,7 @@ def pi_create_customer(customer_id, user=None, lines=None, **kw):
         raise BillingError('Choose the customer.', 'customer')
     s = S.settings()
     with transaction.atomic():
-        doc = BillDocument.objects.create(kind=kw.get('kind', 'pi'), number=S.next_number('pi' if kw.get('kind', 'pi') == 'pi' else 'inv'), customer=cust,
+        doc = BillDocument.objects.create(kind=kw.get('kind', 'pi'), number=S.next_number('pi') if kw.get('kind', 'pi') == 'pi' else _invoice_number(), customer=cust,
                                           date=kw.get('date') or S.local_today(), client_ref=(kw.get('client_ref') or '')[:100],
                                           notes=kw.get('notes') or '', terms=s.invoice_terms, currency=kw.get('currency') or s.currency,
                                           created_by=user if getattr(user, 'pk', None) else None)
@@ -353,6 +496,7 @@ def _due(cust, date):
 
 
 @transaction.atomic
+@transaction.atomic
 def create_invoice(user=None, pi=None, refs=None, lines=None, date=None, supply_date=None, external_no='', client_ref='', notes=''):
     """From a PI (its lines, or the lines given) or straight from items. external_no = invoice made in the accounting
     system (Settings: invoices made in = external), only its number is kept."""
@@ -362,6 +506,7 @@ def create_invoice(user=None, pi=None, refs=None, lines=None, date=None, supply_
     external_no = (external_no or '').strip()
     if external_no and BillDocument.objects.filter(number=external_no).exists():
         raise BillingError(f'Number {external_no} is already used.', 'external_no')
+    in_ledger = not external_no and ledger_on()   # v1.106.5 the tax invoice is made in Accounting
     if pi is not None:
         if pi.kind != 'pi' or pi.status in ('converted', 'cancelled'):
             raise BillingError('This PI is closed.')
@@ -378,7 +523,9 @@ def create_invoice(user=None, pi=None, refs=None, lines=None, date=None, supply_
                 raise BillingError(f'{item_label(o)} is already {STAGE_LABEL[stage_of(o)].lower()}.')
         src = lines if lines is not None else default_lines(objs)
     d = date or S.local_today()
-    doc = BillDocument.objects.create(kind='invoice', number=external_no or S.next_number('inv'), external=bool(external_no), customer=cust,
+    import uuid
+    doc = BillDocument.objects.create(kind='invoice', number=external_no or (f'ZEO-{uuid.uuid4().hex[:12]}' if in_ledger else _invoice_number()),
+                                      external=bool(external_no), customer=cust,
                                       date=d, supply_date=supply_date, due_date=_due(cust, d), status='issued',
                                       client_ref=(client_ref or (pi.client_ref if pi else ''))[:100], notes=notes or (pi.notes if pi else ''),
                                       terms=s.invoice_terms, currency=pi.currency if pi else s.currency,
@@ -389,6 +536,13 @@ def create_invoice(user=None, pi=None, refs=None, lines=None, date=None, supply_
     for o in _items_of(doc):
         if stage_of(o) in ('invoiced', 'partly_paid', 'paid'):
             raise BillingError(f'{item_label(o)} is already invoiced.')
+    check_overbilling(doc)   # v1.106.5 not more than the project's value with what Sales invoiced for it
+    if in_ledger:
+        res = _to_ledger(doc, user)
+        if BillDocument.objects.filter(number=res['number']).exclude(pk=doc.pk).exists():
+            raise BillingError(f'Accounting gave number {res["number"]}, which an earlier Projects invoice has – run manage.py invoice_number_check.')
+        doc.number, doc.sync_status, doc.sync_ref = res['number'], 'synced', f'ledger:{res["id"]}'
+        doc.save(update_fields=['number', 'sync_status', 'sync_ref'])
     if pi is not None:
         pi.status = 'converted'
         pi.save(update_fields=['status'])
@@ -399,7 +553,7 @@ def create_invoice(user=None, pi=None, refs=None, lines=None, date=None, supply_
         o.save(update_fields=['invoice_no', 'invoice_date'])
         _set_stage(o, 'invoiced', user, doc.number)
         _todo_all(o, f'Billing: payment follow-up – invoice {doc.number}, due {doc.due_date:%d/%m/%Y}', due=doc.due_date, kind='follow_up')
-    if not doc.external:
+    if not doc.external and not in_ledger:
         _acc('on_invoice', doc.pk)   # v1.67.14 (billing connectors): journal in ZEO Accounting, posted to Odoo / Zoho when connected
     return doc
 
@@ -411,6 +565,8 @@ def send_to_accounting(doc, user=None):
         raise BillingError('Only an issued tax invoice goes to accounting.')
     if doc.external:
         raise BillingError('This invoice was made in your accounting system – it is already there.')
+    if ledger_id(doc):
+        raise BillingError('This invoice was made in Accounting – it is already there.')
     try:
         from ZeoAccounting import projects_billing as PB, services as AS
     except ImportError:
@@ -458,9 +614,19 @@ def cancel_document(doc, user=None, reason=''):
         raise BillingError('Delete its payments first.')
     if not reason:
         raise BillingError('Give the reason.', 'reason')
+    lid = ledger_id(doc) if doc.kind == 'invoice' else None
+    if lid:   # v1.106.5 the Accounting invoice is cancelled with it (nothing was paid on it)
+        from django.apps import apps as A
+        from ZeoLedger import services as LS
+        ld = A.get_model('ZeoLedger', 'Document').objects.filter(pk=lid).first()
+        if ld is not None and ld.status not in ('cancelled',):
+            try:
+                LS.cancel_doc(ld, user if getattr(user, 'pk', None) else None)
+            except Exception as ex:   # noqa: BLE001
+                raise BillingError(f'Accounting: {getattr(ex, "message", None) or ex} – issue a credit note in Accounting instead.')
     doc.status, doc.cancel_reason = 'cancelled', reason[:255]
     doc.save(update_fields=['status', 'cancel_reason'])
-    if doc.kind == 'invoice':
+    if doc.kind == 'invoice' and not lid:
         _acc('on_invoice_cancelled', doc.pk, user)   # v1.67.14: reverse / cancel its journal
     back = 'pi_to_create' if doc.kind == 'pi' else 'to_invoice'
     for o in _items_of(doc):
@@ -535,19 +701,37 @@ def add_payment(doc, amount, date=None, method='transfer', reference='', note=''
     recalc(doc)
     if amount > doc.balance:
         raise BillingError(f'More than the balance ({doc.currency} {doc.balance:,.2f}).', 'amount')
+    lid = ledger_id(doc)
+    if lid:   # v1.106.5 the payment is a receipt in Accounting allocated to the invoice; its number is the reference here
+        j = _ledger_journal(method)
+        rc = _ledger_hook('receive', partner_id=doc.customer.partner_id, doc_id=lid, journal_id=j.pk, amount=amount, date=date or S.local_today(),
+                          method={'cheque': 'transfer', 'other': 'transfer'}.get(method, method), user=user if getattr(user, 'pk', None) else None)
+        note = (f'{reference} – {note}' if reference and note else reference or note or '')
+        reference = rc['number']
     p = BillPayment.objects.create(document=doc, amount=amount, date=date or S.local_today(), method=method if method in dict(
         BillPayment._meta.get_field('method').choices) else 'other', reference=(reference or '')[:100], note=(note or '')[:255],
         created_by=user if getattr(user, 'pk', None) else None)
     recalc(doc)
     _refresh_items(doc, user)
-    _acc('on_payment', p.pk)   # v1.67.14 (billing connectors)
+    if not lid:
+        _acc('on_payment', p.pk)   # v1.67.14 (billing connectors)
     return p
 
 
 @transaction.atomic
 def delete_payment(p, user=None):
     doc = p.document
-    _acc('on_payment_deleted', p.pk, user)   # v1.67.14: reverse / cancel its journal (runs after the commit)
+    if ledger_id(doc):   # v1.106.5 its Accounting receipt is reversed
+        from django.apps import apps as A
+        from ZeoLedger import services as LS
+        rp = A.get_model('ZeoLedger', 'Payment').objects.filter(number=p.reference).first() if p.reference else None
+        if rp is not None and rp.status in ('posted', 'pdc', 'cleared'):
+            try:
+                LS.reverse_payment(rp, None, user if getattr(user, 'pk', None) else None)
+            except Exception as ex:   # noqa: BLE001
+                raise BillingError(f'Accounting: {getattr(ex, "message", None) or ex}')
+    else:
+        _acc('on_payment_deleted', p.pk, user)   # v1.67.14: reverse / cancel its journal (runs after the commit)
     p.delete()
     recalc(doc)
     _refresh_items(doc, user)
@@ -671,6 +855,9 @@ def _items_qs(request, A):
 
 
 def collections(request, A, q):
+    for doc in BillDocument.objects.filter(kind='invoice', status='issued', sync_ref__startswith='ledger:').order_by('-id')[:200]:   # v1.106.5
+        if doc.balance > 0:
+            sync_from_ledger(doc, getattr(request, 'user', None))
     ms, amc = _items_qs(request, A)
     stage = q.get('stage') or ''
     if q.get('project'):

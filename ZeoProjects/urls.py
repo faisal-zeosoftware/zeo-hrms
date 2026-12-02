@@ -36,6 +36,7 @@ urlpatterns = [
     path('api/masters/<str:kind>/', V.MasterListView.as_view()),
     path('api/masters/<str:kind>/<int:pk>/', V.MasterDetailView.as_view()),
     path('api/customers/', V.CustomerListView.as_view()),
+    path('api/partner-search/', V.PartnerSearchView.as_view()),   # v1.106.5
     path('api/customers/<int:pk>/', V.CustomerDetailView.as_view()),
     path('api/contacts/', V.ContactListView.as_view()),
     path('api/contacts/<int:pk>/', V.ContactDetailView.as_view()),

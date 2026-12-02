@@ -177,7 +177,9 @@ def job_summary(job, docs=None):
             'committed': f['committed'], 'budget': f['budget'], 'eac': f['eac'], 'still_to_invoice': r2(max(D0, dec(f['revised']) - revenue)),
             'to_bill_now': to_bill_now(job), 'open_po': r2(open_po), 'open_mos': sum(1 for x in docs['mos'] if x.status not in ('done', 'closed', 'cancelled')),
             'open_quotations': len(docs['quotations']), 'open_quotation_value': r2(sum((dec(x.net) for x in docs['quotations']), D0)),
-            'inventory_used': r2(inv_used), 'attachments': attachments(job), **{k: v for k, v in b.items() if k not in ('cust', 'supp')}}
+            'inventory_used': r2(inv_used), 'attachments': attachments(job),
+            # v1.106.5 the documents' totals (with VAT, advances …) no longer replace 'invoiced' (the job revenue): the margin was divided by them
+            **{('invoiced_docs' if k == 'invoiced' else k): v for k, v in b.items() if k not in ('cust', 'supp')}}
 
 
 def job_dashboard(job):

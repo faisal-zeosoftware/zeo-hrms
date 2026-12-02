@@ -267,3 +267,31 @@ def upgrade(apply=False):
             c.amc_type = t
             c.save(update_fields=['amc_type'])
     return out
+
+
+# ------------------------------------------------------------------ v1.106.5 the project types of the company's industry
+def main_industry():
+    """the main Projects industry (Projects › Setup › Industry), else the one the company master suggests, else general"""
+    try:
+        from .models import ProjectsIndustry
+        r = ProjectsIndustry.objects.filter(is_main=True).first()
+        if r is not None:
+            return r.code
+    except Exception:   # noqa: BLE001
+        pass
+    try:
+        from django.db import connection
+        from UserManagement.models import company
+        co = company.objects.filter(schema_name=connection.schema_name).first()
+        return FROM_COMPANY.get((getattr(co, 'industry_type', '') or '').upper(), 'general')
+    except Exception:   # noqa: BLE001
+        return 'general'
+
+
+def project_types():
+    """[(value, label)] – IT companies the IT implementation types, the others installation, fit-out, service …"""
+    from .models import GENERAL_PROJECT_TYPES, IT_PROJECT_TYPES, PROJECT_TYPES
+    keys = IT_PROJECT_TYPES if main_industry() == 'it' else GENERAL_PROJECT_TYPES
+    labels = dict(PROJECT_TYPES)
+    return [(k, labels[k]) for k in keys]
+

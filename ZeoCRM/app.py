@@ -237,6 +237,14 @@ def a_move(o, request, f):
     return o
 
 
+def _feat_on(key):   # v1.106.5 a CRM feature (Setup › Features) is on
+    try:
+        from zeo.appkit import features as FT
+        return FT.on(app, key)
+    except Exception:   # noqa: BLE001
+        return True
+
+
 def a_won(o, request, f):
     o.status, o.closed_at = 'won', now()
     o.stage = o.pipeline.stages.filter(is_won=True).order_by('order').first() or o.stage
@@ -244,7 +252,25 @@ def a_won(o, request, f):
     o.save()
     app.event('opportunity', o.pk, 'Won' + (f' – {f.s("note")}' if f.s('note') else ''), request.user)
     app.close_todos('opportunity', o.pk)
+    won_customer(o, getattr(request, 'user', None))
     return o
+
+
+def won_customer(o, user=None):
+    """v1.106.5 a won customer is a customer in Projects too (tickets, AMC, projects) – no typing it again, no second business partner"""
+    try:
+        from ZeoApps.services import is_active
+        if not is_active('projects'):
+            return None
+        pid = getattr(o.account, 'partner_id', None) if o.account_id else None
+        if not pid and o.contact_id and o.contact.partner_id:
+            pid = o.contact.partner.parent_id or o.contact.partner_id
+        from ZeoProjects.services import ensure_customer
+        return ensure_customer(pid, user)
+    except Exception:   # noqa: BLE001
+        import logging
+        logging.getLogger(__name__).exception('Projects customer of a won deal')
+        return None
 
 
 def a_lost(o, request, f):
@@ -396,7 +422,8 @@ app.reg(Reg('opportunity', Opportunity, 'Opportunity', 'Opportunities', 'Sales',
                 Act('lost', 'Lost', a_lost, lambda o, r: is_open(o) and can_work(o, r), style='danger',
                     fields=(('lost_reason', 'Reason', 'opt:lost-reasons', True), ('note', 'Note', 'textarea', False))),
                 Act('reopen', 'Reopen', a_reopen, lambda o, r: o.status != 'open' and app.any(r, *MANAGE), fields=(('note', 'Why', 'text', False),)),
-                Act('service', 'Send to Maintenance', a_service, lambda o, r: linked(app, 'ZeoMaintenance') and can_work(o, r),
+                Act('service', 'Send to Maintenance', a_service, lambda o, r: linked(app, 'ZeoMaintenance') and can_work(o, r)
+                    and (o.pipeline.kind in ('service', 'leasing', 'renewal') or _feat_on('property')),   # v1.106.5 not on a plain sales deal
                     fields=(('title', 'Request', 'text', True), ('description', 'Details', 'textarea', False))),
             ],
             extra=lambda o, r: {'links': {
@@ -653,14 +680,14 @@ def dashboard(request):
              'link': f'r/opportunity?date_field=created_at&from={frm}&to={to}'},
             {'label': 'Late first contact', 'value': late.count(), 'tone': 'bad' if late.exists() else 'ok', 'link': 'r/opportunity?status=open'},
             {'label': 'Activities to do', 'value': acts.count(), 'link': 'r/activity?status=open'},
-            {'label': 'Viewings next 7 days', 'value': views.count(), 'link': 'r/viewing?status=scheduled'},
+            *([{'label': 'Viewings next 7 days', 'value': views.count(), 'link': 'r/viewing?status=scheduled'}] if _feat_on('property') else []),   # v1.106.5
         ],
         'bars': funnel + ([{'title': 'Lost in period – reasons', 'items': [{'label': x['lost_reason__name'] or 'No reason', 'value': x['n']} for x in lost]}] if lost else []),
         'lists': [
             {'title': 'Quotations waiting for approval', 'kind': 'quotation', 'rows': [{'id': q.pk, 'title': f'{q.number} {q.account.name if q.account_id else (q.contact.name if q.contact_id else "")}', 'sub': q.approval_note, 'badge': f'{cur} {float(q.total):,.0f}'} for q in approvals.select_related('account', 'contact')[:10]]} if approvals.exists() else
             {'title': 'Hot leads', 'kind': 'lead', 'rows': [{'id': l.pk, 'title': f'{l.number} {l.name}', 'sub': f'{l.company_name} · {emp_name(l.owner) or "unassigned"}', 'badge': f'score {l.score}'} for l in new_leads.filter(rating='hot').select_related('owner')[:10]]},
             {'title': 'First contact overdue', 'kind': 'opportunity', 'rows': [{'id': o.pk, 'title': f'{o.number} {o.title}', 'sub': f'{o.contact.name} · {emp_name(o.owner) or "unassigned"}', 'badge': 'late'} for o in late.select_related('contact', 'owner')[:10]]},
-            {'title': 'Upcoming viewings', 'kind': 'viewing', 'rows': [{'id': v.pk, 'title': f'{v.number} {v.opportunity.contact.name}', 'sub': local(v.scheduled_at).strftime('%d/%m/%Y, %H:%M'), 'badge': emp_name(v.agent)} for v in views.select_related('opportunity__contact', 'agent').order_by('scheduled_at')[:10]]},
+            *([{'title': 'Upcoming viewings', 'kind': 'viewing', 'rows': [{'id': v.pk, 'title': f'{v.number} {v.opportunity.contact.name}', 'sub': local(v.scheduled_at).strftime('%d/%m/%Y, %H:%M'), 'badge': emp_name(v.agent)} for v in views.select_related('opportunity__contact', 'agent').order_by('scheduled_at')[:10]]}] if _feat_on('property') else []),
         ],
     }
 
@@ -738,7 +765,8 @@ app.features = [
                                                        'payment_term', 'term_line', 'price_book', 'price_item'),
        in_use=_used(app, 'quotation', 'sales_order')),
     _F('property', 'Property deals', 'Selling', 'Viewings, offers and listings; the unit, budget and bedrooms on leads and opportunities.',
-       regs=('viewing', 'offer', 'listing'), fields={'lead': ('interest_kind', 'unit_id', 'budget_max', 'bedrooms'), 'opportunity': ('unit_id', 'listing', 'budget_max', 'bedrooms'),
+       regs=('viewing', 'offer', 'listing'), fields={'lead': ('interest_kind', 'unit_id', 'budget_max', 'bedrooms', 'area'),   # v1.106.5 + community / building
+                                                    'opportunity': ('unit_id', 'listing', 'budget_max', 'bedrooms'),
                                                     'contact': ('property_party_id',)},
        in_use=_used(app, 'viewing', 'offer', 'listing')),
     _F('territories', 'Territories, lead scoring and assignment', 'Pipeline', 'Territories with their managers, score rules that rate the leads, '

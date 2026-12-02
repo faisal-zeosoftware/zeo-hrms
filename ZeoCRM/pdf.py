@@ -27,6 +27,18 @@ def _profile():
         return None
 
 
+def _name_of(x):
+    """a master (country / state) or a text → its name"""
+    if not x:
+        return ''
+    if isinstance(x, str):
+        return x
+    for k in ('country_name', 'state_name', 'name'):
+        if getattr(x, k, None):
+            return str(getattr(x, k))
+    return str(x)
+
+
 def _img(f):
     try:
         if f and f.name and os.path.exists(f.path):
@@ -68,7 +80,10 @@ def build(doc, kind, app):
     name = getattr(prof, 'legal_name', '') or getattr(comp, 'name', '') or 'Company'
     logo = _img(getattr(comp, 'logo', None))
     head_left = [P(name, 14, True)]
-    for line in ((getattr(prof, 'po_box', '') and f'P.O. Box {prof.po_box}'), getattr(prof, 'phone', ''), getattr(prof, 'email', ''), getattr(prof, 'website', ''),
+    # v1.106.5 the company's address (only the TRN showed when the Company profile had no contact details)
+    addr = ', '.join(x for x in (getattr(comp, 'address_line1', ''), getattr(comp, 'address_line2', '')) if x)
+    place = ', '.join(x for x in (getattr(comp, 'city', ''), _name_of(getattr(comp, 'state', None)), _name_of(getattr(comp, 'country', None))) if x)
+    for line in (addr, place, (getattr(prof, 'po_box', '') and f'P.O. Box {prof.po_box}'), getattr(prof, 'phone', ''), getattr(prof, 'email', ''), getattr(prof, 'website', ''),
                  (getattr(prof, 'tax_id', '') and f'TRN {prof.tax_id}')):
         if line:
             head_left.append(P(line, 8.5, color='#5b6170'))
@@ -85,18 +100,19 @@ def build(doc, kind, app):
     cl = [P('To', 8, color='#5b6170'), P(cust, 11, True)]
     if doc.account_id:
         a = doc.account
-        for line in (a.legal_name if a.legal_name and a.legal_name != a.name else '', a.billing_address, ' '.join(x for x in (a.city, a.country) if x), (a.tax_id and f'TRN {a.tax_id}')):
+        for line in (a.legal_name if a.legal_name and a.legal_name != a.name else '', a.billing_address, ', '.join(x for x in (a.city, a.country) if x), (a.tax_id and f'TRN {a.tax_id}')):
             if line:
                 cl.append(P(line, 9))
     if doc.contact_id:
         c = doc.contact
         cl.append(P(f'Attn: {c.name}' + (f' · {c.job_title}' if c.job_title else ''), 9))
         cl.append(P(' · '.join(x for x in (c.email, c.phone) if x), 8.5, color='#5b6170'))
-    meta = [('Date', str(doc.date)), ('Currency', doc.currency)]
+    dt = lambda v: v.strftime('%d/%m/%Y') if v else ''   # noqa: E731   v1.106.5 dd/mm/yyyy (was 2026-11-30)
+    meta = [('Date', dt(doc.date)), ('Currency', doc.currency)]
     if isinstance(doc, Quotation):
-        meta += [('Valid until', str(doc.valid_until or '')), ('Revision', str(doc.revision))]
+        meta += [('Valid until', dt(doc.valid_until)), ('Revision', str(doc.revision))]
     else:
-        meta += [('Delivery', str(doc.delivery_date or '')), ('Quotation', doc.quotation.number if doc.quotation_id else '')]
+        meta += [('Delivery', dt(doc.delivery_date)), ('Quotation', doc.quotation.number if doc.quotation_id else '')]
     meta += [('Your ref.', doc.reference), ('Payment', doc.payment_term.name if doc.payment_term_id else ''), ('Sales', emp_name(doc.owner))]
     mt = Table([[P(k, 8, color='#5b6170'), P(v, 9)] for k, v in meta if v], colWidths=[22 * mm, 48 * mm])
     mt.setStyle(TableStyle([('VALIGN', (0, 0), (-1, -1), 'TOP'), ('TOPPADDING', (0, 0), (-1, -1), 1), ('BOTTOMPADDING', (0, 0), (-1, -1), 1)]))

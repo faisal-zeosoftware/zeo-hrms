@@ -134,14 +134,14 @@ def approve(r, by=None, note=''):
         acc.save(update_fields=['state', 'trial_ends'])
         AppLicence.objects.filter(account=acc, trial=True).update(valid_until=acc.trial_ends)
         job, schema = S.start_company(acc, p.get('name') or acc.name, p.get('industry') or 'OTH', p.get('apps') or [], acc.owner,
-                                      country_id=p.get('country_id'), signup=True)
+                                      country_id=p.get('country_id'), signup=True, sample=p.get('sample') or '')
         r.result = schema
     elif r.kind == 'company':
         ok, extra, msg = S.check_company_add(acc, admin=True)
         if not ok:
             raise S.LimitError(msg)
         job, schema = S.start_company(acc, p.get('name'), p.get('industry') or 'OTH', p.get('apps') or [], user, extra=extra,
-                                      country_id=p.get('country_id'), db=p.get('db') or '')
+                                      country_id=p.get('country_id'), db=p.get('db') or '', sample=p.get('sample') or '')
         r.result = schema
     elif r.kind == 'database':
         from . import owndb

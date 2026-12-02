@@ -186,7 +186,16 @@ def overview(request):
     cards = []
     F = lambda d: _date(2000, 1, 1) if d == 'lo' else _date(2099, 12, 31)   # noqa: E731
 
+    try:   # v1.106.7 the cards of features switched off in Settings › Features of HRMS are left out (Recruitment, Performance …)
+        from ZeoApps.hrfeatures import state as _hf_state
+        _hf = _hf_state()
+    except Exception:   # noqa: BLE001
+        _hf = {}
+    _card_feat = {'recruitment': 'recruitment', 'performance': 'performance', 'learning': 'learning', 'assets': 'hr_assets'}
+
     def card(key, title, icon, route, kpis, items=None, note='', timed=True, app=None, default_period=None, empty=None, see=None, subtitle=''):
+        if _hf.get(_card_feat.get(key, ''), True) is False:
+            return
         cards.append({'key': key, 'title': title, 'icon': icon, 'route': route if route.startswith('/') else M_ + route,
                       'app': (M_ + app) if app else None, 'kpis': kpis, 'items': items or [], 'note': note, 'timed': timed,
                       'default_period': default_period, 'empty': empty, 'see': see, 'subtitle': subtitle,

@@ -1042,7 +1042,8 @@ def s_payroll():
             chk('components', SC.objects.exists(), 'Add the salary components (Basic, Housing, Transport …).', MS + 'salary-options/salary'),
             chk('paystructure', not no_ps, tr('No pay structure for: {0} – the default rules apply.', ', '.join(no_ps)), MS + 'salary-options/pay-structure', 'warn'),
             chk('employer', getattr(c, 'employer_unique_id', '') or pk not in ('AE', 'QA', 'OM', 'BH'), 'Enter the employer ID of the bank file (step 2).', None),
-            chk('salaries', no_struct == 0, tr('{0} employees have no salary yet.', no_struct), MS + 'salary-options/salary-structure', 'warn'),
+            chk('salaries', no_struct == 0, tr('1 employee has no salary yet.') if no_struct == 1 else tr('{0} employees have no salary yet.', no_struct),
+                MS + 'salary-options/employee-salary', 'warn'),   # v1.106.7 singular; the employees' salaries (it opened the salary templates)
             # v1.62.2 (item 41): the same contribution in a pension formula component and a statutory scheme
             chk('statutory_duplicate', not _v1622_dup(), tr('{0} takes the same contribution as the statutory scheme {1} – payroll deducts it once, '
                                                            'by the statutory scheme. Switch {0} off.', *(_v1622_dup() or ['', ''])[:2]),
@@ -1411,7 +1412,8 @@ def s_employees():
             chk('employees', n, 'Import the employees.', MS + 'sub-sidebar/employee-master'),
             chk('category', no_cat == 0, tr('{0} employees have no category.', no_cat), MS + 'sub-sidebar/employee-master'),
             chk('manager', no_mgr == 0, tr('{0} employees have no reporting manager.', no_mgr), MS + 'sub-sidebar/employee-master', 'warn'),
-            chk('iban', not payroll_on() or iban == 0, tr('{0} employees without IBAN.', iban), MS + 'sub-sidebar/employee-master', 'warn'),
+            chk('iban', not payroll_on() or iban == 0, tr('1 employee without IBAN.') if iban == 1 else tr('{0} employees without IBAN.', iban),
+                MS + 'sub-sidebar/employee-master', 'warn'),   # v1.106.7 singular
             chk('paid_up_to', not payroll_on() or (s and s.paid_up_to) or 'paid_none' in (guide().policies or {}),
                 'Set "Salary paid up to" – or save it empty when no salary was paid before ZEO.', None, 'warn'),
         ],

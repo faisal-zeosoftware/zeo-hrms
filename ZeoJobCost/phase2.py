@@ -450,7 +450,7 @@ def poc(job, period_to, method='cost'):
     """the figures of a revenue run (nothing is posted)"""
     rev_contract = dec(job.revised_base)   # v1.96.0 in the company currency
     cost = dec(job.entries.filter(kind__in=('actual', 'opening', 'provisional'), date__lte=period_to).aggregate(s=Sum('amount'))['s'])
-    f = S.figures(job)
+    f = S.figures(job, on=period_to)   # v1.106.5 the forecast as it stood at the end of the period (not today's)
     eac = max(dec(f['eac']), cost)
     billed = dec(job.entries.filter(kind='revenue', date__lte=period_to).aggregate(s=Sum('amount'))['s'])
     if job.completed_contract:
@@ -464,7 +464,10 @@ def poc(job, period_to, method='cost'):
     rev = r2(rev_contract * pct / 100)
     prev = job.revenue_runs.filter(status='posted', period_to__lt=period_to).order_by('-period_to', '-id').first()
     prev_rev = dec(prev.revenue_to_date) if prev else D0
-    loss = r2(max(D0, eac - rev_contract))
+    # v1.106.5 IAS 37 / IFRS 15: the whole expected loss shows at once – the provision is the part of it NOT already in the P&L through the
+    # revenue recognised and the cost incurred (before, the full loss was provided on top, so a loss contract showed more than its loss)
+    expected = max(D0, eac - rev_contract)
+    loss = r2(max(D0, expected + rev - cost)) if expected else D0
     prev_loss = dec(prev.loss_provision) if prev else D0
     return {'contract': r2(rev_contract), 'cost_to_date': r2(cost), 'eac': r2(eac), 'pct_complete': pct, 'revenue_to_date': rev, 'previous_revenue': prev_rev,
             'revenue_this': rev - prev_rev, 'billed_to_date': r2(billed), 'over_under': r2(billed - rev), 'loss_provision': loss,

@@ -1200,6 +1200,11 @@ def _get_formula_variables(employee, start_date=None, end_date=None):
         variables["sales_commission_amount"] = sales_commission_amount(employee, start_date, end_date)
     except Exception:
         variables["sales_commission_amount"] = Decimal("0.00")
+    try:   # v1.106.5: + approved CRM commissions (CRM › Commissions) not paid yet – one variable for both apps
+        from ZeoCRM.payroll import crm_commission_amount
+        variables["sales_commission_amount"] = variables["sales_commission_amount"] + crm_commission_amount(employee, start_date, end_date)
+    except Exception:
+        pass
 
     # v1.12.0: asset damage / loss recovery instalments due (component formula: asset_recovery_amount)
     try:
@@ -3578,6 +3583,11 @@ def restore_consumed_items(payslip):
     try:   # v1.89.0 (#199): commission statements the payslip paid are payable again
         from ZeoSales.commission import give_back_payslip as _v1890_comm_back
         out["commissions"] = _v1890_comm_back(payslip)
+    except (ImportError, LookupError):
+        pass
+    try:   # v1.106.5: CRM commissions the payslip paid are payable again
+        from ZeoCRM.payroll import give_back_payslip as _v11065_crm_back
+        out["crm_commissions"] = _v11065_crm_back(payslip)
     except (ImportError, LookupError):
         pass
     if used.get("advances"):

@@ -119,17 +119,28 @@ def default_bom(product, on=None):
             .filter(Q(valid_to__isnull=True) | Q(valid_to__gte=on)).order_by('-is_default', '-id').first())
 
 
+def bom_ops(bom):
+    """v1.106.5 the operations of a bill: its own, else those of its routing (shared by several bills)"""
+    from .models import BomOperation
+    if bom is None:
+        return BomOperation.objects.none()
+    own = bom.operations.all()
+    if bom.routing_id and not own.exists():
+        return BomOperation.objects.filter(routing_id=bom.routing_id)
+    return own
+
+
 def bom_yield(bom):
     """v1.83.4.1: the expected yield of a batch – the batch yield × the yield of each step (rolled throughput yield)"""
     y = Decimal(bom.yield_pct or 100) / 100
-    for op in bom.operations.all():
+    for op in bom_ops(bom):
         y *= Decimal(op.yield_pct or 100) / 100
     return y if y > 0 else Decimal(1)
 
 
 def rty(bom):
     y = Decimal(1)
-    for op in bom.operations.all():
+    for op in bom_ops(bom):
         y *= Decimal(op.yield_pct or 100) / 100
     return y
 
@@ -190,7 +201,7 @@ def batch_cost(bom, depth=0):
         c = rollup(sub, depth + 1)['unit'] if made else unit_cost(ln.component)
         mat += Decimal(ln.qty) * (1 + Decimal(ln.scrap) / 100) * c
     lab = ovh = D0
-    for op in bom.operations.select_related('work_centre', 'machine'):
+    for op in bom_ops(bom).select_related('work_centre', 'machine'):
         a, b = op_cost(op, Decimal(op.setup_min) + Decimal(op.run_min) * per)
         lab += a
         ovh += b
@@ -283,7 +294,7 @@ def explode_lines(bom, qty, depth=0, codes=None):
 def explode(bom, qty):
     mats = [(c, q) for c, q, _ in explode_lines(bom, qty)]
     started = Decimal(qty) / bom_yield(bom)
-    ops = [(op, r2(Decimal(op.setup_min) + Decimal(op.run_min) * started)) for op in bom.operations.select_related('work_centre', 'machine', 'tool')]
+    ops = [(op, r2(Decimal(op.setup_min) + Decimal(op.run_min) * started)) for op in bom_ops(bom).select_related('work_centre', 'machine', 'tool')]
     return mats, ops
 
 
@@ -748,17 +759,26 @@ def wip(o):
 
 
 @transaction.atomic
-def close(o, on=None, user=None):
-    """what is left in work in progress for the order goes to the production variance (Dr variance, Cr WIP – or the other way)"""
+def close(o, on=None, user=None, return_unused=False):
+    """what is left in work in progress for the order goes to the production variance (Dr variance, Cr WIP – or the other way);
+    v1.106.5: the unused components may come back to stock first; with the actual-cost switch the normal variance of the output still in
+    stock goes into its stock value"""
     must(o.status in ('done', 'in_progress'), 'Only a done order (or one in progress) is closed.')
-    must(Decimal(o.done_qty) > 0 or Decimal(o.scrap_qty) > 0, 'Report the output first.')
+    must(Decimal(o.done_qty) > 0 or Decimal(o.scrap_qty) > 0, 'Report the output first (an order with nothing made is stopped instead).')
     from . import floor as FL   # v1.97.0 the final quality check stops the closing until it has passed
     bl = FL.blocking_open(o)
     must(not bl, f'The quality check {", ".join(x.number for x in bl[:3])} of the output must pass first.')
     on = on or today()
+    from . import gaps3 as G3
+    if return_unused and any(G3.unused(o, m, True) > 0 for m in o.materials.all()):
+        G3.return_materials(o, None, on, user, finished=True, note='Unused components back to stock at closing')
+        o.refresh_from_db()
     v = wip(o)
     from . import gaps as G   # v1.96.0 (#248) the variance by type, each on its own account
     parts = G.split_variance(o, v)
+    to_stock, stock_doc = D0, ''
+    if not _inv_periodic() and ledger_on():
+        to_stock, stock_doc, parts = G3.variance_to_stock(o, v, parts, on, user)
     doc = ''
     if _inv_periodic() and ledger_on():
         # v1.105.3 periodic inventory: the materials and the output made no journals (the closing stock JV values the stock), so the
@@ -766,7 +786,7 @@ def close(o, on=None, user=None):
         # it, to the change in inventory the closing stock JV also uses. Before: the variance was booked against WIP that held nothing
         # of the materials, and WIP kept the difference for ever.
         doc = _clear_wip_periodic(o, on, user)
-    elif v and ledger_on():
+    elif v - to_stock and ledger_on():
         from ZeoLedger import services as LS
         from ZeoLedger.models import Journal
         ensure_setup()
@@ -774,14 +794,15 @@ def close(o, on=None, user=None):
         lines = G.variance_lines(o, parts)
         _pdims(lines, o)
         doc = LS.make_entry(j, on, lines, narration=f'{o.number} production variance', reference=o.number, source='outbox', source_ref=f'mfg:{o.number}', user=user).number
-    o.variance = v
+    o.variance = r2(v - to_stock)   # v1.106.5 what went to the variance accounts (the rest is in the stock value)
     o.variances = {k: float(x) for k, x in parts.items()}
     o.status = 'closed'
     o.save(update_fields=['variance', 'variances', 'status'])
     from .models import VARIANCE_TYPES
     lab = dict(VARIANCE_TYPES)
-    Movement.objects.create(order=o, kind='close', date=on, value=v, document=doc, created_by=user,
-                            note=('Production variance: ' + '; '.join(f'{lab.get(k, k).lower()} {x:,.2f}' for k, x in parts.items()))[:200])
+    Movement.objects.create(order=o, kind='close', date=on, value=v, document=doc or stock_doc, created_by=user,
+                            note=((f'Into the stock value {to_stock:,.2f} ({stock_doc}); ' if to_stock else '')
+                                  + 'Production variance: ' + '; '.join(f'{lab.get(k, k).lower()} {x:,.2f}' for k, x in parts.items()))[:200])
     return v
 
 
@@ -908,6 +929,28 @@ def apply_plan(p, user=None):
 
 # ------------------------------------------------------------------ v1.83.4.1 engineering changes, machines, OEE
 @transaction.atomic
+def _clone(obj, **over):
+    """a copy of a row with every field (v1.106.5: the copies of 1.83 – 1.97 named the fields one by one and lost those added later –
+    the variant rules, process losses, routing details, subcontractor, instructions and clean-up); `over` by column name (bom_id=…)"""
+    data = {f.attname: getattr(obj, f.attname) for f in obj._meta.concrete_fields if not f.primary_key}
+    data.update(over)
+    return type(obj).objects.create(**data)
+
+
+def copy_bom_parts(b, nb):
+    """the components (with their substitutes), the operations (with their steps) and the outputs of one bill into another"""
+    for ln in b.lines.all():
+        nl = _clone(ln, bom_id=nb.pk)
+        for sb in ln.substitutes.all():
+            _clone(sb, line_id=nl.pk)
+    for op in b.operations.all():
+        no = _clone(op, bom_id=nb.pk, routing_id=None)
+        for stp in op.steps.all():
+            _clone(stp, operation_id=no.pk)
+    for x in b.outputs.all():
+        _clone(x, bom_id=nb.pk)
+
+
 def eco_prepare(e, user=None):
     """a new draft version of the bill to change (copied with its components, substitutes, operations and outputs)"""
     from .models import BomLine, BomOperation, BomOutput, BomSubstitute
@@ -915,17 +958,10 @@ def eco_prepare(e, user=None):
     must(e.new_bom_id is None, f'The new version is {e.new_bom} already.')
     b = e.bom
     nb = Bom.objects.create(product=b.product, qty=b.qty, version=f'{e.number}', is_default=False, is_active=True, note=b.note, code=app().next_number('bom', 'BOM'),
-                            kind=b.kind, status='draft', yield_pct=b.yield_pct, cost_split=b.cost_split, main_share=b.main_share, main_weight=b.main_weight)
-    for ln in b.lines.all():
-        nl = BomLine.objects.create(bom=nb, component=ln.component, qty=ln.qty, scrap=ln.scrap, note=ln.note, potency=ln.potency)
-        for sb in ln.substitutes.all():
-            BomSubstitute.objects.create(line=nl, product=sb.product, ratio=sb.ratio, priority=sb.priority, note=sb.note)
-    for op in b.operations.all():
-        BomOperation.objects.create(bom=nb, seq=op.seq, name=op.name, work_centre=op.work_centre, setup_min=op.setup_min, run_min=op.run_min, code=op.code,
-                                    yield_pct=op.yield_pct, machine=op.machine, tool=op.tool, tool_cycles=op.tool_cycles)
-    for x in b.outputs.all():
-        BomOutput.objects.create(bom=nb, product=x.product, name=x.name, kind=x.kind, qty=x.qty, share=x.share, weight=x.weight, price=x.price,
-                                 by_method=x.by_method, value=x.value, cost_to_sell=x.cost_to_sell)
+                            kind=b.kind, status='draft', yield_pct=b.yield_pct, cost_split=b.cost_split, main_share=b.main_share, main_weight=b.main_weight,
+                            routing=b.routing, yield_tolerance=b.yield_tolerance, secret=b.secret, secret_codes=b.secret_codes)
+    nb.secret_users.set(b.secret_users.all())
+    copy_bom_parts(b, nb)
     e.new_bom = nb
     e.save(update_fields=['new_bom'])
     return nb
@@ -1086,7 +1122,7 @@ def item_policy(product):
         ip = ItemPlan(product=product, make_or_buy='make' if b is not None else 'buy', lead_days=int(getattr(product, 'lead_time_days', 0) or 0))
     if not ip.lead_days:
         if ip.make_or_buy == 'make' and b is not None:
-            mins = sum((Decimal(op.setup_min) + Decimal(op.run_min) * Decimal(b.qty) for op in b.operations.all()), D0)
+            mins = sum((Decimal(op.setup_min) + Decimal(op.run_min) * Decimal(b.qty) for op in bom_ops(b)), D0)
             ip.lead_days = max(1, int((mins / 60 / 8).to_integral_value(rounding='ROUND_CEILING')))
         else:
             ip.lead_days = int(getattr(product, 'lead_time_days', 0) or 0)

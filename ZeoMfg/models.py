@@ -68,6 +68,9 @@ class MfgSettings(AppSettingsBase):
     qc_block = models.BooleanField('open quality checks stop the operation / the order from being finished', default=True)
     pin_tries = models.PositiveSmallIntegerField('shop floor: wrong PINs before the operator is locked', default=5)
     plan_week_hours = models.DecimalField('resource planning: hours a week when the employee has none', max_digits=6, decimal_places=2, default=48)
+    # v1.106.5 actual cost: at closing, the normal production variance of what is still in stock goes into the stock value of the made item
+    # (FIFO / average items; the scrap variance and standard-cost items stay in the variance accounts)
+    variance_to_stock = models.BooleanField('actual cost: the variance of the output still in stock goes into its stock value (FIFO / average items)', default=False)
 
     class Meta:   # v1.80.4 the roles' rights (as Inventory) – before, the role groups had no rights and only administrators could use the app
         permissions = [(k, f'Manufacturing role: {v}') for k, v in ROLES]
@@ -199,6 +202,20 @@ class Tool(models.Model):
         return f'{self.code} {self.name}'
 
 
+class Routing(models.Model):
+    """v1.106.5 the operations shared by several bills of materials (a bill with no operations of its own uses its routing's)"""
+    code = models.CharField(max_length=30, unique=True)
+    name = models.CharField(max_length=120)
+    note = models.TextField(blank=True)
+    is_active = models.BooleanField(default=True)
+
+    class Meta:
+        ordering = ['code']
+
+    def __str__(self):
+        return f'{self.code} {self.name}'.strip()
+
+
 class Bom(models.Model):
     """the recipe of a made item: components per batch and the operations on the work centres"""
     code = models.CharField(max_length=30, blank=True)
@@ -223,6 +240,8 @@ class Bom(models.Model):
     secret_users = models.ManyToManyField(USER, blank=True, related_name='+', verbose_name='who may see the formula')
     secret_codes = models.BooleanField('pick lists show item codes, not names', default=False)
     yield_tolerance = models.DecimalField('yield tolerance (± % points; 0: no check)', max_digits=6, decimal_places=2, default=0)   # v1.96.0 (#255)
+    routing = models.ForeignKey(Routing, null=True, blank=True, on_delete=models.PROTECT, related_name='boms',
+                                verbose_name='routing (when the bill has no operations of its own)')   # v1.106.5
 
     class Meta:
         ordering = ['product', '-is_default', 'code']
@@ -242,6 +261,9 @@ class BomLine(models.Model):
     only_if = models.CharField('only for the variants with', max_length=120, blank=True, help_text='e.g. COLOUR=RED or SIZE=L,XL (attribute code = value codes)')
     match_variant = models.BooleanField('the variant of this component with the same size / colour', default=False)
     loss_category = models.ForeignKey('LossCategory', null=True, blank=True, on_delete=models.SET_NULL, related_name='+', verbose_name='process loss')   # (#255)
+    # v1.106.5 the quantity in another unit (250 g of an item kept in kg): the quantity per batch is worked out in the item's stock unit
+    unit = models.ForeignKey('ZeoMasters.UOM', null=True, blank=True, on_delete=models.PROTECT, related_name='+', verbose_name='unit (empty: the item\'s stock unit)')
+    unit_qty = models.DecimalField('quantity in that unit', default=0, **QTY)
 
     class Meta:
         ordering = ['bom', 'id']
@@ -279,7 +301,8 @@ class BomOutput(models.Model):
 
 
 class BomOperation(models.Model):
-    bom = models.ForeignKey(Bom, on_delete=models.CASCADE, related_name='operations', verbose_name='bill of materials')
+    bom = models.ForeignKey(Bom, null=True, blank=True, on_delete=models.CASCADE, related_name='operations', verbose_name='bill of materials')
+    routing = models.ForeignKey(Routing, null=True, blank=True, on_delete=models.CASCADE, related_name='operations')   # v1.106.5 or of a shared routing
     seq = models.PositiveSmallIntegerField('step', default=10)
     name = models.CharField(max_length=80)
     work_centre = models.ForeignKey(WorkCentre, on_delete=models.PROTECT, related_name='+')

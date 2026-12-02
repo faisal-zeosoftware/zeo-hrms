@@ -6,7 +6,7 @@ from decimal import Decimal
 
 from django.db.models import Max, Q, Sum
 
-from zeo.appkit.engine import Act, App, AppError, Reg, d, in_branches, today
+from zeo.appkit.engine import Act, App, AppError, Reg, d, in_branches, line_map, today
 
 from . import services as S
 from .models import (KitComponent, Requisition, RequisitionLine, LotRecord, Attribute, AttributeValue, CategoryAttribute, ConsignmentPrice, ConsignmentSettlement, ItemAttribute, TemplateAxis, Variant, VariantTemplate, CountPlan, ItemLink, LINK_KINDS, PackingRule, Tag, ReorderRule, ACCOUNT_ROLES, CATEGORY_ROLES, PROD_ROLES, SET_ROLES, CategoryAccounts, METHODS, ROLES, AccountSet, Bin, ClosingJV, InvEvent, InvFile, InvSequence, InvSettings, ItemSetting, ItemUnit, LandedCharge, UnitSetting,
@@ -337,9 +337,25 @@ def a_scan(o, request, f):
                        f'{ln.uom.code if ln.uom_id else ""} on the line.', 'line': ln.pk}
 
 
+def transit_rows(o):
+    """v1.106.6 the line table of Receive / Close short: each line with what is still in transit"""
+    return [{'line': r['line'], 'item': r['item'] + (f' ({r["lot"]})' if r['lot'] else ''), 'shipped': float(r['shipped']), 'received': float(r['received']),
+             'left': float(r['left']), 'qty': float(r['left'])} for r in S.shipment_left(o)]
+
+
+TRANSIT_COLS = [('item', 'Item', 'ro'), ('shipped', 'Shipped', 'ro'), ('received', 'Received', 'ro'), ('left', 'In transit', 'ro'), ('qty', 'Quantity now', 'number')]
+
+
+def _transit_qtys(f):
+    q = line_map(f, 'qtys')
+    if q is not None and not q:
+        raise AppError('Enter the quantity now on at least one line.', 'qtys')
+    return q
+
+
 def a_receive(o, request, f):
     left = S.shipment_left(o)
-    qtys = f.j('qtys') if f.has('qtys') else None
+    qtys = _transit_qtys(f)
     if not qtys:
         qtys = {r['line']: r['left'] for r in left if r['left'] > 0}   # all that is in transit
     a = run(lambda: S.receive_transfer(o, qtys, f.dt('date') or today(), request.user))
@@ -348,7 +364,7 @@ def a_receive(o, request, f):
 
 
 def a_short(o, request, f):
-    qtys = f.j('qtys') if f.has('qtys') else None
+    qtys = _transit_qtys(f)
     if not qtys:
         qtys = {r['line']: r['left'] for r in S.shipment_left(o) if r['left'] > 0}
     a = run(lambda: S.close_short(o, qtys, f.dt('date') or today(), request.user, f.s('note')))
@@ -1003,10 +1019,10 @@ R(Reg('doc', StockDoc, 'Stock document', 'Stock documents', 'Stock',
                    fields=(('template', 'Item with variants', 'opt:templates', True), ('grid', 'Quantities (RED/L=5; BLUE/M=2)', 'text', True))),
                Act('scan', 'Scan', a_scan, when(('draft',), *STORE), fields=(('code', 'Barcode / QR / lot / serial / bin', 'text', True), ('qty', 'Quantity', 'decimal', False))),
                Act('receive', 'Receive', a_receive, lambda o, r: o.kind == 'transfer' and o.two_step and o.status == 'posted' and o.transit_status in ('transit', 'partly')
-                   and app.any(r, *STORE), style='primary', fields=(('date', 'Received on', 'date', False), ('qtys', 'Quantities by line {line id: qty} (empty: all)', 'json', False))),
+                   and app.any(r, *STORE), style='primary', fields=(('date', 'Received on', 'date', False), ('qtys', 'Lines received', 'json', False)), tables={'qtys': (TRANSIT_COLS, transit_rows)}),
                Act('short', 'Close short / damaged', a_short, lambda o, r: o.kind == 'transfer' and o.two_step and o.status == 'posted'
                    and o.transit_status in ('transit', 'partly') and app.any(r, 'inv_manager'), style='danger',
-                   fields=(('note', 'What happened', 'text', True), ('qtys', 'Quantities by line (empty: all still in transit)', 'json', False))),
+                   fields=(('note', 'What happened', 'text', True), ('qtys', 'Lines short / damaged', 'json', False)), tables={'qtys': (TRANSIT_COLS, transit_rows)}),
                Act('dispatch', 'Out for delivery', a_dispatch, lambda o, r: o.kind in ('delivery', 'dropship') and o.status == 'posted' and o.delivery_status in ('', 'ready')
                    and app.any(r, *STORE), fields=(('driver', 'Driver', 'text', False), ('vehicle', 'Vehicle', 'text', False))),
                Act('deliver', 'Proof of delivery', a_deliver, lambda o, r: o.kind in ('delivery', 'dropship') and o.status == 'posted' and app.any(r, *STORE),
@@ -1640,7 +1656,9 @@ def h_post_doc(*, kind, warehouse_id, lines, date=None, partner_id=None, referen
         StockDocLine.objects.create(doc=doc, product_id=x['product_id'], qty=Decimal(str(x.get('qty') or 0)), uom_id=x.get('uom_id'),   # v1.86.0 the row's unit
                                     unit_cost=Decimal(str(x['unit_cost'])) if x.get('unit_cost') not in (None, '') else None,
                                     counted_qty=x.get('counted_qty'), lot=x.get('lot') or '', serial=x.get('serial') or '', expiry=x.get('expiry'),
-                                    bin_id=x.get('bin_id'), to_bin_id=x.get('to_bin_id'))   # v1.96.0 (#249) picking to the line bin and put-away
+                                    bin_id=x.get('bin_id'), to_bin_id=x.get('to_bin_id'),   # v1.96.0 (#249) picking to the line bin and put-away
+                                    adj_type=x.get('adj_type') or '',   # v1.106.5 a cost-only line (Manufacturing: the variance into the stock value)
+                                    cost_amount=Decimal(str(x['cost_amount'])) if x.get('cost_amount') not in (None, '') else None)
     S.post(doc, user)
     doc.refresh_from_db()
     return {'id': doc.pk, 'number': doc.number, 'value': float(doc.total_value), 'lines': [float(ln.value) for ln in doc.lines.all()]}

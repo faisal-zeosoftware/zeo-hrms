@@ -932,7 +932,9 @@ class CommissionPlan(PackItem):
     code = models.CharField(max_length=20, unique=True)
     name = models.CharField(max_length=100)
     basis = models.CharField(max_length=12, default='won_value', choices=(('won_value', 'Won opportunity value'), ('order_value', 'Sales order value (net)'),
-                                                                         ('accepted', 'Accepted quotation value (net)')))
+                                                                         ('accepted', 'Accepted quotation value (net)'),
+                                                                         # v1.106.5 the Sales app's invoices of the CRM deals
+                                                                         ('invoiced', 'Invoiced in Sales (net)'), ('collected', 'Invoiced and paid (net)')))
     rate = models.DecimalField('rate %', max_digits=6, decimal_places=3, default=0)
     agent = models.ForeignKey(EMP, **BRN, verbose_name='only for agent', related_name='+')
     territory = models.ForeignKey(Territory, **BR, verbose_name='only for territory')

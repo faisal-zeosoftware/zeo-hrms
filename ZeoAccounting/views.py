@@ -114,7 +114,8 @@ class SettingsView(Base):
 
     def get(self, request):
         st = S.settings()
-        return Response({**setting_dict(st), **self.rights(), 'choices': {
+        return Response({**setting_dict(st), **self.rights(), 'zeo_books': S.zeo_books(),   # v1.106.7 journals are posted into ZEO Accounting
+                         'choices': {
             'connector': AccountingSettings._meta.get_field('connector').choices,
             'department_mode': AccountingSettings._meta.get_field('department_mode').choices,
             'employee_mode': AccountingSettings._meta.get_field('employee_mode').choices,

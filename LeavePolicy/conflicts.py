@@ -162,7 +162,11 @@ def check(emp, lt, start, end, half=False, exclude_id=None, created_by_id=None, 
     near = sorted(d for d in (start - timedelta(days=1), end + timedelta(days=1)) if d in hol)
     if near:
         warnings.append({'code': 'holiday', 'level': 'info', 'text': tr('Next to the public holiday on {0}.', ', '.join(f'{d:%d/%m/%Y}' for d in near))})
-    return {'days': days, 'errors': errors, 'warnings': warnings}
+    try:   # v1.106.7 the balance now, shown on the HR leave form with the days before saving
+        bal = round(float(E.balance_row(emp.pk, lt.pk).balance or 0), 2)
+    except Exception:   # noqa: BLE001
+        bal = None
+    return {'days': days, 'errors': errors, 'warnings': warnings, 'balance': bal, 'unit': lt.unit or 'days'}
 
 
 def for_approver(req):

@@ -192,13 +192,14 @@ class ProjectListView(Base):
                 bid = (customer.branch_id if customer is not None else None) or default_branch(request)
                 if bid:
                     p.branches.set(brnch_mstr.objects.filter(pk=bid))
-            prof = S.ensure_profile(p, customer=customer, project_type=f.choice('project_type', PROJECT_TYPES, 'implementation'),
+            prof = S.ensure_profile(p, customer=customer, project_type=f.choice('project_type', PROJECT_TYPES, None),
                                     billing_method=f.choice('billing_method', BILLING_METHODS, 'milestone'))
             for k in ('contract_ref', 'scope', 'deliverables'):
                 if f.has(k):
                     setattr(prof, k, f.s(k))
             prof.save()
             S.sync_finance(prof)
+            _link_order(p, prof, request.user)   # v1.106.5
             fin = S.finance(p.pk)
             if fin:
                 for k in ('contract_value', 'budget_hours', 'budget_amount', 'default_bill_rate'):
@@ -219,6 +220,19 @@ class ProjectListView(Base):
                 for i, name in enumerate(('Analysis', 'Configuration', 'Development', 'Migration', 'Testing', 'Deployment'), 1):
                     ProjectStage.objects.create(project=p, title=name, sequence=i, is_end_stage=(name == 'Deployment'))
         return Response(project_row(p), status=status.HTTP_201_CREATED)
+
+
+def _link_order(p, prof, user=None):
+    """v1.106.5 the sales order named in "Contract / LPO / sales order ref." carries the project (same customer): what Sales invoiced
+    counts against the project and the order's goods and purchases are its costs"""
+    try:
+        from .erp_links import link_order_by_ref
+        o = link_order_by_ref(p.pk, prof.contract_ref, prof.customer.partner_id if prof.customer_id else None, user)
+        if o is not None:
+            S.log_project(p, f'Linked to sales order {o.number}', user) if hasattr(S, 'log_project') else None
+    except Exception:   # noqa: BLE001
+        import logging
+        logging.getLogger(__name__).exception('link sales order')
 
 
 class ProjectDetailView(Base):
@@ -299,6 +313,8 @@ class ProjectDetailView(Base):
                 prof.portal_visible = f.b('portal_visible', True)
             prof.save()
             S.sync_finance(prof)
+            if f.has('contract_ref') or f.has('customer'):
+                _link_order(p, prof, request.user)   # v1.106.5
             if any(f.has(k) for k in ('contract_value', 'budget_hours', 'budget_amount', 'default_bill_rate', 'currency', 'invoiced_amount')):
                 if not can_edit_finance(request, p):
                     raise A.Denied('You cannot change the project finance.')

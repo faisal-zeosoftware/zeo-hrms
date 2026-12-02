@@ -1941,6 +1941,11 @@ def h_make_doc(*, kind, partner_id, date=None, lines=(), currency='', reference=
         t = (Tax.objects.filter(code=x['tax_code']).first() or Tax.objects.filter(use=use, treatment=x['tax_code'], is_active=True).order_by('id').first()) \
             if x.get('tax_code') else \
             Tax.objects.filter(use=use, treatment='SR', is_active=True).order_by('id').first() if S.settings().vat_registered else None
+        # v1.106.5 a VAT-registered company asked for standard-rated VAT with no such code: refuse (before, the line went out without VAT)
+        std = not x.get('tax_code') or str(x['tax_code']).upper() in ('SR', 'S') or str(x['tax_code']).upper().startswith('SR')
+        S.must(t is not None or not std or not S.settings().vat_registered,
+               f'There is no active standard-rated VAT code for {"sales" if use == "sale" else "purchases"} in Accounting, so this '
+               f'{"invoice" if use == "sale" else "bill"} would go out without VAT. Add one on Accounting › Tax codes (or load the country tax pack).', 'tax')
         acc = GLAccount.objects.filter(code=x['account_code']).first() if x.get('account_code') else None
         DocumentLine.objects.create(doc=doc, product_id=x.get('product_id'), description=(x.get('description') or '')[:255], account=acc,
                                     qty=Decimal(str(x.get('qty') or 1)), price=Decimal(str(x.get('price') or 0)), discount=Decimal(str(x.get('discount') or 0)), tax=t,

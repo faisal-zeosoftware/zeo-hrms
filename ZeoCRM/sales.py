@@ -32,11 +32,57 @@ def setup(app, MANAGE, VIEW, can_work, PAGE, auto_assign, first_contact, norm_ph
     """Registers, actions, options and hooks of the sales management, added to the CRM app."""
     from . import app as crm   # noqa: F401  (the module that owns `app`)
 
+    def _feat(key):   # v1.106.5
+        try:
+            from zeo.appkit import features as FT
+            return FT.on(app, key)
+        except Exception:   # noqa: BLE001
+            return True
+
+    def sales_on():   # v1.106.5 the Sales app makes the quotations, orders, deliveries and invoices
+        try:
+            from zeo.appkit.engine import REGISTRY
+            from ZeoApps.services import is_active
+            return 'ZeoSales' in REGISTRY and is_active('sales')
+        except Exception:   # noqa: BLE001
+            return False
+
+    def sales_order_of(crm_order=None, crm_quote=None):
+        try:
+            from ZeoSales.models import Order as SOrd
+        except Exception:   # noqa: BLE001
+            return None
+        if crm_order is not None:
+            return SOrd.objects.filter(crm_order=crm_order).first()
+        return SOrd.objects.filter(crm_quote=crm_quote).first() if crm_quote is not None else None
+
+    def to_sales(src_order=None, src_quote=None, user=None):
+        from ZeoSales.services import SalesError, from_crm
+        try:
+            return from_crm(src_order, None if src_order is not None else src_quote, user, confirm_it=True)
+        except SalesError as e:
+            raise AppError(e.message)
+
+    def a_q_to_sales(o, request, f):
+        so = to_sales(o.sales_order, o, request.user)
+        app.event('quotation', o.pk, f'Sent to Sales: {so.number or so.quote_number}', request.user)
+        return {'message': f'Sales order {so.number or so.quote_number} ({so.get_status_display().lower()}).', 'open': f'/main-sidebar/zeo-sales/r/order/{so.pk}'}
+
+    def a_so_to_sales(o, request, f):
+        so = to_sales(o, None, request.user)
+        app.event('sales_order', o.pk, f'Sent to Sales: {so.number or so.quote_number}', request.user)
+        return {'message': f'Sales order {so.number or so.quote_number} ({so.get_status_display().lower()}).', 'open': f'/main-sidebar/zeo-sales/r/order/{so.pk}'}
+
+    def by_hand(o):   # v1.106.5 the status is set by hand only while no Sales order delivers and invoices it
+        return sales_order_of(o) is None
+
+
     SETUP_VIEW = MANAGE + VIEW + ('crm_agent',)
 
     # ------------------------------------------------------------------ options (pickers)
     app.option('accounts', lambda: Account.objects.filter(is_active=True), lambda x: f'{x.name} ({x.number})', ('name', 'number', 'tax_id', 'email', 'phone'), Account)
-    app.option('products', lambda: Product.objects.filter(is_active=True).select_related('uom', 'tax'),
+    # v1.106.5 Property's charges (rent, security deposit …) only with CRM's Property deals on
+    app.option('products', lambda: (Product.objects.filter(is_active=True) if _feat('property') else Product.objects.filter(is_active=True).exclude(kind='charge')).select_related('uom', 'tax'),
                lambda x: f'{x.code + " · " if x.code else ""}{x.name}', ('name', 'code', 'barcode'), Product)
     app.option('product-categories', lambda: ProductCategory.objects.filter(is_active=True), lambda x: x.name, ('name', 'code'), ProductCategory)
     app.option('uoms', lambda: UOM.objects.filter(is_active=True), lambda x: f'{x.name} ({x.code})', ('name', 'code'), UOM)
@@ -321,7 +367,8 @@ def setup(app, MANAGE, VIEW, can_work, PAGE, auto_assign, first_contact, norm_ph
                     Act('qualify', 'Qualify', a_lead_qualify, lambda o, r: o.status in ('new', 'working', 'nurture') and can_work(o, r),
                         fields=(('rating', 'Rating', 'choice:hot=Hot|warm=Warm|cold=Cold', True), ('note', 'Note', 'text', False))),
                     Act('convert', 'Convert to contact + opportunity', a_lead_convert, lambda o, r: lead_open(o) and can_work(o, r), style='primary',
-                        fields=(('pipeline', 'Pipeline', 'opt:pipelines', False), ('title', 'Opportunity title', 'text', False), ('expected_close', 'Expected close', 'date', False),
+                        fields=(('pipeline', 'Pipeline (empty: the first one)', 'opt:pipelines', False), ('title', 'Opportunity title (empty: what the lead is interested in)', 'text', False),   # v1.106.5
+                                ('expected_close', 'Expected close', 'date', False),
                                 ('account', 'Existing account (else made from the company name)', 'opt:accounts', False), ('no_account', 'Do not make an account', 'bool', False),
                                 ('contact_only', 'Contact only – no opportunity', 'bool', False))),
                     Act('nurture', 'Nurture (not now)', a_lead_nurture, lambda o, r: o.status in ('new', 'working', 'qualified') and can_work(o, r), fields=(('note', 'Note', 'text', False),)),
@@ -396,6 +443,18 @@ def setup(app, MANAGE, VIEW, can_work, PAGE, auto_assign, first_contact, norm_ph
         return out
     oreg.extra = opp_extra2
 
+    def opp_extra3(o, r):   # v1.106.5 the Sales quotation / order of the opportunity
+        out = opp_extra2(o, r)
+        try:
+            from ZeoSales.models import Order as SOrd
+            so = SOrd.objects.filter(crm_opportunity=o).exclude(status='cancelled').order_by('-pk').first()
+            if so is not None:
+                out.setdefault('links', {})['Quotation in Sales'] = f'{so.number or so.quote_number} – {so.get_status_display()}'
+        except Exception:   # noqa: BLE001
+            pass
+        return out
+    oreg.extra = opp_extra3
+
     def a_quote(o, request, f):
         q = Quotation(number=app.next_number('quotation', 'QT'), opportunity=o, contact=o.contact, account=o.account, owner=o.owner, date=today(),
                       valid_until=today() + timedelta(days=app.settings().quote_validity_days or 30), currency=app.settings().currency,
@@ -407,8 +466,25 @@ def setup(app, MANAGE, VIEW, can_work, PAGE, auto_assign, first_contact, norm_ph
         compute(q)
         q.save()
         app.event('quotation', q.pk, f'Created from opportunity {o.number}', request.user)
-        return {'message': f'Quotation {q.number} created – add the lines.', 'created': {'app': 'zeo-crm', 'kind': 'quotation', 'id': q.pk}}
-    oreg.actions.insert(2, Act('quote', 'New quotation', a_quote, lambda o, r: o.status == 'open' and can_work(o, r), fields=()))
+        crm.move_to(o, 'proposal', request)   # v1.106.5 the stage follows; the quotation opens to add its lines
+        return {'message': f'Quotation {q.number} created – add the lines.', 'created': {'app': 'zeo-crm', 'kind': 'quotation', 'id': q.pk},
+                'open': f'r/quotation/{q.pk}'}
+    # v1.106.5 only with CRM quotations on (Setup › Features): before, it made a quotation in a screen nobody could open ("no access")
+    oreg.actions.insert(2, Act('quote', 'New quotation', a_quote, lambda o, r: o.status == 'open' and can_work(o, r), fields=(),
+                               shown=lambda r: _feat('quotes')))
+
+    def a_sales_quote(o, request, f):
+        """v1.106.5 a quotation in the Sales app for the opportunity – confirming it wins the opportunity, losing it loses it"""
+        from ZeoSales.services import SalesError, from_opportunity
+        try:
+            so = from_opportunity(o, request.user)
+        except SalesError as e:
+            raise AppError(e.message)
+        crm.move_to(o, 'proposal', request)
+        app.event('opportunity', o.pk, f'Quotation {so.quote_number} in Sales', request.user)
+        return {'message': f'Quotation {so.quote_number} made in Sales – add the lines there.', 'open': f'/main-sidebar/zeo-sales/r/order/{so.pk}'}
+    oreg.actions.insert(2, Act('sales_quote', 'Quotation in Sales', a_sales_quote, lambda o, r: o.status == 'open' and can_work(o, r), fields=(),
+                               shown=lambda r: sales_on(), style='primary'))
 
     # ------------------------------------------------------------------ activities: lead link + repeat
     areg = app.regs['activity']
@@ -653,8 +729,9 @@ def setup(app, MANAGE, VIEW, can_work, PAGE, auto_assign, first_contact, norm_ph
         if old is not None and old.status == 'draft' and o.status == 'approval' or (creating and why):
             for u in app.users_with_role('crm_manager'):
                 app.todo(u, f'Approve discount: {o.number}', 'quotation', o.pk, o.number, PAGE + f'r/quotation/{o.pk}', why)
-        if o.opportunity_id and o.opportunity.status == 'open' and o.total and _d(o.opportunity.value) != o.total:
-            Opportunity.objects.filter(pk=o.opportunity_id).update(value=o.total)
+        net_ = _d(o.total) - _d(o.tax_total)   # v1.106.5 the expected value is before VAT (it was the total with VAT)
+        if o.opportunity_id and o.opportunity.status == 'open' and o.total and _d(o.opportunity.value) != net_:
+            Opportunity.objects.filter(pk=o.opportunity_id).update(value=net_)
         return o
 
     def order_saver(o, request, creating, old):
@@ -712,9 +789,17 @@ def setup(app, MANAGE, VIEW, can_work, PAGE, auto_assign, first_contact, norm_ph
         so = None
         if not f.b('no_order'):
             so = make_order(o, request, f.dt('delivery_date'))
-        if o.opportunity_id and o.opportunity.status == 'open':
-            opp = o.opportunity
-            opp.value = o.total
+        sales_msg = ''
+        if so is not None and sales_on():   # v1.106.5 the customer accepted: the order is made and confirmed in Sales at once
+            try:
+                sx = to_sales(so, None, request.user)
+                sales_msg = f' Sales order {sx.number or sx.quote_number} ({sx.get_status_display().lower()}).'
+            except AppError as e:
+                sales_msg = f' Not made in Sales: {e.message}'
+        # v1.106.5 read it again: confirming the order in Sales above may already have won it (a stale copy moved it back to Negotiation)
+        opp = Opportunity.objects.filter(pk=o.opportunity_id).first() if o.opportunity_id else None
+        if opp is not None and opp.status == 'open':
+            opp.value = o.total - o.tax_total   # v1.106.5 before VAT – the expected value, targets and commissions were 5 % too high
             opp.save(update_fields=['value'])
             if f.b('win'):
                 crm.a_won(opp, request, _Fake({'note': so.number if so else o.number}))
@@ -733,7 +818,7 @@ def setup(app, MANAGE, VIEW, can_work, PAGE, auto_assign, first_contact, norm_ph
         except Exception:
             pass
         if so is not None:
-            return {'message': f'Accepted. Sales order {so.number} created.', 'created': {'app': 'zeo-crm', 'kind': 'sales_order', 'id': so.pk}}
+            return {'message': f'Accepted. CRM order {so.number} created.{sales_msg}', 'created': {'app': 'zeo-crm', 'kind': 'sales_order', 'id': so.pk}}
         return o
 
     class _Fake:
@@ -744,7 +829,10 @@ def setup(app, MANAGE, VIEW, can_work, PAGE, auto_assign, first_contact, norm_ph
             return str(self.data.get(k, default) or '')
 
     def make_order(q, request, delivery=None):
-        so = SalesOrder(number=app.next_number('sales_order', 'SO'), quotation=q, opportunity=q.opportunity, account=q.account, contact=q.contact, date=today(),
+        no_ = app.next_number('sales_order', 'SO')
+        if sales_on() and no_.startswith('SO-'):   # v1.106.5 not the Sales app's own SO-00001
+            no_ = 'C' + no_
+        so = SalesOrder(number=no_, quotation=q, opportunity=q.opportunity, account=q.account, contact=q.contact, date=today(),
                         owner=q.owner, currency=q.currency, price_book=q.price_book, payment_term=q.payment_term, reference=q.reference, items=q.items,
                         discount_pct=q.discount_pct, notes=q.notes, terms=q.terms, branch_id=q.branch_id, delivery_date=delivery)
         from .industry import carry   # v1.67.27
@@ -804,15 +892,17 @@ def setup(app, MANAGE, VIEW, can_work, PAGE, auto_assign, first_contact, norm_ph
                 actions=[
                     Act('approve', 'Approve discount', a_q_approve, lambda o, r: o.status == 'approval' and app.any(r, 'crm_manager'), style='primary', fields=(('note', 'Note', 'text', False),)),
                     Act('refuse', 'Refuse discount', a_q_refuse, lambda o, r: o.status == 'approval' and app.any(r, 'crm_manager'), style='danger', fields=(('note', 'Why', 'text', True),)),
-                    Act('send', 'Mark sent / e-mail', a_q_send, lambda o, r: o.status in ('draft', 'approved') and can_work(o, r), style='primary',
+                    Act('send', 'Mark sent / e-mail', a_q_send, lambda o, r: o.status in ('draft', 'approved') and bool(o.items) and can_work(o, r), style='primary',
                         fields=(('email', 'E-mail the quotation to the customer', 'bool', False), ('note', 'Note', 'text', False))),
-                    Act('accept', 'Accepted', a_q_accept, lambda o, r: o.status in ('sent', 'approved', 'draft') and can_work(o, r), style='primary',
+                    Act('accept', 'Accepted', a_q_accept, lambda o, r: o.status in ('sent', 'approved', 'draft') and bool(o.items) and can_work(o, r), style='primary',
                         fields=(('no_order', 'Do not create a sales order', 'bool', False), ('delivery_date', 'Promised delivery', 'date', False),
                                 ('win', 'Mark the opportunity as won', 'bool', False), ('note', 'Note', 'text', False))),
                     Act('reject', 'Rejected', a_q_reject, lambda o, r: o.status in ('sent', 'approved', 'draft') and can_work(o, r),
                         fields=(('reason', 'Reason', 'opt:lost-reasons', False), ('note', 'Note', 'text', False))),
                     Act('revise', 'Make a revision', a_q_revise, lambda o, r: o.status not in ('accepted', 'cancelled') and can_work(o, r), fields=(('note', 'What changes', 'text', False),)),
                     Act('cancel', 'Cancel', a_q_cancel, lambda o, r: q_open(o) and can_work(o, r), style='danger', fields=(('note', 'Why', 'text', False),)),
+                    Act('to_sales', 'Send to Sales', a_q_to_sales, lambda o, r: o.status == 'accepted' and sales_order_of(o.sales_order, o) is None and can_work(o, r),
+                        shown=lambda r: sales_on(), style='primary'),   # v1.106.5
                 ],
                 help='Priced offers with product lines. A discount above the limit (CRM setup) waits for the CRM manager. Accepted → sales order.'))
 
@@ -845,7 +935,11 @@ def setup(app, MANAGE, VIEW, can_work, PAGE, auto_assign, first_contact, norm_ph
 
     def so_extra(o, r):
         return {'totals': {'subtotal': float(o.subtotal), 'discount': float(o.discount_total), 'tax': float(o.tax_total), 'total': float(o.total), 'currency': o.currency},
-                'pdf': f'/zeo-crm/api/sales-order/{o.pk}/pdf/', 'links': {'quotation': o.quotation.number if o.quotation_id else ''}}
+                'pdf': f'/zeo-crm/api/sales-order/{o.pk}/pdf/', 'links': {'quotation': o.quotation.number if o.quotation_id else '', **_sales_link(o)}}
+
+    def _sales_link(o):   # v1.106.5 the Sales order that delivers and invoices it
+        so = sales_order_of(o)
+        return {'Order in Sales': f'{so.number or so.quote_number} – {so.get_status_display()}'} if so is not None else {}
 
     app.reg(Reg('sales_order', SalesOrder, 'Sales order', 'Sales orders', 'Sales',
                 cols=('number', 'date', 'account', 'contact', 'quotation', 'owner', 'total', 'delivery_date', 'status'),
@@ -855,14 +949,16 @@ def setup(app, MANAGE, VIEW, can_work, PAGE, auto_assign, first_contact, norm_ph
                 title='number', subtitle='account', defaults=doc_defaults, check=doc_check, saver=order_saver, edit_when=lambda o: o.status in ('confirmed', 'progress'),
                 info=('subtotal', 'discount_total', 'tax_total', 'total', 'status', 'delivery_ref', 'invoice_ref', 'closed_at'), extra=so_extra,
                 actions=[
-                    Act('progress', 'In progress', so_set('progress', 'In progress'), lambda o, r: o.status == 'confirmed' and can_work(o, r), fields=(('note', 'Note', 'text', False),)),
-                    Act('delivered', 'Delivered', so_set('delivered', 'Delivered'), lambda o, r: o.status in ('confirmed', 'progress') and can_work(o, r), style='primary',
+                    Act('progress', 'In progress', so_set('progress', 'In progress'), lambda o, r: o.status == 'confirmed' and by_hand(o) and can_work(o, r), fields=(('note', 'Note', 'text', False),)),
+                    Act('delivered', 'Delivered', so_set('delivered', 'Delivered'), lambda o, r: o.status in ('confirmed', 'progress') and by_hand(o) and can_work(o, r), style='primary',
                         fields=(('ref', 'Delivery note / project ref.', 'text', False), ('note', 'Note', 'text', False))),
-                    Act('invoiced', 'Invoiced', so_set('invoiced', 'Invoiced'), lambda o, r: o.status in ('delivered', 'progress', 'confirmed') and app.any(r, *MANAGE),
+                    Act('invoiced', 'Invoiced', so_set('invoiced', 'Invoiced'), lambda o, r: o.status in ('delivered', 'progress', 'confirmed') and by_hand(o) and app.any(r, *MANAGE),
                         fields=(('ref', 'Invoice ref.', 'text', True),)),
                     Act('close', 'Close', so_set('closed', 'Closed', True), lambda o, r: o.status in ('delivered', 'invoiced') and app.any(r, *MANAGE)),
-                    Act('cancel', 'Cancel', so_set('cancelled', 'Cancelled', True), lambda o, r: o.status in ('confirmed', 'progress') and app.any(r, *MANAGE), style='danger',
+                    Act('cancel', 'Cancel', so_set('cancelled', 'Cancelled', True), lambda o, r: o.status in ('confirmed', 'progress') and by_hand(o) and app.any(r, *MANAGE), style='danger',
                         fields=(('note', 'Why', 'text', True),)),
+                    Act('to_sales', 'Send to Sales', a_so_to_sales, lambda o, r: o.status in ('confirmed', 'progress') and by_hand(o) and can_work(o, r),
+                        shown=lambda r: sales_on(), style='primary'),   # v1.106.5
                 ],
                 help='Confirmed orders (from accepted quotations). Tracked until delivered and invoiced; the Sales / Inventory apps take over delivery and invoicing when installed.'))
 
@@ -983,7 +1079,35 @@ def setup(app, MANAGE, VIEW, can_work, PAGE, auto_assign, first_contact, norm_ph
             app.todo(lead.owner.users, f'New lead: {lead.name}', 'lead', lead.pk, f'{lead.number} {lead.name}', PAGE + f'r/lead/{lead.pk}', f'Contact {lead.name} {lead.phone or lead.email}.')
         return {'id': lead.pk, 'number': lead.number}
 
-    app.hooks.update({'quotation_info': h_quotation_info, 'order_info': h_order_info, 'order_update': h_order_update, 'lead_capture': h_lead_capture})
+    def h_opportunity_result(opportunity_id, result, value=None, ref='', note='', user=None):
+        """v1.106.5 Sales tells CRM: its quotation for the opportunity was sent (proposal), confirmed (won, value before VAT) or lost"""
+        o = Opportunity.objects.filter(pk=opportunity_id).first()
+        if o is None or o.status != 'open':
+            return None
+        if result == 'proposal':
+            crm.move_to(o, 'proposal', None)
+            return o.pk
+        if result == 'won':
+            if value is not None:
+                o.value = _d(value)
+            o.status, o.closed_at = 'won', now()
+            o.stage = o.pipeline.stages.filter(is_won=True).order_by('order').first() or o.stage
+            o.won_ref = (o.won_ref or ref or '')[:60]
+            o.save()
+            app.event('opportunity', o.pk, f'Won – Sales order {ref}', user)
+            app.close_todos('opportunity', o.pk)
+            crm.won_customer(o, user)
+        elif result == 'lost':
+            o.status, o.closed_at = 'lost', now()
+            o.lost_note = (f'Sales quotation {ref} lost' + (f': {note}' if note else ''))[:2000]
+            o.stage = o.pipeline.stages.filter(is_lost=True).order_by('order').first() or o.stage
+            o.save()
+            app.event('opportunity', o.pk, o.lost_note, user)
+            app.close_todos('opportunity', o.pk)
+        return o.pk
+
+    app.hooks.update({'quotation_info': h_quotation_info, 'order_info': h_order_info, 'order_update': h_order_update, 'lead_capture': h_lead_capture,
+                      'opportunity_result': h_opportunity_result})
 
     # exported helpers (dashboard, reports, pdf)
     return {'compute': compute, 'attainment': attainment, 'score_of': score_of, 'needs_approval': needs_approval, 'next_occurrence': next_occurrence, 'lead_capture': h_lead_capture}

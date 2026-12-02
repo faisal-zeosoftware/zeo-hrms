@@ -178,6 +178,12 @@ def invoice_json(i):
 
 
 # ------------------------------------------------------------------ permissions
+
+def _sample(d):
+    """v1.106.5 the sample data chosen on the form: 'simple' | 'heavy' | '' (none)"""
+    from DataTools.demo_jobs import sample_level
+    return sample_level((d or {}).get('sample_data') or (d or {}).get('sample'))
+
 class Base(APIView):
     permission_classes = [IsAuthenticated]
 
@@ -430,14 +436,14 @@ class SignupView(APIView):
             acc.save(update_fields=['state', 'trial_ends'])
             ind = str(d.get('industry') or 'OTH')[:10]
             r = AP.make_request(acc, 'signup', {'name': company, 'industry': ind, 'apps': apps, 'country_id': getattr(country, 'pk', None),
-                                                'plan': plan.code}, user,
+                                                'plan': plan.code, 'sample': _sample(d)}, user,
                                 contact={'name': contact, 'phone': phone, 'email': email, 'country': acc.country, 'ip': ip,
                                          'agent': request.META.get('HTTP_USER_AGENT', '')[:200]})
             return Response({'pending': True, 'request': r.pk, 'account': acc.id, 'username': user.username,
                              'message': tr('We will check your request and activate your company shortly. '
                                            'You will get an e-mail as soon as it is ready.')}, status=202)
         job, schema = S.start_company(acc, company, str(d.get('industry') or 'OTH')[:10], apps, user,
-                                      country_id=getattr(country, 'pk', None), signup=True)   # v1.67.2 (signup) country, currency, pack
+                                      country_id=getattr(country, 'pk', None), signup=True, sample=_sample(d))   # v1.67.2 (signup) country, currency, pack
         return Response({'job': job, 'schema': schema, 'account': acc.id, 'username': user.username, 'expected': S.expected_seconds()}, status=202)
 
 
@@ -495,7 +501,7 @@ class JobRetryView(APIView):
                 cur.execute(f'DROP SCHEMA "{old}" CASCADE')
         req = st.get('req') or {}
         new, schema = S.start_company(acc, st.get('name') or acc.name, req.get('industry') or 'OTH', req.get('apps') or [], acc.owner,
-                                      country_id=req.get('country_id'), signup=True)
+                                      country_id=req.get('country_id'), signup=True, sample=req.get('sample') or '')
         S._job(job, retried=new, state='failed', error=st.get('error') or tr('The job stopped.'))
         S.event(acc, 'company', f'Sign-up company tried again (job {job} → {new})', None)
         return Response({'job': new, 'schema': schema}, status=202)
@@ -594,9 +600,10 @@ class AccountCompanyCreateView(Base):
             if AP.pending(acc, 'company').filter(payload__name__iexact=name).exists():
                 return Response({'detail': tr('This company is already waiting for approval.')}, status=409)
             r = AP.make_request(acc, 'company', {'name': name, 'industry': str(d.get('industry') or 'OTH')[:10], 'apps': apps,
-                                                 'country_id': d.get('country'), 'db': db}, request.user)
+                                                 'country_id': d.get('country'), 'db': db, 'sample': _sample(d)}, request.user)
             return Response({'pending': True, 'request': r.pk, 'message': tr('Your request is sent to Adept for approval. You will get an e-mail when the company is ready.')}, status=202)
-        job, schema = S.start_company(acc, name, str(d.get('industry') or 'OTH')[:10], apps, request.user, extra=extra, country_id=d.get('country'), db=db)
+        job, schema = S.start_company(acc, name, str(d.get('industry') or 'OTH')[:10], apps, request.user, extra=extra, country_id=d.get('country'), db=db,
+                                      sample=_sample(d))
         return Response({'job': job, 'schema': schema, 'extra': extra, 'db': db or acc.db_alias}, status=202)
 
 
@@ -911,7 +918,8 @@ class ConsoleCustomersView(ConsoleBase):
         out = {'account': account_json(acc, full=True), 'invited': invited}
         comp = d.get('company') or {}
         if comp.get('name'):
-            job, schema = S.start_company(acc, comp['name'], comp.get('industry') or 'OTH', d.get('apps') or [], request.user, grant_creator=False)
+            job, schema = S.start_company(acc, comp['name'], comp.get('industry') or 'OTH', d.get('apps') or [], request.user, grant_creator=False,
+                                          sample=_sample(comp) or _sample(d))
             out.update(job=job, schema=schema)
         if invited:
             _invite(owner, acc)
@@ -1153,7 +1161,8 @@ class ConsoleCompaniesView(ConsoleBase):
         db, bad = _pick_db(acc, d.get('db'))
         if bad:
             return bad
-        job, schema = S.start_company(acc, name, d.get('industry') or 'OTH', d.get('apps') or [], request.user, extra=extra, grant_creator=False, db=db)
+        job, schema = S.start_company(acc, name, d.get('industry') or 'OTH', d.get('apps') or [], request.user, extra=extra, grant_creator=False, db=db,
+                                      sample=_sample(d))
         return Response({'job': job, 'schema': schema, 'extra': extra}, status=202)
 
 

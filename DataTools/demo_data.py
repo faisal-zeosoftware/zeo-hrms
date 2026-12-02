@@ -24,7 +24,7 @@ D = datetime.date
 LEVELS = {
     'simple': {'months': 1, 'size': 'small', 'minutes': '5–8', 'title': 'Simple demo',
                'text': 'About 10 employees a company, every app the industry uses – the last full month and this month so far.'},
-    'heavy': {'months': 6, 'size': 'full', 'minutes': '15–25', 'title': 'Heavy demo',
+    'heavy': {'months': 6, 'size': 'full', 'minutes': '15–25', 'title': 'Full demo',
               'text': 'About 20 employees a company, every app the industry uses – the 6 full months before this month and this month so far.'},
 }
 
@@ -560,9 +560,9 @@ def build(spec, level, today, ctx, template_path):
                            'Address': C['cities'][c], 'Phone': C['phone'] + _n(b, 7), 'E-mail': f'{b.lower()}@{domain}',
                            'Start date': D(2015, 1, 1), 'Probation (days)': 180, 'Active': 'Yes'} for i, (b, c) in enumerate(br.items())])
     have = {k: {x.lower() for x in ctx.get(k, [])} for k in ('depts', 'desigs', 'cats')}
-    dep_names = sorted({r['dept'] for r in rows if r['dept'].lower() not in have['depts']})
-    des_names = sorted({r['desig'] for r in rows if r['desig'].lower() not in have['desigs']})
-    cat_names = sorted({r['cat'] for r in rows if r['cat'].lower() not in have['cats']})
+    def _uniq(k, h):   # v1.106.5 once each, whatever the capitals ("General manager" / "General Manager" were two rows – the second refused)
+        return sorted({r[k].strip().lower(): r[k].strip() for r in rows if r[k].strip().lower() not in have[h]}.values())
+    dep_names, des_names, cat_names = _uniq('dept', 'depts'), _uniq('desig', 'desigs'), _uniq('cat', 'cats')
     B.tsheet('Departments', [{'Department code': f'{code}-D{i + 1:02d}', 'Department name': n, 'Description': n,
                               'Branches (codes, comma separated)': allb, 'Active': 'Yes'} for i, n in enumerate(dep_names)])
     B.tsheet('Designations', [{'Designation code': f'{code}-T{i + 1:02d}', 'Designation': n, 'Description': n,
@@ -693,7 +693,8 @@ def build(spec, level, today, ctx, template_path):
             ref = f'LV{r["code"][-3:]}{y % 100:02d}{m:02d}{t}'
             when = D(y, m, max(1, min(a - 4, last))) if not current else min(today, D(y, m, max(1, a - 4)))
             lv_req.append({'@month': mo, '@ref': ref, '@date': when.isoformat(), 'employee': emp(r['code']),
-                           'leave_type': _q('calendars.leave_type', name=lt, branch=branch(br_of[r['branch']])),
+                           'leave_type': (_q('calendars.leave_type', name=lt) if ctx.get('leave', {}).get('any_branch')
+                                          else _q('calendars.leave_type', name=lt, branch=branch(br_of[r['branch']]))),
                            'start_date': D(y, m, a).isoformat(), 'end_date': D(y, m, z).isoformat(), 'reason': f'{lt} – demo',
                            'lv_document': _cert_pdf(f'DEMO medical certificate - {r["first"]} {r["last"]} - {a:02d}/{m:02d}/{y} - invented data') if sick else None})
             future = current and D(y, m, a) >= today

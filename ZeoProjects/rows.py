@@ -28,6 +28,7 @@ def customer_row(c, counts=False):
          'account_manager': emp_ref(c.account_manager), 'branch': c.branch_id, 'branch_name': bname(c.branch), 'default_sla': c.default_sla_id,
          'notes': c.notes, 'is_active': c.is_active, 'created_at': d(c.created_at),
          'partner': c.partner_id, 'partner_number': c.partner.number if c.partner_id else '',   # v1.42.0 business partner
+         'partner_label': f'{c.partner.name} ({c.partner.number})' if c.partner_id else '',   # v1.106.5 the form's picker
          'payment_days': c.payment_days}   # v1.67.13 (billing)
     if counts:
         r['open_tickets'] = c.tickets.filter(stage__in=OPEN_STAGES).count()

@@ -371,6 +371,9 @@ class CompanyViewSet(viewsets.ModelViewSet):
         sub = str(request.data.get('sub_industry') or '').strip()[:20]   # v1.105.4 the sub-industry (Construction › MEP …) goes with the apps
         if sub and not any(k.startswith('sub:') for k in keys):
             keys.append('sub:' + sub)
+        from DataTools.demo_jobs import sample_level   # v1.106.5 sample data in this company: none / simple / heavy (anyone who may create it)
+        if sample_level(request.data.get('sample_data')) and not any(k.startswith('sample:') for k in keys):
+            keys.append('sample:' + sample_level(request.data.get('sample_data')))
         if str(request.data.get('coa') or '').strip() == 'minimal' and not any(k.startswith('coa:') for k in keys):   # v1.105.4 the chart choice
             keys.append('coa:minimal')
         from .company_jobs import start, status as job_status
@@ -1112,18 +1115,21 @@ class MyCompaniesView(APIView):
                             'city': c.city or '', 'industry': labels.get(c.industry_type or '', ''), 'state_label': '', 'logo': '', 'apps': [],
                             'neutralized': False, 'copy_of': '', 'state': 'creating', 'can_manage': False, 'creating': _mk})
                 continue
-            apps, neutral, origin, demo = [], False, '', None
+            apps, neutral, origin, demo, sample = [], False, '', None, None
             try:
                 with schema_context(c.schema_name):
                     from ZeoApps.services import APPS, is_active
                     apps = [a[2] for a in APPS if is_active(a[0])]
                     from ZeoApps.models import CompanyOption   # v1.22.3: test copies
-                    opts = {o.key: o.value or {} for o in CompanyOption.objects.filter(key__in=('neutralized', 'duplicated_from', 'demo'))}
+                    opts = {o.key: o.value or {} for o in CompanyOption.objects.filter(key__in=('neutralized', 'duplicated_from', 'demo', 'sample'))}
                     neutral = bool(opts.get('neutralized', {}).get('on'))
                     origin = opts.get('duplicated_from', {}).get('name', '')
                     if opts.get('demo', {}).get('on'):   # v1.73.15 demo data: level and months of the demo company
                         dv = opts['demo']
                         demo = {'level': dv.get('level', ''), 'from': dv.get('from', ''), 'to': dv.get('to', ''), 'made': dv.get('made', '')}
+                    if opts.get('sample', {}).get('on'):   # v1.106.5 sample data of the company itself: being added / added / failed
+                        sv = opts['sample']
+                        sample = {'state': sv.get('state', ''), 'level': sv.get('level', ''), 'rows': sv.get('rows', 0), 'error': sv.get('error', '')}
             except Exception:
                 apps = apps or []
             logo = ''
@@ -1135,7 +1141,7 @@ class MyCompaniesView(APIView):
                         'country': getattr(c.country, 'country_name', '') or '', 'city': c.city or '',
                         'industry': labels.get(c.industry_type or '', ''),
                         'state_label': c.country.get_state_label() if c.country_id and hasattr(c.country, 'get_state_label') else '',
-                        'logo': logo, 'apps': apps, 'neutralized': neutral, 'copy_of': origin, 'demo': demo,   # v1.73.15 demo data
+                        'logo': logo, 'apps': apps, 'neutralized': neutral, 'copy_of': origin, 'demo': demo, 'sample': sample,   # v1.73.15 demo data; v1.106.5 sample data
                         'state': 'active', 'can_manage': _mng})   # v1.67.1 (companies)
         res = {'user': {'id': u.pk, 'username': u.username, 'email': u.email, 'name': ' '.join(x for x in [u.first_name, u.last_name] if x) if hasattr(u, 'first_name') else ''},
                'can_create': bool(u.is_superuser), 'companies': out}

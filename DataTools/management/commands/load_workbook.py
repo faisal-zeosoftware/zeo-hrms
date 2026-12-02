@@ -883,6 +883,8 @@ class Loader:
                         res = f(row) if name_.startswith('demo-') else f()
                     self.note(sheet, rn, 'ok' if (res or {}).get('preventive_jobs', 1) else 'skipped')
                 except Exception as e:   # noqa: BLE001
+                    import logging
+                    logging.getLogger(__name__).exception('job %s of sheet %s', name_, sheet)   # v1.106.6 where a job failed (the log only had "IndexError")
                     self.note(sheet, rn, 'failed', f'{type(e).__name__}: {e}')
             return None
         for rn, row in rows:

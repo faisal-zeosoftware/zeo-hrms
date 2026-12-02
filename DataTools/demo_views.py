@@ -65,7 +65,7 @@ def start_from(data, user):
     if level in ('', 'none', 'no', 'false', '0'):
         return None, None
     if level not in LEVELS:
-        return None, tr('Choose Simple demo or Heavy demo.')
+        return None, tr('Choose Simple demo or Full demo.')
     scope = str(data.get('scope') or data.get('demo_scope') or 'all').strip().lower()
     industry = str(data.get('industry') or data.get('demo_industry') or '').strip().upper()
     # demo_country on Create company (its "country" field is the company's own country); "country" (a code) on this API
@@ -131,7 +131,7 @@ class DemoView(_Base):
         if err:
             return Response({'detail': err}, status=400)
         if not job:
-            return Response({'detail': tr('Choose Simple demo or Heavy demo.')}, status=400)
+            return Response({'detail': tr('Choose Simple demo or Full demo.')}, status=400)
         return Response({'job': job, 'status': J.status(job)}, status=202)
 
     def delete(self, request):

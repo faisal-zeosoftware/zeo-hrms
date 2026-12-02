@@ -338,6 +338,13 @@ def get_reg(app, kind, request):
 
 def reg_meta(r, request):
     m = _reg_meta_plain(r, request)
+    fd = getattr(r, 'form_defaults', None)   # v1.106.6 a new form's defaults that depend on the company (an item tracks stock while Inventory is on)
+    if fd:
+        try:
+            d_ = fd(request) or {}
+            m['form'] = [dict(x, default=d_[x['name']]) if x['name'] in d_ else x for x in m['form']]
+        except Exception:   # noqa: BLE001
+            pass
     try:   # v1.105.2 Settings › Field access: hidden fields left out, read-only ones not on the form
         from .engine import fa_sets
         fh, fr = fa_sets(r, request)
@@ -358,7 +365,8 @@ def _reg_meta_plain(r, request):
             'manages': r.manages(request), 'files': r.files, 'review': r.review,
             # v1.45.0 mass actions and Duplicate: the workflow actions (run on many rows), deletable, can duplicate
             'actions': [{'name': a.name, 'label': a.label, 'style': a.style, 'confirm': a.confirm, 'many': bool(getattr(a, 'many', False)),   # v1.82.0
-                         'fields': [{'name': n, 'label': l, 'type': t, 'required': bool(q)} for n, l, t, q in a.fields if t != 'qtylines']}
+                         'fields': [{'name': n, 'label': l, 'type': t, 'required': bool(q)} for n, l, t, q in a.fields
+                                    if t != 'qtylines' and n not in getattr(a, 'tables', {})]}   # v1.106.6 a line table needs the record
                         for a in r.actions if a.offered(request)],
             'deletable': r.can_delete(request),
             'can_duplicate': r.can_create(request) and r.create != 'none' and not r.child_of,

@@ -33,6 +33,7 @@ LABELS = {
     'expense_request': 'Create an expense claim', 'document_expiry': 'Set a document expiry', 'payroll_input': 'Add a payroll monthly input',
     'settlement_deduction': 'Add a final settlement deduction', 'post_journal': 'Post a journal',
     'app_write': 'Create / change a record of an app',
+    'app_action': 'Run an action on a record of an app',   # v1.106.9
 }
 
 
@@ -43,6 +44,10 @@ def needs_approval(action, p):
         from .appdata import known, is_money
         m = known(p.get('key'))
         return bool(m is not None and is_money(m))
+    if action == 'app_action':   # v1.106.9 a record that holds money, or an action that invoices, bills, pays or posts
+        from .appdata import known, action_is_money
+        m = known(p.get('key'))
+        return bool(m is None or action_is_money(m, p.get('action') or '', p.get('action_label') or ''))
     return False
 
 
@@ -135,8 +140,11 @@ def check(action, params, ctx):
             raise ActionRefused(_tr('create_task: due_in_days from -365 to 3650.'))
         if not str(p.get('summary') or '').strip():
             raise ActionRefused(_tr('create_task: write the summary.'))
-        return {'user_id': user.pk, 'summary': str(p['summary'])[:255], 'note': str(p.get('note') or '')[:2000], 'due_in_days': days,
-                'record': p.get('record') or ''}
+        out = {'user_id': user.pk, 'summary': str(p['summary'])[:255], 'note': str(p.get('note') or '')[:2000], 'due_in_days': days,
+               'record': str(p.get('record') or '')[:255]}
+        if p.get('record_key') and p.get('record_id'):   # v1.106.9 on a record of an app
+            out.update({'record_key': str(p['record_key'])[:120], 'record_id': str(p['record_id'])[:64], 'page': str(p.get('page') or '')[:255]})
+        return out
     if action == 'leave_request':
         e = _emp(p.get('employee'))
         from calendars.models import leave_type
@@ -230,9 +238,29 @@ def check(action, params, ctx):
         if is_protected(m):
             raise ActionRefused(_tr('{0} belongs to ZEO\'s own calculations or security – it is never changed by a script.', p.get('key')), 403)
         k = registry().model_key(m)
-        if not routes().get(k, {}).get('detail' if p.get('pk') else 'list'):
+        r = routes().get(k, {})
+        if not (r.get('detail') if p.get('pk') else (r.get('list') or r.get('nested'))):   # v1.106.9 + made under its parent
             raise ActionRefused(_tr('{0} cannot be changed by scripts.', k))
         return {'key': k, 'pk': p.get('pk'), 'values': p.get('values') or {}}
+    if action == 'app_action':   # v1.106.9
+        from .appdata import known, is_protected, registry, record_actions, scoped
+        m = known(p.get('key'))
+        if m is None:
+            raise ActionRefused(_tr('Unknown record type "{0}".', p.get('key')))
+        if is_protected(m):
+            raise ActionRefused(_tr('{0} belongs to ZEO\'s own calculations or security – it is never changed by a script.', p.get('key')), 403)
+        k = registry().model_key(m)
+        try:
+            pk = int(p.get('pk'))
+        except (TypeError, ValueError):
+            raise ActionRefused(_tr('Unknown record type "{0}".', p.get('key')))
+        obj = scoped(m, ctx).filter(pk=pk).first()
+        if obj is None:
+            raise ActionRefused(_tr('Record not found (or you may not see it).'), 404)
+        a = next((x for x in record_actions(m, obj, ctx) if x['name'] == str(p.get('action') or '')), None)
+        if a is None:
+            raise ActionRefused(_tr('Unknown action "{0}".', p.get('action')))
+        return {'key': k, 'pk': pk, 'action': a['name'], 'action_label': a['label'], 'record_label': str(obj)[:120], 'values': p.get('values') or {}}
     raise ActionRefused(_tr('Unknown action "{0}".', action))
 
 
@@ -261,6 +289,8 @@ def label_of(action, p):
         return f'{LABELS[action]}: {p["employee_label"]} {p["amount"]} – {p["reason"]}'
     if action == 'post_journal':
         return f'{LABELS[action]}: {p["memo"]} {p["total"]} ({p["date"]})'
+    if action == 'app_action':
+        return f'{p["action_label"]}: {p["key"]} #{p["pk"]} {p.get("record_label") or ""}'.strip()[:250]
     if action == 'app_write':
         return f'{"Change" if p.get("pk") else "Create"} {p["key"]}{" #" + str(p["pk"]) if p.get("pk") else ""}: ' + ', '.join(f'{k}={v}' for k, v in list(p['values'].items())[:4])[:180]
     if action == 'leave_request':
@@ -370,8 +400,8 @@ def execute(sa, user, approved=False):
         from Chatter.models import Activity
         from UserManagement.models import CustomUser
         due = _zt_today() + datetime.timedelta(days=p['due_in_days'])
-        act = Activity.objects.create(model='zeoflow.customrecord', object_id=str(p.get('record') or ''), record_label=str(p.get('record') or '')[:255],
-                                      page='', activity_type='todo', summary=p['summary'], note=p['note'], due_date=due,
+        act = Activity.objects.create(model=p.get('record_key') or 'zeoflow.customrecord', object_id=str(p.get('record_id') or p.get('record') or ''),
+                                      record_label=str(p.get('record') or '')[:255], page=p.get('page') or '', activity_type='todo', summary=p['summary'], note=p['note'], due_date=due,
                                       assigned_to=CustomUser.objects.get(pk=p['user_id']), created_by=user if getattr(user, 'pk', None) else None)
         return {'task_id': act.pk, 'due': due.isoformat()}
     if a == 'leave_request':
@@ -447,6 +477,13 @@ def execute(sa, user, approved=False):
         from .internal import ApiRefused
         try:
             return write(user, p['key'], p.get('pk'), p['values'])
+        except ApiRefused as e:
+            raise ActionRefused(e.message, e.status)
+    if a == 'app_action':   # v1.106.9 the record's action on its own screen, as the user (or the approver)
+        from .appdata import run_action
+        from .internal import ApiRefused
+        try:
+            return run_action(user, p['key'], p['pk'], p['action'], p.get('values') or {})
         except ApiRefused as e:
             raise ActionRefused(e.message, e.status)
     raise ActionRefused(_tr('Unknown action "{0}".', a))

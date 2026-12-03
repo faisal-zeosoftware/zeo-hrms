@@ -342,7 +342,13 @@ def order_extra(o, request):
 def a_submit(o, request, f):
     run(lambda: S.submit(o, request.user))
     app.event('order', o.pk, f'Submitted: {o.get_status_display()}', request.user)
-    return {'message': f'{o.number}: {o.approval_note} – sent for approval.' if o.status == 'approval' else f'{o.number} approved (below the approval amount).'}
+    if o.status == 'approval':
+        return {'message': f'{o.number}: {o.approval_note} – sent for approval.'}
+    st = app.settings()
+    # v1.106.9 (bulk test gap 36): approvals start off (#203) – say so, instead of "below the approval amount" for any amount
+    if not st.approval_matrix and st.approve_amount is None:
+        return {'message': f'{o.number} approved – no approval amount is set, so every order is approved at once. Set one on Purchase › Settings.'}
+    return {'message': f'{o.number} approved (below the approval amount).'}
 
 
 def a_approve(o, request, f):
@@ -506,7 +512,7 @@ def ret_check(o, request, old):
             except (TypeError, ValueError):
                 ln = None
             if ln is None:
-                raise AppError(f'Line {x.get("line")} is not a line of order {o.order.number}.', 'lines')
+                raise AppError(f'Line {x.get("line")} is not a line of order {o.order.number or "(not confirmed yet)"}.', 'lines')   # v1.106.10 fix: a draft order read "order ." 
             x['item'] = ln.description
         o.lines = rows
 

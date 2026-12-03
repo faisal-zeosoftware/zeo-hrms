@@ -391,6 +391,9 @@ def under_6m_days(emp, line, lwd):
 
 
 # ------------------------------------------------------------------ item 93 accrual catch-up
+FIRST_CATCH_UP = 60   # v1.106.11 months the first catch-up of a company may go back (to the earliest joining date)
+
+
 def catch_up(today=None, dry=False, user_id=None):
     """Months whose monthly accrual did not run (server down on the 1st) are credited on the next run of the leave jobs: every month
     after the newest month credited in this company up to last month (at most `catch_up_max_months`). The accrual skips what is
@@ -411,14 +414,33 @@ def catch_up(today=None, dry=False, user_id=None):
         if m:
             tags.add((int(m.group(1)), int(m.group(2))))
     if not tags:
-        return {'months': [], 'count': 0}
+        # v1.106.9 (bulk test gap 10): a new company that has never credited leave and has no opening balances – its employees joined
+        # before go-live had 0 days until someone ran the accrual month by month. It starts from the earliest joining month (at most
+        # catch_up_max_months back). A company with opening balances keeps the rule above (no history is made up over them).
+        if LeaveLedger.objects.filter(kind__in=('accrual', 'opening')).exists():
+            return {'months': [], 'count': 0}
+        from EmpManagement.models import emp_master
+        first = emp_master.objects.filter(emp_joined_date__isnull=False, emp_joined_date__lte=last).order_by('emp_joined_date') \
+            .values_list('emp_joined_date', flat=True).first()
+        if first is None:
+            return {'months': [], 'count': 0}
+        # v1.106.11 (1.106.10 bulk test, gap 10): the first catch-up goes back to the earliest joining month (at most
+        # FIRST_CATCH_UP months) – with the 12-month cap a company going live with two years of history credited nothing before
+        # the last 12 months, and every leave request dated earlier was refused for a balance of 0.
+        limit = FIRST_CATCH_UP
+        floor = add_months(last.replace(day=1), -(limit - 1))
+        start = max(first.replace(day=1), floor)
+        prev = add_months(start, -1)
+        tags = {(prev.year, prev.month)}
+    else:
+        limit = s.catch_up_max_months
     y, mo = max(tags)
     months, cnt = [], 0
     d = date(y, mo, 1)
     while True:
         d = add_months(d, 1)
         m_end = date(d.year, d.month, _cal.monthrange(d.year, d.month)[1])
-        if m_end > last or len(months) >= s.catch_up_max_months:
+        if m_end > last or len(months) >= limit:
             break
         res = engine.run_accrual(m_end, user_id=user_id, preview=dry)
         months.append(res['month'])

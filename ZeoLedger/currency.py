@@ -121,7 +121,9 @@ def change_currency(doc, new, how='convert'):
     """a draft document's currency changed: the prices converted at the rates of its date ('convert') or kept as they are ('keep')"""
     must(doc.status == 'draft', 'Only a draft is changed – the rate is fixed when the document posts.')
     base = S.base_currency()
-    new = (new or base).upper()
+    new = (new or base).strip().upper()
+    # v1.106.8 fix (field check): any text was taken – a long one answered "A text is longer than its field allows"
+    must(len(new) == 3 and new.isalpha(), 'Give the 3-letter currency code, e.g. USD or EUR.')
     old = (doc.currency or base).upper()
     must(new != old, f'The document is already in {new}.')
     pb = currency_problem(doc.partner_id, new)

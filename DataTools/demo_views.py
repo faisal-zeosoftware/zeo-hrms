@@ -6,7 +6,9 @@ POST   /users/api/demo-data/refresh/    {"level": optional} – the demo compani
 DELETE /users/api/demo-data/            delete every demo company (only companies marked as demo)
 GET    /users/api/demo-data/job/[<id>/] progress of the (last) job
 
-Who may: the users who may create companies (system administrators and company administrators).
+Who may: the users who may create companies (system administrators and company administrators) make one demo company of one industry;
+v1.106.9 the actions over every demo company of the server – all 14 at once, Refresh, Remove – are for system administrators only (a company
+administrator could delete or remake the demo companies other companies' users were working in).
 """
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
@@ -30,6 +32,16 @@ def may_make(request):
         return bool(ctx(request).admin)
     except Exception:   # noqa: BLE001
         return False
+
+
+def is_system_admin(request):
+    """v1.106.9 a system administrator (the actions over every demo company of the server)"""
+    user = request.user
+    return bool(getattr(user, 'is_authenticated', False) and not getattr(user, 'is_ess', False)
+                and (getattr(user, 'is_superuser', False) or getattr(user, 'is_staff', False)))
+
+
+SERVER_ONLY = 'Only a system administrator can make all the demo companies, refresh them or remove them – they are shared by every company of the server.'
 
 
 def _demo_choices():
@@ -121,12 +133,15 @@ class DemoView(_Base):
         r = self.refuse(request)
         if r:
             return r
-        return Response(dict(choices(), companies=J.demo_companies(), job=J.status()))
+        return Response(dict(choices(), companies=J.demo_companies(), job=J.status(), server_admin=is_system_admin(request)))   # v1.106.9 the screen offers All / Refresh / Remove to system administrators only
 
     def post(self, request):
         r = self.refuse(request)
         if r:
             return r
+        scope = str((request.data or {}).get('scope') or (request.data or {}).get('demo_scope') or 'all').strip().lower()
+        if scope != 'one' and not is_system_admin(request):
+            return Response({'detail': tr(SERVER_ONLY)}, status=403)
         job, err = start_from(request.data, request.user)
         if err:
             return Response({'detail': err}, status=400)
@@ -138,6 +153,8 @@ class DemoView(_Base):
         r = self.refuse(request)
         if r:
             return r
+        if not is_system_admin(request):
+            return Response({'detail': tr(SERVER_ONLY)}, status=403)
         try:
             gone = J.remove(request.user)
         except ValueError as e:
@@ -150,6 +167,8 @@ class DemoRefreshView(_Base):
         r = self.refuse(request)
         if r:
             return r
+        if not is_system_admin(request):
+            return Response({'detail': tr(SERVER_ONLY)}, status=403)
         try:
             job = J.refresh(request.user, (request.data or {}).get('level'))
         except ValueError as e:

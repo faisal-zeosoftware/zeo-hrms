@@ -792,7 +792,24 @@ def merge_quotes(quotes, user=None):
 
 
 def _wh(o):
-    return o.warehouse_id or settings().default_warehouse_id
+    return o.warehouse_id or settings().default_warehouse_id or branch_warehouse(getattr(o, 'branch_id', None))
+
+
+def branch_warehouse(branch_id):
+    """v1.106.9 (flow test): the one active warehouse of the order's branch (or the company's only warehouse) – an order made from a CRM
+    opportunity had no warehouse and could not be delivered ("Choose the warehouse of the order") when Sales has no default warehouse"""
+    try:
+        from django.apps import apps as _apps
+        W = _apps.get_model('ZeoInventory', 'Warehouse')
+    except LookupError:
+        return None
+    act = W.objects.filter(is_active=True)
+    if branch_id:
+        mine = list(act.filter(branch_id=branch_id).values_list('pk', flat=True)[:2])
+        if len(mine) == 1:
+            return mine[0]
+    every = list(act.values_list('pk', flat=True)[:2])
+    return every[0] if len(every) == 1 else None
 
 
 @transaction.atomic
@@ -966,6 +983,11 @@ def do_return(rt, user=None):
     """stock back (Inventory customer return) and a credit note (Accounting) for the quantities returned"""
     must(rt.status == 'draft', 'This return is done already.')
     o = rt.order
+    # v1.106.11 (test item 11 on 1.106.10): goods cannot come back before they were sold – a return dated before its order or its invoice
+    # made a credit note dated before the invoice it settles, and the ageing and statement of the months between did not tie to the books
+    inv_ = o.invoices.filter(kind='invoice').order_by('-date').first()
+    floor = max([d_ for d_ in (o.date, inv_.date if inv_ else None) if d_])
+    must(rt.date and rt.date >= floor, f'A return cannot be dated before its {"invoice" if inv_ and inv_.date > o.date else "order"} ({floor:%d/%m/%Y}).', 'date')
     stock, credit = [], []
     picked = []
     for x in rt.lines or []:
@@ -982,7 +1004,7 @@ def do_return(rt, user=None):
     if stock and inventory_on():
         # v1.105.3 the goods come back against the delivery they left on: at the cost they left with and into the same lots (before: at the
         # order's estimated cost – with FIFO, LIFO, lots and serial numbers not the delivery's cost – and a lot item was refused)
-        wh = o.warehouse_id or settings().default_warehouse_id
+        wh = _wh(o)   # v1.106.9 the branch warehouse too
         nums = []
         for did, rows in return_groups(o, [(ln, q) for ln, q in picked if ln in stock]).items():
             doc = call('ZeoInventory', 'post_doc', kind='return_in', warehouse_id=_doc_warehouse(did) or wh, return_of_id=did, date=rt.date, partner_id=o.partner_id,
@@ -1044,7 +1066,8 @@ def from_crm(crm_order=None, crm_quote=None, user=None, confirm_it=False):
     sp = _salesperson_of(getattr(src, 'owner_id', None))
     o = Order.objects.create(partner=partner, date=timezone.localdate(), reference=(src.reference or '')[:60], currency=src.currency if src.currency != 'AED' else '',
                              payment_term=src.payment_term, price_book=src.price_book, notes=src.notes, terms=src.terms, branch=src.branch,
-                             crm_order=crm_order, crm_quote=crm_quote, crm_opportunity_id=getattr(src, 'opportunity_id', None), salesperson=sp,
+                             crm_order=crm_order, crm_quote=crm_quote, crm_opportunity_id=getattr(src, 'opportunity_id', None),
+                             salesperson_id=getattr(src, 'owner_id', None), seller=sp,   # v1.106.8 fix the employee and the Salesperson record (was a server error)
                              status='quote', quote_number=app().next_number('quote', 'SQ'), created_by=user if getattr(user, 'pk', None) else None)
     for x in src.lines.all():
         ln = OrderLine(order=o, product=x.product, description=x.description, qty=x.qty, price=x.unit_price, discount=x.discount_pct,
@@ -1081,7 +1104,7 @@ def from_opportunity(opp, user=None):
     o = Order.objects.filter(crm_opportunity=opp, status__in=('quote', 'sent', 'approval', 'hold')).order_by('-pk').first()
     if o is not None:
         return o
-    o = Order.objects.create(partner=partner, date=timezone.localdate(), crm_opportunity=opp, salesperson=_salesperson_of(opp.owner_id),
+    o = Order.objects.create(partner=partner, date=timezone.localdate(), crm_opportunity=opp, salesperson_id=opp.owner_id, seller=_salesperson_of(opp.owner_id),   # v1.106.8 fix was a server error
                              branch_id=opp.branch_id, notes='', status='quote', quote_number=app().next_number('quote', 'SQ'),
                              created_by=user if getattr(user, 'pk', None) else None)
     try:

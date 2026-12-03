@@ -48,7 +48,7 @@ class _B(Base):
         if self.c.branches is None:
             return None
         E = M('EmpManagement', 'emp_master')
-        return set(E.objects.filter(emp_branch_id__in=self.c.branches).values_list('pk', flat=True))
+        return set(_in_locs(E.objects.filter(emp_branch_id__in=self.c.branches), request=self.request).values_list('pk', flat=True))   # v1.106.9 + locations
 
     def branches(self):
         B = M('OrganisationManager', 'brnch_mstr')
@@ -221,3 +221,6 @@ class OpeningGridView(_B):
             _re(ex)
 
     post = put
+
+
+from AccessControl.access import in_my_locations as _in_locs   # v1.106.9 location-level restriction on the branch-filtered employee lists

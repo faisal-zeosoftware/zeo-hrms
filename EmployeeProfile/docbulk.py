@@ -385,7 +385,7 @@ def _scope(branches):
     """Employee ids in the user's branches (None = every employee)."""
     if branches is None:
         return None
-    return list(M('EmpManagement', 'emp_master').objects.filter(emp_branch_id__in=branches or []).values_list('pk', flat=True))
+    return list(_in_locs(M('EmpManagement', 'emp_master').objects.filter(emp_branch_id__in=branches or [])).values_list('pk', flat=True))   # v1.106.9 + locations (request thread only)
 
 
 def run(job, schema, branches, read=True, own_thread=True):
@@ -981,3 +981,6 @@ def public(st, job):
     out['skipped'] = [{'path': x['path'], 'why': say(x['why'])} for x in st.get('skipped') or []]
     out['rows'] = [public_row(r) for r in st.get('rows') or []]
     return out
+
+
+from AccessControl.access import in_my_locations as _in_locs   # v1.106.9 location-level restriction on the branch-filtered employee lists

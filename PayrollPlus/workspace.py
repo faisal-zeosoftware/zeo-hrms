@@ -846,7 +846,7 @@ class WorkspaceSalariesView(Base):
         today = _zt_today()
         emps = E.objects.filter(is_active=True).select_related('emp_dept_id', 'emp_desgntn_id', 'emp_branch_id').order_by('emp_code')
         if self.c.branches is not None:
-            emps = emps.filter(emp_branch_id__in=self.c.branches)
+            emps = _in_locs(emps.filter(emp_branch_id__in=self.c.branches))   # v1.106.9 and the user's locations
         emps = list(emps)
         lines = defaultdict(list)
         for s in ESS.objects.filter(employee__in=emps, is_active=True).select_related('component'):
@@ -1001,3 +1001,6 @@ def _audit_summary(a):
         return summary_display(a)
     except Exception:
         return a.summary
+
+
+from AccessControl.access import in_my_locations as _in_locs   # v1.106.9 location-level restriction on the branch-filtered employee lists

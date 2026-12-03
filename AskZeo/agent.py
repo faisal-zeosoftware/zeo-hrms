@@ -129,6 +129,9 @@ def wants(question, cq, uploads=()):
         return False
     if uploads and re.search(r'\b(?:bill|invoice|receipt|expense|quote|quotation|po|purchase order|order)\b|فاتورة|مصروف|إيصال|طلب', q + ' ' + raw):
         return True
+    if re.search(_HR_STAYS + r'|\bpayslips?\b|\bcertificates?\b|\bnoc\b', q) and not re.search(
+            r'\b(?:expenses?|journal|bills?|supplier|vendor|invoices?|quotations?|quotes?|petty cash|sales order|delivery)\b', q):
+        return False   # v1.106.9 (Ask ZEO check) "Download my payslip as PDF", "Make a payment request for my advance" are self-service, not accounting
     if re.search(r'\b(?:totals?|sum|count|how many|by customer|by month|(?:this|last) (?:month|week|year|quarter)|today)\b', q) and not re.search(r'\d', q):
         return False   # v1.81.1 "Invoice total this month", "Quotes this week" are questions about the data
     if re.match(_VERB, q) and (re.search(_NOUN, q) or re.search(r'\d', q)):
@@ -735,6 +738,25 @@ def system_prompt(request, c, lang, context):
         "- Call the AI 'AI'. Answer in " + ('Arabic' if lang == 'ar' else 'English') + '.')
 
 
+def unavailable(request, c, lang):
+    """v1.106.9 why the agent cannot work for this user now ('' = it can): Accounting off, the agent not switched on for the user, no AI."""
+    from . import ai
+    if not _apps_on():
+        return tr('The agent prepares accounting work, but Accounting is not switched on in this company.', lang=lang)
+    if not rights(request, c=c).get('use_agent'):
+        return tr('The AI agent is not switched on for you. A company administrator can switch it on in Settings › Ask ZEO › Agent.', lang=lang)
+    if not ai.ready(request):
+        return tr("The AI agent needs the company's AI. A company administrator connects it in Settings › AI settings (with the company's own key). "
+                  'Until then Ask ZEO answers questions without it, and the work is done on the screens.', lang=lang)
+    return ''
+
+
+def unavailable_links(request, c, lang):
+    if not rights(request, c=c).get('use_agent'):
+        return [{'label': tr('Settings › Ask ZEO', lang=lang), 'url': '/main-sidebar/settings/ask-zeo'}] if is_company_admin(request, c) else []
+    return [{'label': tr('Settings › AI settings', lang=lang), 'url': '/main-sidebar/settings/ai-settings'}] if is_company_admin(request, c) else []
+
+
 def handle(request, c, conv, question, uploads, lang, context=None):
     """The agent's answer to one prompt."""
     from . import ai
@@ -763,7 +785,12 @@ def handle(request, c, conv, question, uploads, lang, context=None):
     tools = AgentTools(request, c, conv, r, lang, uploads)
     meter = ai.Meter('agent')
     system = system_prompt(request, c, lang, context)
-    msgs = [{'role': m.role, 'content': m.text} for m in (conv.messages.order_by('-created_at')[1:7] if conv else []) if m.text][::-1]
+    # v1.106.9 (Ask ZEO check): earlier answers of the conversation (a payslip explained without the AI) keep their salary amounts from the AI
+    # when the company keeps salaries from the AI – the agent's own tools only give accounting amounts
+    from .models import AskSettings
+    keep_pay = AskSettings.get().hide_salary
+    msgs = [{'role': m.role, 'content': shield.money_text(shield.text(m.text), force=keep_pay) if m.role == 'assistant' else shield.text(m.text)}
+            for m in (conv.messages.order_by('-created_at')[1:7] if conv else []) if m.text][::-1]
     while msgs and msgs[0]['role'] != 'user':
         msgs.pop(0)
     up = ''.join(f'\n[uploaded file id {u.pk}: {u.name}]' for u in uploads)
@@ -794,6 +821,8 @@ def handle(request, c, conv, question, uploads, lang, context=None):
     meter.save(request.user)
     text = shield.restore(text) if hasattr(shield, 'restore') else text
     cards = [dict(changes.card(ch, lang), agent=agent_card(ch, lang)) for ch in tools.drafts] + tools.outputs
+    if tools.refused and not tools.drafts and not tools.outputs:   # v1.106.9 the AI must not seem to say a draft is ready when ZEO refused it
+        text = ((text + '\n\n') if text else '') + '_' + tr('Nothing was prepared: {0}', ' '.join(dict.fromkeys(tools.refused)), lang=lang) + '_'
     if not tools.drafts and not tools.outputs:
         note(request, 'asked' if ('?' in text or '؟' in text) else 'answer', text=text, conversation=conv)
     out = {**base, 'text': text or (tr('The draft is ready – check it and press Confirm.', lang=lang) if tools.drafts else

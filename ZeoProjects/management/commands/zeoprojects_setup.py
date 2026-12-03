@@ -103,7 +103,12 @@ class Command(BaseCommand):
                                                                             'default_team': teams['Development'] if dev else (teams['Infrastructure'] if name == 'Infrastructure' else None)})
             if c:
                 made.append(f'category {name}')
-        for name, cat in PRODUCTS:
+        try:   # v1.106.9 (bulk test gap 21): the sample IT products only for an IT company – a trading company got Odoo, Sage 300,
+            from ZeoApps.services import company_industry   # Microsoft 365 … at price 0 on its POS till and in Sales
+            _ind = (company_industry() or ('', ''))[0]
+        except Exception:   # noqa: BLE001
+            _ind = ''
+        for name, cat in (PRODUCTS if _ind in ('', 'IT') else ()):
             _, c = ServiceProduct.objects.get_or_create(name=name, defaults={'category': cat,
                                                                              'default_team': teams['Infrastructure'] if cat in ('cloud', 'network') else teams['ERP']})
             if c:

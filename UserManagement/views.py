@@ -214,7 +214,24 @@ class RegisterUserAPIView(viewsets.ModelViewSet):
             comps = self._remove_access(request, user)
             return Response({'detail': tr('Access to {0} removed. The login stays for its other ZEO account.', ', '.join(c.name for c in comps)),
                              'shared_login': True}, status=status.HTTP_200_OK)
-        return super().destroy(request, *args, **kwargs)
+        # v1.106.8 fix (field check): Delete on Settings › Users answered "Server error" every time – a login is a shared (tenant_users)
+        # profile that refuses a plain delete. It now loses its access to the companies of this account and, with no company left,
+        # is switched off (kept for the history of what it did, like tenant_users' own delete_user, which would also delete the
+        # companies the login owns).
+        from django.db import transaction as _tx
+        with _tx.atomic():
+            if self._managed_ids(request) is None:   # an administrator of every company: the company open now
+                from django.db import connection as _c
+                sch = getattr(_c, 'schema_name', 'public') or 'public'
+                cur = company.objects.filter(schema_name=sch).first() if sch != 'public' else None
+                if cur is not None:
+                    user.tenants.remove(cur)
+            else:
+                self._remove_access(request, user)
+            if not user.tenants.exclude(schema_name='public').exists():
+                user.is_active = False
+                user.save(update_fields=['is_active'])
+        return Response(status=status.HTTP_204_NO_CONTENT)
 
     @action(detail=True, methods=['post'])
     def deactivate_user(self, request, pk=None):
@@ -364,6 +381,11 @@ class CompanyViewSet(viewsets.ModelViewSet):
     def create(self, request, *args, **kwargs):
         """v1.26.0: the company is created in the background (it took 6–7 minutes inside the request and timed out).
         Answers 202 {job, schema}; poll GET /users/api/company-jobs/<job>/. Send sync=1 to wait (scripts)."""
+        if str(request.data.get('demo_level') or '').strip().lower() not in ('', 'none', 'no'):   # v1.106.9 all 14 demo companies: system administrators only
+            from DataTools.demo_views import is_system_admin, SERVER_ONLY
+            if str(request.data.get('demo_scope') or 'all').strip().lower() != 'one' and not is_system_admin(request):
+                from Translations.i18n import tr as _tr
+                return Response({'detail': _tr(SERVER_ONLY), 'demo_scope': [_tr(SERVER_ONLY)]}, status=403)
         serializer = self.get_serializer(data=request.data)
         serializer.is_valid(raise_exception=True)
         apps = request.data.get('apps')
@@ -1129,7 +1151,27 @@ class MyCompaniesView(APIView):
                         demo = {'level': dv.get('level', ''), 'from': dv.get('from', ''), 'to': dv.get('to', ''), 'made': dv.get('made', '')}
                     if opts.get('sample', {}).get('on'):   # v1.106.5 sample data of the company itself: being added / added / failed
                         sv = opts['sample']
+                        if sv.get('state') == 'running':   # v1.106.9 (sweep) a sample job stopped by a restart kept the company closed for ever
+                            try:
+                                import datetime as _dt
+                                _st = _dt.datetime.fromisoformat(str(sv.get('started') or ''))
+                                if (_dt.datetime.now() - _st).total_seconds() > 3 * 3600:
+                                    sv = dict(sv, state='failed', error='The sample data stopped before it finished – the company can be used.')
+                                    CompanyOption.objects.filter(key='sample').update(value=sv)
+                            except ValueError:
+                                pass
                         sample = {'state': sv.get('state', ''), 'level': sv.get('level', ''), 'rows': sv.get('rows', 0), 'error': sv.get('error', '')}
+                        # v1.106.9 a load stopped half-way (worker or server restarted) left "running" for ever: the company kept
+                        # "Sample data being added". After 6 hours it is shown as stopped.
+                        if sample['state'] == 'running':
+                            try:
+                                import datetime as _dt
+                                st = _dt.datetime.fromisoformat(str(sv.get('started') or ''))
+                                if _dt.datetime.now() - st > _dt.timedelta(hours=6):
+                                    sample['state'] = 'failed'
+                                    sample['error'] = sample['error'] or 'The sample data stopped before it finished.'
+                            except ValueError:
+                                pass
             except Exception:
                 apps = apps or []
             logo = ''

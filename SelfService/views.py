@@ -349,6 +349,12 @@ class LetterIssueView(Base):
         lr = None
         try:
             lr = _letter_from(d, emp, request.user, direct=True)
+            if str(d.get('force')).lower() not in ('1', 'true', 'yes'):   # v1.106.9 (ESS check): blank details asked first
+                miss = L.missing_values(emp, lr)
+                if miss:
+                    return Response({'missing_values': tr('Not recorded for {0}: {1}. The letter would print these blank – add them to the '
+                                                          'employee\'s profile first, or choose "Issue anyway".', P.person(emp), ', '.join(miss)),
+                                     'code': 'missing_values'}, status=400)
             lr.save()
             L.issue(lr, request.user, d.get('note') or '')
         except ValidationError as exc:
@@ -398,10 +404,13 @@ class LetterActionView(Base):
                 lr.save()
                 S.notify(employee=S.employee(lr.employee_id), title=tmsg('HR letter rejected'), message=tmsg('Your letter request {0} was rejected: {1}', lr.number, note))
                 return Response(letter_json(lr, hr=True))
-            try:
-                L.issue(lr, request.user, note)
+            try:   # v1.106.9 (ESS check): details the letter prints blank are asked first ("Issue anyway" sends force)
+                L.issue(lr, request.user, note, force=str((request.data or {}).get('force')).lower() in ('1', 'true', 'yes'))
             except ValidationError as exc:
-                return bad(exc)
+                r = bad(exc)
+                if isinstance(r.data, dict) and 'missing_values' in r.data:
+                    r.data['code'] = 'missing_values'
+                return r
             S.notify(employee=S.employee(lr.employee_id), title=tmsg('HR letter ready'), message=tmsg('Your {0} ({1}) is ready in My letters.', lr.get_letter_type_display().lower(), lr.reference_no))
             return Response(letter_json(lr, hr=True))
         return deny(tr('Unknown action.'), 404)
@@ -717,14 +726,21 @@ class ComplaintSettingsView(Base):
         if not (S.can(request, *S.GRIEVANCE) and S.can(request, 'change_grievancesetting', 'change_emp_master')):
             return deny(tr('Only HR can change complaint settings.'))
         rows = request.data if isinstance(request.data, list) else (request.data or {}).get('categories') or []
+        good = []   # v1.106.9 every row checked before any is saved (a wrong row no longer leaves the rows above it saved)
         for r in rows:
             if r.get('category') not in dict(GRIEVANCE_CATEGORIES):
                 continue
             try:
-                sla = max(1, int(r.get('sla_days') or 10))
-                ack = max(1, int(r.get('acknowledge_days') or 2))
+                sla = int(r.get('sla_days') if r.get('sla_days') not in (None, '') else 10)
+                ack = int(r.get('acknowledge_days') if r.get('acknowledge_days') not in (None, '') else 2)
             except (TypeError, ValueError):
-                return Response({'sla_days': 'Enter the number of days as a whole number.'}, status=400)
+                return Response({'sla_days': tr('Enter the number of days as a whole number.')}, status=400)
+            if sla < 1 or ack < 1:   # v1.106.9 (ESS check): 0 was saved as 2 and -5 as 1 without a word
+                return Response({'sla_days': tr('{0}: the days to acknowledge and to resolve are at least 1.', dict(GRIEVANCE_CATEGORIES)[r['category']])}, status=400)
+            if ack > sla:
+                return Response({'acknowledge_days': tr('{0}: acknowledge within the days to resolve (at most {1}).', dict(GRIEVANCE_CATEGORIES)[r['category']], sla)}, status=400)
+            good.append((r, sla, ack))
+        for r, sla, ack in good:
             GrievanceSetting.objects.update_or_create(category=r['category'], defaults={
                 'sla_days': sla, 'acknowledge_days': ack,
                 'officer_user_ids': [int(x) for x in r.get('officer_user_ids') or [] if str(x).isdigit()],
@@ -812,7 +828,10 @@ class MyPayslipsView(Base):
                 _hint = tr(_lock.HINT[_ls['rule']])
         except Exception:
             _hint = ''
-        return Response({'payslips': [S.payslip_json(p) for p in S.my_payslips(emp)], 'ytd': S.ytd(emp, int(year) if str(year or '').isdigit() else None),
+        _ps = S.my_payslips(emp)
+        if str(year or '').isdigit():   # v1.106.9 (ESS check): the year chosen changed the totals only – the list kept every year
+            _ps = _ps.filter(payroll_run__year=int(year))
+        return Response({'payslips': [S.payslip_json(p) for p in _ps], 'ytd': S.ytd(emp, int(year) if str(year or '').isdigit() else None),
                          'next': S.next_payslip(emp), 'password_hint': _hint})
 
 

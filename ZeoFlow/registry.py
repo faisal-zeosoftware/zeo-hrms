@@ -8,8 +8,9 @@ from django.db import models
 MODULES = {
     'hrms': ['EmpManagement', 'OrganisationManager', 'calendars', 'LeavePolicy', 'HRActions', 'AttendancePlus', 'ShiftPlanner',
              'AssetPlus', 'EmployeeProfile', 'ExpenseManagement', 'PerformanceManagement', 'RecruitmentManagement',
-             'LearningManagement', 'LearningPlus', 'SelfService', 'OrgStructure'],                      # v1.38.0 + org structure (positions, requisitions, policies)
-    'payroll': ['PayrollManagement', 'PayrollPlus', 'ZeoAccounting'],                                  # v1.38.0 + journal batches
+             'LearningManagement', 'LearningPlus', 'SelfService', 'OrgStructure',                       # v1.38.0 + org structure (positions, requisitions, policies)
+             'ZeoHR'],                                                                                # v1.106.9 HR operations (cases, exit interviews, renewals, PRO, helpdesk, knowledge base)
+    'payroll': ['PayrollManagement', 'PayrollPlus', 'ZeoAccounting', 'PayrollExtras'],                 # v1.38.0 + journal batches; v1.106.9 + payroll extras
     'projects': ['ZeoProjects', 'ProjectManagement', 'ProjectControl'],
     'crm': ['ZeoCRM', 'ZeoMasters'],                                                                 # v1.38.0 + products, price books
     'property': ['ZeoProperty'],
@@ -38,6 +39,7 @@ SKIP_WORDS = ('log', 'template', 'notification', 'token', 'history', 'snapshot',
               'mfgevent', 'mfgfile', 'mfgsequence', 'garageevent', 'garagefile', 'garagesequence', 'posevent', 'posfile', 'possequence',   # v1.101.0
               'jobevent', 'jobfile', 'jobsequence',
               'doccounter', 'docgrant',   # v1.105.3 Documents internals (numbering, folder rights)
+              'hrevent', 'hrfile',        # v1.106.9 HR operations internals (its history and files)
               'crmfile', 'maintfile', 'hsefile', 'peoplefile', 'propertyfile', 'assetfile', 'ticketfile', 'taskfile')
 # v1.38.0: 'audit' alone hid the asset counts (ZeoAssets.Audit) and HSE audits; only audit logs / trails are skipped
 KEEP_MODELS = {'ZeoAssets.Audit', 'ZeoHSE.Audit', 'ZeoHSE.AuditFinding'}

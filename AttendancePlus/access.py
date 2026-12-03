@@ -54,7 +54,7 @@ def hr_employee_ids(request):
     x = c(request)
     if x.admin or x.branches is None:
         return None
-    return set(emp_master.objects.filter(emp_branch_id__in=x.branches).values_list('id', flat=True))
+    return set(_in_locs(emp_master.objects.filter(emp_branch_id__in=x.branches), request=request).values_list('id', flat=True))   # v1.106.9 + locations
 
 
 def visible_employee_ids(request):
@@ -118,3 +118,6 @@ class APPermission(BasePermission):
             return True
         self.message = tr('Only HR can change this.')
         return False
+
+
+from AccessControl.access import in_my_locations as _in_locs   # v1.106.9 location-level restriction on the branch-filtered employee lists

@@ -195,9 +195,9 @@ def _has_table(table):
     k = (getattr(connection, 'schema_name', 'public'), table.lower())
     if k in _TABLES:
         return True
-    with connection.cursor() as c:
-        c.execute('SELECT 1 FROM pg_tables WHERE schemaname = %s AND lower(tablename) = %s', [k[0], k[1]])
-        ok = c.fetchone() is not None
+    with connection.cursor() as c:   # v1.106.9: to_regclass is an index lookup (pg_tables scanned every table of every company: 70 ms)
+        c.execute('SELECT to_regclass(%s)', ['"%s"."%s"' % (k[0].replace('"', ''), table.replace('"', ''))])
+        ok = c.fetchone()[0] is not None
     if ok:
         _TABLES.add(k)
     return ok

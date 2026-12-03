@@ -80,8 +80,31 @@ def _set_status(req, value):
         log.exception('approval status field %s', flow.status_field)
 
 
+def _abs_link(link):
+    """v1.106.9 (M6): e-mails need a full address – the app address (ZEO_APP_URL) in front of the screen path."""
+    if not link or link.startswith('http'):
+        return link or ''
+    try:
+        from django.conf import settings as S
+        base = (getattr(S, 'ZEO_APP_URL', '') or '').rstrip('/')
+    except Exception:
+        base = ''
+    return base + link if base else link
+
+
+def _fallback_users():
+    """v1.106.9 (H7): who reviews a level that has nobody left to approve it – the company administrators (active logins)."""
+    try:
+        from tenant_users.permissions.models import UserTenantPermissions
+        return [p.profile for p in UserTenantPermissions.objects.filter(is_superuser=True, profile__is_active=True).select_related('profile')
+                if p.profile.username not in ('', None)]
+    except Exception:
+        return []
+
+
 def _notify(users, title, message, req):
     from .models import FlowNotification
+    link = req.record_link or R.record_link(req.model, req.object_id)
     for u in users:
         if u is None:
             continue
@@ -90,7 +113,7 @@ def _notify(users, title, message, req):
         try:
             if u.email:
                 from django.core.mail import send_mail
-                send_mail(title, message + ('\n\n' + req.record_link if req.record_link else ''), None, [u.email], fail_silently=True)
+                send_mail(title, message + ('\n\n' + _abs_link(link) if link else ''), None, [u.email], fail_silently=True)
         except Exception:
             pass
 
@@ -102,12 +125,29 @@ def _activate_level(req, level):
     if not steps:
         return False
     now = timezone.now()
+    # v1.106.9 (H4): the deadline of a level runs from the moment the level becomes active (it was set at submission for every
+    # level, so level 2 was overdue as soon as level 1 had taken longer than level 2's deadline)
+    hours = _step_conf(req, level).get('deadline_hours')
     for s in steps:
         s.status, s.activated_at = 'pending', now
-        s.save(update_fields=['status', 'activated_at'])
+        s.due_at = now + datetime.timedelta(hours=float(hours)) if hours not in (None, '', 0, '0') else None
+        s.save(update_fields=['status', 'activated_at', 'due_at'])
     _notify([s.delegate or s.approver for s in steps], f'Approval needed: {req.record_label}',
             f'{req.record_label} is waiting for your approval (level {level}: {steps[0].level_name or ""}). {req.note or ""}'.strip(), req)
     return True
+
+
+def _step_conf(req, level):
+    """v1.106.9 (M10): the flow's settings of a level – by its "level" number, or by its position when the steps carry no number
+    (flows made through the API, Ask ZEO or an import), the way submit() numbers them."""
+    for i, x in enumerate(req.flow.steps or [], start=1):
+        try:
+            n = int(x.get('level') or i)
+        except (TypeError, ValueError):
+            n = i
+        if n == level:
+            return x or {}
+    return {}
 
 
 def submit(flow_id, obj, user=None, note='', callbacks=None, run=None, resubmitted_from=None):
@@ -145,9 +185,15 @@ def submit(flow_id, obj, user=None, note='', callbacks=None, run=None, resubmitt
                     from UserManagement.models import CustomUser
                     e = CustomUser.objects.filter(pk=esc).first()
                     users = [e] if e else []
+            if not users and (st.get('approvers') or []):
+                # v1.106.9 (H7): the level has approvers configured but none of them can act (closed login, left, the submitter
+                # himself) – it goes to the company administrators instead of being skipped (which approved the record unseen)
+                users = [u for u in _fallback_users() if flow.allow_self_approval or user is None or u.pk != user.pk]
+                if not users:
+                    users = _fallback_users()
             if not users:
                 continue
-            due = timezone.now() + datetime.timedelta(hours=int(st.get('deadline_hours') or 0)) if st.get('deadline_hours') else None
+            due = None   # v1.106.9 (H4): set when the level becomes active
             for u in users:
                 ApprovalStep.objects.create(request=req, level=level, level_name=st.get('name') or f'Level {level}', mode=st.get('mode') or 'sequential',
                                             approver=u, due_at=due, status='waiting')
@@ -159,6 +205,13 @@ def submit(flow_id, obj, user=None, note='', callbacks=None, run=None, resubmitt
             _after_decision(req)
             return req
         req.current_level = req.steps.order_by('level').first().level
+        if flow.status_field:   # v1.106.9 (M9): remember the record's status, to put it back if the request is cancelled
+            try:
+                cb = dict(req.callbacks or {})
+                cb['_prev_status'] = _raw(obj, flow.status_field)
+                req.callbacks = cb
+            except Exception:
+                pass
         req.save()
         _set_status(req, flow.pending_value)
         _activate_level(req, req.current_level)
@@ -284,7 +337,29 @@ def cancel(req, user, note=''):
     req.note = (req.note + '\n' if req.note else '') + (note or '')
     req.save()
     req.steps.filter(status__in=('waiting', 'pending')).update(status='skipped')
+    # v1.106.9 (M9): the record goes back to the status it had before it was submitted (it stayed "pending" for ever)
+    flow = req.flow
+    if flow.status_field and flow.pending_value:
+        prev = (req.callbacks or {}).get('_prev_status')
+        model = R.get_model(req.model)
+        obj = model._default_manager.filter(pk=req.object_id).first() if model else None
+        if obj is not None and str(_raw(obj, flow.status_field) or '') == str(flow.pending_value):
+            try:
+                from . import engine as E
+                setattr(obj, flow.status_field, E._coerce(model, flow.status_field, prev, {'record': obj}) if prev not in (None, '') else
+                        (model._meta.get_field(flow.status_field).get_default() if '__' not in flow.status_field else prev))
+                E._save_quiet(obj, [flow.status_field])
+            except Exception:
+                log.exception('approval cancel: status field %s', flow.status_field)
     return req
+
+
+def _raw(obj, field):
+    try:
+        f = obj._meta.get_field(field)
+        return getattr(obj, f.attname)
+    except Exception:
+        return getattr(obj, field, None)
 
 
 def resubmit(req, user, note=''):
@@ -308,7 +383,7 @@ def sweep():
         if s.reminded_at and (now - s.reminded_at) < datetime.timedelta(hours=23):
             continue
         req = s.request
-        st = next((x for x in (req.flow.steps or []) if int(x.get('level') or 0) == s.level), {}) or {}
+        st = _step_conf(req, s.level)
         esc_id = st.get('escalate_to')
         if esc_id and not s.escalated_to_id:
             e = CustomUser.objects.filter(pk=esc_id).first()

@@ -83,10 +83,15 @@ class LocationAccessView(Base, APIView):
         emp_of = {}
         for e in Emp.objects.filter(users__isnull=False).values('id', 'emp_code', 'emp_first_name', 'users'):
             emp_of[e['users']] = e
+        # v1.106.9 a location-restricted user lists only logins of their locations (and logins without an employee)
+        _mine = set(_in_locs(Emp.objects.all(), request=request).values_list('id', flat=True))
+        _skip = {uid for uid, e in emp_of.items() if e['id'] not in _mine}
         from .models import EmployeeOrg
         own = dict(EmployeeOrg.objects.filter(location_id__isnull=False).values_list('employee_id', 'location_id'))
         out = []
         for u in _users_of_company(request):
+            if u.pk in _skip:
+                continue
             ids = [int(i) for i in rows.get(u.pk, []) if str(i).isdigit()]
             e = emp_of.get(u.pk)
             out.append({'user_id': u.pk, 'username': u.username, 'email': u.email, 'is_superuser': u.is_superuser,
@@ -443,3 +448,6 @@ class ExpiryView(Base, APIView):
             out.append({'kind': 'Location', 'name': f'{l.name} – permit', 'number': l.permit_no, 'expires': l.permit_expiry, 'days': (l.permit_expiry - today).days})
         out.sort(key=lambda r: r['expires'])
         return Response({'rows': out, 'days': days})
+
+
+from AccessControl.access import in_my_locations as _in_locs   # v1.106.9 location-level restriction on the branch-filtered employee lists

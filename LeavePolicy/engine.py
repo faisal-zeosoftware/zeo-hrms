@@ -474,6 +474,8 @@ def _validate_request(req):
         pass
     if line.accrual in ('monthly', 'yearly', 'earned') and lt.type != 'unpaid' and not (line.allow_negative or lt.negative) and not _lop:
         bal = float(balance_row(emp.pk, lt.pk).balance or 0)
+        if req.start_date and req.start_date < today:   # v1.106.9 (bulk test gap 10): leave in the past – only what was earned by then
+            bal = min(bal, balance_on(emp.pk, lt.pk, req.start_date))
         if _lr().allow_projected(lt) and not hourly:   # v1.65.0 (item 88): the days earned before the leave starts count
             bal = round(bal + _lr().projected_extra(emp, line, req.start_date), 2)
         pending = used_in(emp.pk, lt.pk, date(1900, 1, 1), date(2999, 12, 31), exclude_id=req.pk, statuses=('pending',))

@@ -71,6 +71,49 @@ def _suffix(schema=None):
     return schema[:3].upper()
 
 
+# v1.106.11 (1.106.10 bulk test N4): the standard lists and leave types carry a code suffix taken from the company's schema
+# (SAL-ADE for "adeptbulktest"). A company copied from the ready template kept the template's suffix (SAL-ZEO, AL-ZEO).
+RETAG = (('OrganisationManager.dept_master', 'dept_code'), ('OrganisationManager.desgntn_master', 'desgntn_code'),
+         ('OrganisationManager.ctgry_master', 'ctgry_code'), ('calendars.leave_type', 'code'))
+
+
+def retag_codes(old_schema, schema=None):
+    """In the current schema: codes ending in -<old suffix> get the suffix of this company. A code whose new form is taken
+    already is left as it is. Returns {model label: count}."""
+    old, new = _suffix(old_schema), _suffix(schema)
+    out = {}
+    if not old or not new or old == new:
+        return out
+    for label, field in RETAG:
+        try:
+            model = apps.get_model(label)
+        except LookupError:
+            continue
+        n = 0
+        with transaction.atomic():
+            for obj in model.objects.filter(**{f'{field}__endswith': f'-{old}'}):
+                code = getattr(obj, field)[:-len(old)] + new
+                same = {field: code}
+                if any(f.name == 'branch' for f in model._meta.concrete_fields):   # leave types: one per branch
+                    same['branch_id'] = getattr(obj, 'branch_id', None)
+                if model.objects.filter(**same).exclude(pk=obj.pk).exists():
+                    continue
+                model.objects.filter(pk=obj.pk).update(**{field: code})
+                n += 1
+        if n:
+            out[label] = n
+    return out
+
+
+def retag_after_copy(source, dest):
+    """after a schema copy from the ready company template: the template's code suffix becomes the company's"""
+    if not str(source).startswith('zeo_template'):
+        return {}
+    from django_tenants.utils import schema_context
+    with schema_context(dest):
+        return retag_codes(source, dest)
+
+
 _SYN = {'hr': 'human resource', 'it': 'information technology', 'admin': 'administration', 'acct': 'account', 'accounts': 'account',
         'mgr': 'manager', 'asst': 'assistant', 'sr': 'senior', 'jr': 'junior', 'dept': 'department', 'compensatory': 'comp off',
         'compoff': 'comp off', 'comp': 'comp'}

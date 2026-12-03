@@ -14,6 +14,15 @@ files = ['README-UPDATE.md', 'INSTALL.md', 'README-PROJECTS.md', 'README-HSE.md'
 files += sorted(f for f in os.listdir(pkg) if f.startswith('DEVELOPER-SETUP') and f.endswith('.md'))
 files += sorted(f for f in os.listdir(pkg) if f.startswith('README-HSE-SCOPE') and f.endswith('.md')) + ['DEVELOPER-MODULES.md']   # v1.70.4: the guides of 1.70.2 and 1.70.3
 out = []
+# v1.106.9 (Ask ZEO check): the guides' working notes – test scripts and screenshots on the build machine, links to private drafts – are not
+# product knowledge and were shown to users in Ask ZEO's answers; lines naming them are left out
+INTERNAL = re.compile(r'/home/\w+|/tmp/\w+|/root/|https?://[\w.-]+\.ai/artifact', re.I)
+
+
+def keep(line):
+    return not INTERNAL.search(line)
+
+
 for f in files:
     p = os.path.join(pkg, f)
     if not os.path.exists(p):
@@ -34,7 +43,8 @@ for f in files:
             lvl = len(m.group(1))
             path = path[:lvl - 1] + [m.group(2).strip()]
             continue
-        buf.append(line.rstrip())
+        if keep(line):
+            buf.append(line.rstrip())
     flush()
 dest = os.path.join(os.path.dirname(__file__), '..', 'data', 'product_docs.json')
 json.dump({'sections': out}, open(dest, 'w', encoding='utf-8'), ensure_ascii=False)

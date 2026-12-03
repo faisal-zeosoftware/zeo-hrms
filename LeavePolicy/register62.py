@@ -52,6 +52,8 @@ def _scope(request, qs, emp_field='employee'):
     if c.codes & READ:
         if c.branches is not None:
             qs = qs.filter(Q(**{emp_field + '__emp_branch_id__in': c.branches}) | Q(pk__in=mine))
+        # v1.106.9 + the user's locations (requests waiting for the user stay, as for branches)
+        qs = qs.filter(Q(pk__in=_in_locs(qs.model.objects.all(), emp_field, request=request).values('pk')) | Q(pk__in=mine))
         return qs, mine
     own = Q(**{emp_field + '__users': request.user})
     return qs.filter(own | Q(pk__in=mine)), mine
@@ -380,7 +382,7 @@ class BalanceGridView(APIView):
         E = M('EmpManagement', 'emp_master')
         emps = E.objects.filter(is_active=True).select_related('emp_dept_id', 'emp_branch_id', 'emp_desgntn_id')
         if c.branches is not None:
-            emps = emps.filter(emp_branch_id__in=c.branches)
+            emps = _in_locs(emps.filter(emp_branch_id__in=c.branches))   # v1.106.9 and the user's locations
         if g.get('branch'):
             emps = emps.filter(emp_branch_id__in=[int(x) for x in g['branch'].split(',') if x.isdigit()])
         if g.get('department'):
@@ -436,3 +438,6 @@ class BalanceGridView(APIView):
         from .views import RUN
         can_adjust = c.admin or bool(c.codes & (RUN | {'add_emp_leave_balance', 'change_emp_leave_balance', 'import_emp_leave_balance'}))
         return Response({'columns': columns, 'rows': rows, 'can_adjust': can_adjust})
+
+
+from AccessControl.access import in_my_locations as _in_locs   # v1.106.9 location-level restriction on the branch-filtered employee lists

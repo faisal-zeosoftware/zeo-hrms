@@ -248,6 +248,7 @@ class Folders(APIView):
 
 class FolderOne(APIView):
     permission_classes = [Member]
+    zeo_model = Mo.DocFolder   # v1.106.9 ZEO Developer: scripts create / change it through this screen
     parser_classes = [JSONParser, MultiPartParser, FormParser]
 
     @refused
@@ -405,6 +406,7 @@ class Documents(APIView):
 
 class DocOne(APIView):
     permission_classes = [Member]
+    zeo_model = Mo.Document   # v1.106.9 ZEO Developer: scripts create / change it through this screen
 
     @refused
     def get(self, request, pk):
@@ -851,6 +853,7 @@ def _clean_cat(b, c=None):
 
 class Categories(APIView):
     permission_classes = [Member]
+    zeo_model = Mo.DocCategory   # v1.106.9 ZEO Developer: scripts create / change it through this screen
 
     @refused
     def get(self, request):
@@ -870,6 +873,7 @@ class Categories(APIView):
 
 class CategoryOne(APIView):
     permission_classes = [Member]
+    zeo_model = Mo.DocCategory   # v1.106.9 ZEO Developer: scripts create / change it through this screen
 
     @refused
     def patch(self, request, pk):
@@ -938,6 +942,7 @@ def _clean_wf(b, w=None):
 
 class Workflows(APIView):
     permission_classes = [Member]
+    zeo_model = Mo.DocWorkflow   # v1.106.9 ZEO Developer: scripts create / change it through this screen
 
     @refused
     def get(self, request):
@@ -954,6 +959,7 @@ class Workflows(APIView):
 
 class WorkflowOne(APIView):
     permission_classes = [Member]
+    zeo_model = Mo.DocWorkflow   # v1.106.9 ZEO Developer: scripts create / change it through this screen
 
     @refused
     def patch(self, request, pk):
@@ -1386,6 +1392,7 @@ def corr_out(c):
 class CorrList(APIView):
     """GET ?direction=in|out&status&q&overdue=1 – the incoming / outgoing register; POST – register a letter"""
     permission_classes = [Member]
+    zeo_model = Mo.Correspondence   # v1.106.9 ZEO Developer: scripts create / change it through this screen
 
     @refused
     def get(self, request):
@@ -1413,6 +1420,7 @@ class CorrList(APIView):
 
 class CorrOne(APIView):
     permission_classes = [Member]
+    zeo_model = Mo.Correspondence   # v1.106.9 ZEO Developer: scripts create / change it through this screen
 
     def _get(self, who, pk):
         c = LC.corr_visible(who).filter(pk=pk).first()

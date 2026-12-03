@@ -143,8 +143,11 @@ def content(ind, sub='', cities=None):
     return out
 
 
+_LAST = {}   # v1.106.9 (sweep) (year, month) → the last day of the sample period in that month (today's month: yesterday)
+
+
 def _d(y, m, day):
-    return D(y, m, min(day, 28)).isoformat()
+    return D(y, m, max(1, min(day, 28, _LAST.get((y, m), 28)))).isoformat()   # v1.106.9 never after the sample period
 
 
 def _past(months):
@@ -152,6 +155,7 @@ def _past(months):
 
 
 def add(B, spec, level, today, ctx, rows, months, br, br_of):
+    _LAST.clear(); _LAST.update({(y_, m_): l_ for (y_, m_, l_) in months})   # v1.106.9 (sweep)
     from .demo_data import unpack
     key, cc, ind, name, code, cities, sub = unpack(spec)
     C, I, T = COUNTRIES[cc], INDUSTRIES[ind], content(ind, sub, cities)
@@ -186,7 +190,9 @@ def add(B, spec, level, today, ctx, rows, months, br, br_of):
                                                                      'start_value': 0, 'target_value': 12, 'owner': emp(heads[0] if heads else gm)}},
            {'@endpoint': '/zeo-people/api/r/key_result/', '@body': {'objective': '{ref:OKR1}', 'title': 'Customer satisfaction', 'kind': 'percent',
                                                                      'start_value': 70, 'target_value': 90, 'owner': emp(gm)}}]
-    B.nsheet('People – setup', 'action', '', 'setup', A, people_rows + okr, 'People › Recognition awards and company objectives', 'People', 'People')
+    # v1.106.9 the features the sample uses (a new company starts with Recognition and Goals off: the rows were refused with 403)
+    people_on = [{'@method': 'PATCH', '@endpoint': '/zeo-people/api/features/', '@body': {'recognition': True, 'goals': True}}]
+    B.nsheet('People – setup', 'action', '', 'setup', A, people_on + people_rows + okr, 'People › Recognition awards and company objectives', 'People', 'People')
     B.nsheet('People – recognitions', 'action', '', 'monthly', MA, rec, 'People › Recognitions given by the managers', 'People', 'People')
 
     # ------------------------------------------------------------------ HR services: knowledge base, document renewals, a case
@@ -319,14 +325,17 @@ def add(B, spec, level, today, ctx, rows, months, br, br_of):
     # ------------------------------------------------------------------ HSE (v1.105.4: the HSE of the type of business, every record through its workflow)
     if 'hse' in apps:
         from . import demo_hse
-        demo_hse.add(B, ind, sub, code, T, rows, heads, gm, mon, big, br, today)
+        demo_hse.add(B, ind, sub, code, T, rows, heads, gm, mon, big, br, today, with_logins=not ctx.get('no_logins'))
 
     # ------------------------------------------------------------------ Projects: customers and projects
     if 'projects' in apps:
         pj = []
         for k, cu in enumerate(T['customers'][:3]):
-            pj.append({'@ref': f'PCU{k}', '@endpoint': '/zeo-projects/api/customers/', '@body': {'name': cu, 'email': f'projects@{_n(cu, 5)}.example',
-                                                                                               'phone': C['phone'] + _n(cu + 'p', 7)}})
+            # v1.106.9 the customer is often a business partner already (CRM, Sales or Property sample rows made it): linked to it – before,
+            # Projects refused the customer ("already a business partner") and the projects, jobs and claims after it failed
+            pj.append({'@ref': f'PCU{k}', '@skip_if': _q('ZeoProjects.Customer', name=cu), '@endpoint': '/zeo-projects/api/customers/',
+                       '@body': {'name': cu, 'email': f'projects@{_n(cu, 5)}.example', 'phone': C['phone'] + _n(cu + 'p', 7),
+                                 'partner': '{qopt:ZeoMasters.Partner?name=' + cu.replace('&', '%26') + '&merged_into=null}'}})
         for k, title in enumerate(T['projects']):
             st = D(mon[0][0], mon[0][1], 5)
             pj.append({'@ref': f'PRJ{k}', '@date': st.isoformat(), '@endpoint': '/zeo-projects/api/projects/', '@body': {'title': title, 'customer': '{ref:PCU' + str(k % 3) + '}',
@@ -344,13 +353,18 @@ def add(B, spec, level, today, ctx, rows, months, br, br_of):
                 px.append({'@ref': f'UNT{bk}{u}', '@endpoint': '/zeo-property/api/r/unit/', '@body': {'building': '{ref:BLD' + str(bk) + '}', 'unit_no': f'{bk + 1}{u + 1:02d}',
                            'floor': str(u + 1), 'bedrooms': 1 + u % 3, 'bathrooms': 1 + u % 2, 'area': 750 + 250 * (u % 3), 'rent': money(55000 + 15000 * (u % 3)),
                            'owner': '{ref:OWN1}', 'status': 'available'}})
+        if 'owner' in (getattr(B, 'hidden', None) or {}).get('zeo-property', ()):
+            # v1.106.11 Owners switched off in the company (a new company: off): the buildings and units without an owner – they were left
+            # out with the owner (sample data leaves out rows of a switched-off screen and the rows using them), and every lease after them
+            px = [dict(r, **{'@body': {k: v for k, v in r['@body'].items() if k != 'owner'}}) for r in px if r.get('@ref') != 'OWN1']
         B.nsheet('Property – portfolio', 'action', '', 'setup', A, px, 'Property › Owners, buildings and units', 'Property', 'Property')
         ls = []
         tenants = ['Rohan Kapoor', 'Mariam Saleh', 'James Carter', 'Aisha Rahman', 'Chen Wei', 'Fatima Noor']
         for k, tn in enumerate(tenants[:4 if big else 2]):
             y, m, last = mon[k % len(mon)]
             st = D(y, m, 1)
-            unit = '{ref:UNT' + str(k % 2) + str(k // 2) + '}'
+            nb_ = max(1, len(T['sites'][:2]))   # v1.106.9 the buildings made (an industry with one site has one: "unknown reference UNT10")
+            unit = '{ref:UNT' + str(k % nb_) + str(k // nb_) + '}'
             ls.append({'@month': f'{y}-{m:02d}', '@ref': f'TEN{k}', '@date': _d(y, m, 1), '@endpoint': '/zeo-property/api/r/party/',
                        '@body': {'kind': 'tenant', 'name': tn, 'email': f'tenant{k}.{code.lower()}@mail.example', 'phone': C['mobile'] + _n(tn, 7)}})
             ls.append({'@month': f'{y}-{m:02d}', '@ref': f'LSE{k}', '@date': _d(y, m, 1), '@endpoint': '/zeo-property/api/r/lease/',

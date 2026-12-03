@@ -81,6 +81,26 @@ def _pick_template(model, template_type, employee):
     return best or rows[0]
 
 
+def _subject_employee(context, branch=None):
+    """v1.106.9 (M3): the employee a notice is about, when the sender passes employee=None (notices to approvers, next level,
+    escalation) – from the {{ emp_code }} of its context, else the branch it names. The template was the newest of the type for
+    any branch (an HO request used the Jebel Ali template)."""
+    code = (context or {}).get('emp_code')
+    if code:
+        try:
+            from .models import emp_master
+            e = emp_master.objects.filter(emp_code=code).first()
+            if e is not None:
+                return e
+        except Exception:
+            pass
+    if branch is not None:
+        import types
+        return types.SimpleNamespace(emp_branch_id_id=getattr(branch, 'pk', branch), emp_dept_id_id=None, emp_ctgry_id_id=None,
+                                     emp_desgntn_id_id=None)
+    return None
+
+
 def _fill_context(context, employee, message):
     """v1.73.19 (item 7): every placeholder the template screens offer has its value – {{ doc_number }}, {{ request_type }},
     {{ reason }}, {{ emp_last_name }} … were empty in most e-mails (the senders passed other names or nothing)."""
@@ -242,7 +262,7 @@ def send_notification_email(
         logger.warning(f"Global inbox creation failed: {e}")
 
     # email setup
-    email_template = _pick_template(email_template_model, template_type, employee)   # v1.73.19 (item 7)
+    email_template = _pick_template(email_template_model, template_type, employee or _subject_employee(context, branch))   # v1.73.19 (item 7); v1.106.9 (M3)
     if email_template is None:
         return {
             "status": "warning",
@@ -643,7 +663,7 @@ def _calculate_settlement(eos, opts=None):
         # -------------------------------
         # v1.15.1: pay in lieu of notice only for the notice days not worked (resigned on → last working day);
         # before, the whole notice period was added even when the employee worked it
-        served = (end_date - resignation.resigned_on).days if resignation.resigned_on else 0
+        served = (end_date - resignation.resigned_on).days + 1 if resignation.resigned_on else 0   # v1.106.9 the notice day counts
         unserved = max(int(eos.notice_period_days or 0) - max(served, 0), 0)
         if unserved:
             eos.notice_pay = (notice_daily * Decimal(unserved)).quantize(Decimal('0.01'))

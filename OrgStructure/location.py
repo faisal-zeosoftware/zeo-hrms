@@ -209,13 +209,18 @@ def allowed_locations(request):
         if not c.admin and c.tenant_schema != 'public':
             ids = UserLocationAccess.objects.filter(user_id=c.user.pk).values_list('location_ids', flat=True).first() or []
             ids = [int(i) for i in ids if str(i).isdigit()]
+            assigned = bool(ids)
             if c.branches is not None and ids:   # never outside the user's branches
                 inb = set(branch_locations(c.branches))
                 ids = [i for i in ids if i in inb]
             if not ids:
                 mine = own_location(request)
-                ids = [mine] if mine else []
-            res = ids or None
+                if mine and (c.branches is None or mine in set(branch_locations(c.branches))):
+                    ids = [mine]
+            # v1.106.9 (rights test I10): a user WITH location rows whose locations are all outside their branches (a branch was
+            # taken away, a location moved) got None = every location. Assigned but nothing valid left = no location (only
+            # records without a location), never every location.
+            res = ids if (ids or assigned) else None
     except Exception:
         logger.exception('allowed locations')
         res = None
@@ -242,14 +247,26 @@ def effective_locations(request):
     return allowed_locations(request)
 
 
+def _body_locs(data):
+    """Location ids in the body's zeo_location (one value, a list, or a repeated form field)."""
+    if not isinstance(data, dict):
+        return []
+    v = data.get(BODY_KEY)
+    if hasattr(data, 'getlist'):
+        v = data.getlist(BODY_KEY)
+    vals = v if isinstance(v, (list, tuple)) else ([] if v in (None, '') else [v])
+    return [int(x) for x in vals if str(x).strip().isdigit()]
+
+
 def current_location(request, data=None):
     """The location a new record is made in: body zeo_location → X-Zeo-Location → the only allowed / selected → own."""
     if request is None or not enabled():
         return None
     allowed = allowed_locations(request)
     cand = None
-    if isinstance(data, dict) and str(data.get(BODY_KEY) or '').isdigit():
-        cand = int(data[BODY_KEY])
+    body = _body_locs(data)
+    if body:
+        cand = body[-1]   # the value the record is tagged with (QueryDict.get = last value)
     if cand is None:
         v = str(request.META.get(HEADER_CURRENT, '') or '').strip()
         cand = int(v) if v.isdigit() else None
@@ -288,9 +305,25 @@ def filter_qs(request, qs, model):
         if model is Location:
             return qs.filter(id__in=locs)
         key = model_key(model)
-        if key not in location_models():
-            return qs
         from AccessControl.access import emp_path
+        if key not in location_models():
+            # v1.106.9 (rights test, open item 1): a record type that is not ticked (leave balances, openings, approvals …) is
+            # not TAGGED with a location, but when it belongs to an employee it still follows that employee's location – a
+            # location-restricted user saw the balances / openings of every location of the branch. Rows addressed to the
+            # user (approver, delegate) stay visible, as below.
+            ep = emp_path(model)
+            if not ep or not flag('restrict'):
+                return qs
+            cond = Q(**{f'{ep}__in': loc_emp_ids(locs)}) | Q(**{f'{ep}__isnull': True})
+            try:
+                from AccessControl.access import user_fields
+                u = getattr(request, 'user', None)
+                if u is not None and u.is_authenticated:
+                    for f in user_fields(model):
+                        cond |= Q(**{f: u})
+            except Exception:
+                pass
+            return qs.filter(cond)
         emps = loc_emp_ids(locs)
         if key == 'EmpManagement.emp_master':
             return qs.filter(id__in=emps)
@@ -316,6 +349,22 @@ def filter_qs(request, qs, model):
         return qs
 
 
+def _data_emp_location(model, data):
+    """The location of the one employee a request body names (direct employee link only), or None."""
+    try:
+        from AccessControl.access import emp_path, _values
+        from .models import EmployeeOrg
+        ep = emp_path(model)
+        if not ep or '__' in ep or not isinstance(data, dict):
+            return None
+        vals = {int(v) for v in _values(data.get(ep)) if str(v).isdigit()}
+        if len(vals) != 1:
+            return None
+        return EmployeeOrg.objects.filter(employee_id=vals.pop()).values_list('location_id', flat=True).first()
+    except Exception:
+        return None
+
+
 def save_ok(request, model, data, verb):
     """(ok, message) for an add / change by a location-restricted user, or when a location is required."""
     try:
@@ -326,17 +375,21 @@ def save_ok(request, model, data, verb):
             return True, ''
         allowed = allowed_locations(request)
         loc = current_location(request, data)
+        if not loc:
+            # v1.106.9 (rights test I16): no working location chosen – the record takes its employee's location (as the tag on
+            # save does, employee_location); before, "location required" refused HR entering a request for a placed employee
+            loc = _data_emp_location(model, data)
+            if loc and allowed is not None and loc not in allowed:
+                loc = None
         if verb == 'add' and flag('required') and not loc and not getattr(request, '_zeo_loc_detail', False):
             return False, 'Choose the location of this record (location-level control is on).'
         if allowed is None:
             return True, ''
-        explicit = None
-        if isinstance(data, dict) and str(data.get(BODY_KEY) or '').isdigit():
-            explicit = int(data[BODY_KEY])
-        else:
+        explicit = _body_locs(data)   # v1.106.9 every value of a repeated zeo_location must be allowed
+        if not explicit:
             v = str(request.META.get(HEADER_CURRENT, '') or '').strip()
-            explicit = int(v) if v.isdigit() else None
-        if explicit is not None and explicit not in allowed:
+            explicit = [int(v)] if v.isdigit() else []
+        if any(x not in allowed for x in explicit):
             return False, 'You can only work with records of your own locations.'
         from AccessControl.access import emp_path, _values
         ep = emp_path(model)

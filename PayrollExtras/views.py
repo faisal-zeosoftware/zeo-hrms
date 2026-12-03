@@ -55,7 +55,7 @@ class Base(APIView):
         qs = M('EmpManagement', 'emp_master').objects.filter(is_active=True).select_related('emp_branch_id', 'emp_desgntn_id')
         if self.c.branches is not None:
             qs = qs.filter(emp_branch_id_id__in=self.c.branches)
-        return qs
+        return _in_locs(qs, request=self.request)   # v1.106.9 + locations
 
     def employee(self, v, field='employee'):
         try:
@@ -1138,3 +1138,6 @@ class StarterView(Base):
             return Response(load(request.data or {}, request.user))
         except Refused as e:
             return Response({'detail': str(e), 'errors': e.problems}, status=400)
+
+
+from AccessControl.access import in_my_locations as _in_locs   # v1.106.9 location-level restriction on the branch-filtered employee lists

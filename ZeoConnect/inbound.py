@@ -58,7 +58,7 @@ class ErpBase(V1):
                 qs = qs.filter(Q(**{f'{s.branch}__in': brs}) | Q(**{f'{s.branch}__isnull': True}))
             except Exception:   # noqa: BLE001
                 pass
-        return qs.filter(**{k + ('__in' if isinstance(v, (list, tuple, set)) else ''): v for k, v in s.where.items()})
+        return s.db_filter(qs)   # v1.106.9 (was a plain .filter() of `where` – a callable test ended in a server error)
 
     def with_links(self, s, obj, doc):
         doc['integrations'] = [{'connection': x.connection.name if x.connection_id else x.source, 'direction': x.direction, 'state': x.state,
@@ -175,8 +175,10 @@ def _partner(v, role, create=True):
             p = qs.filter(**{f: v[k]}).first()
             if p:
                 return p
-    if not create or not v.get('name'):
-        raise Refused(f'No ZEO {role} {v.get("number") or v.get("name") or ""} – send its name to create it.', 'partner')
+    if not v.get('name'):
+        raise Refused(f'No ZEO {role} {v.get("number") or ""} – send its name to create it.', 'partner')
+    if not create:   # v1.106.9 the message said "send its name" although the name was sent: a new partner needs create_partner
+        raise Refused(f'No ZEO {role} {v.get("name")} – add "create_partner": true to create it, or send the number of an existing {role}.', 'partner')
     from ZeoMasters.partners import next_number
     return Partner.objects.create(number=next_number(), name=str(v['name'])[:200], kind='company' if v.get('is_company', True) else 'individual',
                                   tax_id=str(v.get('tax_id') or '')[:30], email=str(v.get('email') or '')[:254], mobile=str(v.get('phone') or '')[:30],

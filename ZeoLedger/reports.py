@@ -13,7 +13,7 @@ def ledger_reports(a, page):
     from .models import Budget, Document, EntryLine, GLAccount, Journal
     from .models import Entry as Entry_
     codes = [a.code(r) for r, _ in a.roles]
-    mgr = [a.code('gl_manager'), a.code('gl_accountant')]
+    mgr = [a.code('gl_manager'), a.code('gl_accountant'), a.code('gl_auditor')]   # v1.106.9 (gap 39) the Auditor reads the tax and bank reports too
 
     def f(x):
         return float(x or 0)
@@ -111,8 +111,27 @@ def ledger_reports(a, page):
         rows = [{'section': labels.get(r['group'], r['group']), 'code': r['code'], 'account': r['name'], 'amount': f(r['amount']), '_url': f'{page}r/account/{r["id"]}'} for r in p['rows']]
         for k, lbl in (('revenue', 'Revenue'), ('gross', 'Gross profit'), ('operating', 'Operating profit'), ('before_tax', 'Profit before tax'), ('net', 'Net profit')):
             rows.append({'section': 'Total', 'code': '', 'account': lbl, 'amount': f(p[k])})
+        notes = ['Income positive, expenses positive in their own sections; the totals at the end.']
+        notes += _waiting_note(run)
         return ([('section', 'Section', 'text'), ('code', 'Code', 'text'), ('account', 'Account', 'text'), ('amount', 'Amount', 'number')], rows,
-                {'no_totals': ('amount',), 'notes': ['Income positive, expenses positive in their own sections; the totals at the end.']})
+                {'no_totals': ('amount',), 'notes': notes})
+
+    def _waiting_note(run):
+        """v1.106.9 (test 11, F5): approved payroll and other apps' journals wait until the run is paid (or someone posts them) – the
+        statement says what it leaves out, so a profit without the month's salaries is not read as the result"""
+        try:
+            from django.apps import apps as _ap
+            JB = _ap.get_model('ZeoAccounting', 'JournalBatch')
+            qs = JB.objects.filter(status='ready', date__gte=run.date_from, date__lte=run.date_to)
+            n = qs.count()
+            if not n:
+                return []
+            tot = sum((sum((ln.debit for ln in b.lines.all()), Decimal(0)) for b in qs[:500]), Decimal(0))
+            kinds = ', '.join(sorted({b.get_source_display() for b in qs[:500]}))
+            return [f'{n} journal(s) of other apps in this period ({kinds}, {tot:,.2f} debit) are not posted yet and are not in these figures – '
+                    'they are posted when the payroll run is paid, or under Accounting › Journals from other apps.']
+        except Exception:   # noqa: BLE001
+            return []
 
     def bs_list(run):
         b = S.balance_sheet(run.date_to, branch=br(run))
@@ -376,10 +395,12 @@ def ledger_reports(a, page):
                 {'no_totals': ('rate',), 'notes': ['TDS deducted on suppliers\' bills under section 393 of the Income-tax Act 2025 – deposit by the 7th of the next month.']})
 
     def vat(run):
+        from Translations.i18n import tr as _tr
         rows, due = S.vat201(run.date_from, run.date_to, branch=br(run))
         return ([('box', 'Box', 'text'), ('label', 'Description', 'text'), ('amount', 'Amount (AED)', 'number'), ('vat', 'VAT (AED)', 'number'), ('adjustment', 'Adjustment', 'number')],
-                [{**r, 'amount': f(r['amount']), 'vat': f(r['vat']), 'adjustment': f(r['adjustment'])} for r in rows],
-                {'no_totals': ('amount', 'vat', 'adjustment'), 'notes': [f'Payable tax for the period: {due:,.2f} (box 14). The return and payment are due 28 days after the period end.']
+                # v1.106.11 (1.106.10 bulk test N3): the box descriptions in the user's language (they stayed English in Arabic)
+                [{**r, 'label': _tr(r['label']), 'amount': f(r['amount']), 'vat': f(r['vat']), 'adjustment': f(r['adjustment'])} for r in rows],
+                {'no_totals': ('amount', 'vat', 'adjustment'), 'notes': [_tr('Payable tax for the period: {0} (box 14). The return and payment are due 28 days after the period end.', f'{due:,.2f}')]
                  + (['Branches chosen: the boxes of their postings only – the return itself is filed for the whole company.'] if br(run) is not None else [])})
 
     def vat_audit(run):
@@ -585,7 +606,7 @@ def ledger_reports(a, page):
             qs = Document.objects.filter(kind__in=kinds, status__in=('posted', 'part_paid')).select_related('partner', 'payment_term').order_by('due_date', 'date')
             b = S.branch_ids(br(run))
             if b is not None:
-                qs = qs.filter(branch_id__in=b)
+                qs = qs.filter(S.branch_in(b))
             for d in qs:
                 ins_all = S.open_instalments(d)
                 for ins in ins_all:
@@ -1416,6 +1437,8 @@ def ledger_reports(a, page):
     def bank_ok(run, j):
         """v1.105.3 a bank / cash account of the branches chosen (or that the user may see), or one without a branch (shared)"""
         ids = S.branch_ids(br(run))
+        if ids is not None and getattr(run, 'branch_strict', False):   # v1.106.9 (F4) branches picked: the accounts of those branches
+            return (j.branch_id or 0) in ids                            # (an account without a branch under "No branch")
         return ids is None or not j.branch_id or j.branch_id in ids
 
     def _bank_opt(q, run=None):
@@ -1825,6 +1848,15 @@ def ledger_reports(a, page):
     # v1.105.3 (multi-branch test) reports of the whole company only (tax returns of the company, corporate tax, the books integrity, the cash
     # forecast, the two books): with some branches chosen – or for a user allowed some branches – they showed the whole company. They now say
     # so and show nothing until every branch is chosen
+    # v1.106.9 (test 11, F4) the bank and cash reports are of whole accounts: an account belongs to its branch (or to "No branch") and shows
+    # its whole balance – before, with a branch chosen, an account without a branch showed only the lines that carried that branch
+    from zeo.appkit.engine import unscoped as _unscoped
+    for _k in ('gl-banking', 'gl-bank-book', 'gl-cash-position', 'gl-bank-rec'):
+        if _k in _reps:
+            t = list(_reps[_k])
+            _inner = t[3]
+            t[3] = (lambda fn: lambda run: _unscoped(fn)(run))(_inner)
+            _reps[_k] = tuple(t)
     for _k in ('gl-cash-forecast', 'gl-cash-forecast-items', 'gl-tb-book', 'gl-vat-sa', 'gl-vat-bh', 'gl-vat-om', 'gl-gstr1', 'gl-gstr3b',
                'gl-corporate-tax', 'gl-integrity'):
         if _k in _reps:

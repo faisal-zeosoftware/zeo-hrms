@@ -483,6 +483,13 @@ def copy_template(P, schema):
     P.begin('create', 'Copying the ready company template')
     try:
         clone_watched(P, TEMPLATE, schema, 'Copying the ready company template')
+        try:   # v1.106.11 (bulk test N4): the template's code suffix (SAL-ZEO) becomes the company's
+            from OrganisationManager.defaults import retag_after_copy
+            retag_after_copy(TEMPLATE, schema)
+        except Exception:   # noqa: BLE001 – cosmetic; the copy itself is done
+            log.warning('code suffix of %s not changed', schema, exc_info=True)
+        finally:
+            connection.set_schema_to_public()
         return True
     except CopyLockRoom as e:
         log.warning('company template not used for %s: %s', schema, e)
@@ -706,6 +713,30 @@ TEMPLATE = 'zeo_template'
 _TPL_OK = {'at': 0.0}
 
 
+def heal_template():
+    """v1.106.9 a template whose making was stopped half-way is completed by migrate_schemas (1.106.5) – but the company defaults are
+    made by the new-schema signal (post_schema_sync), which only runs when the schema is created: such a template had no branch, no
+    weekend and holiday calendars, no leave types and no salary components (no "Basic"), and neither had any company copied from it
+    (payroll without basic salary, attendance without a weekend). They are made once, when the template has no branch."""
+    from django_tenants.utils import schema_context
+    try:
+        with schema_context(TEMPLATE):
+            from django.apps import apps as _apps
+            if _apps.get_model('OrganisationManager', 'brnch_mstr').objects.exists():
+                return False
+        from django_tenants.signals import post_schema_sync
+        from UserManagement.models import company as Company
+        t = Company.objects.filter(schema_name=TEMPLATE).first()
+        if t is None:
+            return False
+        log.warning('company template %s has no company defaults (its making was stopped half-way) – they are made now', TEMPLATE)
+        post_schema_sync.send(sender=Company, tenant=t)   # its receivers work inside schema_context(the template)
+        return True
+    except Exception:   # noqa: BLE001
+        log.exception('company defaults of the template')
+        return False
+
+
 def template_complete():
     """v1.106.5 every migration of this version is applied in the template. A template being made (or made again) – or one whose making
     was stopped half-way – has its company row and schema at once and its tables a few minutes later: a company copied from it then
@@ -722,6 +753,7 @@ def template_complete():
     except Exception:   # noqa: BLE001
         return False
     if leaves <= done:
+        heal_template()
         _TPL_OK['at'] = _t.time()
         return True
     log.warning('company template %s not complete: %d migrations missing – companies are made with the migrations', TEMPLATE, len(leaves - done))

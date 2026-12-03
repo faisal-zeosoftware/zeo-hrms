@@ -115,7 +115,7 @@ def rows_for(request, view='all', status='', kind='', q=''):
             sk, sl = sett.get(r.pk, ('to_calculate', 'To calculate'))
             stage_key = sk
             stage = tr('Approved – end of service to calculate') if sk == 'to_calculate' else tr('Final settlement: {0}', tr(sl))
-        given = (r.last_working_date - r.resigned_on).days if r.last_working_date and r.resigned_on else None
+        given = (r.last_working_date - r.resigned_on).days + 1 if r.last_working_date and r.resigned_on else None   # v1.106.9 the notice day counts
         need = r.notice_period or 0
         in_notice = st == 'Approved' and r.last_working_date and r.resigned_on and r.resigned_on <= today <= r.last_working_date
         row = {

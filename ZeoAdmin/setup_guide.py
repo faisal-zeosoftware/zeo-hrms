@@ -442,6 +442,8 @@ def s_company():
             field('licence_no', 'Trade licence', p.licence_no if p else ''),
             field('licence_expiry', 'Licence expiry', iso(p.licence_expiry) if p else None, 'date'),
             field('employer_unique_id', 'MOHRE / WPS employer ID' if is_ae() else 'Employer ID (bank file)', getattr(c, 'employer_unique_id', '') or ''),
+            *([field('bank_routing_code', 'Bank routing code of the salary account (9 digits)', getattr(c, 'bank_routing_code', '') or '',
+                     help='The WPS file names the bank that pays the salaries by this code (on the bank letter).')] if is_ae() else []),   # v1.106.9 gap 12
             field('tax_id', 'TRN' if is_ae() else 'Tax number', p.tax_id if p else ''),
             field('probation_months', 'Probation', round(prob_days / 30), 'select', [(0, 'No probation'), (1, '1 month')] + [(m, tr('{0} months', m)) for m in range(2, 7)], purple=True,
                   help='Applied to every branch; an employment type can have its own.'),
@@ -456,9 +458,26 @@ def s_company():
             chk('legal_name', (p and p.legal_name) or getattr(c, 'name', ''), 'Enter the legal name.'),
             chk('licence', p and p.licence_no, 'Enter the trade licence number.', level='warn'),
             chk('wps_id', not payroll_on() or getattr(c, 'employer_unique_id', ''), 'Enter the WPS employer ID – the bank file needs it.' if is_ae() else 'Enter the employer ID of the bank file.'),
+            chk('wps_routing', not payroll_on() or not is_ae() or _routing_ok(c), 'Enter the bank routing code of the salary account – the WPS file needs it.'),   # v1.106.9 gap 12
             chk('policies', pol.get('notice_days') is not None and pol.get('contract_type'), 'Set the probation, notice period and salary days, then save.'),
         ],
     }
+
+
+def _routing_ok(c):
+    """v1.106.9 (bulk test gap 12): the employer's bank routing code for the WPS file – the company's, or every branch's own (Payroll controls).
+    The guide passed Payroll ("All 5 checks passed") while the WPS file had 000000000."""
+    rc = (getattr(c, 'bank_routing_code', '') or '').strip()
+    if rc and rc.strip('0'):
+        return True
+    try:
+        if has('PayrollPlus.BranchWPS'):
+            own = {x.branch_id for x in M('PayrollPlus', 'BranchWPS').objects.all() if (getattr(x, 'bank_routing_code', '') or '').strip('0 ')}
+            branches = set(M('OrganisationManager', 'brnch_mstr').objects.values_list('pk', flat=True))
+            return bool(branches) and branches <= own
+    except Exception:   # noqa: BLE001
+        pass
+    return False
 
 
 def save_company(v, user):
@@ -475,6 +494,12 @@ def save_company(v, user):
         if is_ae() and p.tax_id and (not p.tax_id.isdigit() or len(p.tax_id) != 15):
             raise GuideError(tr('TRN must be 15 digits.'), {'tax_id': 'Invalid.'})
         p.save()
+    if 'bank_routing_code' in v and hasattr(c, 'bank_routing_code'):   # v1.106.9 (bulk test gap 12)
+        rc = (v.get('bank_routing_code') or '').strip()
+        if rc and (not rc.isdigit() or len(rc) != 9):
+            raise GuideError(tr('The bank routing code has 9 digits.'), {'bank_routing_code': 'Invalid.'})
+        c.bank_routing_code = rc
+        c.save(update_fields=['bank_routing_code'])
     if 'employer_unique_id' in v:
         eid = (v.get('employer_unique_id') or '').strip()
         if eid and is_ae() and (not eid.isdigit() or len(eid) != 13):
@@ -727,7 +752,8 @@ def s_time():
             field('end', 'Working hours to', rule.default_end.strftime('%H:%M') if rule and rule.default_end else '18:00', 'time'),
             field('break', 'Break (minutes)', rule.break_minutes if rule else 60, 'number'),
             field('grace', 'Grace (minutes)', rule.grace_in_minutes if rule else 15, 'number'),
-            field('ot_after', 'Overtime after (hours a day)', float(rule.ot_daily_threshold_hours or 9) if rule and rule.ot_daily_threshold_hours else 9, 'number'),
+            field('ot_after', 'Overtime after (hours a day)', float(rule.ot_daily_threshold_hours or 8) if rule and rule.ot_daily_threshold_hours else 8, 'number',
+                  help='Hours worked after the break (UAE: 8 a day).'),   # v1.106.9 (flow test): was 9 – 8.75 hours worked gave no overtime
             field('holidays', tr('Public holidays {0}', year), tr('{0} days loaded', H.objects.filter(start_date__year=year).count()), readonly=True),
         ],
         'eid': [{'id': h.pk, 'name': h.description, 'start': iso(h.start_date), 'end': iso(h.end_date), 'confirmed': h.pk in conf} for h in eids],
@@ -848,6 +874,18 @@ def act_load_time(v, user):
     HC, AH = M('calendars', 'holiday_calendar'), M('calendars', 'assign_holiday')
     cal = HC.objects.filter(year=year).order_by('id').first() or HC.objects.create(calendar_title=tr('Public holidays {0}', year)[:100], year=year, created_by=user)
     added, _ = seed_calendar(cal, pack().get('pack') or 'GEN', year, user)
+    # v1.106.9 (bulk test gap 29): the years before too, back to the first joining date (a company starting in 2024 / 2025 had no
+    # holidays for those years – attendance and leave counted Eid as working days)
+    try:
+        first = M('EmpManagement', 'emp_master').objects.filter(emp_joined_date__isnull=False).order_by('emp_joined_date') \
+            .values_list('emp_joined_date', flat=True).first()
+        from CountryPack.holidays import ISLAMIC, confirm_known
+        for y in range(max(first.year if first else year, min(ISLAMIC)), year):
+            a_, _s = seed_calendar(cal, pack().get('pack') or 'GEN', y, user)
+            added += a_
+        confirm_known(pack().get('pack') or 'GEN', user)
+    except Exception:   # noqa: BLE001
+        log.exception('earlier years of holidays')
     brs = branches()
     if not AH.objects.exists() and brs:
         a = AH.objects.create(related_to='branch', holiday_model=cal, created_by=user)
@@ -1042,6 +1080,7 @@ def s_payroll():
             chk('components', SC.objects.exists(), 'Add the salary components (Basic, Housing, Transport …).', MS + 'salary-options/salary'),
             chk('paystructure', not no_ps, tr('No pay structure for: {0} – the default rules apply.', ', '.join(no_ps)), MS + 'salary-options/pay-structure', 'warn'),
             chk('employer', getattr(c, 'employer_unique_id', '') or pk not in ('AE', 'QA', 'OM', 'BH'), 'Enter the employer ID of the bank file (step 2).', None),
+            chk('routing', pk != 'AE' or _routing_ok(c), 'Enter the bank routing code of the salary account (step 2) – the WPS file had 000000000.', None),   # v1.106.9 gap 12
             chk('salaries', no_struct == 0, tr('1 employee has no salary yet.') if no_struct == 1 else tr('{0} employees have no salary yet.', no_struct),
                 MS + 'salary-options/employee-salary', 'warn'),   # v1.106.7 singular; the employees' salaries (it opened the salary templates)
             # v1.62.2 (item 41): the same contribution in a pension formula component and a statutory scheme
@@ -1287,7 +1326,7 @@ def s_approvals():
             chk('no_chain', not refused, tr('Requests are refused or sent to the reporting manager because these have no chain: {0} – use "Make these No approval".',
                                             '; '.join(f'{k} ({", ".join(v)})' for k, v in refused)), None),
             chk('chains', not missing, tr('No approval chain set up yet: {0}.', ', '.join(missing)), None, 'warn'),
-            chk('no_manager', not no_mgr, tr('{0} employees have no reporting manager – the reporting manager approves their requests, so their requests are refused until one is set.', no_mgr),
+            chk('no_manager', not no_mgr, (tr('1 employee has no reporting manager – the reporting manager approves the requests, so they are refused until one is set.') if no_mgr == 1 else tr('{0} employees have no reporting manager – the reporting manager approves their requests, so their requests are refused until one is set.', no_mgr)),
                 MS + 'sub-sidebar/employee-master', 'warn'),
             chk('segregation', not payroll_on() or (s and s.segregation), 'Payroll approver is not the preparer: switch on the control.', MS + 'salary-options/payroll-controls', 'warn'),
         ],
@@ -1410,8 +1449,8 @@ def s_employees():
         'checks': [
             chk('me', me_linked(), 'Link your user to your employee record – create it or pick your row (step 11).', None, 'block'),
             chk('employees', n, 'Import the employees.', MS + 'sub-sidebar/employee-master'),
-            chk('category', no_cat == 0, tr('{0} employees have no category.', no_cat), MS + 'sub-sidebar/employee-master'),
-            chk('manager', no_mgr == 0, tr('{0} employees have no reporting manager.', no_mgr), MS + 'sub-sidebar/employee-master', 'warn'),
+            chk('category', no_cat == 0, (tr('1 employee has no category.') if no_cat == 1 else tr('{0} employees have no category.', no_cat)), MS + 'sub-sidebar/employee-master'),
+            chk('manager', no_mgr == 0, (tr('1 employee has no reporting manager.') if no_mgr == 1 else tr('{0} employees have no reporting manager.', no_mgr)), MS + 'sub-sidebar/employee-master', 'warn'),
             chk('iban', not payroll_on() or iban == 0, tr('1 employee without IBAN.') if iban == 1 else tr('{0} employees without IBAN.', iban),
                 MS + 'sub-sidebar/employee-master', 'warn'),   # v1.106.7 singular
             chk('paid_up_to', not payroll_on() or (s and s.paid_up_to) or 'paid_none' in (guide().policies or {}),

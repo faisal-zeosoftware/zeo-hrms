@@ -140,6 +140,18 @@ def field_meta(group, key):
     return out
 
 
+def fk_label(key, value):
+    """v1.106.9 (ESS check): the name of a look-up value (HR saw "Document type: 2" in a change request instead of "Passport")."""
+    src = SOURCES.get(key)
+    if not src or value in (None, '') or src not in OPTION_SOURCES or not apps.is_installed(src.split('.')[0]):
+        return value
+    try:
+        o = M(*src.split('.')).objects.filter(pk=int(value)).first()
+    except (TypeError, ValueError):
+        return value
+    return (getattr(o, OPTION_SOURCES[src], None) or str(o)) if o is not None else value
+
+
 def options(source):
     if source not in OPTION_SOURCES or not apps.is_installed(source.split('.')[0]):
         return None
@@ -148,6 +160,9 @@ def options(source):
     qs = Model.objects.all()
     if any(f.name == 'is_active' for f in Model._meta.fields):
         qs = qs.filter(is_active=True)
+    if source == 'Core.state_mstr':   # v1.106.9 (ESS check): the regions of every country in one list – with the country, to filter by it
+        return [{'value': o.pk, 'label': getattr(o, attr, None) or str(o), 'country': o.country_id}
+                for o in qs.select_related('country').order_by('country__country_name', attr)[:1000]]
     return [{'value': o.pk, 'label': getattr(o, attr, None) or str(o)} for o in qs.order_by(attr)[:1000]]
 
 

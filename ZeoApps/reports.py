@@ -84,10 +84,16 @@ def _branch_pick(run, qs, path):
         emp_ok = getattr(emp, 'related_model', None) is not None and emp.related_model._meta.label == 'EmpManagement.emp_master'
     except Exception:
         emp_ok = False
+    strict = getattr(run, 'branch_strict', False)   # v1.106.9 (test 11, F4) a picked branch: no rows of other branches or of no branch
     if path == 'branch' and emp_ok:
-        return qs.filter(Q(branch__in=b) | Q(branch__isnull=True, employee__emp_branch_id__in=b)
-                         | Q(branch__isnull=True, employee__isnull=True))
-    return qs.filter(Q(**{f'{path}__in': b}) | Q(**{f'{path}__isnull': True}))
+        q = Q(branch__in=b) | Q(branch__isnull=True, employee__emp_branch_id__in=b)
+        if not strict:
+            q |= Q(branch__isnull=True, employee__isnull=True)
+        elif 0 in b:
+            q |= Q(branch__isnull=True, employee__isnull=True)
+        return qs.filter(q)
+    from zeo.appkit.engine import branch_q
+    return qs.filter(branch_q(qs.model, list(b), path, strict=strict))
 
 
 def _period(run, qs, model):
@@ -229,7 +235,7 @@ def _crm(a):
         rows = []
         for x in qs.filter(status='open').values('pipeline__name', 'stage__name', 'stage_id').annotate(n=Count('id'), v=Sum('value')).order_by('pipeline__name', 'stage__name'):
             rows.append({'pipeline': x['pipeline__name'] or '', 'stage': x['stage__name'] or '', 'open': x['n'], 'value': float(x['v'] or 0),
-                         '_url': f"{page}r/opportunity?status=open&stage={x['stage_id']}"})
+                         '_url': f"{page}r/opportunity?status=open" + (f"&stage={x['stage_id']}" if x['stage_id'] else '')})
         return [('pipeline', 'Pipeline', 'text'), ('stage', 'Stage', 'text'), ('open', 'Open opportunities', 'number'), ('value', 'Value', 'number')], rows
 
     def by_agent(run):
@@ -876,8 +882,9 @@ def _inventory(a):
 
     def whs(run):
         qs = Warehouse.objects.all()
-        if run.branches is not None:
-            qs = qs.filter(Q(branch_id__in=run.branches) | Q(branch__isnull=True))
+        if run.branches is not None:   # v1.106.9 (F4) branches picked: their warehouses (one without a branch under "No branch")
+            from zeo.appkit.engine import branch_q
+            qs = qs.filter(branch_q(None, list(run.branches), 'branch', strict=getattr(run, 'branch_strict', False)))
         return list(qs)
 
     def valuation(run):
@@ -897,8 +904,19 @@ def _inventory(a):
         return ([('warehouse', 'Warehouse', 'text'), ('item', 'Item', 'text'), ('qty', 'On hand', 'number'), ('unit_cost', 'Unit cost', 'number'),
                  ('value', 'Value', 'number')], rows, {'notes': notes, 'filters': ['warehouse', 'item'], 'no_totals': ('unit_cost',)})
 
+    def company_only(run):
+        """v1.106.9 (test 11, F4) a report of the company's stock as a whole (ageing by item, the GL tie, the clearing accounts): with
+        branches picked it said the whole company's figures under each branch – now it says so and shows nothing"""
+        if getattr(run, 'branch_strict', False):
+            msg = ('This report is of the whole company – it is shown when every branch is chosen (the top bar). For a branch, use Stock on '
+                   'hand and value or the Stock ledger.')
+            return [('note', 'Note', 'text')], [{'note': msg}], {'notes': [msg]}
+        return None
+
     def ageing(run):
         on = run.date_to or _zt_today()
+        if company_only(run):
+            return company_only(run)
         ag = S.ageing(on)
         cols = [('item', 'Item', 'text')] + [(f'b{i}', f'{lb} days', 'number') for i, lb in enumerate(ag['labels'])] + [('qty', 'On hand', 'number'), ('value', 'Value', 'number')]
         rows = []
@@ -935,6 +953,8 @@ def _inventory(a):
 
     def reconciliation(run):
         on = run.date_to or _zt_today()
+        if company_only(run):
+            return company_only(run)
         rec = S.reconciliation(on)
         rows = [{'account': r['account'], 'valuation': r['valuation'], 'gl': r['gl'], 'unposted': r['unposted'], 'difference': r['difference'], 'note': r['note']}
                 for r in rec['rows']]
@@ -1075,6 +1095,8 @@ def _inventory(a):
 
     def clearing(run):
         on = run.date_to or _zt_today()
+        if company_only(run):
+            return company_only(run)
         rows = []
         for r in S.clearing(on)['rows']:
             rows.append({'account': r['account'], 'what': r['label'], 'document': '', 'date': None, 'partner': '', 'stock': float(r['stock_side']), 'gl': float(r['gl']),
@@ -1090,17 +1112,22 @@ def _inventory(a):
 
     def reorder(run):
         rows = []
+        allowed_wh = {str(w) for w in whs(run)} | {w.code for w in whs(run)} if getattr(run, 'branch_strict', False) else None   # v1.106.9 (F4)
         for x in S.suggestions():
+            if allowed_wh is not None and str(x.get('warehouse')) not in allowed_wh:
+                continue
             rows.append({'item': x['item'], 'warehouse': x['warehouse'], 'on_hand': float(x['on_hand']), 'reserved': float(x['reserved']), 'incoming': float(x['incoming']),
                          'projected': float(x['projected']), 'reorder_point': float(x['min']), 'order_qty': float(x['order_qty']),
                          'source': 'Transfer' if x['source'] == 'transfer' else 'Buy', 'from': x['from'], 'daily_use': float(x['daily_use']),
                          'days_cover': float(x['days_cover']) if x['days_cover'] is not None else None, 'stockout': x['stockout'],
                          '_url': f'{page}r/reorder/{x["rule"]}'})
-        for s_ in ItemSetting.objects.filter(min_qty__gt=0).select_related('product'):   # items with only the item-level point (no rule)
+        for s_ in (ItemSetting.objects.filter(min_qty__gt=0).select_related('product')
+                   if allowed_wh is None or 0 in (run.branches or []) else []):   # items with only the item-level point (no rule) – company-wide
             from ZeoInventory.models import ReorderRule
             if ReorderRule.objects.filter(product=s_.product).exists():
                 continue
-            q = S.on_hand(s_.product)
+            from zeo.appkit.engine import unscoped as _unscoped
+            q = _unscoped(S.on_hand)(s_.product)   # v1.106.9 the item-level point is of the company's whole stock (also under "No branch")
             if q < s_.min_qty:
                 rows.append({'item': str(s_.product), 'warehouse': 'all', 'on_hand': float(q), 'reserved': None, 'incoming': None, 'projected': float(q),
                              'reorder_point': float(s_.min_qty), 'order_qty': float(s_.reorder_qty), 'source': 'Buy', 'from': str(s_.product.preferred_supplier or ''),
@@ -1391,7 +1418,7 @@ def all_reports():
             install_branch_scope(label)
         for k, spec in list(out.items()):
             if isinstance(spec, tuple) and len(spec) >= 4 and callable(spec[3]) and not getattr(spec[3], '__wrapped__', None):
-                out[k] = spec[:3] + (scoped(spec[3], lambda run: getattr(run, 'branches', None)),) + spec[4:]
+                out[k] = spec[:3] + (scoped(spec[3], lambda run: getattr(run, 'branches', None), lambda run: getattr(run, 'branch_strict', False)),) + spec[4:]
     except Exception:
         log.exception('report branch scope')
     return out

@@ -724,11 +724,15 @@ ERP_WORDS = {
     ],
 }
 # 'gl-bank' – the cash and bank accounts' closing balances (Trial balance by account group, account groups Cash and Bank) – the answer says so
+# v1.106.9 balances and open items: without a period named, as of today (the report's own default is the last full month)
+AS_AT = {'gl-bank', 'gl-tb-group', 'gl-balance-sheet', 'gl-ar-ageing', 'gl-ap-ageing', 'gl-customer-statement', 'gl-supplier-statement', 'inv-valuation', 'inv-ageing',
+         'inv-lots', 'inv-reorder'}
 ERP_ALIAS = {'gl-bank': ('gl-tb-group', 'Cash and bank accounts – closing balance (from Trial balance by account group, account groups Cash and Bank)')}
 # questions that name an ERP app – its words are checked even outside the app's own panel; the order matters (sales before purchase …)
 ERP_ORDER = ['jobcosting', 'garage', 'pos', 'accounting', 'sales', 'purchase', 'inventory', 'manufacturing']   # v1.101.0 the named apps first
 ERP_HINT = {
     'accounting': r'\b(trial balance|balance sheet|profit (and|&) loss|p ?& ?l|income statement|ledger|journal|vat|receivables?|payables?|debtors?|creditors?|'
+                  r'(customer|supplier|vendor|ar|ap) age?ing|aged (debtors|creditors|receivables|payables)|'   # v1.106.9 "Supplier ageing" went to a screen
                   r'(bank|cash) (balances?|position)|cash ?flow|budget|ratios?|statements? of account|statements? (of|for) (the )?(customer|supplier|vendor)|(customer|supplier|vendor) statements?|bills? (due|to pay|outstanding)|'
                   r'(unpaid|overdue|outstanding|open) (customer |sales |supplier |purchase )?(invoices|bills)|who owes|what do we owe|payments? due)\b',
     'sales': r'\b(sales(?! pipeline)|sold|selling|revenue|back ?orders?|to deliver|not (yet )?(invoiced|delivered)|best.?selling|commissions?|quot\w* conversion|'
@@ -859,9 +863,11 @@ def _settings_answer(request, q):
     return '\n\n'.join(out), links
 
 
-def ask_basic(request, question, branch, suite=''):
-    """Without an AI key: find the report by its words, the period and values named in the question; give the count and totals."""
+def ask_basic(request, question, branch, suite='', lang=None):
+    """Without an AI key: find the report by its words, the period and values named in the question; give the count and totals.
+    v1.106.9 (Ask ZEO check): lang = the language of the answer (an Arabic question got the report answer in English)."""
     from .reports import REPORTS
+    T = lambda s_, *a_: tr(s_, *a_, lang=lang)   # noqa: E731
     t = _zt_today()
     q = question.lower()
     if re.search(r'workflow|automation|approval flow|execution log|scheduled action|runs? failed|failed runs?', q) or \
@@ -887,8 +893,8 @@ def ask_basic(request, question, branch, suite=''):
             key = None
     if erp_key is None and erp_app and not key:   # v1.80.4 (#219) the question is about an app that is switched off
         from ZeoApps.services import BY_KEY
-        return (f"{BY_KEY[erp_app][2]} is not switched on in this company, so I cannot answer that. An administrator switches it on in Settings › Apps."), \
-            [{'label': 'Settings › Apps', 'url': '/main-sidebar/settings/apps'}]
+        return T('{0} is not switched on in this company, so I cannot answer that. An administrator switches it on in Settings › Apps.', T(BY_KEY[erp_app][2])), \
+            [{'label': T('Settings › Apps'), 'url': '/main-sidebar/settings/apps'}]
     alias_note = off_note   # v1.80.4 (#219) the note goes first, as the alias note
     alias_where = []
     if key in ERP_ALIAS:   # v1.80.4 (#219) 'gl-bank' – the cash and bank accounts of Trial balance by account group
@@ -956,17 +962,22 @@ def ask_basic(request, question, branch, suite=''):
         if hrms_off:
             return ('HRMS is not active in this company, so I cannot answer questions about employees, leave or payroll. '
                     'Open one of your apps and ask about its records.'), []
-        return ('I can answer questions about employees, leave, attendance, payroll, loans, documents, assets, requests, exits, appraisals, '
-                'recruitment, training, timesheets and – in the Projects app – support tickets, AMC contracts and projects. '
-                'Try for example: *How many leave requests are pending?*'), []
+        return T('I can answer questions about employees, leave, attendance, payroll, loans, documents, assets, requests, exits, appraisals, '
+                 'recruitment, training, timesheets and – in the Projects app – support tickets, AMC contracts and projects. '
+                 'Try for example: *How many leave requests are pending?*'), []
     tools = Tools(request, branch)
     period = next(((a, b) for pat, f in PERIODS if re.search(pat, q) for a, b in [f(t)]), (None, None))
+    if key == 'gl-pl-compare' and re.search(r'\b(against|compared( to| with)?|vs\.?|versus) (the )?(last|previous) year\b', q) and \
+            not re.search(r'\bthis year\b', q) and len(re.findall(r'\blast year\b', q)) < 2:
+        period = (None, None)   # v1.106.9 (Ask ZEO check): "… against last year" compares THIS year – it was read as the period 2025 (against 2024)
     if period == (None, None):   # v1.72.0 fix: a named month ("February 2027", "Feb 2027", "02/2027") was ignored – the current month was used
         period = named_month(q, t)
+    if period == (None, None) and key in AS_AT:   # v1.106.9 (Ask ZEO check): a balance with no period named is TODAY's – "bank balance",
+        period = (t.replace(day=1), t)            # "unpaid invoices", "balance sheet" answered with the end of last month
     probe = tools.run_report(key, date_from=period[0], date_to=period[1], limit=0)
     if probe.get('error'):
         if 'may not' in probe['error']:
-            return ('You do not have access to that report. You can ask about your own data, for example *What is my leave balance?*'), []
+            return T('You do not have access to that report. You can ask about your own data, for example *What is my leave balance?*'), []
         return probe['error'], []
     # values named in the question (status, department, leave type, employee …)
     d = tools.fetch(key, period[0], period[1])
@@ -1003,18 +1014,19 @@ def ask_basic(request, question, branch, suite=''):
     tools.links = []   # only the answer's own link
     res = tools.run_report(key, date_from=period[0], date_to=period[1], where=where, group_by=gb or None, limit=0 if gb else 10)
     labels_all = {c['key']: c['label'] for c in res['columns']}
-    head = f"**{res['report']}**" + (f" ({res['period']['from']} to {res['period']['to']})" if isinstance(res['period'], dict) else '') + \
-           (' – ' + ', '.join(f"{labels_all.get(w['column'], w['column'])} = {' / '.join(w['value']) if isinstance(w['value'], list) else w['value']}" for w in where) if where else '')
-    labels = {c['key']: c['label'] for c in res['columns']}
-    parts = [head + f": **{res['rows_matching']}** {'row' if res['rows_matching'] == 1 else 'rows'}."]
+    labels_all = {k: T(v) for k, v in labels_all.items()}   # v1.106.9 the report's words in the reader's language
+    head = f"**{T(res['report'])}**" + (' (' + T('{0} to {1}', res['period']['from'], res['period']['to']) + ')' if isinstance(res['period'], dict) else '') + \
+           (' – ' + ', '.join(f"{labels_all.get(w['column'], w['column'])} = {' / '.join(T(str(x)) for x in w['value']) if isinstance(w['value'], list) else T(str(w['value']))}" for w in where) if where else '')
+    labels = {c['key']: T(c['label']) for c in res['columns']}
+    parts = [head + ': ' + (T('**{0}** row.', res['rows_matching']) if res['rows_matching'] == 1 else T('**{0}** rows.', res['rows_matching']))]
     if alias_note:   # v1.80.4 (#219) which report the figure comes from
-        parts.insert(0, f'_{alias_note}._')
+        parts.insert(0, f'_{T(alias_note)}._')
     if res.get('totals'):
         parts.append(' · '.join(f"{labels[k]}: **{v:,.2f}**".replace('.00**', '**') for k, v in res['totals'].items()))
     if res.get('groups'):
         named = [k for k in (res.get('totals') or {}) if re.search(r'\b' + re.escape(labels[k].split(' (')[0].lower()) + r'\b', q)]
         sums = (named or list(res.get('totals') or {}))[:3]
-        t = ['| ' + ' | '.join([labels[g] for g in gb] + ['Rows'] + [labels[s] for s in sums]) + ' |', '|' + '---|' * (len(gb) + 1 + len(sums))]
+        t = ['| ' + ' | '.join([labels[g] for g in gb] + [T('Rows')] + [labels[s] for s in sums]) + ' |', '|' + '---|' * (len(gb) + 1 + len(sums))]
         for g in res['groups'][:15]:
             t.append('| ' + ' | '.join([str(g.get(x, '')) for x in gb] + [str(g['count'])] + [f"{g.get(s, 0):,.2f}".replace('.00', '') for s in sums]) + ' |')
         parts.append('\n'.join(t))
@@ -1029,7 +1041,7 @@ def ask_basic(request, question, branch, suite=''):
             t.append('| ' + ' | '.join(cells) + ' |')
         parts.append('\n'.join(t))
         if res.get('rows_not_shown'):
-            parts.append(f"…and {res['rows_not_shown']} more – [open the report]({res['report_link']}).")
+            parts.append(T('…and {0} more – [open the report]({1}).', res['rows_not_shown'], res['report_link']))
     return '\n\n'.join(parts), tools.links
 
 

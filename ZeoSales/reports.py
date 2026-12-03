@@ -5,7 +5,7 @@ from decimal import Decimal
 
 
 def sales_reports(a, page):
-    from .models import Commission, Order, OrderLine
+    from .models import Commission, Order, OrderLine, Return
     codes = [a.code(r) for r, _ in a.roles]
     mgr = [a.code('sal_manager')]
     DONE = ('confirmed', 'part_delivered', 'delivered', 'invoiced', 'closed')
@@ -17,33 +17,73 @@ def sales_reports(a, page):
         qs = Order.objects.filter(status__in=DONE, date__gte=run.date_from, date__lte=run.date_to)
         b = getattr(run, 'branches', None)
         if b:
-            from django.db.models import Q
-            qs = qs.filter(Q(branch_id__in=b) | Q(branch__isnull=True))
+            from zeo.appkit.engine import branch_q   # v1.106.9 a picked branch: only its orders (records without a branch in none)
+            qs = qs.filter(branch_q(Order, list(b), 'branch', strict=getattr(run, 'branch_strict', False)))
         return qs
 
+    def returned(run, d0=None, d1=None):
+        """v1.106.9 (test 11, F6): the goods customers returned in the period (returns done) – value credited (when a credit note was made)
+        and cost put back into stock (when restocked), per order line; the analyses below deduct them, as the P&L does"""
+        qs = Return.objects.filter(status='done', date__gte=d0 or run.date_from, date__lte=d1 or run.date_to).select_related('order__partner', 'order__salesperson')
+        b = getattr(run, 'branches', None)
+        if b:
+            from zeo.appkit.engine import branch_q
+            qs = qs.filter(branch_q(Order, list(b), 'order__branch', strict=getattr(run, 'branch_strict', False)))
+        out = []
+        lines = {ln.pk: ln for ln in OrderLine.objects.filter(order__returns__in=qs).select_related('product').distinct()}
+        for r in qs:
+            for x in r.lines or []:
+                ln = lines.get(int(x.get('line') or 0))
+                q = Decimal(str(x.get('qty') or 0))
+                if ln is None or not ln.qty or not q:
+                    continue
+                out.append({'order': r.order, 'date': r.date, 'line': ln, 'qty': q,
+                            'net': (ln.net / ln.qty * q) if r.refund else Decimal(0), 'cost': (ln.unit_cost * q) if r.restock else Decimal(0)})
+        return out
+
     def by(key, label):
+        def kof(o, dt):
+            return {'customer': str(o.partner), 'salesperson': str(o.salesperson or '–'), 'month': dt.strftime('%Y-%m')}[key]
+
         def fn(run):
-            agg = defaultdict(lambda: {'orders': 0, 'net': Decimal(0), 'cost': Decimal(0)})
+            agg = defaultdict(lambda: {'orders': 0, 'sales': Decimal(0), 'returns': Decimal(0), 'cost': Decimal(0)})
             for o in orders(run).select_related('partner', 'salesperson'):
-                k = {'customer': str(o.partner), 'salesperson': str(o.salesperson or '–'), 'month': o.date.strftime('%Y-%m')}[key]
+                k = kof(o, o.date)
                 agg[k]['orders'] += 1
-                agg[k]['net'] += o.net
+                agg[k]['sales'] += o.net
                 agg[k]['cost'] += o.cost
-            rows = [{key: k, 'orders': v['orders'], 'net': f(v['net']), 'cost': f(v['cost']), 'margin': f(v['net'] - v['cost']),
-                     'margin_pct': round(float((v['net'] - v['cost']) / v['net'] * 100), 1) if v['net'] else None} for k, v in sorted(agg.items())]
-            return ([(key, label, 'text'), ('orders', 'Orders', 'number'), ('net', 'Sales (net)', 'number'), ('cost', 'Cost', 'number'), ('margin', 'Margin', 'number'),
-                     ('margin_pct', 'Margin %', 'number')], rows, {'no_totals': ('margin_pct',)})
+            for x in returned(run):
+                k = kof(x['order'], x['date'])
+                agg[k]['returns'] += x['net']
+                agg[k]['cost'] -= x['cost']
+            rows = []
+            for k, v in sorted(agg.items()):
+                net = v['sales'] - v['returns']
+                rows.append({key: k, 'orders': v['orders'], 'sales': f(v['sales']), 'returns': f(v['returns']), 'net': f(net), 'cost': f(v['cost']),
+                             'margin': f(net - v['cost']), 'margin_pct': round(float((net - v['cost']) / net * 100), 1) if net else None})
+            return ([(key, label, 'text'), ('orders', 'Orders', 'number'), ('sales', 'Sales', 'number'), ('returns', 'Returns', 'number'),
+                     ('net', 'Net sales', 'number'), ('cost', 'Cost', 'number'), ('margin', 'Margin', 'number'), ('margin_pct', 'Margin %', 'number')], rows,
+                    {'no_totals': ('margin_pct',), 'notes': ['Net sales = orders confirmed in the period less the goods returned in the period (credit notes); '
+                                                             'cost less the cost of the goods put back into stock – the same figures as the P&L.']})
         return fn
 
     def by_item(run):
-        agg = defaultdict(lambda: {'qty': Decimal(0), 'net': Decimal(0), 'cost': Decimal(0)})
+        agg = defaultdict(lambda: {'qty': Decimal(0), 'sales': Decimal(0), 'returns': Decimal(0), 'cost': Decimal(0)})
         for ln in OrderLine.items.filter(order__in=orders(run)).select_related('product'):
             k = str(ln.product or ln.description)
             agg[k]['qty'] += ln.qty
-            agg[k]['net'] += ln.net
+            agg[k]['sales'] += ln.net
             agg[k]['cost'] += ln.qty * ln.unit_cost
-        rows = [{'item': k, 'qty': f(v['qty']), 'net': f(v['net']), 'cost': f(v['cost']), 'margin': f(v['net'] - v['cost'])} for k, v in sorted(agg.items(), key=lambda x: -x[1]['net'])]
-        return [('item', 'Item', 'text'), ('qty', 'Quantity', 'number'), ('net', 'Sales (net)', 'number'), ('cost', 'Cost', 'number'), ('margin', 'Margin', 'number')], rows
+        for x in returned(run):
+            ln = x['line']
+            k = str(ln.product or ln.description)
+            agg[k]['qty'] -= x['qty']
+            agg[k]['returns'] += x['net']
+            agg[k]['cost'] -= x['cost']
+        rows = [{'item': k, 'qty': f(v['qty']), 'sales': f(v['sales']), 'returns': f(v['returns']), 'net': f(v['sales'] - v['returns']), 'cost': f(v['cost']),
+                 'margin': f(v['sales'] - v['returns'] - v['cost'])} for k, v in sorted(agg.items(), key=lambda x: -(x[1]['sales'] - x[1]['returns']))]
+        return ([('item', 'Item', 'text'), ('qty', 'Quantity (net of returns)', 'number'), ('sales', 'Sales', 'number'), ('returns', 'Returns', 'number'),
+                 ('net', 'Net sales', 'number'), ('cost', 'Cost', 'number'), ('margin', 'Margin', 'number')], rows)
 
     def by_ship_to(run):   # v1.89.0 (#196)
         from ZeoMasters.models import EMIRATES
@@ -343,10 +383,11 @@ def sales_reports(a, page):
         while d <= run.date_to:
             end = S._add_months(d, 1) - _date.resolution
             k = S.kpis(d, min(end, run.date_to))
-            rows.append({'month': d.strftime('%Y-%m'), 'orders': k['orders'], 'net': f(k['net']), 'margin_pct': k['margin_pct'], 'avg_discount': k['avg_discount'],
+            back = sum((x['net'] for x in returned(run, d, min(end, run.date_to))), Decimal(0))   # v1.106.9 (F6) net of returns
+            rows.append({'month': d.strftime('%Y-%m'), 'orders': k['orders'], 'net': f(k['net'] - back), 'margin_pct': k['margin_pct'], 'avg_discount': k['avg_discount'],
                          'win_rate': k['win_rate'], 'days_to_confirm': k['days_to_confirm'], 'on_time_pct': k['on_time_pct']})
             d = S._add_months(d, 1)
-        return ([('month', 'Month', 'text'), ('orders', 'Orders', 'number'), ('net', 'Sales (net)', 'number'), ('margin_pct', 'Margin %', 'number'),
+        return ([('month', 'Month', 'text'), ('orders', 'Orders', 'number'), ('net', 'Net sales (after returns)', 'number'), ('margin_pct', 'Margin %', 'number'),
                  ('avg_discount', 'Average discount %', 'number'), ('win_rate', 'Quotations won %', 'number'), ('days_to_confirm', 'Days to confirm', 'number'),
                  ('on_time_pct', 'On-time deliveries %', 'number')], rows, {'no_totals': ('margin_pct', 'avg_discount', 'win_rate', 'days_to_confirm', 'on_time_pct')})
 

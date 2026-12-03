@@ -15,6 +15,7 @@ urlpatterns = [
     path('api/check/', V.CheckView.as_view()),
     path('api/help/', V.HelpView.as_view()),
     path('api/models/', V.ModelsView.as_view()),
+    path('api/records/', V.RecordsView.as_view()),        # v1.106.9 records of an app's type to test a script on
     path('api/fields/', V.FieldsView.as_view()),
     path('api/runs/', V.RunsView.as_view()),
     path('api/runs/<int:pk>/', V.RunDetailView.as_view()),

@@ -7,8 +7,9 @@ class AccesscontrolConfig(AppConfig):
     verbose_name = 'Company, branch and role access'
 
     def ready(self):
-        from .access import install
+        from .access import install, _connect_rights_signals
         install()
+        _connect_rights_signals()   # v1.106.9 the rights cache is cleared on any change
         from .approvals import install_steps   # v1.73.19 (item 5)
         install_steps()
         install_record_names()   # v1.73.21

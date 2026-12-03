@@ -15,6 +15,19 @@ nothing is removed or changed within v1.
     http.get(url, params=None)  http.post(url, json=None)   – only sites an administrator allowed by name
     record / trigger – in a triggered script: the record and {"event", "transition", "old_state", "changed", "old"}
 
+    Every app (Accounting, Sales, Purchase, Inventory, Manufacturing, POS, Job Costing, Garage, CRM, Projects, Property, Maintenance,
+    Asset Management, Documents, HSE, HR, HR operations, Payroll – keys like "ZeoCRM.lead", "ZeoSales.salesorder"):
+    data.apps()  data.models(app=None)  data.fields(key)  data.search(key, filters=None, limit=100)  data.get(key, id)
+    data.count(key, filters=None)  data.recent(key, limit=20)  data.create(key, values)  data.update(key, id, values)
+    data.actions(key, id)  data.action(key, id, name, values=None)   – the actions of the record's screen (confirm, approve, close …)
+    records made under a parent (project milestones / risks / change requests / expenses, ticket replies): give the parent field
+    ("project_id", "ticket") in the values of data.create
+    app record: record.id .key .label .url .data  record["field"]  record.get("field")  record.link("field")  record.update({...})
+                record.actions()  record.do("action", values=None)
+    trigger in "when a record of an app is changed": {"event", "key", "id", "changed": [fields], "old": {field: value}, "new": {…}}
+    Records and actions that hold money (invoices, payments, journals; actions that invoice, bill, pay or post) wait for an
+    administrator's approval: the answer then has status "pending".
+
 Filters: {"field": value} equals; "field__gt" / "__gte" / "__lt" / "__lte" / "__ne" / "__in" / "__contains" / "__empty"; "state" and
 "number" too. Everything runs with the rights of the running user, in the company's own schema.
 """
@@ -444,7 +457,7 @@ class EmployeesAPI(SafeObject):
         if c.admin:
             return qs
         if 'view_emp_master' in c.codes or 'change_emp_master' in c.codes:
-            return qs if c.branches is None else qs.filter(emp_branch_id__in=c.branches)
+            return _in_locs(qs if c.branches is None else qs.filter(emp_branch_id__in=c.branches))   # v1.106.9 + locations
         return qs.filter(pk=getattr(c.emp, 'pk', 0))   # self service: only their own record
 
     def search(self, filters=None, limit=100):
@@ -508,6 +521,10 @@ class ActionsAPI(SafeObject):
             raise _err(self._ctx, e.message)
 
     def create_task(self, summary, assign_to, due_in_days=0, note='', record=None):
+        from .appdata import AppRecord
+        if isinstance(record, AppRecord):   # v1.106.9 a record of an app: the to-do shows on that record's page (its panel)
+            return self._do('create_task', summary=summary, assign_to=assign_to, due_in_days=due_in_days, note=note,
+                            record=record.label, record_key=record.key, record_id=record.id, page=record.url)
         return self._do('create_task', summary=summary, assign_to=assign_to, due_in_days=due_in_days, note=note,
                         record=getattr(record, 'number', record) or '')
 
@@ -660,13 +677,24 @@ HELP = [
         ('record.rows("child table")', 'The rows of a child table as a list of dictionaries.', 'total = sum([r["cost"] for r in record.rows("fuel")])'),
         ('record.id, record.number, record.state, record.module', 'The record\'s id, number, state key and module key.', 'log(record.number, record.state)'),
     ]},
-    {'group': 'Every app (CRM, Projects, Property, Maintenance, Asset Management, People, HSE, HR, Payroll …)', 'items': [
+    {'group': 'Every app (Accounting, Sales, Purchase, Inventory, Manufacturing, POS, Job Costing, Garage, CRM, Projects, Property, Maintenance, Asset Management, Documents, HSE, HR, HR operations, Payroll …)', 'items': [
         ('data.apps(), data.models(app=None), data.fields(key)', 'The active apps, their record types ({"key": "ZeoCRM.lead", "label", "app", "writable", "approval"}) and the fields of a type.', 'for m in data.models("crm"):\n    log(m["key"], m["label"])'),
         ('data.search(key, filters=None, limit=100), data.get(key, id), data.count(key, filters=None)', 'Records of any app the user may see (the same rows as the lists on screen). Values by field name; links as ids; record.link("field") reads the linked record.',
          'open_tickets = data.search("ZeoProjects.ticket", {"status": "open"})'),
         ('data.create(key, values), data.update(key, id, values), record.update({...})', 'Through the app\'s own screen API (its checks, numbering, approvals). Never: payroll, payslips, salary, gratuity, WPS, balances, users, rights, security. Types that hold money (invoices, payments, journals …) wait for an administrator\'s approval. In a test run, and while a change waits for approval, the answer is a planned change: x.status is "dry" or "pending" and x.id is None.',
          'data.create("ZeoCRM.activity", {"subject": "Call back", "lead": lead.id})'),
         ('Trigger "When a record of an app is created / changed"', 'The script gets that record as record (e.g. a CRM lead, a maintenance work order, an HSE incident).', 'if record["priority"] == "high":\n    notify(record["owner"], "High priority", record.label)'),
+        ('trigger["changed"], trigger["old"], trigger["new"]', 'When a record of an app is changed: the fields this save changed, with their values before and after. "Only when this field changes" on the script runs it only then.',
+         'if "status" in trigger["changed"] and record["status"] == "closed":\n    log("closed – was", trigger["old"]["status"])'),
+        ('data.actions(key, id), record.actions()', 'The actions of the record\'s screen (Confirm, Approve, Close, Deliver …): [{"name", "label", "possible", "approval", "fields"}]. Developer › Models shows which types have actions.',
+         'for a in record.actions():\n    log(a["name"], a["possible"])'),
+        ('data.action(key, id, name, values=None), record.do(name, values=None)', 'Runs an action of the record\'s screen as the user – its own checks, numbering and history. On a record that holds money, and on an action that invoices, bills, pays or posts, it waits for an administrator\'s approval. Answer: x.status "done" / "pending" / "dry", x.record (the record after it), x.created {"key", "id", "number"} of a record it made, x.message.',
+         'r = record.do("confirm")\nif r.created:\n    log("made", r.created["key"], r.created["number"])'),
+        ('Records made under their parent', 'A project\'s milestones, risks, change requests and expenses, a ticket\'s replies: give the parent in the values – data.create("ZeoProjects.milestone", {"project_id": p.id, "name": "Go-live"}). Developer › Apps and record types shows what scripts may create.',
+         'data.create("ZeoProjects.ticketmessage", {"ticket": t.id, "body": "We are on it."})'),
+        ('data.recent(key, limit=20), record.url', 'The newest records of a type you may see; the address of a record\'s page (for e-mails and notifications).', 'send_email(e, "New lead", "Open it: " + record.url)'),
+        ('Trigger "A button on a record of an app"', 'A button with your text on the record\'s page (Workflow part of the record panel) of the chosen type; anyone who sees the record may press it. The script gets the record as record.',
+         'record.update({"priority": "high"})\nactions.create_task("Call the customer", record["owner"], 1, record=record)'),
     ]},
     {'group': 'Employees (read only)', 'items': [
         ('employees.search(filters=None, limit=100)', 'Active employees the user may see (add {"is_active": False} for leavers). Fields: id, code, name, first_name, last_name, gender, category, designation, department, branch, branch_id, email, mobile, joining_date, nationality, is_active, user_id.',
@@ -678,7 +706,7 @@ HELP = [
         ('notify(who, title, message)', 'A ZEO notification to an employee or user.', 'notify(record.employee_id, "Bed allocated", f"Room {room[\'room_no\']}")'),
     ]},
     {'group': 'Safe actions (D2)', 'items': [
-        ('actions.create_task(summary, assign_to, due_in_days=0, note="", record=None)', 'A to-do for an employee / user.', 'actions.create_task("Check the van", e, 2, record=record)'),
+        ('actions.create_task(summary, assign_to, due_in_days=0, note="", record=None)', 'A to-do for an employee / user. With a record of an app it shows on that record\'s page.', 'actions.create_task("Check the van", e, 2, record=record)'),
         ('actions.leave_request(employee, leave_type, start, end=None, reason="")', 'A leave request (the leave approvals follow, as on screen).', 'actions.leave_request(e, "AL", "2026-12-01", "2026-12-03", "Camp move")'),
         ('actions.expense_request(employee, category, amount, date=None, description="")', 'An expense claim (the employee adds it to a report).', 'actions.expense_request(e, "Fuel", 85.50, today(), "Trip " + record.number)'),
         ('actions.document_expiry(employee, document_type, expiry)', 'Sets the expiry date of an employee document.', 'actions.document_expiry(e, "Passport", "2031-05-30")'),
@@ -700,3 +728,6 @@ HELP = [
         ('len, range, min, max, sum, abs, round, int, float, str, bool, list, dict, set, tuple, sorted, enumerate, zip, any, all, reversed, number', 'Built-ins. number("12.5") makes an exact number (money).', 'total = round(sum([number(x) for x in amounts]), 2)'),
     ]},
 ]
+
+
+from AccessControl.access import in_my_locations as _in_locs   # v1.106.9 location-level restriction on the branch-filtered employee lists

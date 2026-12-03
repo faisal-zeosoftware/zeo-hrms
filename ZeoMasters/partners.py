@@ -426,15 +426,20 @@ def possible_match(ext, o):
 
 
 # ------------------------------------------------------------------ partner → app records
-def save_partner(p):
-    """Save a partner and copy its master fields to every app record; refresh keys, 'used in' and duplicates."""
+def save_partner(p, saved=False):
+    """Save a partner and copy its master fields to every app record; refresh keys, 'used in' and duplicates.
+    v1.106.9 saved=True (from the post_save signal): the partner is saved already – only its number and search keys are written, without
+    a second save (the second save fired every webhook and integration rule of the partner twice)."""
     P = Partner()
     _local.busy = True
     try:
         if not p.number:
             p.number = next_number()
         p.search_keys = (' '.join(keys_of(p)) + ' ')[:400]
-        p.save()
+        if saved and p.pk:
+            P.objects.filter(pk=p.pk).update(number=p.number, search_keys=p.search_keys)
+        else:
+            p.save()
         push(p)
         refresh_used_in(p)
     finally:
@@ -511,7 +516,7 @@ def partner_saved(sender, instance, created, raw=False, **kw):
     """A partner saved from the Masters screen (not by the sync itself)."""
     if raw or getattr(_local, 'busy', False):
         return
-    save_partner(instance)
+    save_partner(instance, saved=True)
 
 
 # ------------------------------------------------------------------ duplicates and merge
@@ -583,8 +588,14 @@ def merge(keep, drop, user=None):
                     fk = rel.field
                     if fk.model is P and fk.name in ('merged_into',):
                         continue
+                    # v1.106.9 one-to-one records (the partner's currency, its settings …): the kept partner's own stays – the other one
+                    # stays with the archived partner (before, moving it broke the unique key and the whole merge failed); each move
+                    # in its own savepoint, so one that cannot move does not spoil the others
+                    if rel.one_to_one and fk.model.objects.filter(**{fk.name: keep}).exists():
+                        continue
                     try:
-                        fk.model.objects.filter(**{fk.name: drop}).update(**{fk.name: keep})
+                        with transaction.atomic():
+                            fk.model.objects.filter(**{fk.name: drop}).update(**{fk.name: keep})
                     except Exception:
                         log.exception('merge: could not move %s.%s', fk.model.__name__, fk.name)
             for ext in EXTS:   # v1.42.0: links without a reverse name (Asset Management references)

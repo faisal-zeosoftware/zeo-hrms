@@ -157,7 +157,7 @@ def _sod_paid(run, user):
     c = S.control_for(run)
     if c and c.prepared_by_id and c.prepared_by_id == user.pk:
         raise S.Refused(tr('You prepared this payroll run – somebody else must release the payment (segregation of duties).'), status=403)
-    if c and c.approved_by_id and c.approved_by_id == user.pk:
+    if c and c.approved_by_id and c.approved_by_id == user.pk and S.three_way():   # v1.106.9 gap 14: two payroll users – the approver may pay
         raise S.Refused(tr('You approved this payroll run – somebody else must release the payment (segregation of duties).'), status=403)
 
 
@@ -218,7 +218,7 @@ def _emps(view, raw):
     E = M('EmpManagement', 'emp_master')
     qs = E.objects.filter(pk__in=ids)
     if not view.every_branch():
-        qs = qs.filter(emp_branch_id__in=view.c.branches)
+        qs = _in_locs(qs.filter(emp_branch_id__in=view.c.branches))   # v1.106.9 and the user's locations
     return sorted(qs.values_list('pk', flat=True))
 
 
@@ -383,3 +383,6 @@ class PaymentLayoutSampleView(_B):
         res = LY.compare(lay, f.read(), f.name)
         res['file'] = f.name
         return Response(res)
+
+
+from AccessControl.access import in_my_locations as _in_locs   # v1.106.9 location-level restriction on the branch-filtered employee lists

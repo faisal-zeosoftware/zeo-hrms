@@ -11,7 +11,7 @@ from rest_framework.response import Response
 from rest_framework.views import APIView
 
 from . import packs as P
-from .engine import (DYN, dyn_defs, dyn_map, dyn_meta, dyn_raw, dyn_show)  # noqa: E402  v1.67.27
+from .engine import (DYN, clean_note, dyn_defs, dyn_map, dyn_meta, dyn_raw, dyn_show)  # noqa: E402  v1.67.27
 from .engine import (REGISTRY, AppError, CompanyMember, In, action_ok, d, detail, field_of, fmeta, guard, jsonable, link_options,
                      need, other_app, ser, save, tables, user_name)
 
@@ -41,7 +41,7 @@ def links_state(app):
         installed = other is not None and other.settings_model._meta.db_table.lower() in tables()
         active = bool(installed and other.activated())
         off = label in (s.links_off or [])
-        out.append({'app': label, 'title': title, 'what': what, 'installed': installed, 'activated': active, 'off': off,
+        out.append({'app': label, 'title': title, 'what': clean_note(what), 'installed': installed, 'activated': active, 'off': off,
                     'working': active and not off, 'page': other.page if other else ''})
     return out
 
@@ -178,7 +178,12 @@ class AppInfoView(Base):
                 if i and v is None:
                     raise AppError(f'{fld.verbose_name}: not found.', n)
             elif t == 'choice':
-                v = f.choice(n, fld.choices, fld.default)
+                # v1.106.9 the blank choice ("Not sent", "None") clears the setting – the field has no default, and
+                # NOT_PROVIDED was saved ("A text is longer than its field allows"): a setting once chosen could not be switched off
+                dflt = fld.get_default() if fld.has_default() else ('' if '' in dict(fld.choices) or fld.blank else None)
+                v = f.choice(n, fld.choices, dflt)
+                if v is None and not fld.null:
+                    continue
             else:
                 v = f.s(n)
             setattr(s, n, v)
@@ -314,7 +319,18 @@ class DashboardView(Base):
         frm, to = dash_period(request)
         from .engine import branch_ids, install_branch_scope, scoped   # v1.105.1 the dashboard keeps to the user's branches
         install_branch_scope(self.app.label)
-        out = scoped(self.app.dashboard, branch_ids)(request) if self.app.dashboard else {}
+        pick = getattr(request, '_zeo_dash_branch', None)
+        if pick:   # v1.106.9 (test 11, F3/F4) a branch picked on the dashboard: every figure of that branch only
+            out = scoped(self.app.dashboard, lambda r: [pick], lambda r: True)(request) if self.app.dashboard else {}
+        else:   # v1.106.9 an administrator's top-bar branches are a filter (strict); a branch user keeps the shared records
+            from .engine import branch_narrowed
+            narrowed = branch_narrowed(request)
+            out = scoped(self.app.dashboard, branch_ids, lambda r: narrowed)(request) if self.app.dashboard else {}
+            if narrowed and isinstance(out, dict):   # the lists the cards open count the same records (no record without a branch)
+                for c_ in out.get('cards') or []:
+                    lk = c_.get('link') if isinstance(c_, dict) else None
+                    if isinstance(lk, str) and lk.startswith('r/'):
+                        c_['link'] = lk + ('&' if '?' in lk else '?') + 'branch_only=1'
         out['period'] = {'from': frm, 'to': to}
         return Response(jsonable(out))
 
@@ -332,7 +348,20 @@ def get_reg(app, kind, request):
     r = app.regs.get(kind)
     if r is None:
         raise Http404
-    need(r.can_open(request), f'You have no access to {r.plural.lower()}.')
+    if not r.can_open(request):
+        # v1.106.9 a screen of a feature that is switched off said "You have no access" – to an administrator too
+        try:
+            from . import features as FT
+            if getattr(app, 'features', None) and kind in FT.hidden_regs(app):
+                f = next((x for x in app.features if kind in getattr(x, 'regs', ())), None)
+                if f is not None:
+                    raise AppError(f'{r.plural} – the feature "{f.label}" is switched off. '
+                                   f'Switch it on in {app.title} › Setup › Features.', status=409)
+        except AppError:
+            raise
+        except Exception:   # noqa: BLE001
+            pass
+        need(False, f'You have no access to {r.plural.lower()}.')
     return r
 
 
@@ -359,7 +388,7 @@ def reg_meta(r, request):
 
 
 def _reg_meta_plain(r, request):
-    return {'kind': r.kind, 'label': r.label, 'plural': r.plural, 'group': r.group, 'help': r.help, 'child_of': r.child_of,
+    return {'kind': r.kind, 'label': r.label, 'plural': r.plural, 'group': r.group, 'help': clean_note(r.help), 'child_of': r.child_of,
             'cols': [fmeta(r, c) for c in r.cols if not r.link_off(c)], 'form': [fmeta(r, c) for c in r.form if not r.link_off(c)],
             'filters': [fmeta(r, c) for c in r.filters if not r.link_off(c)], 'can_create': r.can_create(request) and r.create != 'none',
             'manages': r.manages(request), 'files': r.files, 'review': r.review,
@@ -369,7 +398,7 @@ def _reg_meta_plain(r, request):
                                     if t != 'qtylines' and n not in getattr(a, 'tables', {})]}   # v1.106.6 a line table needs the record
                         for a in r.actions if a.offered(request)],
             'deletable': r.can_delete(request),
-            'can_duplicate': r.can_create(request) and r.create != 'none' and not r.child_of,
+            'can_duplicate': r.can_create(request) and r.create != 'none' and not r.child_of and dup_possible(r),
             'print_doc': _print_doc(r, request)}   # v1.67.7 (admin): the Print row action (company design)
 
 
@@ -427,7 +456,14 @@ def filtered(r, request):
             v = q[flt]
             if isinstance(fld, M.BooleanField):
                 v = v in ('1', 'true', 'yes')
-            qs = qs.filter(**{flt: v})
+                qs = qs.filter(**{flt: v})
+            elif ',' in str(v):   # v1.106.9 (test 11, F2) several values: ?status=posted,part_paid (a dashboard card opens all it counts)
+                qs = qs.filter(**{f'{flt}__in': [x for x in str(v).split(',') if x]})
+            elif isinstance(fld, (M.ForeignKey, M.IntegerField, M.AutoField)) and not str(v).lstrip('-').isdigit():
+                # v1.106.9 (sweep): a link of a row without a value (…&stage=None) – the rows without one; any other word – none
+                qs = qs.filter(**{f'{flt}__isnull': True}) if str(v).lower() in ('none', 'null') and fld.null else qs.none()
+            else:
+                qs = qs.filter(**{flt: v})
     if getattr(r, 'dyn', None):   # v1.67.27 dynamic fields as filters (?x_<code>=value)
         for name, df in dyn_map(r, request).items():
             v = q.get(name)
@@ -447,19 +483,32 @@ def filtered(r, request):
         fk, _, pid = q['parent'].partition(':')
         if fk in [n.name for n in r.model._meta.fields] and pid.isdigit():
             qs = qs.filter(**{fk: pid})
+    if str(q.get('branch') or '').isdigit():   # v1.106.9 (F2/F3) a dashboard card of one branch opens that branch's records only
+        from .engine import branch_link
+        bp = branch_link(r.model)
+        if bp:
+            qs = qs.filter(**{f'{bp}_id' if bp == 'branch' else f'{bp}__id': int(q['branch'])})
+    if q.get('branch_only') == '1':   # v1.106.9 (F4) a card of an administrator's top-bar branches: no record without a branch
+        from .engine import branch_link
+        bp = branch_link(r.model)
+        if bp:
+            qs = qs.filter(**{f'{bp}__isnull': False})
+    if q.get('overdue') == '1' and 'due_date' in {f.name for f in r.model._meta.fields}:   # v1.106.9 (F2) Overdue invoices card
+        from django.utils import timezone as _tz
+        qs = qs.filter(due_date__lt=_tz.localdate())
     if q.get('open') == '1' and hasattr(r.model, 'status'):
         qs = qs.exclude(status__in=('closed', 'cancelled', 'archived', 'lost', 'expired', 'terminated', 'completed', 'rejected', 'paid', 'void'))
     if q.get('review') and hasattr(r.model, 'review_status'):
         qs = qs.filter(review_status=q['review'])
     df = q.get('date_field')   # v1.22.0: dashboard figures open their records for the same period
     if df and df in {f.name for f in r.model._meta.fields}:
-        from django.utils.dateparse import parse_date
+        from .engine import safe_date   # v1.106.11 a day that does not exist (?from=2026-02-31) is left out, not a server error
         fld = r.model._meta.get_field(df)
         suffix = '__date' if isinstance(fld, M.DateTimeField) else ''
-        if parse_date(str(q.get('from') or '')):
-            qs = qs.filter(**{f'{df}{suffix}__gte': parse_date(q['from'])})
-        if parse_date(str(q.get('to') or '')):
-            qs = qs.filter(**{f'{df}{suffix}__lte': parse_date(q['to'])})
+        if safe_date(q.get('from')):
+            qs = qs.filter(**{f'{df}{suffix}__gte': safe_date(q['from'])})
+        if safe_date(q.get('to')):
+            qs = qs.filter(**{f'{df}{suffix}__lte': safe_date(q['to'])})
     return qs
 
 
@@ -487,6 +536,41 @@ class RegisterListView(Base):
         need(allowed, f'You cannot add {r.plural.lower()}.')
         obj = save(r, r.model(), f, request, True)
         return Response(detail(r, r.model.objects.get(pk=obj.pk), request), status=status.HTTP_201_CREATED)
+
+
+class _PreviewDone(Exception):
+    pass
+
+
+class RegisterPreviewView(Base):
+    """v1.106.9 (bulk test gap 26): the record as it would be saved – the item's price, unit and VAT code of an order line – without saving
+    it (the same checks and defaults inside a transaction that is rolled back). Picking an item left price, unit and VAT empty until saved."""
+    @guard
+    def post(self, request, kind):
+        a = self.app
+        r = get_reg(a, kind, request)
+        f = In(request)
+        allowed = r.can_create(request) and r.create != 'none'
+        if not allowed and r.child_of and f.has(r.child_of):
+            pf = field_of(r.model, r.child_of)
+            p = pf.related_model.objects.filter(pk=f.i(r.child_of)).first()
+            pr = next((x for x in a.regs.values() if x.model is pf.related_model), None)
+            allowed = bool(p and pr and pr.can_edit(p, request))
+        need(allowed, f'You cannot add {r.plural.lower()}.')
+        out = {}
+        try:
+            with transaction.atomic():
+                obj = save(r, r.model(), f, request, True)
+                out = detail(r, r.model.objects.get(pk=obj.pk), request)
+                raise _PreviewDone()
+        except _PreviewDone:
+            pass
+        except AppError as ex:   # not complete yet: nothing to fill in
+            return Response({'preview': False, 'detail': str(getattr(ex, 'message', '') or ex)})
+        out = dict(out) if isinstance(out, dict) else {}
+        out.pop('id', None)
+        out['preview'] = True
+        return Response(out)
 
 
 class RegisterDetailView(Base):
@@ -590,6 +674,9 @@ class RegisterActionView(Base):
         if not action_ok(r, a, obj, request):
             if not (r.manages(request) or r.can_create(request) or r.can_edit(obj, request)):   # v1.56.1 a viewer: refused as a right, not a state
                 raise AppError(f'You can only view {r.plural.lower()}.', status=403)
+            from .engine import refused_for_rights
+            if refused_for_rights(a, obj, request):   # v1.106.9 gap 37
+                raise AppError(f'You have no right to "{a.label}" – ask a user whose role includes it (Settings › Assign permissions).', status=403)
             raise AppError(f'"{a.label}" is not possible now.', status=400)
         f = In(request)
         for n, l, t, req in a.fields:
@@ -834,6 +921,26 @@ def form_values(r, obj):
     return out
 
 
+def dup_possible(r):
+    """v1.106.9 (sweep) a copy can be saved only when what makes the record unique can change by itself: an item's unit, a lot, the cost
+    category of an item, a rate of the day … are unique by their item / unit / date – Duplicate always ended in "already exists" (or
+    "a required value is missing"), so it is not offered there"""
+    try:
+        from django.db.models import UniqueConstraint
+        fs = {f.name: f for f in r.model._meta.concrete_fields}
+        for f in fs.values():
+            if f.unique and not f.primary_key and f.name != 'number' and not isinstance(f, (M.CharField, M.SlugField)) and f.name in r.form:
+                return False
+        sets = [tuple(x) for x in (r.model._meta.unique_together or ())]
+        sets += [tuple(c.fields) for c in r.model._meta.constraints if isinstance(c, UniqueConstraint) and c.fields and c.condition is None]
+        for st in sets:
+            if st and all(n in fs for n in st) and not any(isinstance(fs[n], (M.CharField, M.SlugField)) for n in st):
+                return False
+    except Exception:   # noqa: BLE001
+        return True
+    return True
+
+
 def copy_values(r, obj):
     """The values of a copy: unique codes get -COPY (-COPY2…), the title gets "(copy)"; numbers and statuses start again."""
     d = form_values(r, obj)
@@ -858,6 +965,17 @@ def copy_values(r, obj):
                 i += 1
         elif getattr(fld, 'unique', False):
             d.pop(n)
+    try:   # v1.106.9 (sweep) unique together (item + lot + serial, period + code …): its text part gets -COPY, so the copy can be saved
+        from django.db.models import UniqueConstraint
+        sets = [tuple(x) for x in (r.model._meta.unique_together or ())]
+        sets += [tuple(c.fields) for c in r.model._meta.constraints if isinstance(c, UniqueConstraint) and c.fields and c.condition is None]
+        for st in sets:
+            txt = next((n for n in st if n in d and d[n] and isinstance(field_of(r.model, n), (M.CharField, M.SlugField))), None)
+            if txt and not str(d[txt]).endswith('-COPY'):
+                mx = getattr(field_of(r.model, txt), 'max_length', None) or 50
+                d[txt] = (str(d[txt]) + '-COPY')[-mx:]
+    except Exception:   # noqa: BLE001
+        pass
     t = r.title if isinstance(r.title, str) else None
     if t and t in d and isinstance(d[t], str) and not getattr(field_of(r.model, t), 'unique', False):
         d[t] = (d[t] + ' (copy)')[:getattr(field_of(r.model, t), 'max_length', None) or 255]
@@ -873,6 +991,7 @@ class RegisterDuplicateView(Base):
         if obj is None:
             raise Http404
         need(r.can_create(request) and r.create != 'none' and not r.child_of, f'You cannot add {r.plural.lower()}.')
+        need(dup_possible(r), f'A copy of this record would be the same {r.label.lower()} – use + New instead.')   # v1.106.9 (sweep)
         d = copy_values(r, obj)
         try:   # the user asked for a copy: the "same e-mail / phone / code" warnings do not stop it (the possible duplicate is still listed)
             request.data['force_duplicate'] = True

@@ -18,7 +18,7 @@ from Translations.i18n import tr
 from . import changes
 
 MS = '/main-sidebar/'
-TRIGGERS = ('manual', 'create', 'update', 'move', 'button', 'daily', 'monthly', 'app_create', 'app_update')
+TRIGGERS = ('manual', 'create', 'update', 'move', 'button', 'daily', 'monthly', 'app_create', 'app_update', 'app_button')   # v1.106.9 + app_button
 
 
 def _modules_text():
@@ -38,9 +38,11 @@ def _system():
             + (A.__doc__ or '') + '\nThe custom modules of this company:\n' + _modules_text() +
             '\nAnswer ONLY with JSON: {"name": short name, "key": small letters and _, "description": one sentence, "trigger": one of '
             + '|'.join(TRIGGERS) + ', "module_key": the custom module for a record trigger else "", "move_key": a move for trigger move else "", '
-            '"button_label": for trigger button else "", "model_key": for app_create / app_update e.g. "ZeoCRM.lead" else "", "hour": 0-23, '
+            '"button_label": for trigger button / app_button else "", "model_key": for app_create / app_update / app_button e.g. "ZeoCRM.lead" else "", '
+            '"watch_field": for app_update only when one field changes, else "", "hour": 0-23, '
             '"day_of_month": 1-28, "code": the script, "test_note": what the test run shows}. Keep the code short, with comments in plain words. '
-            'Never change payroll, rights, login or security; write into other apps only through actions.*.')
+            'Never change payroll, rights, login or security; write into other apps only through data.create / data.update / '
+            'data.action (record.do) or actions.*.')
 
 
 def draft(request, c, conv, question, uploads, lang):
@@ -77,14 +79,15 @@ def draft(request, c, conv, question, uploads, lang):
     trig = p.get('trigger') if p.get('trigger') in TRIGGERS else 'manual'
     # v1.80.6 (#218): "when a CRM lead is created" is a trigger on an app's record – the AI sometimes answers trigger "create" with a
     # model key and no custom module, and saving then failed with "A script that runs on a record belongs to a custom module"
-    if trig in ('create', 'update') and not str(p.get('module_key') or '').strip() and str(p.get('model_key') or '').strip():
-        trig = 'app_' + trig
+    if trig in ('create', 'update', 'button') and not str(p.get('module_key') or '').strip() and str(p.get('model_key') or '').strip():
+        trig = 'app_' + trig   # v1.106.9 a button on an app's record too
     elif trig in ('app_create', 'app_update') and not str(p.get('model_key') or '').strip() and str(p.get('module_key') or '').strip():
         trig = trig[4:]
     data = {'name': name, 'key': key, 'description': (sh.restore(str(p.get('description') or '')) + ' – written by Ask ZEO')[:300], 'trigger': trig,
             'module_key': str(p.get('module_key') or '') if trig in ('create', 'update', 'move', 'button') else '',
-            'move_key': str(p.get('move_key') or '') if trig == 'move' else '', 'button_label': str(p.get('button_label') or '')[:40] if trig == 'button' else '',
-            'model_key': str(p.get('model_key') or '') if trig in ('app_create', 'app_update') else '',
+            'move_key': str(p.get('move_key') or '') if trig == 'move' else (str(p.get('watch_field') or '')[:40] if trig == 'app_update' else ''),
+            'button_label': str(p.get('button_label') or '')[:40] if trig in ('button', 'app_button') else '',
+            'model_key': str(p.get('model_key') or '') if trig in ('app_create', 'app_update', 'app_button') else '',
             'hour': max(0, min(23, int(p.get('hour') or 2))), 'day_of_month': max(1, min(28, int(p.get('day_of_month') or 1))), 'code': code,
             'note': 'Written by Ask ZEO'}
     # 1) the sandbox's own check
@@ -119,6 +122,10 @@ def draft(request, c, conv, question, uploads, lang):
             mm = known(data['model_key'])
             if mm is not None:
                 data['model_key'] = registry().model_key(mm)
+                if data.get('move_key') and trig == 'app_update':   # v1.106.9 a field the AI named that the type does not have: every change
+                    from ZeoDeveloper.appdata import visible_fields
+                    if data['move_key'] not in {f.name for f in visible_fields(mm)}:
+                        data['move_key'] = ''
                 obj = scoped(mm, RunContext(request.user, DS.access_of(request.user), DeveloperSettings.get())).order_by('-pk').first()
                 if obj is not None:
                     app_record, ref = (data['model_key'], obj), f"{data['model_key']} #{obj.pk}"

@@ -98,7 +98,7 @@ def emp_qs(request):
     allowed = user_branches(request)
     if allowed is not None:
         qs = qs.filter(emp_branch_id__in=allowed)
-    return qs
+    return _in_locs(qs, request=request)   # v1.106.9 + locations
 
 
 def full_name(e):
@@ -1559,3 +1559,6 @@ def apply_change(employee, group, record_id, data, user, action=None):
     Returns the saved record as a dict; raises ValidationError with a field dict."""
     run = _prepare(employee, group, record_id, data, action=action, user=user)
     return run()
+
+
+from AccessControl.access import in_my_locations as _in_locs   # v1.106.9 location-level restriction on the branch-filtered employee lists

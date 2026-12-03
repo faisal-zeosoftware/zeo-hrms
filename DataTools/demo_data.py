@@ -16,6 +16,7 @@ Settings › Demo data removes them, or makes them again with fresh dates ("Refr
 """
 import datetime
 import io
+import re
 import json
 import zlib
 
@@ -469,6 +470,9 @@ class Book:
         self.hdr_ix = [c.value for c in self.ix[1]]
         self.order = 300
         self.only = set(only) if only else None   # v1.105.0 the chosen apps (None: every app)
+        self.hidden, self.dropped_refs = {}, set()   # v1.106.9
+        self.cutoff = None   # v1.106.9 the day the data is made: no row is entered on a later day (build sets it)
+        self.used = set()    # v1.106.9 (app slug, screen) the rows write to
 
     def wants(self, name, app=None):
         """Is the sheet made? Always without a choice of apps; else when it is of the company core or of a chosen app."""
@@ -487,8 +491,33 @@ class Book:
             ws.append([r.get(h) for h in hdr])
 
     def nsheet(self, name, how, endpoint, phase, cols, rows, note, screen='', app='HRMS', method=None):
+        if rows and self.cutoff:   # v1.106.9 this month so far: the steps of a later day of this month have not happened yet
+            rows = [r for r in rows if not r.get('@date') or str(r['@date'])[:10] <= self.cutoff]
         if not rows or not self.wants(name, app):
             return
+        hidden = getattr(self, 'hidden', None) or {}
+        if getattr(self, 'no_logins', False):
+            rows = [r for r in rows if not (r.get('@as') and str(r.get('@endpoint') or '').rstrip('/').endswith('/do/ack'))]
+            if not rows:
+                return
+        if hidden:   # v1.106.9 sample data: no rows for a screen of a feature switched off (refused: "no access to awards"), nor rows using them
+            keep = []
+            for r in rows:
+                ep = str(r.get('@endpoint') or endpoint or '').strip('/').split('/')
+                if len(ep) >= 4 and ep[1] == 'api' and ep[2] == 'r' and ep[3] in hidden.get(ep[0], ()):
+                    if r.get('@ref'):
+                        self.dropped_refs.add(str(r['@ref']))
+                    continue
+                body = _j(r.get('@body')) if isinstance(r.get('@body'), (dict, list)) else str(r.get('@body') or '')
+                body += ' ' + str(r.get('@endpoint') or '') + ' ' + str(r.get('@skip_if') or '')   # v1.106.11 a reference in the address too (activate {ref:LSE0})
+                if any('{ref:' + x + '}' in body for x in self.dropped_refs):
+                    if r.get('@ref'):
+                        self.dropped_refs.add(str(r['@ref']))
+                    continue
+                keep.append(r)
+            rows = keep
+            if not rows:
+                return
         if self.only:   # v1.105.0 only the rows of the chosen apps; no warehouse without Inventory
             keep = []
             for r in rows:
@@ -501,6 +530,10 @@ class Book:
             rows = keep
             if not rows:
                 return
+        for r in rows:   # v1.106.9 the screens the data uses: their features are switched on (features_sheet)
+            m_ = re.match(r'^/([\w-]+)/api/r/(\w+)/', str(r.get('@endpoint') or endpoint or ''))
+            if m_:
+                self.used.add((m_.group(1), m_.group(2)))
         from openpyxl.styles import Font, PatternFill
         ws = self.wb.create_sheet(name[:31])
         ws.append(cols)
@@ -513,6 +546,41 @@ class Book:
         vals = {'Order': self.order, 'Sheet': name[:31], 'App': app, 'Screen': screen, 'Endpoint': endpoint, 'How': how, 'Phase': phase,
                 'Method': method, 'Mandatory': 'No – demo data', 'Hand import': 'No – Data workbook', 'Notes': note}
         self.ix.append([vals.get(h) for h in self.hdr_ix])
+
+    def features_sheet(self):
+        """v1.106.9 Settings › Features of each app: the features whose screens the data writes to are switched on, right after the apps
+        are activated. Advanced features are off in a new company (1.75.0, Property since 1.101.2): the Property sample data was refused
+        ("You have no access to owners") and every agreement, statement and lease of an owner after it."""
+        try:
+            from django.urls import get_resolver
+            get_resolver().url_patterns   # every kit app imported
+            from zeo.appkit.engine import REGISTRY
+        except Exception:   # noqa: BLE001
+            return
+        by_slug = {getattr(a, 'slug', ''): a for a in REGISTRY.values()}
+        rows = []
+        for slug in sorted({u[0] for u in self.used}):
+            a = by_slug.get(slug)
+            kinds = {k for s_, k in self.used if s_ == slug}
+            keys = [f.key for f in (getattr(a, 'features', None) or []) if not f.standard and set(f.regs) & kinds]
+            if keys:
+                rows.append({'@method': 'PATCH', '@endpoint': f'/{slug}/api/features/', '@body': {k: True for k in keys}})
+        if not rows:
+            return
+        ws_ = self.ix
+        n_ = ws_.max_row
+        self.nsheet('Features – used', 'action', '', 'setup', A, rows, 'Settings › Features: the features of the screens this data fills',
+                    'Features', 'Apps')
+        if ws_.max_row != n_ + 1:
+            return
+        # the loader follows the Index's order: the row goes right after the company details – before the first sheet of an app
+        # (HR People, CRM, Maintenance and Property come before "ERP – apps"; the apps are on from Create company / the demo job)
+        at = 2
+        vals = [c.value for c in ws_[ws_.max_row]]
+        ws_.delete_rows(ws_.max_row)
+        ws_.insert_rows(at + 1)
+        for j, v in enumerate(vals, 1):
+            ws_.cell(at + 1, j).value = v
 
     def bytes(self):
         out = io.BytesIO()
@@ -543,6 +611,11 @@ def build(spec, level, today, ctx, template_path):
     months = ctx.get('months') or months_for(today, L['months'])   # v1.101.0 a fixed period (e.g. October 2025 – March 2026)
     first = D(months[0][0], months[0][1], 1)
     B = Book(template_path, ctx.get('only'))
+    # v1.106.9 the months end on the day the data is made: a purchase, sale, POS shift, job card, claim or CRM step dated on a later day
+    # of this month (the business flow uses fixed days – the 9th, the 15th …) was entered with a date after today. Not made now.
+    B.cutoff = today.isoformat()
+    B.hidden = {k: set(v) for k, v in (ctx.get('hidden') or {}).items()}   # v1.106.9 screens of features switched off in the company
+    B.no_logins = bool(ctx.get('no_logins'))   # v1.106.9 sample data: an employee's own confirmation ("I received it") cannot be made
     br = {f'{code}-{i + 1:02d}': c for i, c in enumerate(cities)}
     br_of = {c: b for b, c in br.items()}
     allb = ','.join(br)
@@ -754,6 +827,7 @@ def build(spec, level, today, ctx, template_path):
     rm['A1'] = f'ZEO demo data – {name} (fictional company, invented data)'
     rm['A2'] = f'{LEVELS[level]["title"]}: {len(rows)} employees, {months[0][1]:02d}/{months[0][0]} – {months[-1][1]:02d}/{months[-1][0]}.'
     rm['A3'] = 'Every name, number and address in this file is invented.'
+    B.features_sheet()   # v1.106.9
     return B.bytes()
 
 

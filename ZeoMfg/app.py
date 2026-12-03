@@ -94,7 +94,10 @@ app.provide('manufacturing.orders', lambda: ProductionOrder.objects.all(), lambd
 # ------------------------------------------------------------------ bills of materials
 def _locked(bom):
     """v1.83.4.1: with engineering changes on, an approved bill used by production orders is changed only through an engineering change"""
-    return (bom is not None and bom.pk and bom.status == 'approved' and app_features_on('eco') and ProductionOrder.objects.filter(bom=bom).exists())
+    # v1.106.11 (1.106.10 bulk test N5): a bill with no components yet, or used only by draft / cancelled orders, is not locked –
+    # a draft order on an empty bill made its first component impossible to add
+    return (bom is not None and bom.pk and bom.status == 'approved' and app_features_on('eco') and bom.lines.exists()
+            and ProductionOrder.objects.filter(bom=bom).exclude(status__in=('draft', 'cancelled')).exists())
 
 
 def app_features_on(key):
@@ -160,6 +163,9 @@ def routingop_saver(o, request, creating, old):
 
 def child_saver(o, request, creating, old):
     bom = o.bom if hasattr(o, 'bom') else o.line.bom
+    if bom is None:   # v1.106.9 (gap 13): an operation of a shared routing – no bill to lock or roll up
+        o.save()
+        return o
     if _locked(bom):
         raise AppError('This bill is used by production orders – change it with an engineering change (Engineering changes › New).')
     o.save()
@@ -454,8 +460,15 @@ def a_return(o, request, f):   # v1.106.5
     qtys = f.j('qtys') if f.has('qtys') else None   # the table {material line: qty}; an API call may give {qty, lot, serials} on a line
     if not qtys and f.i('material'):
         qtys = {str(f.i('material')): f.s('qty') or '0'}
+    if isinstance(qtys, list):   # v1.106.9 an API call with [{line, qty}] – the screen sends {line: qty}
+        qtys = {str(x.get('line') or x.get('material') or x.get('id')): x.get('qty', x.get('start')) for x in qtys if isinstance(x, dict)}
+    elif qtys is not None and not isinstance(qtys, dict):
+        raise AppError('Give the quantities by component line.', 'qtys')
     if isinstance(qtys, dict):
-        qtys = {k: x for k, x in qtys.items() if isinstance(x, dict) or float(x or 0) > 0}
+        try:
+            qtys = {k: x for k, x in qtys.items() if isinstance(x, dict) or float(x or 0) > 0}
+        except (TypeError, ValueError):
+            raise AppError('Enter each quantity as a number.', 'qtys')
     v, docno = run(lambda: G3.return_materials(o, qtys or None, f.dt('date'), request.user, finished=True if f.b('finished') else None))
     return {'message': f'Components back to stock from work in progress: {v:,.2f}' + (f' ({docno}).' if docno else '.')}
 
@@ -625,6 +638,8 @@ R(Reg('piecerun', PieceRun, 'Piece-rate month', 'Piece-rate pay', 'Production', 
 
 # ------------------------------------------------------------------ v1.83.4.1 masters: outputs, substitutes, machines, operators, tools, engineering changes
 def bomop_check(o):
+    if not o.bom_id and not getattr(o, 'routing_id', None):   # v1.106.9 (bulk test gap 13): was a server error 500 (bom is None)
+        raise AppError('Choose the bill of materials of the operation.', 'bom')
     if not 0 < Decimal(o.yield_pct or 0) <= 100:
         raise AppError('The step yield is above 0 and at most 100 %.', 'yield_pct')
     if o.machine_id and o.work_centre_id and o.machine.work_centre_id != o.work_centre_id:
@@ -1413,6 +1428,9 @@ def a_results(o, request, f):
     import json
     try:
         res = json.loads(f.s('results') or '[]')
+        # v1.106.8 fix (field check): a number or a plain word that is valid JSON ("1", "true") was a server error
+        if not isinstance(res, list) or not all(isinstance(x, dict) for x in res):
+            raise ValueError
     except ValueError:
         raise AppError('The results are not valid – [{"name": "Length", "value": 100.2}, {"name": "Finish", "ok": true}].', 'results')
     ins, ncr = run(lambda: G2.record_results(o, res, request.user))

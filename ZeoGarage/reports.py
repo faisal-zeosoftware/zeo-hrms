@@ -18,8 +18,8 @@ def garage_reports(a, page):
             Job.objects.filter(date__gte=run.date_from, date__lte=run.date_to)
         b = getattr(run, 'branches', None)
         if b:
-            from django.db.models import Q
-            qs = qs.filter(Q(branch_id__in=b) | Q(branch__isnull=True))
+            from zeo.appkit.engine import branch_q   # v1.106.9 (F4)
+            qs = qs.filter(branch_q(None, list(b), 'branch', strict=getattr(run, 'branch_strict', False)))
         return qs.select_related('vehicle', 'customer')
 
     def queue(run):

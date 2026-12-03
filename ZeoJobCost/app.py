@@ -574,7 +574,8 @@ def transfer_check(o, request, old):
 
 R(Reg('transfer', BudgetTransfer, 'Budget transfer', 'Budget transfers', 'Jobs',
       cols=('number', 'job', 'from_package', 'from_category', 'to_package', 'to_category', 'amount', 'status', 'approved_by'),
-      form=('job', 'from_package', 'from_category', 'to_package', 'to_category', 'amount', 'reason'), manage=MGR, view=ALL, create=ALL,
+      form=('job', 'from_package', 'from_category', 'to_package', 'to_category', 'amount', 'reason'), manage=MGR, view=ALL,
+      create=tuple(r for r in ALL if r != 'jc_viewer'),   # v1.106.9 a Job Costing viewer reads only (it could ask for budget transfers)
       search=('number', 'job__number', 'reason'), filters=('status', 'job'), title='number', check=transfer_check, edit_when=lambda o: o.status == 'draft',
       own=(('requested_by', 'user'),), own_edit=True, defaults=lambda o, r: setattr(o, 'requested_by', r.user),
       actions=[Act('submit', 'Send for approval', a_t_submit, lambda o, r: o.status == 'draft', style='primary'),

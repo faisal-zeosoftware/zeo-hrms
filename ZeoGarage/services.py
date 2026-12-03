@@ -473,7 +473,7 @@ def part_rows(job):
     for ln in job.lines.filter(kind='part', status__in=('approved', 'done')).select_related('product'):
         stock = None
         if active('inventory', 'ZeoInventory') and ln.product_id and ln.product.track_stock:
-            stock = (call('ZeoInventory', 'on_hand', product_id=ln.product_id, warehouse_id=st.warehouse_id) or {}).get('on_hand')
+            stock = (call('ZeoInventory', 'on_hand', product_id=ln.product_id, warehouse_id=parts_store(job, st)) or {}).get('on_hand')
         left = max(D0, Decimal(ln.qty) - Decimal(ln.issued))
         out.append({'line': ln.pk, 'item': ln.description, 'ordered': ln.qty, 'done': ln.issued, 'left': left, 'qty': min(left, Decimal(str(stock))) if stock is not None else left,
                     'stock': stock})
@@ -500,9 +500,10 @@ def issue_parts(job, qtys=None, user=None, back=False):
     stock = [(ln, q) for ln, q in picked if ln.product_id and ln.product.track_stock]
     doc = None
     if stock and active('inventory', 'ZeoInventory'):
-        must(st.warehouse_id, 'Choose the parts store in Garage › Setup.', 'warehouse')
+        wh = parts_store(job, st)   # v1.106.9 (flow test): the branch's warehouse when Garage has no parts store
+        must(wh, 'Choose the parts store in Garage › Setup.', 'warehouse')
         from .services2 import wip_reason
-        doc = call('ZeoInventory', 'post_doc', kind='return_in' if back else 'consumption', warehouse_id=st.warehouse_id,
+        doc = call('ZeoInventory', 'post_doc', kind='return_in' if back else 'consumption', warehouse_id=wh,
                    lines=[dict({'product_id': ln.product_id, 'qty': q}, **({'unit_cost': ln.unit_cost} if back else {})) for ln, q in stock],
                    partner_id=job.customer_id, reference=f'{job.number} {job.vehicle.plate}'[:60], origin_app='garage', origin_ref=job.number, user=user,
                    reason_code=wip_reason())   # v1.105.2 the parts go to work in progress (Dr WIP / Cr Inventory) until the job is invoiced
@@ -898,3 +899,20 @@ def productivity(date_from, date_to):
                     'labour': r2(r['labour']), 'incentive': r2(r['labour'] * Decimal(t.incentive or 0) / 100) if eff is None or eff >= t.target_efficiency else D0,
                     'target': float(t.target_efficiency)})
     return out
+
+
+def parts_store(job, st=None):
+    """v1.106.9 (flow test): Garage's parts store, else the one active warehouse of the job's branch (or of the company) – a job could
+    not issue its parts ("Choose the parts store in Garage › Setup") although its branch had one warehouse"""
+    st = st or settings()
+    if st.warehouse_id:
+        return st.warehouse_id
+    from django.apps import apps as _apps
+    try:
+        act = _apps.get_model('ZeoInventory', 'Warehouse').objects.filter(is_active=True)
+    except LookupError:
+        return None
+    br = getattr(job, 'branch_id', None)
+    mine = list(act.filter(branch_id=br).values_list('pk', flat=True)[:2]) if br else []
+    every = list(act.values_list('pk', flat=True)[:2])
+    return mine[0] if len(mine) == 1 else (every[0] if len(every) == 1 else None)

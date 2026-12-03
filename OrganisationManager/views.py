@@ -124,7 +124,7 @@ class BranchViewSet(viewsets.ModelViewSet):
     @action(detail=True, methods=['get'])
     def departments(self, request, pk=None):
         branch = self.get_object()
-        depts = branch.dept_master_set.all()  # Use the correct related_name
+        depts = branch.dept_branches.all()   # v1.106.8 fix the related name is "dept_branches" (was a 500)
         serializer = DeptSerializer(depts, many=True)
         return Response(serializer.data)
 
@@ -783,6 +783,7 @@ class permissionviewset(viewsets.ModelViewSet):
     queryset = UserTenantPermissions.objects.all()
     serializer_class = PermissionSerializer
 
+
     # v1.26.0: a login invited from another ZEO account keeps its rights for this company apart (ZeoCloud
     # CompanyAccess) – changing them here must not change its rights in its own account
     def _invited(self, instance):
@@ -961,6 +962,29 @@ class permissionviewset(viewsets.ModelViewSet):
                     groups.append({'id': 0, 'name': 'Approver (automatic)', 'permissions': [{'codename': c, 'name': c} for c in codes]})
                     row['groups'] = groups
         except Exception:
+            pass
+        return resp
+
+    def finalize_response(self, request, response, *args, **kwargs):   # v1.106.9 gap 33: the renderer is known only here
+        response = super().finalize_response(request, response, *args, **kwargs)
+        if getattr(self, 'action', None) == 'list' and getattr(response, 'status_code', 0) == 200:
+            response = self._gzip(request, response)
+        return response
+
+    def _gzip(self, request, resp):
+        # v1.106.9 (bulk test gap 33): Assign permissions loaded 2.1 MB (every right of every group of every user) – sent compressed
+        # (about a tenth) when the browser accepts it; only this list, so no other answer changes
+        try:
+            if 'gzip' in (request.META.get('HTTP_ACCEPT_ENCODING') or ''):
+                from django.utils.text import compress_string
+                resp.render()
+                if len(resp.content) > 200_000:
+                    z = compress_string(resp.content)
+                    resp.content = z
+                    resp['Content-Encoding'] = 'gzip'
+                    resp['Content-Length'] = str(len(z))
+                    resp['Vary'] = 'Accept-Encoding'
+        except Exception:   # noqa: BLE001 – sent as before
             pass
         return resp
 
@@ -1510,6 +1534,22 @@ class AssetTypeViewSet(viewsets.ModelViewSet):
     queryset = AssetType.objects.all()
     serializer_class = AssetTypeSerializer
     permission_classes = [AssetTypePermission]
+
+    def list(self, request, *args, **kwargs):   # v1.106.10 (ESS check): the standard asset types of a company that has none
+        try:
+            from SelfService.request_defaults import ensure_asset_types
+            ensure_asset_types(request.user)
+        except Exception:   # noqa: BLE001
+            pass
+        return super().list(request, *args, **kwargs)
+
+    def perform_create(self, serializer):
+        t = serializer.save()
+        # v1.106.10 (ESS check): the chain made by the signal gets the type's branches (saved after the signal ran)
+        brs = list(t.branch.all())
+        if brs:
+            for w in AssetApprovalWorkflow.objects.filter(asset_type=t):
+                w.branch.set(brs)
   
 class AssetMasterViewSet(viewsets.ModelViewSet):
     queryset = Asset.objects.all()
@@ -1890,7 +1930,7 @@ class AssetApprovalViewset(viewsets.ModelViewSet):
             title="Delegation Assigned",
             message=f"{approval.approver.username} has delegated request {approval.asset_request.document_number} to you.",
             delegate_user=approval.approver,
-            template_type="request_created",
+            template_type="asset_created",  # v1.106.9 (M4): a type the template screen offers
             context={
                 **get_employee_context(approval.asset_request.employee),
                     "doc_number": approval.asset_request.document_number,
@@ -1940,7 +1980,7 @@ class AssetApprovalViewset(viewsets.ModelViewSet):
             title="Delegation Response Received",
             message=response_text,
             delegate_user=approval.deligate_to,
-            template_type="request_created",
+            template_type="asset_created",  # v1.106.9 (M4): a type the template screen offers
             context={
                     **get_employee_context(approval.asset_request.employee),
                     "doc_number": approval.asset_request.document_number,

@@ -128,7 +128,10 @@ def _esc(t):
 
 
 def C(hexcolor):
-    return colors.HexColor(hexcolor)
+    try:
+        return colors.HexColor(hexcolor)
+    except (ValueError, TypeError, AttributeError):   # v1.106.11 a print colour such as "#zzzzzz" failed every PDF of the company
+        return colors.HexColor('#1f3a5f')
 
 
 class Ctx:
@@ -531,6 +534,12 @@ def _notes(x, notes):
     notes = [(t, v) for t, v in notes if v]
     if not notes:
         return []
+    if sum(len(str(v)) for t, v in notes) > 1500:   # v1.106.11 long notes or terms one under the other, free to run onto the next page
+        out = [Spacer(1, 4 * mm)]                     # (side by side in one table row they could not break: "too large on page" – a server error)
+        for title, v in notes:
+            out += [x.L(title, 6.8, color=x.t['accent']), Spacer(1, 1 * mm)]
+            out += [x.P(part, 7.8, color='#374151') for part in str(v).split('\n') if part.strip()] + [Spacer(1, 2 * mm)]
+        return out
     w = (x.W - 6 * (len(notes) - 1)) / len(notes)
     row, widths = [], []
     for i, (title, v) in enumerate(notes):
@@ -585,6 +594,29 @@ def _company():
 
 # ------------------------------------------------------------------ the document
 def render(d, theme='professional', accent=None):
+    """v1.106.11 a text too long for its place (a line description or a note of thousands of characters, a word of hundreds) stopped the
+    PDF with "too large on page" – a server error on Print, Print as and E-mail. Then the document is made again with such texts shortened."""
+    from reportlab.platypus.doctemplate import LayoutError
+    try:
+        return _render(d, theme, accent)
+    except LayoutError:
+        return _render(_shorten(d), theme, accent)
+
+
+def _shorten(v, limit=1200):
+    import re as _re
+    if isinstance(v, str):
+        v = _re.sub(r'(\S{80})(?=\S)', r'\1 ', v)   # a word longer than a column breaks
+        return v if len(v) <= limit else v[:limit].rstrip() + ' … (shortened for printing – the full text is on the record)'
+    if isinstance(v, dict):
+        return {k: _shorten(x, limit) for k, x in v.items()}
+    if isinstance(v, (list, tuple)):
+        out = [_shorten(x, limit) for x in v]
+        return tuple(out) if isinstance(v, tuple) else out
+    return v
+
+
+def _render(d, theme='professional', accent=None):
     th = dict(THEMES.get(theme) or THEMES['professional'])
     if accent:   # the company's colour (Masters settings › Print colour)
         th['accent'] = accent

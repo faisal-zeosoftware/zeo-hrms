@@ -765,10 +765,15 @@ def create_initial_approval(sender, instance, created, **kwargs):
         return
 
     # ---------------- GET WORKFLOW ---------------- #
+    # v1.106.10: the same choice as for the next levels (AssetRequest.move_to_next_level) – the branch of the request, else of
+    # the employee, a workflow for all branches, else the workflow of another branch; with none at all the company's default
+    # (approved as made / reporting manager). A request with no workflow got no step at all and stayed "pending" with nobody
+    # to approve it, and the next levels used another workflow than the first.
+    _br = instance.branch_id or getattr(instance.employee, 'emp_branch_id_id', None)
     workflow = AssetApprovalWorkflow.objects.filter(
         asset_type=instance.asset_type,
-        branch__id__in=[instance.branch_id]
-    ).first()
+        branch__id__in=[_br]
+    ).first() if _br else None
 
     if not workflow:
         workflow = AssetApprovalWorkflow.objects.filter(
@@ -777,12 +782,16 @@ def create_initial_approval(sender, instance, created, **kwargs):
         ).first()
 
     if not workflow:
-        return
+        workflow = AssetApprovalWorkflow.objects.filter(asset_type=instance.asset_type).first()
+
+    if not workflow:
+        workflow = AssetApprovalWorkflow(asset_type=instance.asset_type,
+                                         approval_type=__import__('ZeoAdmin.approval_defaults', fromlist=['x']).fallback_kind())
 
     approval_type = workflow.approval_type
 
     # ---------------- GET FIRST LEVEL ---------------- #
-    first_level = workflow.asset_levels.order_by('level').first()
+    first_level = workflow.asset_levels.order_by('level').first() if workflow.pk else None
 
     # =========================================================
     # NO APPROVAL
@@ -1081,9 +1090,10 @@ class Folder(models.Model):
     @property
     def path(self):
         """Return full folder path (like Company/Projects/Plans)."""
-        parts = []
+        parts, seen = [], set()
         folder = self
-        while folder:
+        while folder and folder.pk not in seen:   # v1.106.8 fix a folder inside itself looped for ever (the server stopped answering)
+            seen.add(folder.pk)
             parts.insert(0, folder.name)
             folder = folder.parent
         return "/".join(parts)

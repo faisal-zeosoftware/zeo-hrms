@@ -420,6 +420,10 @@ class SettingsView(Base):
                     v = Decimal(str(v))
                     if v < 0 or v > Decimal('99999'):
                         raise InvalidOperation
+                    places = 2 if k == 'monthly_budget_usd' else 3   # v1.106.9 (Ask ZEO check): a budget of 0.0001 was saved as 0.00 = "no budget"
+                    if v != v.quantize(Decimal(1).scaleb(-places)):
+                        err[k] = tr('Give the amount with at most {0} decimals.', places)
+                        continue
                 except (InvalidOperation, ValueError):
                     err[k] = tr('Give an amount from 0 to 99,999.')
                     continue
@@ -638,7 +642,13 @@ class TestCompanyView(Base):
             return Response({'detail': e.message}, status=e.status)
         return Response({'id': t.pk, 'test_company': t.name, 'schema': t.schema_name, 'summary': summary}, status=201)
 
-    def delete(self, request, key):
+    def delete(self, request, key=None):
+
+        if key is None:   # v1.106.9 (sweep) this address without it gave a server error
+
+            from rest_framework.response import Response as _R405
+
+            return _R405({'detail': 'Method "DELETE" not allowed.'}, status=405)
         if not self.c.admin:
             return Response({'detail': tr('Only a company administrator can do this.')}, status=403)
         t = self._test()

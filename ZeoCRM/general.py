@@ -528,15 +528,25 @@ def reports(a):
         return fn
 
     def acquisition(run):
+        # v1.106.11 (test item 11 on 1.106.10): a customer is new once – at its first won deal in the company, counted in that deal's branch.
+        # Before, each branch looked for the first deal among its own, so a customer first won in one branch and later in another was
+        # "new" in both and the branches added up to more customers than the company had.
+        from zeo.appkit.engine import unscoped as _unscoped
         firsts = {}
-        for acc_id, dt in Opportunity.objects.filter(status='won').exclude(account=None).values_list('account_id', 'closed_at').order_by('closed_at'):
-            firsts.setdefault(acc_id, dt)
+        rows_ = _unscoped(lambda: list(Opportunity.objects.filter(status='won').exclude(account=None)
+                                       .values_list('account_id', 'closed_at', 'branch_id').order_by('closed_at')))()
+        for acc_id, dt, br_ in rows_:
+            firsts.setdefault(acc_id, (dt, br_))
+        b = getattr(run, 'branches', None)
+        strict = getattr(run, 'branch_strict', False)
         data = defaultdict(lambda: {'new': 0, 'value': 0.0})
-        for acc_id, dt in firsts.items():
+        for acc_id, (dt, br_) in firsts.items():
+            if b is not None and not (((br_ or 0) in b) if strict else (br_ is None or br_ in b)):
+                continue
             if dt and run.date_from <= dt.date() <= run.date_to:
                 m = dt.strftime('%Y-%m')
                 data[m]['new'] += 1
-                data[m]['value'] += float(Opportunity.objects.filter(account_id=acc_id, status='won', closed_at=dt).aggregate(v=Sum('value'))['v'] or 0)
+                data[m]['value'] += float(_unscoped(lambda: Opportunity.objects.filter(account_id=acc_id, status='won', closed_at=dt).aggregate(v=Sum('value'))['v'])() or 0)
         rows = [{'month': m, 'new_customers': v['new'], 'first_deal_value': round(v['value'], 2)} for m, v in sorted(data.items())]
         return [('month', 'Month', 'text'), ('new_customers', 'New customers', 'number'), ('first_deal_value', 'First deal value', 'number')], rows
 
@@ -1266,7 +1276,7 @@ def setup(app, MANAGE, VIEW, can_work, PAGE, SALES):
                          Act('resolve', 'Resolved', a_cmp_resolve, lambda o, r: o.status in ('new', 'assigned', 'investigating') and handler(o, r), style='primary',
                              fields=(('resolution', 'Resolution', 'textarea', True),)),
                          Act('close', 'Close (customer feedback)', a_cmp_close, lambda o, r: o.status == 'resolved' and handler(o, r), style='primary',
-                             fields=(('rating', 'Customer rating 1–5', 'text', False), ('feedback', 'Customer feedback', 'textarea', False),
+                             fields=(('rating', 'Customer rating 1–5', 'choice:=–|5=5 – very satisfied|4=4|3=3|2=2|1=1 – very unhappy', False), ('feedback', 'Customer feedback', 'textarea', False),
                                      ('confirmed', 'The customer confirmed the closure', 'bool', False))),
                          Act('reopen', 'Reopen', a_cmp_reopen, lambda o, r: o.status in ('resolved', 'closed') and handler(o, r), fields=(('note', 'Why', 'text', True),)),
                          Act('escalate', 'Escalate', a_cmp_escalate, lambda o, r: o.status in ('new', 'assigned', 'investigating'), fields=(('note', 'Why', 'text', False),)),

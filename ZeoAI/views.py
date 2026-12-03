@@ -457,7 +457,7 @@ class LookupsView(Base):
         if not (self.c.admin or self.can(PERF | PAYROLL | ATTEND | WORK)):
             q = q.filter(emp_reporting_manager=request.user)
         if self.c.branches is not None:
-            q = q.filter(emp_branch_id__in=self.c.branches)
+            q = _in_locs(q.filter(emp_branch_id__in=self.c.branches))   # v1.106.9 and the user's locations
         emps = [{'id': e.id, 'code': e.emp_code, 'name': f'{e.emp_first_name} {e.emp_last_name or ""}'.strip(), 'department': getattr(e.emp_dept_id, 'dept_name', '') if e.emp_dept_id_id else '',
                  'designation': getattr(e.emp_desgntn_id, 'desgntn_job_title', '') if e.emp_desgntn_id_id else '', 'branch_id': e.emp_branch_id_id, 'department_id': e.emp_dept_id_id} for e in q.order_by('emp_first_name')[:500]]
         B = M('OrganisationManager', 'brnch_mstr')
@@ -469,3 +469,6 @@ class LookupsView(Base):
         shifts = [{'id': s.id, 'name': s.name} for s in M('calendars', 'Shift').objects.all()[:50]]
         return Response({'employees': emps, 'branches': branches, 'departments': depts, 'designations': desg, 'jobs': jobs, 'shifts': shifts,
                          'rights': {'payroll': self.can(PAYROLL), 'attendance': self.can(ATTEND) or self.is_manager(), 'recruitment': self.can(RECRUIT), 'performance': self.can(PERF) or self.is_manager(), 'workforce': self.can(WORK) or self.is_manager(), 'admin': self.c.admin}})
+
+
+from AccessControl.access import in_my_locations as _in_locs   # v1.106.9 location-level restriction on the branch-filtered employee lists

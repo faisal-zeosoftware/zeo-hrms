@@ -287,14 +287,15 @@ SRC = {
 }
 
 
-def report_rows(rep, request, date_from=None, date_to=None, branches=None, limit=20000):
+def report_rows(rep, request, date_from=None, date_to=None, branches=None, limit=20000, strict=False):
     """(columns, rows) of an industry report for what the user may see."""
     app = APP['app']
     meta = SRC[rep.source]
     reg = app.regs[rep.source]
     qs = reg.scope(request)
-    if branches is not None:
-        qs = qs.filter(Q(branch__in=branches) | Q(branch__isnull=True))
+    if branches is not None:   # v1.106.9 (F4) strict: branches picked – a record without a branch under "No branch" only
+        from zeo.appkit.engine import branch_q
+        qs = qs.filter(branch_q(reg.model, list(branches), 'branch', strict=strict))
     if rep.industry:
         qs = qs.filter(industry=rep.industry)
     if rep.status == 'open':
@@ -461,7 +462,8 @@ def report_spec(key):
     def fn(run):
         if not _crm_on():
             raise ValueError('CRM is not active in the company (Settings → Apps).')
-        cols, rows = report_rows(rep, run.request, getattr(run, 'date_from', None), getattr(run, 'date_to', None), getattr(run, 'branches', None))
+        cols, rows = report_rows(rep, run.request, getattr(run, 'date_from', None), getattr(run, 'date_to', None), getattr(run, 'branches', None),
+                                 strict=getattr(run, 'branch_strict', False))
         notes = [f'Industry: {pack_label(rep.industry)}.' if rep.industry else 'Every industry.']
         if rep.date_field != 'none':
             notes.append('Period on: ' + dict(IndustryReport._meta.get_field('date_field').choices)[rep.date_field].lower() + '.')
@@ -566,6 +568,18 @@ def setup(app, MANAGE, VIEW):
             cols = list(r.cols)
             cols.insert(min(len(cols), 3), 'industry')
             r.cols = tuple(cols)
+    # v1.106.11 the industry of a pipeline, an onboarding or quotation template, a segment or a lead connector: one of the industry packs
+    # or empty (an unknown code was saved – the opportunities of such a pipeline were then refused one by one)
+    for kind in ('pipeline', 'onboarding_template', 'quotation_template', 'segment', 'lead_connector'):
+        r = regs.get(kind)
+        if r is None:
+            continue
+
+        def _industry_ok(o, request, old, _prev=r.check):
+            if getattr(o, 'industry', '') and o.industry not in app.packs:
+                raise AppError('Choose one of the industries of CRM (Setup › Industry pack), or leave it empty for every industry.', 'industry')
+            return _prev(o, request, old) if _prev else None
+        r.check = _industry_ok
     oreg = regs['opportunity']
     oreg.dyn_required = opp_required
     stage_guard(oreg, 'move', lambda o, f: f.obj('stage', Stage, False, 'Stage'))

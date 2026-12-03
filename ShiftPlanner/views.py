@@ -48,6 +48,8 @@ def _schema(request):
     return request.GET.get('schema')
 
 
+from .models import OnCallDuty as _ZdOnCallDuty   # noqa: E402  v1.106.9 ZEO Developer
+
 class Member(BasePermission):
     """Logged in and a user of the company in ?schema=."""
     message = 'Please log in.'
@@ -541,6 +543,7 @@ def _team_in_period(r, p):
 
 
 class PeriodsView(Base):
+    zeo_model = RosterPeriod   # v1.106.9 ZEO Developer: scripts create / change it through this screen
     def get(self, request):
         qs = RosterPeriod.objects.all()
         st = request.GET.get('status')
@@ -890,6 +893,7 @@ def avail_input(data, errors=None):
 
 
 class AvailabilityView(Base):
+    zeo_model = Availability   # v1.106.9 ZEO Developer: scripts create / change it through this screen
     def get(self, request):
         qs = Availability.objects.all()
         eid = request.GET.get('employee')
@@ -902,7 +906,7 @@ class AvailabilityView(Base):
             allowed = set(self.r.team) | ({self.r.emp.pk} if self.r.emp else set())
             if self.r.manage:
                 emps = S.E().objects.all() if self.r.branches is None else S.E().objects.filter(emp_branch_id__in=self.r.branches)
-                allowed |= set(emps.values_list('pk', flat=True))
+                allowed |= set(_in_locs(emps).values_list('pk', flat=True))   # v1.106.9 + locations
             qs = qs.filter(employee_id__in=allowed)
         return Response([avail_row(a) for a in qs[:1000]])
 
@@ -964,6 +968,7 @@ def _eligible(o, emp):
 
 
 class OpenShiftsView(Base):
+    zeo_model = OpenShift   # v1.106.9 ZEO Developer: scripts create / change it through this screen
     def get(self, request):
         qs = OpenShift.objects.prefetch_related('claims')
         st = request.GET.get('status')
@@ -1145,6 +1150,7 @@ def _visible_req(r, q):
 
 
 class RequestsView(Base):
+    zeo_model = ShiftRequest   # v1.106.9 ZEO Developer: scripts create / change it through this screen
     def get(self, request):
         qs = ShiftRequest.objects.all()
         scope = request.GET.get('scope') or 'all'
@@ -1400,7 +1406,7 @@ class TeamScheduleView(Base):
         if self.r.manage:
             qs = S.E().objects.exclude(is_active=False)
             if self.r.branches is not None:
-                qs = qs.filter(emp_branch_id__in=self.r.branches)
+                qs = _in_locs(qs.filter(emp_branch_id__in=self.r.branches))   # v1.106.9 and the user's locations
             if request.GET.get('branch'):
                 qs = qs.filter(emp_branch_id=pint(request.GET.get('branch'), 'branch'))
             if request.GET.get('department'):
@@ -1810,6 +1816,7 @@ def _oncall_input(data, o=None):
 class OnCallView(Base):
     """GET ?from&to&employee&status – on-call duties the user may see; POST – plan an on-call duty for an employee
     (HR / roster planners of the branch, or the employee's manager)."""
+    zeo_model = _ZdOnCallDuty   # v1.106.9 ZEO Developer: scripts create / change it through this screen
 
     def get(self, request):
         from .models import OnCallDuty
@@ -1824,7 +1831,7 @@ class OnCallView(Base):
         allowed = set(self.r.team) | ({self.r.emp.pk} if self.r.emp else set())
         if self.r.manage or self.r.admin:
             emps = S.E().objects.all() if self.r.branches is None else S.E().objects.filter(emp_branch_id__in=self.r.branches)
-            allowed |= set(emps.values_list('pk', flat=True))
+            allowed |= set(_in_locs(emps).values_list('pk', flat=True))   # v1.106.9 + locations
         if request.GET.get('employee'):
             eid = pint(request.GET['employee'], 'employee')
             allowed &= {eid}
@@ -1889,7 +1896,13 @@ class OnCallAction(Base):
             raise PlanError(tr('Not found.'), status=404)
         return o, emp
 
-    def post(self, request, pk, action):
+    def post(self, request, pk, action=None):
+
+        if action is None:   # v1.106.9 (sweep) this address without it gave a server error
+
+            from rest_framework.response import Response as _R405
+
+            return _R405({'detail': 'Method "POST" not allowed.'}, status=405)
         o, emp = self._get(pk)
         if action not in ('approve', 'reject'):
             raise PlanError(tr('Unknown action.'), status=400)
@@ -1923,3 +1936,6 @@ class OnCallAction(Base):
             deny(tr('An approved on-call duty cannot be deleted.'))
         o.delete()
         return Response(status=204)
+
+
+from AccessControl.access import in_my_locations as _in_locs   # v1.106.9 location-level restriction on the branch-filtered employee lists

@@ -147,12 +147,23 @@ def spec(path):
         out = None
     if out is None:
         out = kit_spec(path)
+    elif _KIT.match(path or '') and not any(f['key'] == 'branch' for f in out):
+        # v1.106.9 a hand-made template of an app-kit list (asset locations …) had no Branch column: every imported row had no
+        # branch (seen by every branch) – the list's own Branch column is added
+        try:
+            extra = [f for f in (kit_spec(path) or []) if f['key'] == 'branch']
+        except Exception:   # noqa: BLE001
+            extra = []
+        out = list(out) + extra
     return out
 
 
 _KIT = re.compile(r'^/([a-z0-9-]+)/api/r/([a-z0-9_]+)/$')
 # how a record of another list is found from the readable value of the file (first match wins; the id works too)
-_MATCH = ('code', 'number', 'sku', 'barcode', 'emp_code', 'name', 'title', 'email')
+_MATCH = ('code', 'number', 'sku', 'barcode', 'emp_code', 'name', 'title', 'email',
+          # v1.106.9 the company's own masters name their columns their own way: a branch ("ZT1069 Dubai" / its code), a department,
+          # a designation, a category – before, a Branch column of every app-kit list (orders, leads, assets …) was "not found"
+          'branch_code', 'branch_name', 'dept_code', 'dept_name', 'desgntn_code', 'desgntn_job_title', 'ctgry_code', 'ctgry_title', 'username')
 
 
 def kit_spec(path):
@@ -239,6 +250,11 @@ def _find(model, raw, match, scope_q):
     qs = model._default_manager.filter(q)
     if scope_q:
         qs = qs.filter(**scope_q)
+    if model._meta.label == 'UserManagement.CustomUser':   # v1.106.9 a user of THIS company only (a login of another company was found)
+        from django.db import connection
+        sch = getattr(connection, 'schema_name', 'public')
+        if sch and sch != 'public':
+            qs = qs.filter(tenants__schema_name=sch)
     return list(qs.values_list('pk', flat=True)[:3])
 
 

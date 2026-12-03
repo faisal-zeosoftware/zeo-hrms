@@ -193,6 +193,30 @@ def best_price(supplier, product, qty, on=None):
     return Decimal(product.purchase_price or product.cost_price or 0), None
 
 
+def to_order_currency(price, cur, o):
+    """v1.106.9 (bulk test gap 5): a default price (the supplier's price list in its currency, else the item's purchase price / cost in the
+    company currency) in the currency of the order. A US-dollar order took the item's AED price as dollars: stock cost and the average
+    cost went up 3.67 times."""
+    price = Decimal(price or 0)
+    oc = (getattr(o, 'currency', '') or '').upper()
+    try:
+        from ZeoLedger import services as LS
+        base = LS.base_currency()
+    except Exception:   # noqa: BLE001 – Accounting not installed: no rates to convert with
+        return price
+    src = (cur or '').upper() or base
+    oc = oc or base
+    if not price or src == oc:
+        return price
+    on = getattr(o, 'date', None) or timezone.localdate()
+    try:
+        return (price * LS.fx(src, on) / LS.fx(oc, on)).quantize(Decimal('0.0001'), rounding=ROUND_HALF_UP)
+    except LS.LedgerError as ex:
+        # v1.106.11 (1.106.10 bulk test N1): no rate of the order's currency on the order date – a message, not a server error (500)
+        from zeo.appkit.engine import AppError
+        raise AppError(f'{ex.message} Or type the price of the line in {oc}.', field='price')
+
+
 def price_source(sp, product):
     """v1.83.3.5 where the price of a line came from"""
     if sp is None:
@@ -236,12 +260,35 @@ def vat_rate(code):
         return D0
     try:
         from ZeoLedger.models import Tax
-        t = Tax.objects.filter(code=code).first()
+        t = Tax.objects.filter(code=code).first() or tax_of(code)   # v1.106.9 a UAE-style code (SR-P) in a company of another country
         if t is not None:
             return Decimal(t.rate) if t.treatment in ('SR', 'BL') else D0
     except Exception:   # noqa: BLE001
         pass
     return Decimal(5) if code in ('SR', 'SR-P') else D0
+
+
+def tax_of(code, use='purchase'):
+    """v1.106.9 the company's active tax code of the treatment a UAE-style code names (SR-P → its standard-rated purchase code: SA-SRP 15 %,
+    IN-GST18-P …). The Purchase lines, the subcontract orders of Sales and Manufacturing and the rebates said 'SR-P' – only the UAE pack has
+    that code, so in Saudi Arabia, Oman, Bahrain and India the bill was refused ("no active standard-rated VAT code") and the order took 5 %."""
+    from ZeoLedger.models import Tax
+    tr = str(code or '').upper().split('-')[0]
+    if tr not in ('SR', 'ZR', 'EX', 'OS', 'RC', 'IM'):
+        return None
+    return Tax.objects.filter(use=use, treatment=tr, is_active=True).order_by('id').first()
+
+
+def default_tax_code():
+    """v1.106.9 the company's own standard-rated purchase code (the UAE pack: SR-P)"""
+    try:
+        from ZeoLedger.models import Tax
+        if Tax.objects.filter(code='SR-P', is_active=True).exists():
+            return 'SR-P'
+        t = tax_of('SR-P')
+        return t.code if t is not None else 'SR-P'
+    except Exception:   # noqa: BLE001
+        return 'SR-P'
 
 
 def price_line(ln):
@@ -253,17 +300,18 @@ def price_line(ln):
         if not ln.uom_id and p.uom_id:   # v1.106.6 the item's unit (the line was left without one – the receipt then took the base unit silently)
             ln.uom_id = p.uom_id
         ln.is_service = p.kind in ('service', 'non_stock') or not p.track_stock
-        if not ln.tax_code and _feature('reverse_charge'):   # v1.83.3.6
+        if not ln.tax_code and (_feature('reverse_charge') or _import_codes_on()):   # v1.83.3.6; v1.106.9 gap 16 – also whenever the books have IM / RC
             ln.tax_code = import_tax(o, ln)
         if not ln.price and ln.blanket_line_id:   # v1.83.3.5 a release: the blanket order's price
             ln.price, ln.agreement_id = ln.blanket_line.price, ln.blanket_line.agreement_id
             ln.price_source = f'Blanket order {ln.blanket_line.order.number}'
         if not ln.price:
             ln.price, sp = best_price(o.supplier, p, ln.qty, o.date)
+            ln.price = to_order_currency(ln.price, (getattr(sp, 'currency', '') or '') if sp is not None else '', o)   # v1.106.9 gap 5
             ln.price_source = price_source(sp, p)
             ln.agreement_id = sp.agreement_id if sp is not None else None
     if not ln.tax_code:
-        ln.tax_code = 'SR-P'
+        ln.tax_code = default_tax_code()   # v1.106.9 the company's code (was always the UAE 'SR-P')
     ln.net = r2(Decimal(ln.qty) * Decimal(ln.price) * (1 - Decimal(ln.discount or 0) / 100))
     ln.vat = r2(ln.net * vat_rate(ln.tax_code) / 100)
     return ln
@@ -426,7 +474,52 @@ def submit(o, user=None):
         o.approval_note = (o.approval_note + ' ' if o.approval_note else '') + 'Over budget: ' + ' '.join(over)
         o.approval_note = o.approval_note[:255]
     o.save()
+    if o.status == 'approval':
+        notify_approvers(o)   # v1.106.9 (M2): the approvers were not told an order was waiting
     return o
+
+
+def notify_approvers(o):
+    """v1.106.9 (M2): a bell notice (and an e-mail) to everyone who may approve the order's next level."""
+    try:
+        done = {a['level'] for a in o.approvals or [] if a.get('version', 1) == o.version}
+        left = [x for x in levels_needed(o) if x not in done]
+        if not left or left[0] == 'group':
+            return 0
+        from tenant_users.permissions.models import UserTenantPermissions
+        from ZeoGroup.services import drf_request
+        from ZeoFlow.models import FlowNotification
+        from . import app as PA
+        n = 0
+        for p in UserTenantPermissions.objects.filter(profile__is_active=True).select_related('profile')[:500]:
+            u = p.profile
+            if u.pk in (getattr(o, 'created_by_id', None), getattr(o, 'buyer_id', None)) and not self_approval_allowed():
+                continue
+            req = drf_request(u)
+            roles = set()
+            try:
+                if PA.app.any(req, *PA.MGR):
+                    roles.add('pur_manager')
+                if PA.finance(req):
+                    roles.add('finance')
+            except Exception:   # noqa: BLE001
+                pass
+            if not may_approve(left[0], u, roles):
+                continue
+            title = f'Approval needed: purchase order {o.number}'
+            msg = f'{o.supplier} · {o.total:,.2f} {o.currency or ""} is waiting for {level_label(left[0])}.'
+            link = f'/main-sidebar/zeo-purchase/r/order/{o.pk}'
+            FlowNotification.objects.create(recipient=u, title=title[:200], message=msg[:2000], link=link, model='ZeoPurchase.order', object_id=str(o.pk))
+            if u.email:
+                from django.conf import settings as S
+                from django.core.mail import send_mail
+                send_mail(title, msg + '\n\n' + (getattr(S, 'ZEO_APP_URL', '') or '').rstrip('/') + link, None, [u.email], fail_silently=True)
+            n += 1
+        return n
+    except Exception:   # noqa: BLE001
+        import logging
+        logging.getLogger(__name__).exception('purchase approval notice')
+        return 0
 
 
 def _job_costing():
@@ -496,13 +589,18 @@ def approve(o, user, roles):
     must(left, 'Already approved.')
     lvl = left[0]
     must(may_approve(lvl, user, roles), f'This order waits for {level_label(lvl)}.')
-    o.approvals = list(o.approvals or []) + [{'level': lvl, 'by': getattr(user, 'username', ''), 'at': timezone.now().isoformat(), 'version': o.version}]
+    why = sod_problem(o, user)   # v1.106.9 (M1)
+    must(not why, why)
+    o.approvals = list(o.approvals or []) + [{'level': lvl, 'by': getattr(user, 'username', ''), 'by_id': getattr(user, 'pk', None),
+                                              'at': timezone.now().isoformat(), 'version': o.version}]
     if len(left) == 1:
         o.status, o.approval_note = 'approved', ''
         o.approved_total = o.total
     else:
         o.approval_note = 'Needs: ' + ', '.join(level_label(x) for x in left[1:])
     o.save()
+    if o.status == 'approval':
+        notify_approvers(o)   # v1.106.9 (M2): the next level's approvers
     return o
 
 
@@ -837,6 +935,10 @@ def _doc_warehouse(doc_id):
 def do_return(rt, user=None):
     must(rt.status == 'draft', 'This return is done already.')
     o = rt.order
+    # v1.106.11 goods cannot go back to the supplier before they were ordered and billed (a debit note dated before its bill)
+    bl_ = o.bills.filter(kind='bill').order_by('-date').first()
+    floor = max([d_ for d_ in (o.date, bl_.date if bl_ else None) if d_])
+    must(rt.date and rt.date >= floor, f'A return cannot be dated before its {"bill" if bl_ and bl_.date > o.date else "order"} ({floor:%d/%m/%Y}).', 'date')
     stock, debit, picked = [], [], []
     for x in rt.lines or []:
         ln = o.lines.filter(pk=int(x['line'])).select_related('product').first()
@@ -1025,6 +1127,30 @@ def level_label(key):
     return f'{who} (level {r.level}: {r.name})'
 
 
+def self_approval_allowed():
+    """v1.106.9 (M1): Settings › Apps option "purchase_self_approval" ({"on": true}) lets the person who raised an order, or who
+    approved an earlier level of it, approve it (small companies with one manager). Off by default."""
+    try:
+        from ZeoApps.models import CompanyOption
+        o = CompanyOption.objects.filter(key='purchase_self_approval').first()
+        return bool(o and (o.value or {}).get('on'))
+    except Exception:   # noqa: BLE001
+        return False
+
+
+def sod_problem(o, user):
+    """v1.106.9 (M1): segregation of duties – the buyer who raised the order cannot approve it, and one person approves one level."""
+    if user is None or self_approval_allowed():
+        return ''
+    uid = getattr(user, 'pk', None)
+    if uid and uid in (getattr(o, 'created_by_id', None), getattr(o, 'buyer_id', None)):
+        return 'You raised this order – another approver must approve it.'
+    if any(a.get('by_id') == uid or (a.get('by') and a.get('by') == getattr(user, 'username', None))
+           for a in (o.approvals or []) if a.get('version', 1) == o.version):
+        return 'You approved an earlier level of this order – the next level needs another approver.'
+    return ''
+
+
 def may_approve(key, user, roles):
     if key == 'group':   # v1.106.0 the group's owner / administrator / Group finance head
         from django.db import connection
@@ -1156,7 +1282,7 @@ def claim_rebate(ag, upto, user=None):
     res = call('ZeoLedger', 'make_doc', kind='debit', partner_id=ag.supplier_id, date=upto, reference=ag.number, supplier_ref=f'REB-{ag.number}-{upto:%Y%m%d}',
                source='purchase', source_ref=ag.number, branch_id=ag.branch_id, user=user,
                lines=[{'description': f'Volume rebate {n(r["percent"])} % on {r["volume"]:,.2f} – agreement {ag.number} to {upto:%d/%m/%Y}', 'qty': 1, 'price': r['due'],
-                       'tax_code': 'SR-P', 'account_code': settings().rebate_account or '5100'}])
+                       'tax_code': default_tax_code(), 'account_code': settings().rebate_account or '5100'}])
     ag.rebate_claimed += r['due']
     ag.save(update_fields=['rebate_claimed'])
     return res
@@ -1465,9 +1591,24 @@ def release_retention(o, amount=None, on=None, user=None, supplier_ref=''):
 
 
 # ------------------------------------------------------------------ v1.83.3.6 reverse charge on imports
+def _import_codes_on():
+    """v1.106.9 (bulk test gap 16): a VAT-registered company whose books have the import (IM) and reverse charge (RC) codes. Bills of suppliers in
+    China and India took standard-rated 5 % input VAT (box 9) unless the "reverse charge" feature had been switched on."""
+    try:
+        from ZeoLedger import services as LS
+        from ZeoLedger.models import Tax
+        return bool(LS.settings().vat_registered) and Tax.objects.filter(code__in=('IM', 'RC'), is_active=True).count() == 2
+    except Exception:   # noqa: BLE001
+        return False
+
+
 def import_tax(o, ln):
     """a supplier outside the UAE: imported services are reverse-charged (RC) and imported goods are declared at customs (IM) – Decree-Law 8/2017 Art. 48"""
-    cc = (getattr(o.supplier, 'country_code', '') or '').upper()
+    try:   # v1.106.9 gap 16: the country by its name too
+        from ZeoMasters.accounting import country_code_of
+        cc = country_code_of(o.supplier) if o.supplier_id else ''
+    except Exception:   # noqa: BLE001
+        cc = (getattr(o.supplier, 'country_code', '') or '').upper()
     if not cc or cc == 'AE':
         return ''
     return 'RC' if ln.is_service else 'IM'
@@ -1531,7 +1672,7 @@ def actual_costs(sh, charges, on=None, user=None):
         must(not dup, f'Invoice {x["invoice"]} is entered already ({dup}).')
         call('ZeoLedger', 'make_doc', kind='bill', partner_id=int(x['partner']), date=on, reference=sh.number, supplier_ref=x['invoice'], source='purchase', source_ref=sh.number,
              user=user, lines=[{'description': f'{x.get("charge", "other").title()} – shipment {sh.number} {sh.bl_awb}', 'qty': 1, 'price': Decimal(str(x['amount'])),
-                                'tax_code': x.get('tax_code') or 'SR-P', 'account_code': acc}])
+                                'tax_code': x.get('tax_code') or default_tax_code(), 'account_code': acc}])
     LC = apps.get_model('ZeoInventory', 'LandedCost')
     est = LC.objects.filter(number=sh.estimate_doc, status='posted').first() if sh.estimate_doc else None
     lc = _landed(sh, 'actual', charges, on, user, estimate=est)
@@ -1743,6 +1884,18 @@ def grni_tie(on):
                     bil_of[(oid, int(x['line']))] += Decimal(str(x['qty']))
                 except (KeyError, TypeError, ValueError, ArithmeticError):
                     continue
+        # v1.106.9 (test 11, F9): goods sent back to the supplier leave "received"; a return with a debit note also leaves "billed" – a
+        # return without a debit note yet is billed but no longer received, so it shows here as a negative line (the debit balance on GRNI)
+        for oid, lns, dn in Return.objects.filter(order_id__in=oids, status='done', date__lte=on).values_list('order_id', 'lines', 'debit_note'):
+            for x in lns or []:
+                try:
+                    q_ = Decimal(str(x['qty']))
+                    k_ = (oid, int(x['line']))
+                except (KeyError, TypeError, ValueError, ArithmeticError):
+                    continue
+                rec_of[k_] -= q_
+                if dn:
+                    bil_of[k_] -= q_
     for ln in lines:
         rec, bil = rec_of.get((ln.order_id, ln.pk), D0), bil_of.get((ln.order_id, ln.pk), D0)   # a receipt / bill of the line's own order
         q = rec - bil

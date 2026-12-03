@@ -2020,6 +2020,7 @@ class LookupsView(Base, APIView):
         else:
             e = my_emp(request)
             qs = qs.filter(emp_branch_id=e.emp_branch_id_id).exclude(pk=e.pk) if e else qs.none()
+        qs = _in_locs(qs, request=request)   # v1.106.9 + locations
         out = {'employees': [{'id': e.pk, 'name': S.person(e), 'branch_id': e.emp_branch_id_id} for e in qs.only('id', 'emp_first_name', 'emp_last_name', 'emp_code', 'emp_branch_id')]}
         if hr:
             B_ = S.M('OrganisationManager', 'brnch_mstr').objects.order_by('branch_name')
@@ -2031,3 +2032,6 @@ class LookupsView(Base, APIView):
         out['rights'] = {k: can(request, k) for k in R}
         out['employee_id'] = getattr(my_emp(request), 'pk', None)
         return Response(out)
+
+
+from AccessControl.access import in_my_locations as _in_locs   # v1.106.9 location-level restriction on the branch-filtered employee lists

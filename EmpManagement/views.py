@@ -31,7 +31,7 @@ from .permissions import (IsSuperUserOrHasGeneralRequestPermission,IsSuperUserOr
                         EmpFamilyCustomFieldPermission,EmpJobHistoryCustomFieldPermission,EmpQualificationCustomFieldPermission,ReportPermission,DocReportPermission,GeneralRequestReportPermission,
                         EmployeeMarketingSkillPermission,EmployeeProgramSkillPermission,EmployeeLangSkillPermission,NotificationPermission,ApprovalLevelPermission,EmployeeMarketingSkillPermission,RequestTypePermission,
                         CanViewApprovedResignations,CanCreateEOS,EmployeeResignationPermission,DocTypePermission)
-from django.core.exceptions import ValidationError
+from django.core.exceptions import ValidationError, ObjectDoesNotExist   # v1.106.8 fix ObjectDoesNotExist was used but not imported
 from Translations.i18n import tr   # v1.28.1
 from rest_framework.decorators import action
 from phonenumber_field.modelfields import PhoneNumberField
@@ -793,7 +793,7 @@ class EmpViewSet(viewsets.ModelViewSet):
             if bank_id:
                 try:
                     bank = employee.bank_details.get(pk=bank_id)
-                except EmpBankDetails.DoesNotExist:
+                except (ObjectDoesNotExist, ValueError):   # v1.106.8 fix the class name was wrong (NameError → 500)
                     return Response(
                         {'error': 'Bank details not found.'},
                         status=status.HTTP_404_NOT_FOUND
@@ -818,7 +818,7 @@ class EmpViewSet(viewsets.ModelViewSet):
 
             try:
                 bank = employee.bank_details.get(pk=bank_id)
-            except EmpBankDetails.DoesNotExist:
+            except (ObjectDoesNotExist, ValueError):   # v1.106.8 fix the class name was wrong (NameError → 500)
                 return Response(
                     {'error': 'Bank details not found.'},
                     status=status.HTTP_404_NOT_FOUND
@@ -847,7 +847,7 @@ class EmpViewSet(viewsets.ModelViewSet):
 
             try:
                 bank = employee.bank_details.get(pk=bank_id)
-            except EmpBankDetails.DoesNotExist:
+            except (ObjectDoesNotExist, ValueError):   # v1.106.8 fix the class name was wrong (NameError → 500)
                 return Response(
                     {'error': 'Bank details not found.'},
                     status=status.HTTP_404_NOT_FOUND
@@ -862,28 +862,24 @@ class EmpViewSet(viewsets.ModelViewSet):
 
     @action(detail=True, methods=['GET'])
     def emp_projects(self, request, pk=None):
+        from ProjectManagement.models import Project   # v1.106.8 fix was not imported (NameError → 500)
+        from ProjectManagement.serializer import ProjectSerializer
         employee = self.get_object()
-        projects = Project.objects.filter(
-            models.Q(managers=employee) | models.Q(members=employee)
-        ).distinct()
+        projects = Project.objects.filter(models.Q(managers=employee) | models.Q(members=employee)).distinct()
+        return Response(ProjectSerializer(projects, many=True, context={'request': request}).data)
 
-        serializer = ProjectSerializer(projects, many=True)
-        return Response(serializer.data)
-        return Response(serializer.data)
-        return Response(serializer.data)
-        return Response(serializer.data)
     @action(detail=True, methods=['GET'])
     def emp_resignation(self, request, pk=None):
         employee = self.get_object()
-        resignation= employee.resignation_requests.filter(status='APPROVED'  ) # ✅ MUST match model choices
-        serializer = EmployeeResignationSerializer(resignation, many=True)
+        resignation = employee.resignations.filter(status__iexact='approved')
+        serializer = EmployeeResignationSerializer(resignation, many=True, context={'request': request})
         return Response(serializer.data, status=status.HTTP_200_OK)
-    
+
     @action(detail=True, methods=['GET'])
     def lateinearlyout_requests(self, request, pk=None):
         employee = self.get_object()
-        requests = employee.lateinearlyout_requests.filter(status='APPROVED')
-        serializer = LateinEarlyoutRequestSerializer(requests, many=True)
+        requests = employee.lateinearlyout.filter(status='APPROVED')
+        serializer = LateinEarlyoutRequestSerializer(requests, many=True, context={'request': request})
         return Response(serializer.data, status=status.HTTP_200_OK)
 
     @action(detail=False, methods=['GET'])
@@ -2194,6 +2190,12 @@ class EmpFamViewSet(viewsets.ModelViewSet):
         if user.is_authenticated:  # Check if user is authenticated
             if user.is_superuser or user.is_staff:  # Check if user is a superuser or staff
                 return emp_family.objects.all()  # Return all instances of emp_family
+            # v1.106.9 the company administrator and HR with the right see the records of their branches (the global flags
+            # above are the server's: a company administrator saw none – the bulk-uploaded rows were not listed)
+            from Chatter.views import has_code
+            if has_code(self.request, 'view_emp_family', 'change_emp_family'):
+                from AccessControl.access import limit_by_branch
+                return limit_by_branch(self.request, emp_family.objects.all(), emp_field='emp_id')
             elif hasattr(user, 'emp_id'):  # If not a superuser or staff, filter based on emp_id
                 return emp_family.objects.filter(emp_id=user.emp_id)
             elif user.is_ess:  # If user is an ESS, filter based on created_by
@@ -2210,6 +2212,12 @@ class EmpJobHistoryvSet(viewsets.ModelViewSet):
         if user.is_authenticated:
             if user.is_superuser or user.is_staff:  # Check if user is a superuser or staff
                 return EmpJobHistory.objects.all()  # Return all instances of emp_family
+            # v1.106.9 the company administrator and HR with the right see the records of their branches (the global flags
+            # above are the server's: a company administrator saw none – the bulk-uploaded rows were not listed)
+            from Chatter.views import has_code
+            if has_code(self.request, 'view_empjobhistory', 'change_empjobhistory'):
+                from AccessControl.access import limit_by_branch
+                return limit_by_branch(self.request, EmpJobHistory.objects.all(), emp_field='emp_id')
             elif hasattr(user, 'emp_id'):  # Assuming 'emp_id' is the attribute that stores employee ID
                 return EmpJobHistory.objects.filter(emp_id=user.emp_id)
             elif user.is_ess:  # If user is an ESS, filter based on created_by
@@ -2228,6 +2236,12 @@ class Emp_QualificationViewSet(viewsets.ModelViewSet):
         if user.is_authenticated:
             if user.is_superuser or user.is_staff:  # Check if user is a superuser or staff
                 return EmpQualification.objects.all()  # Return all instances of emp_family
+            # v1.106.9 the company administrator and HR with the right see the records of their branches (the global flags
+            # above are the server's: a company administrator saw none – the bulk-uploaded rows were not listed)
+            from Chatter.views import has_code
+            if has_code(self.request, 'view_empqualification', 'change_empqualification'):
+                from AccessControl.access import limit_by_branch
+                return limit_by_branch(self.request, EmpQualification.objects.all(), emp_field='emp_id')
             elif hasattr(user, 'emp_id'):  # Assuming 'emp_id' is the attribute that stores employee ID
                 return EmpQualification.objects.filter(emp_id=user.emp_id)
             elif user.is_ess:  # If user is an ESS, filter based on created_by
@@ -2934,6 +2948,14 @@ class RequestTypeViewset(viewsets.ModelViewSet):
     queryset = RequestType.objects.all()
     serializer_class = RequestTypeSerializer
     permission_classes = [RequestTypePermission]
+
+    def list(self, request, *args, **kwargs):   # v1.106.10 (ESS check): the standard types of a company that has none
+        try:
+            from SelfService.request_defaults import ensure_general_types
+            ensure_general_types(request.user)
+        except Exception:   # noqa: BLE001
+            pass
+        return super().list(request, *args, **kwargs)
 
     def perform_create(self, serializer):
         request_type = serializer.save()
@@ -3928,6 +3950,14 @@ class EmpBankBulkuploadViewSet(viewsets.ModelViewSet):
 class DocRequestTypeViewset(viewsets.ModelViewSet):
     queryset = DocRequestType.objects.all()
     serializer_class = DocRequestTypeSerializer
+
+    def list(self, request, *args, **kwargs):   # v1.106.10 (ESS check): the standard types of a company that has none
+        try:
+            from SelfService.request_defaults import ensure_document_types
+            ensure_document_types(request.user)
+        except Exception:   # noqa: BLE001
+            pass
+        return super().list(request, *args, **kwargs)
     def perform_create(self, serializer):
         request_type = serializer.save()
         if DocumentApprovalWorkflow.objects.filter(request_type=request_type).exists():   # v1.88.0 (#203) its chain is made already
@@ -4503,7 +4533,7 @@ class ResignationApprovalViewset(viewsets.ModelViewSet):
             title="Delegation Assigned",
             message=f"{approval.approver.username} has delegated request {approval.resignation_request.document_number} to you.",
             delegate_user=approval.approver,
-            template_type="request_created",
+            template_type="resignation_created",  # v1.106.9 (M4): a type the template screen offers
             context={
                 **get_employee_context(approval.resignation_request.employee),
                     "doc_number": approval.resignation_request.document_number,
@@ -4555,7 +4585,7 @@ class ResignationApprovalViewset(viewsets.ModelViewSet):
             title="Delegation Response Received",
             message=response_text,
             delegate_user=approval.deligate_to,
-            template_type="request_created",
+            template_type="resignation_created",  # v1.106.9 (M4): a type the template screen offers
             context={
                  **get_employee_context(approval.resignation_request.employee),
                     "doc_number": approval.resignation_request.document_number,
@@ -4658,7 +4688,7 @@ class EndOfServiceViewset(viewsets.ModelViewSet):
         """v1.28.1: the End of service screen sends the EMPLOYEE id to /end-of-service/<id>/ and /final-settlement-data/;
         the record is found by its own id first and then by the employee, with a message that says what is missing."""
         qs = self.filter_queryset(self.get_queryset())
-        eos = qs.filter(pk=pk).first() or qs.filter(resignation__employee_id=pk).order_by('-id').first()
+        eos = (qs.filter(pk=pk).first() or qs.filter(resignation__employee_id=pk).order_by('-id').first()) if str(pk).isdigit() else None   # v1.106.9 (sweep) not a number: not found (was a server error)
         if eos is None:
             from rest_framework.exceptions import NotFound
             raise NotFound(tr('No end of service record for this employee yet. Approve the resignation and create the end of service record first (Exit › End of service).'))

@@ -338,6 +338,12 @@ def accounts_check(app):
                     except Exception:   # noqa: BLE001
                         pass
     elif app == 'assets':
+        if ledger_on():   # v1.106.9 (gap 11): categories left without accounts get the standard ones (disposal 4930 made when missing)
+            try:
+                from ZeoAssets.services import fill_category_accounts
+                fill_category_accounts()
+            except Exception:   # noqa: BLE001
+                pass
         F = (('gl_asset', 'asset'), ('gl_accumulated', 'accumulated depreciation'), ('gl_expense', 'depreciation expense'),
              ('gl_disposal', 'gain / loss on disposal'))
         for c in M('ZeoAssets.Category').objects.filter(capitalise=True).order_by('code'):
@@ -389,6 +395,17 @@ def steps(app):
             elif app == 'property':   # v1.105.2 (A5): never blocks – an account not mapped takes the default of the real-estate chart
                 row['status'], row['can_skip'] = ('done' if st == 'done' else 'skipped'), True
         out.append(row)
+    if app == 'purchase':   # v1.106.9 (bulk test gap 36): approvals start off (#203) – the choice is shown, it never holds the setup back
+        try:
+            ps = M('ZeoPurchase.PurchaseSettings')
+            ps = ps.get() if hasattr(ps, 'get') else ps.objects.first()
+            on = bool(ps and (ps.approval_matrix or ps.approve_amount is not None))
+        except Exception:   # noqa: BLE001
+            on = False
+        out.append({'key': 'approvals', 'title': 'Order approvals', 'can_skip': True, 'auto': True, 'status': 'done' if on else 'skipped',
+                    'hint': ('Orders above the approval amount wait for approval.' if on else
+                             'No approval amount is set: every purchase order is approved at once. Set one to have larger orders approved.'),
+                    'link': '/main-sidebar/zeo-purchase/setup'})
     return out
 
 
@@ -408,7 +425,13 @@ def state(app, fresh=False):
                 on = False
             _save(app, v)
         sts = steps(app) if on or fresh else []
-        open_ = [s['title'] for s in sts if not (s['status'] == 'done' or (s['can_skip'] and s['status'] == 'skipped'))]
+        # v1.106.9 (bulk test gap 2): "Who uses the app" only informs – adding a user without a role of the app (or a role that
+        # could not be given) re-opened it and stopped Sales with "Finish the setup of Inventory first" in a working company
+        open_ = [s['title'] for s in sts if s['key'] != 'people' and not (s['status'] == 'done' or (s['can_skip'] and s['status'] == 'skipped'))]
+        if on and not open_ and sts and not [a for a in before(app) if pending(a)]:   # v1.106.9 a finished setup stays finished (its linked apps too): the gate is switched off once
+            v.update(gate_on=False, complete_reason='setup finished', completed_at=timezone.now().isoformat())
+            _save(app, v)
+            on = False
         # v1.102.0: an early "allow" is no longer given; one given before 1.102.0 is kept (that company works with its records)
         st = {'app': app, 'enforced': on, 'allow': bool(v.get('allow')), 'open': open_, 'blocked': on and bool(open_) and not v.get('allow')}
         cache.set(k, st, 20)
@@ -416,6 +439,12 @@ def state(app, fresh=False):
         st = dict(st, first=[a for a in before(app) if pending(a)])
         if st['first'] and st['enforced']:
             st['blocked'] = True
+    if 'first_titles' not in st:   # v1.106.9 (bulk test gap 35): the notice named no step ("…wait until these steps are done: .")
+        try:
+            from .services import BY_KEY
+            st = dict(st, first_titles=[tr('Setup of {0}', tr(BY_KEY[a][2])) for a in st.get('first') or [] if a in BY_KEY])
+        except Exception:   # noqa: BLE001
+            st = dict(st, first_titles=[])
     return st
 
 

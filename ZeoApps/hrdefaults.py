@@ -207,12 +207,22 @@ def ensure(user=None):
                 'enable_leave_pay_rule': pay_rule, 'is_compensatory': comp, 'leave_category': cat})
         added.append('leave types')
     SC = M('PayrollManagement.SalaryComponent')
-    if not SC.objects.exists() and first is not None:
+    # v1.106.9 each default component that is missing, not only when the company has none: the country pack (or a template) had
+    # already added its statutory and allowance components, so "Basic", "Air Ticket", "Gratuity" and "Loan Deduction" were never made
+    # and payroll ran on the allowances alone. A component of the same code, name or category (Housing allowance) counts as present.
+    SAME = {'hra': ('hra', 'housing_allowance')}
+    made = False
+    if first is not None:
         for name, ctype, code, cat, vtype, formula in DEFAULT_COMPONENTS:
+            if SC.objects.filter(code=code).exists() or SC.objects.filter(name__iexact=name).exists() \
+                    or SC.objects.filter(payroll_category__in=SAME.get(cat, (cat,))).exists():
+                continue
+            made = True
             SC.objects.get_or_create(code=code, branch=first, defaults={'name': name, 'component_type': ctype, 'payroll_category': cat,
                                                                          'component_value_type': vtype, 'formula': formula,
                                                                          'description': f'Default {name} Component', 'show_in_payslip': code != 'GTY',
                                                                          'deduct_leave': code in ('BAS', 'HRA')})   # v1.67.15
+    if made:
         added.append('salary components')
     try:
         from CountryPack import services as CP

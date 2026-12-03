@@ -188,6 +188,9 @@ def release_special(o):
                 OperationLine.objects.create(order=o, seq=op.seq, name=op.name, work_centre=op.work_centre, planned_min=mins, code=op.code, machine=op.machine)
         o.unit_cost = S.unit_cost(o.product, o.warehouse)
     else:   # disassembly: the item is issued, its components come out
+        if o.bom_id is None:   # v1.106.9 an order keyed on the screen without its bill crashed on Release
+            o.bom = S.default_bom(o.product)
+        S.must(o.bom is not None, f'{o.product} has no bill of materials to take it apart by – choose one on the order.', 'bom')
         MaterialLine.objects.create(order=o, component=o.product, planned=o.qty, note='The item taken apart', std_price=S.unit_cost(o.product, o.warehouse))
         for op, mins in S.explode(o.bom, o.qty)[1]:
             OperationLine.objects.create(order=o, seq=op.seq, name=f'Take apart – {op.name}', work_centre=op.work_centre, planned_min=r2(mins / 2), code=op.code)

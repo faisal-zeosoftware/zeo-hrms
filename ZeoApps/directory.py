@@ -59,7 +59,7 @@ def _qs(c):
     qs = _emp().objects.select_related('emp_branch_id', 'emp_dept_id', 'emp_desgntn_id').order_by('emp_code')
     if c is not None and not c.admin and c.branches is not None:
         qs = qs.filter(emp_branch_id__in=list(c.branches))
-    return qs
+    return _in_locs(qs) if (c is not None and not c.admin) else qs   # v1.106.9 + locations
 
 
 def _branch_ok(c, b):
@@ -163,3 +163,6 @@ class DirectoryOneView(Base):
 
     def options(self, request, *args, **kwargs):
         return DirectoryView().options(request)
+
+
+from AccessControl.access import in_my_locations as _in_locs   # v1.106.9 location-level restriction on the branch-filtered employee lists

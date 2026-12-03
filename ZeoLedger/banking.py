@@ -508,6 +508,7 @@ def match(bl, line_ids, user=None):
     must(not bl.matched, 'The line is already sorted.')
     j = bl.statement.journal
     _check_lock(j, bl.date)
+    must(j.account_id, f'{j} has no GL account – set it on the journal first.')   # v1.106.10 fix: read "Choose posted lines of None."
     ls = list(EntryLine.objects.filter(pk__in=line_ids, posted=True, account=j.account))
     must(ls and len(ls) == len(set(line_ids)), f'Choose posted lines of {j.account}.')
     must(all(x.bank_line_id is None for x in ls), 'A book line is already matched with another statement line.')
@@ -740,7 +741,9 @@ def assign_cheque(p):
 
 
 def void_cheque(book, number, reason=''):
-    n = str(int(re.sub(r'\D', '', str(number)))).zfill(book.digits)
+    digits = re.sub(r'\D', '', str(number or ''))
+    S.must(digits, 'Enter the cheque number to cancel (its digits).', 'number')   # v1.106.9 letters only: a message, not a server error
+    n = str(int(digits)).zfill(book.digits)
     must(book.first_no <= int(n) <= book.last_no, f'{number} is not in this cheque book.')
     must(n not in used_numbers(book), f'Cheque {n} is used by a payment – reverse the payment instead.')
     v = list(book.voided or [])

@@ -183,7 +183,10 @@ def run():
 
     # won needs every stage field
     r = call(V.RegisterDetailView, 'patch', '/', {'x_dc_power_kw': ''}, kind='opportunity', pk=O.pk)
-    check('power needed (from Power and cooling stage) cannot be emptied', r.status_code == 400, r.content[:200])
+    # 1.106.8: an opportunity with an accepted quotation is locked (changed only by its actions) – either answer keeps the value
+    O.refresh_from_db()
+    check('power needed (from Power and cooling stage) cannot be emptied', r.status_code in (400, 403, 409) and O.extra.get('dc_power_kw') not in (None, ''),
+          r.content[:200])
 
     # ---------------------------------------------------------------- export, duplicate, mass change
     r = call(V.RegisterExportView, 'get', '/', {}, kind='opportunity')

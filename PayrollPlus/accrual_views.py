@@ -38,7 +38,7 @@ class _B(Base):
         E = M('EmpManagement', 'emp_master')
         qs = E.objects.all()
         if self.c.branches is not None:
-            qs = qs.filter(emp_branch_id__in=self.c.branches)
+            qs = _in_locs(qs.filter(emp_branch_id__in=self.c.branches))   # v1.106.9 and the user's locations
         return set(qs.values_list('pk', flat=True))
 
 
@@ -169,3 +169,6 @@ class AccrualOpeningView(_B):
         except A.Refused as ex:
             _refuse(ex)
         return Response({'id': x.pk if x else None, 'balance': str(A.balance(emp, [c.pk for c in A.twins(comp)]))}, status=201 if x else 200)
+
+
+from AccessControl.access import in_my_locations as _in_locs   # v1.106.9 location-level restriction on the branch-filtered employee lists

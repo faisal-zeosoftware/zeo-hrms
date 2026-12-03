@@ -339,8 +339,16 @@ def release(o, user=None):
     codes = G2.variant_codes(o.product) or None
     must(o.bom is not None, f'{o.product} has no bill of materials – add one in Manufacturing › Bills of materials.', 'bom')
     must(Decimal(o.qty) > 0, 'Enter the quantity to make.', 'qty')
+    # v1.106.9 (flow test): a bill without components or operations made the product at no cost and issued nothing
+    must(o.bom.lines.exists() or o.bom.operations.exists(), f'{o.bom} has no components – add them in Manufacturing › Bills of materials.', 'bom')
     st = settings()
     o.warehouse = o.warehouse or st.default_warehouse
+    if not o.warehouse_id and inventory_on():   # v1.106.9 (flow test): the one warehouse of the order's branch (or of the company)
+        from django.apps import apps as _apps
+        _act = _apps.get_model('ZeoInventory', 'Warehouse').objects.filter(is_active=True)
+        _mine = list(_act.filter(branch_id=o.branch_id).values_list('pk', flat=True)[:2]) if getattr(o, 'branch_id', None) else []
+        _all = list(_act.values_list('pk', flat=True)[:2])
+        o.warehouse_id = _mine[0] if len(_mine) == 1 else (_all[0] if len(_all) == 1 else None)
     must(o.warehouse_id or not inventory_on(), 'Choose the warehouse (or the default warehouse in the Manufacturing set-up).', 'warehouse')
     ensure_setup()
     o.materials.all().delete()
@@ -1048,8 +1056,9 @@ def oee(machine, d1, d2):
     return {'run': float(run), 'down': float(down), 'good': float(good), 'rejected': float(rej), 'availability': pc(a), 'performance': pc(p), 'quality': pc(q), 'oee': pc(o)}
 
 
-def capacity(wc, d1, d2):
-    """hours available at a work centre between two dates: working days (days per week) × hours × shifts, less the machine stops"""
+def capacity(wc, d1, d2, memo=None):
+    """hours available at a work centre between two dates: working days (days per week) × hours × shifts, less the machine stops;
+    memo: see labour.capacity (v1.106.11)"""
     from .models import Downtime
     days = 0
     d = d1
@@ -1062,7 +1071,7 @@ def capacity(wc, d1, d2):
     if features_on('people'):   # v1.93.0 (#166) less the qualified operators' leave, holidays and weekends (HR)
         try:
             from . import labour as LB
-            rows = LB.capacity(wc, d1, d2)
+            rows = LB.capacity(wc, d1, d2, memo)
             if any(x['operators'] for x in rows):
                 hrs = sum((x['available'] for x in rows), D0)
                 people = True
@@ -1157,7 +1166,7 @@ def eoq(ip, unit):
         t = today()
         d = sum((Decimal(f.qty) for f in Forecast.objects.filter(product=ip.product, month__gte=_month(t), month__lt=_add_months(t, 12))), D0)
     h = Decimal(unit or 0) * Decimal(ip.holding_pct or 0) / 100
-    if not d or not h or not ip.order_cost:
+    if d <= 0 or h <= 0 or not ip.order_cost or Decimal(ip.order_cost) <= 0:   # v1.106.9 a negative forecast or cost: no EOQ (the screen crashed)
         return D0
     return r4((2 * d * Decimal(ip.order_cost) / h).sqrt())
 
@@ -1520,30 +1529,68 @@ def convert(proposals, user=None):
 
 
 # ------------------------------------------------------------------ finite schedule
-def _work_window(wc, d):
-    """v1.97.0 the working window less the work centre's time off and the public holidays (None: closed that day)"""
+class WindowCache:
+    """v1.106.11 the settings, the time off and the public holidays read once for a stretch of days: finite scheduling looked at each
+    day of each operation (up to 400) and read all three again every day – "Schedule with materials" took 10–22 s an order.
+    The same windows as _work_window without it (the same trimming, floor._cut)."""
+    SPAN = 90
+
+    def __init__(self):
+        self.st = settings()
+        self._offs = {}
+
+    def offs(self, wc, d):
+        from datetime import datetime as DT, time as TM
+        from . import floor as FL
+        ent = self._offs.get(wc.pk)
+        if ent is None or not (ent[0] < d <= ent[1]):
+            lo, hi = d - timedelta(days=1), d + timedelta(days=self.SPAN)
+            a = timezone.make_aware(DT.combine(lo, TM.min))
+            b = timezone.make_aware(DT.combine(hi + timedelta(days=2), TM.min))
+            lst = [(x.start, x.end) for x in FL.WorkCentreTimeOff.objects.filter(work_centre=wc, start__lt=b, end__gt=a)]
+            if wc.use_holidays:
+                for h in FL._holidays(lo, hi + timedelta(days=1)):
+                    s0 = timezone.make_aware(DT.combine(h, TM.min))
+                    lst.append((s0, s0 + timedelta(days=1)))
+            ent = (lo, hi, sorted(lst))
+            self._offs[wc.pk] = ent
+        return ent[2]
+
+    def window(self, wc, d):
+        from . import floor as FL
+        w = _work_window_raw(wc, d, self.st)
+        return None if w is None else FL._cut(w, self.offs(wc, d))
+
+
+def _work_window(wc, d, cache=None):
+    """v1.97.0 the working window less the work centre's time off and the public holidays (None: closed that day);
+    cache: a WindowCache when the caller looks at many days (v1.106.11)"""
+    if cache is not None:
+        return cache.window(wc, d)
     from . import floor as FL
     return FL.trim_window(wc, _work_window_raw(wc, d))
 
 
-def _work_window_raw(wc, d):
-    """the working hours of a day at a work centre: from the day start for hours × shifts (none on days off)"""
+def _work_window_raw(wc, d, st=None):
+    """the working hours of a day at a work centre: from the day start for hours × shifts (none on days off); st: the settings when
+    the caller has them (v1.106.9 – read once for a period, not once a day)"""
     from datetime import datetime as DT, time as TM
     if d.isoweekday() > (wc.days_per_week or 5) and (wc.days_per_week or 5) < 7:
         return None
-    st = settings()
+    st = st or settings()
     a = timezone.make_aware(DT.combine(d, TM(hour=min(23, st.day_start or 8))))
     return a, a + timedelta(hours=float(wc.capacity_hours(1)))
 
 
-def _place(wc, start, minutes):
+def _place(wc, start, minutes, cache=None):
     """put the minutes of work in the working windows from a moment → (start, end)"""
+    cache = cache or WindowCache()
     left = Decimal(minutes)
     d = timezone.localtime(start).date()
     real = None
     end = start
     for _ in range(400):
-        w = _work_window(wc, d)
+        w = _work_window(wc, d, cache)
         if w is not None:
             a = max(w[0], start)
             if a < w[1]:
@@ -1569,12 +1616,13 @@ def schedule(user=None, start=None):
     free = {}
     late = []
     k = 0
+    cache = WindowCache()
     for o in ProductionOrder.objects.filter(status__in=('released', 'in_progress')).order_by('due_date', 'number'):
         t = max(t0, timezone.make_aware(DT.combine(o.start_date, TM(hour=min(23, st.day_start or 8))))) if o.start_date else t0
         for op in o.operations.filter(done=False).select_related('work_centre').order_by('seq', 'id'):
             mins = max(D0, Decimal(op.planned_min) - Decimal(op.actual_min))
             a = max(t, free.get(op.work_centre_id, t0))
-            s, e = _place(op.work_centre, a, mins) if mins > 0 else (a, a)
+            s, e = _place(op.work_centre, a, mins, cache) if mins > 0 else (a, a)
             op.sched_start, op.sched_end = s, e
             op.save(update_fields=['sched_start', 'sched_end'])
             free[op.work_centre_id] = e
@@ -1617,6 +1665,7 @@ def ctp(product, qty, on=None):
     for op, mins in ops:
         need[op.work_centre] = need.get(op.work_centre, D0) + Decimal(mins) / 60
     done = ready
+    cache = WindowCache()
     for wc, hrs in need.items():
         backlog = sum((max(D0, Decimal(x.planned_min) - Decimal(x.actual_min)) for x in OperationLine.objects.filter(work_centre=wc, done=False,
                                                                                                                   order__status__in=('released', 'in_progress'))), D0) / 60
@@ -1625,7 +1674,7 @@ def ctp(product, qty, on=None):
         d = ready
         k = 0
         while k < days:
-            if _work_window(wc, d) is not None:
+            if _work_window(wc, d, cache) is not None:
                 k += 1
             if k < days:
                 d += timedelta(days=1)

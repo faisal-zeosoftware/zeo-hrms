@@ -99,8 +99,13 @@ def invoice_retainer(rt, user=None):
 
 def _retainer_rows(job):
     rows = []
-    for p in RetainerPeriod.objects.filter(retainer__job=job).select_related('retainer'):
-        rows.append(dict(kind='revenue', date=p.period_to, category=None, package_id=None, source_app='jobcosting', source_model='retainer', source_id=p.pk, source_line=None,
+    ps = list(RetainerPeriod.objects.filter(retainer__job=job).select_related('retainer'))
+    # v1.106.11 the revenue on the invoice's date: a period billed before it ends (the invoice takes today) was entered on the period's
+    # last day – a day still to come (the job's revenue, its cost report and the dashboards counted it ahead)
+    Doc = S._M('ZeoLedger.Document')
+    dates = dict(Doc.objects.filter(pk__in=[p.doc_id for p in ps if p.doc_id]).values_list('pk', 'date')) if Doc is not None else {}
+    for p in ps:
+        rows.append(dict(kind='revenue', date=min(p.period_to, dates.get(p.doc_id) or p.period_to), category=None, package_id=None, source_app='jobcosting', source_model='retainer', source_id=p.pk, source_line=None,
                          document=p.doc_number, partner=str(job.partner or '')[:150], description=f'{p.retainer.title} {p.period_from:%m/%Y}'[:255], qty=Decimal(1),
                          amount=r2(p.amount)))
     return rows
@@ -246,7 +251,7 @@ def _dims(job):
 
 
 # v1.106.5 deployment charges reach the general ledger (before, only the job cost ledger had them: the job and the books never agreed)
-def post_deployments(job=None, user=None):
+def post_deployments(job=None, user=None, deployment=None):
     """for each deployment: the cost so far by month against what was posted; the difference is journalled (debit the category's cost account
     with the job's project, credit the recovery account). Returns the number of journals."""
     from .models import JobCostSettings
@@ -258,6 +263,8 @@ def post_deployments(job=None, user=None):
     qs = Deployment.objects.filter(daily_cost__gt=0).select_related('job')
     if job is not None:
         qs = qs.filter(job=job)
+    if deployment is not None:   # v1.106.9 the button on a deployment posts that one (it passed the deployment as the job and failed)
+        qs = qs.filter(pk=deployment.pk)
     n = 0
     for x in qs:
         want = {}
@@ -295,7 +302,7 @@ def post_deployments(job=None, user=None):
 
 
 def a_post_deployments(o, request, f):
-    n = run(lambda: post_deployments(o, request.user))
+    n = run(lambda: post_deployments(user=request.user, deployment=o))
     return {'message': f'{n} journal(s) posted for the deployments.' if n else 'The deployment charges are up to date in Accounting.'}
 
 
@@ -449,10 +456,15 @@ def a_ft_apply(o, request, f):
     import json as _j
     vals = f.s('values')
     try:
-        vals = _j.loads(vals) if isinstance(vals, str) else (vals or {})
+        vals = _j.loads(vals) if isinstance(vals, str) and vals.strip() else (vals or {})
+        # v1.106.10 fix (field check): a number or a list that is valid JSON ("12", "[1]") was a server error
+        if not isinstance(vals, dict):
+            raise ValueError
     except ValueError:
         raise AppError('Values as {"L": 12, "W": 8, "H": 3}.', 'values')
-    q = run(lambda: evaluate(o.expression, {k.upper(): v for k, v in vals.items()}))
+    q = run(lambda: evaluate(o.expression, {str(k).upper(): v for k, v in vals.items()}))
+    if not q.is_finite() or abs(q) >= Decimal('1e12'):   # v1.106.10 fix: "NaN" / "Infinity" / a huge value could not be saved
+        raise AppError('The formula gives no usable quantity with these values.', 'values')
     ln.qty = q.quantize(Decimal('0.0001'))
     ln.nos = ln.length = ln.width = ln.height = ln.kgm = None   # the formula replaces the measurement
     ln.measure = {'formula': o.code, 'values': vals}

@@ -142,10 +142,12 @@ def advance_salary_escalate_approval_task(approval_id, schema_name):
             if approval.status != AdvanceSalaryApproval.PENDING or approval.escalated:
                 return
 
-            # Find escalation rule
+            # Find escalation rule – v1.106.10: in the workflow the request used (the employee's branch, newest – as when the
+            # request was made); it took level N of any workflow of the company, so another branch's "escalate to"
             level_rule = AdvanceCommonWorkflow.objects.filter(
+                workflow__branch=approval.request.employee.emp_branch_id,
                 level=approval.level
-            ).first()
+            ).order_by('-workflow_id').first()
 
             if not level_rule or not level_rule.escalate_to:
                 return  # No escalation rule defined
@@ -182,6 +184,8 @@ def advance_salary_escalate_approval_task(approval_id, schema_name):
                 context={
                     **get_employee_context(approval.request.employee),
                     'doc_number': approval.request.document_number,
+                    'requested_amount': approval.request.requested_amount,   # v1.106.10
+                    'reason': approval.request.reason,
                 },
                 email_template_model=AdvanceSalaryEmailTemplate,
                 notification_model=AdvanceSalaryNotification
@@ -235,6 +239,7 @@ def loan_escalate_approval_task(approval_id, schema_name):
                 status=LoanApproval.PENDING,
                 note=f"Escalated from {old_approver.username}",
                 is_escalation=True,
+                employee_id=approval.loan_request.employee_id,   # v1.106.10: the escalated step had no employee (lists by employee missed it)
                 # created_by=old_approver,
             )
 
@@ -278,10 +283,12 @@ def airticket_escalate_approval_task(approval_id, schema_name):
             if approval.status != AirticketApproval.PENDING or approval.escalated:
                 return
 
-            # Find escalation rule
+            # Find escalation rule – v1.106.10: in the workflow of the request's branch (as when it was made); it took level N
+            # of any branch's air-ticket workflow
             level_rule = AirticketWorkflow.objects.filter(
+                workflow__branch=approval.request.branch,
                 level=approval.level
-            ).first()
+            ).order_by('workflow_id').first()
 
             if not level_rule or not level_rule.escalate_to:
                 return  # No escalation rule defined
@@ -318,6 +325,7 @@ def airticket_escalate_approval_task(approval_id, schema_name):
                 context={
                     **get_employee_context(approval.request.employee),
                     'document_number': approval.request.document_number,
+                    'doc_number': approval.request.document_number,   # v1.106.10: {{ doc_number }} was empty in the escalation e-mail
                 },
                 email_template_model=AirticketEmailTemplate,
                 notification_model=RequestNotification
@@ -325,5 +333,5 @@ def airticket_escalate_approval_task(approval_id, schema_name):
 
             print(f"⚡ Escalation triggered for {approval.request.document_number} → {new_approver.username}")
 
-        except AdvanceSalaryApproval.DoesNotExist:
+        except AirticketApproval.DoesNotExist:   # v1.106.10: was AdvanceSalaryApproval (a deleted air-ticket step crashed the job)
             print(f"⚠️ Approval {approval_id} not found for escalation.")

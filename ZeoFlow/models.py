@@ -204,7 +204,7 @@ class ApprovalStep(models.Model):
     request = models.ForeignKey(ApprovalRequest, on_delete=models.CASCADE, related_name='steps')
     level = models.PositiveIntegerField(default=1)
     level_name = models.CharField(max_length=120, blank=True)
-    mode = models.CharField(max_length=10, default='sequential')
+    mode = models.CharField(max_length=20, default='sequential')   # v1.106.9 (H1): 'parallel_all' is 12 characters
     approver = models.ForeignKey(USER, null=True, blank=True, on_delete=models.SET_NULL, related_name='flow_approvals')
     delegate = models.ForeignKey(USER, null=True, blank=True, on_delete=models.SET_NULL, related_name='flow_delegated_approvals')
     status = models.CharField(max_length=10, choices=STEP_STATES, default='waiting', db_index=True)

@@ -28,6 +28,7 @@ from .models import AICallLog, AISettings, PROVIDERS
 
 log = logging.getLogger(__name__)
 
+PROVIDER_LABEL = {'anthropic': 'Anthropic'}   # v1.106.9 the provider's company name on the screen (no product names in ZEO; the stored choice is unchanged)
 ADMIN_ONLY = 'Only the company administrator can see or change the AI settings.'
 FIELDS = {'mode', 'provider', 'api_url', 'model', 'api_key', 'clear_key', 'use_ask', 'use_documents', 'use_tickets', 'use_crm', 'monthly_limit'}
 DOC_RATE = (30, 600)   # document readings per user per 10 minutes
@@ -105,7 +106,7 @@ def serialize(row):
         'server_note': '' if S.server_allows_external() else tr('External AI is switched off by the server administrator.'),
         'effective': {'ask': S.feature_mode('ask', row)[0], 'documents': S.feature_mode('documents', row)[0], 'tickets': S.feature_mode('tickets', row)[0], 'crm': S.feature_mode('crm', row)[0]},
         'ocr_available': ocr_available(),
-        'providers': [{'code': c, 'label': l, 'default_url': S.DEFAULT_URLS.get(c, ''), 'default_model': S.DEFAULT_MODELS.get(c, '')} for c, l in PROVIDERS],
+        'providers': [{'code': c, 'label': PROVIDER_LABEL.get(c, l), 'default_url': S.DEFAULT_URLS.get(c, ''), 'default_model': S.DEFAULT_MODELS.get(c, '')} for c, l in PROVIDERS],
         'data_sent': data_sent_notice(),
         'recent_calls': calls,
         'updated_at': row.updated_at, 'updated_by': by,
@@ -146,9 +147,10 @@ class SettingsView(_Admin):
                 errors['mode'] = tr('External AI is switched off by the server administrator.')
             else:
                 row.mode = d['mode']
+        provider_before = row.provider
         if 'provider' in d:
             if d['provider'] not in dict(PROVIDERS):
-                errors['provider'] = tr('Choose Claude (Anthropic), ChatGPT (OpenAI), Gemini (Google) or Azure OpenAI.')
+                errors['provider'] = tr('Choose Anthropic, ChatGPT (OpenAI), Gemini (Google) or Azure OpenAI.')
             else:
                 row.provider = d['provider']
         if 'api_url' in d:
@@ -199,6 +201,15 @@ class SettingsView(_Admin):
             return Response({'detail': ' '.join(errors.values()), 'errors': errors}, status=400)
         row.updated_by_id = request.user.pk
         row.save()
+        if row.provider != provider_before:   # v1.106.9 (Ask ZEO check): Ask ZEO's own model names belong to the provider they were written for
+            try:
+                from AskZeo.models import AskSettings
+                st = AskSettings.get()
+                if st.model_ask or st.model_small:
+                    st.model_ask = st.model_small = ''
+                    st.save(update_fields=['model_ask', 'model_small', 'updated_at'])
+            except Exception:   # noqa: BLE001 – Ask ZEO not installed
+                pass
         log.info('AI settings changed by %s: mode=%s provider=%s ask=%s documents=%s limit=%s key_changed=%s', request.user.pk, row.mode,
                  row.provider, row.use_ask, row.use_documents, row.monthly_limit, k not in (None, '') or bool(d.get('clear_key')))
         return Response(serialize(row))
@@ -210,7 +221,7 @@ class TestView(_Admin):
         row = AISettings.get()
         override = {k: d.get(k) for k in ('provider', 'api_url', 'model', 'api_key') if k in d}
         if override.get('provider') and override['provider'] not in dict(PROVIDERS):
-            return Response({'ok': False, 'message': tr('Choose Claude (Anthropic), ChatGPT (OpenAI), Gemini (Google) or Azure OpenAI.')}, status=400)
+            return Response({'ok': False, 'message': tr('Choose Anthropic, ChatGPT (OpenAI), Gemini (Google) or Azure OpenAI.')}, status=400)
         if override.get('api_url') is not None:
             override['api_url'] = str(override['api_url']).strip()
         return Response(S.test_connection(request, row, override))

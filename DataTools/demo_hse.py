@@ -731,7 +731,7 @@ def _form(code):
     return (_form_def(code) or {}).get('questions') or []
 
 
-def add(B, ind, sub, code, T, rows, heads, gm, mon, big, br, today):
+def add(B, ind, sub, code, T, rows, heads, gm, mon, big, br, today, with_logins=True):
     """HSE sheets of a demo company. Past months are complete (observations closed, incidents investigated, actioned, verified
     and closed, inspection findings fixed); the current month stays open, as in a real company. The work permit is for today:
     a permit can only be issued while it is valid, so it is the one record not back-dated."""
@@ -801,7 +801,7 @@ def add(B, ind, sub, code, T, rows, heads, gm, mon, big, br, today):
         k = cities.index(b) if b in cities else -1
         return {'site': '{ref:SITE' + str(k) + '}'} if 0 <= k < len(sites) else {}
 
-    logins = set(managers(rows))   # only employees with a login acknowledge in Self service; the others' stay open
+    logins = set(managers(rows)) if with_logins else set()   # only employees with a login acknowledge in Self service; the others' stay open (v1.106.9 sample data makes no logins)
     for j, c in enumerate(list(dict.fromkeys(crew[:3] + [boss]))):
         for k in range(len(H['ppe'])):
             ref = f'PI{j}{k}'
@@ -879,6 +879,10 @@ def add(B, ind, sub, code, T, rows, heads, gm, mon, big, br, today):
                                 '@body': {'note': 'Investigation and actions accepted.'}})
     B.nsheet('HSE – observations', 'action', '', 'monthly', MA, ob, 'HSE › Observations (past months closed)', 'HSE', 'HSE')
     B.nsheet('HSE – toolbox talks', 'action', '', 'monthly', MA, tb, 'HSE › Toolbox talks', 'HSE', 'HSE')
+    # v1.106.9 the HSE manager reviews the industry-pack checklist first (a company that asks for the review refused every inspection)
+    if ins:
+        ins.insert(0, {'@month': ins[0]['@month'], '@date': ins[0]['@date'], '@endpoint': '/zeo-hse/api/pack/review/',
+                       '@body': {'kind': 'forms', 'ids': [_q('ZeoHSE.FormTemplate', code='INS-WORKPLACE')], 'status': 'reviewed'}})
     B.nsheet('HSE – inspections', 'action', '', 'monthly', MA, ins, 'HSE › Workplace inspections and their actions', 'HSE', 'HSE')
     B.nsheet('HSE – incidents', 'action', '', 'monthly', MA, inc, 'HSE › Incidents investigated, actioned and closed', 'HSE', 'HSE')
 
@@ -903,7 +907,9 @@ def add(B, ind, sub, code, T, rows, heads, gm, mon, big, br, today):
     desc, loc, equip = H['ptw']
     chk = _form('GEN-PTW')
     td = now.date().isoformat()
-    pw = [{'@month': cur, '@ref': 'PTW1', '@date': td, '@endpoint': '/zeo-hse/api/permits/', '@body': {
+    pw = [{'@month': cur, '@date': td, '@endpoint': '/zeo-hse/api/pack/review/',   # v1.106.9 the pack permit type reviewed first
+           '@body': {'kind': 'permit_types', 'ids': [_q('ZeoHSE.PermitType', code='GEN')], 'status': 'reviewed'}},
+          {'@month': cur, '@ref': 'PTW1', '@date': td, '@endpoint': '/zeo-hse/api/permits/', '@body': {
               'permit_type': _q('ZeoHSE.PermitType', code='GEN'), 'site': '{ref:SITE0}', 'location': loc, 'description': desc, 'equipment': equip,
               'receiver': emp(receiver), 'crew_size': 3, 'valid_from': (now - datetime.timedelta(hours=1)).isoformat(),
               'valid_to': (now + datetime.timedelta(hours=7)).isoformat(), 'risk_assessment': '{ref:RA1}',

@@ -453,6 +453,17 @@ def account_for(code):
     return a, '1590', '6600'
 
 
+def _disposal_code():
+    """v1.106.9 (gap 11): the code of Accounting's gain / loss on disposal account – the 13 seeded categories had none, the chart had no
+    such account to pick, and Assets stayed "Accounts: to do" (Maintenance waiting on it, every asset refused with 409)"""
+    try:
+        from ZeoLedger.group import disposal_account
+        a = disposal_account()
+        return getattr(a, 'code', '') or ''
+    except Exception:   # noqa: BLE001 – Accounting not installed
+        return ''
+
+
 def fill_category_accounts(cats=None):
     """categories without accounts get the standard chart's accounts (when Accounting's chart has them); → number filled"""
     try:
@@ -474,6 +485,10 @@ def fill_category_accounts(cats=None):
             upd['gl_accumulated'] = acc
         if not c.gl_expense and exp in codes:
             upd['gl_expense'] = exp
+        if not (c.gl_disposal or '').strip():   # v1.106.9 (bulk test gap 11): the gain / loss on disposal account (4930, made when missing)
+            dc = _disposal_code()
+            if dc:
+                upd['gl_disposal'] = dc
         if upd:
             Category.objects.filter(pk=c.pk).update(**upd)
             for k, v in upd.items():

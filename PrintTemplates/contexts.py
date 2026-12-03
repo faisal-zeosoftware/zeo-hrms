@@ -629,7 +629,7 @@ def queryset(doc_type, c):
         if doc_type == 'offer_letter':
             qs = qs.filter(Q(branch_id__in=c.branches) | Q(branch__isnull=True))
         else:
-            ids = list(M('EmpManagement', 'emp_master').objects.filter(emp_branch_id__in=c.branches).values_list('id', flat=True))
+            ids = list(_in_locs(M('EmpManagement', 'emp_master').objects.filter(emp_branch_id__in=c.branches)).values_list('id', flat=True))   # v1.106.9 + locations
             qs = qs.filter(**{(ef if is_id else ef + '_id') + '__in': ids})
     return qs
 
@@ -716,3 +716,6 @@ def branch_of(doc_type, obj):
         return e.emp_branch_id_id if e else None
     except Exception:   # noqa: BLE001
         return None
+
+
+from AccessControl.access import in_my_locations as _in_locs   # v1.106.9 location-level restriction on the branch-filtered employee lists

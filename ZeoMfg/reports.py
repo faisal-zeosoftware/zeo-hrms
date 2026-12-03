@@ -248,9 +248,11 @@ def mfg_reports(a, page):
         load = S.load_by_week(r_)
         rows = []
         wk = S._week(run.date_from)
+        memo = {'span': (wk, run.date_to + timedelta(days=6))}   # v1.106.11 the operators' calendars read once for the report
+        wcs = list(WorkCentre.objects.filter(is_active=True))
         while wk <= run.date_to:
-            for wc in WorkCentre.objects.filter(is_active=True):
-                cap, stops = S.capacity(wc, wk, wk + timedelta(days=6))
+            for wc in wcs:
+                cap, stops = S.capacity(wc, wk, wk + timedelta(days=6), memo)
                 hrs = load.get(wc, {}).get(wk, Decimal(0))
                 if not cap and not hrs:
                     continue
@@ -267,6 +269,7 @@ def mfg_reports(a, page):
         d0 = S._week(run.date_from)
         days = [d0 + timedelta(days=i) for i in range(7)]
         rows = []
+        cache = S.WindowCache()
         for op in OL.objects.exclude(sched_start=None).filter(order__status__in=('released', 'in_progress'), done=False).select_related('order__product', 'work_centre') \
                 .order_by('work_centre__code', 'sched_start'):
             s_, e_ = timezone.localtime(op.sched_start), timezone.localtime(op.sched_end)
@@ -276,7 +279,7 @@ def mfg_reports(a, page):
                  'end': e_.strftime('%d/%m %H:%M'), 'due': op.order.due_date, 'late': 'Late' if op.order.due_date and e_.date() > op.order.due_date else '',
                  '_url': f'{page}r/order/{op.order_id}'}
             for i, dd in enumerate(days):
-                w = S._work_window(op.work_centre, dd)   # the working hours of the day
+                w = S._work_window(op.work_centre, dd, cache)   # the working hours of the day
                 h = 0
                 if w is not None:
                     a, b = max(s_, w[0]), min(e_, w[1])

@@ -11,6 +11,9 @@ class ZeoDeveloperConfig(AppConfig):
         from django.db.models.signals import post_save
         from .appdata import on_save
         post_save.connect(on_save, dispatch_uid='zeodeveloper-app-triggers')   # scripts on records of every app (trigger app_create / app_update)
+        from django.db.models.signals import pre_save
+        from .appdata import on_pre_save
+        pre_save.connect(on_pre_save, dispatch_uid='zeodeveloper-app-triggers-old')   # v1.106.9 the values before a change (trigger["old"])
         from django.db.models.signals import post_delete
         from .appdata import on_script_change
         from .models import Script, DeveloperSettings

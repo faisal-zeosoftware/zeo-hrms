@@ -842,7 +842,9 @@ class ProvisionView(Base):
         out['accounting'] = _accounting_on()
         return Response(out)
 
-    def post(self, request, pk, action):
+    def post(self, request, pk=None, action=None):
+        if pk is None or action is None:   # v1.106.9 (sweep) a POST to the record without an action gave a server error
+            return Response({'detail': 'Method "POST" not allowed.'}, status=405)
         from .models import ProvisionRun
         from .provisions import post, run_json
         if not self.can(PROV_EDIT):
@@ -924,7 +926,9 @@ class LoanView(Base):
         out['can_edit'] = self.can(LOAN_EDIT)
         return Response(out)
 
-    def post(self, request, pk, action):
+    def post(self, request, pk=None, action=None):
+        if pk is None or action is None:   # v1.106.9 (sweep) a POST to the record without an action gave a server error
+            return Response({'detail': 'Method "POST" not allowed.'}, status=405)
         from django.utils.dateparse import parse_date
         from . import loans as L
         l = self._loan(pk, edit=True)
@@ -1013,6 +1017,7 @@ class WhatIfsView(_V150):
         emps = E.objects.filter(is_active=True)
         if self.c.branches is not None:
             brs, emps = brs.filter(pk__in=self.c.branches), emps.filter(emp_branch_id__in=self.c.branches)
+        emps = _in_locs(emps, request=request)   # v1.106.9 + locations
         opts = {'components': [{'id': c.pk, 'name': c.name, 'type': c.component_type, 'formula': c.component_value_type == 'formula'}
                                for c in SC.objects.order_by('component_type', 'name')],
                 'department': [{'id': x.pk, 'name': x.dept_name} for x in D.objects.order_by('dept_name')],
@@ -1097,7 +1102,9 @@ class WhatIfView(_V150):
         sc.delete()
         return Response(status=204)
 
-    def post(self, request, pk, action):
+    def post(self, request, pk=None, action=None):
+        if pk is None or action is None:   # v1.106.9 (sweep) a POST to the record without an action gave a server error
+            return Response({'detail': 'Method "POST" not allowed.'}, status=405)
         from .whatif import apply, scenario_json, simulate
         sc = self._get(pk)
         if action == 'calculate':
@@ -1216,7 +1223,7 @@ class _V155(Base):
         from django.db.models import Q
         qs = E.objects.filter(Q(is_active=True) | Q(is_active__isnull=True))
         if self.c.branches is not None:
-            qs = qs.filter(emp_branch_id__in=self.c.branches)
+            qs = _in_locs(qs.filter(emp_branch_id__in=self.c.branches))   # v1.106.9 and the user's locations
         return qs
 
     def check_emps(self, ids):
@@ -1454,3 +1461,6 @@ class EosSettingsView(Base):
         from . import eos_settings as ES
         ES.save_settings(request.data, request.user)
         return Response({'settings': ES.settings(), **ES.options(), 'can_edit': True})
+
+
+from AccessControl.access import in_my_locations as _in_locs   # v1.106.9 location-level restriction on the branch-filtered employee lists

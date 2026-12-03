@@ -32,6 +32,8 @@ class Command(BaseCommand):
         p.add_argument('--currency', default=None, help="Currency code (default: the country's currency, AED for the UAE)")
         p.add_argument('--timezone', default=None, help="IANA time zone (default: the country's, Asia/Dubai for the UAE)")
         p.add_argument('--domain', default='localhost', help='Host name of the public tenant (default: localhost)')
+        p.add_argument('--no-template', action='store_true', dest='no_template',
+                       help='make the new company with every migration even when a ready template exists (an hour or more; v1.106.11)')
         p.add_argument('--admin-username', required=True)
         p.add_argument('--admin-email', required=True)
         p.add_argument('--admin-password', help='Better: leave out and type it, or set ZEO_ADMIN_PASSWORD')
@@ -117,10 +119,20 @@ class Command(BaseCommand):
         if o.get('apps') is None and is_new:
             o['apps'] = 'hrms,projects'
         if t is None:
-            self.stdout.write('Creating the company schema and its tables (about a minute)…')
             t = company(name=o['company'], schema_name=o.get('schema') or None, country=country, currency=currency, timezone=o['timezone'],
                         industry_type=(o.get('industry') or '').upper() or None)
+            # v1.106.9 a ready company template (fast_install, cloud_template) is copied – seconds instead of replaying every
+            # migration for the company (more than an hour on a small server); without one, the migrations as before
+            cloned = False if o.get('no_template') else self.copy_template(t)
+            if not cloned:   # v1.106.11: said before the template copy was tried – also when the copy took seconds
+                self.stdout.write('Creating the company schema and its tables – this runs every migration of every app for the company and can take an hour or more on a small server; leave it running…')   # v1.106.9 (bulk test gap 34): it said "about a minute" (80 minutes on the test server)
             t.save()
+            if cloned:
+                from UserManagement.company_jobs import _after_clone
+                try:
+                    _after_clone(t)
+                except Exception as e:   # noqa: BLE001
+                    self.stdout.write(self.style.WARNING(f'Branch name of the copied template not changed: {e}'))
             self.stdout.write(self.style.SUCCESS(f'Company "{t.name}" created – schema "{t.schema_name}".'))
         else:
             self.stdout.write(f'Company "{t.name}" exists – schema "{t.schema_name}".')
@@ -243,3 +255,48 @@ class Command(BaseCommand):
         self.stdout.write(self.style.SUCCESS(
             f'Done. Log in with the e-mail "{user.email}" and choose "{t.name}". Next: Settings → Branch permissions, '
             f'Organisation → Settings, Employees → Setup.'))
+
+    def copy_template(self, t):
+        """v1.106.9 the new company as a copy of the ready template; False (the migrations make it) when there is none"""
+        try:
+            from ZeoCloud.services import TEMPLATE, template_ready
+            if not template_ready():
+                return False
+            from django_tenants.utils import schema_exists
+            if not t.schema_name:   # the name company.save() would give (UserManagement.models)
+                import re
+                from django.utils.text import slugify
+                base = slugify(re.sub(r'[^a-zA-Z0-9]', '', t.name))
+                name, n = base, 1
+                while type(t).objects.filter(schema_name=name).exists() or schema_exists(name):
+                    n += 1
+                    name = f'{base}{n}'
+                t.schema_name = name
+            if schema_exists(t.schema_name):
+                return False
+            from django_tenants.clone import CloneSchema
+            from django.db import connection
+            connection.set_schema_to_public()
+            try:   # v1.106.11: PostgreSQL's lock room first – the copy failed with a raw "out of shared memory" PL/pgSQL error
+                from ZeoApps.job_progress import CopyLockRoom, check_lock_room, schema_info
+                check_lock_room(schema_info(TEMPLATE))
+            except CopyLockRoom as e:   # stop before anything of the company exists – one setting, against an hour of migrations
+                raise CommandError(f'The ready company template cannot be copied: {e} As postgres: ALTER SYSTEM SET '
+                                   f'max_locks_per_transaction = {e.advice}; then restart PostgreSQL and run setup_zeo again. '
+                                   f'(Or add --no-template to make the company with every migration – an hour or more.)')
+            self.stdout.write('Copying the ready company template…')
+            CloneSchema().clone_schema(TEMPLATE, t.schema_name, clone_mode='DATA')
+            try:   # v1.106.11 (bulk test N4): SAL-ZEO → the company's own suffix
+                from OrganisationManager.defaults import retag_after_copy
+                retag_after_copy(TEMPLATE, t.schema_name)
+            except Exception:   # noqa: BLE001 – cosmetic; the copy itself is done
+                pass
+            finally:
+                connection.set_schema_to_public()
+            t.auto_create_schema = False
+            return True
+        except CommandError:
+            raise
+        except Exception as e:   # noqa: BLE001
+            self.stdout.write(self.style.WARNING(f'The company template could not be copied ({e}) – making the tables with the migrations.'))
+            return False

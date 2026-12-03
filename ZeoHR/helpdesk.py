@@ -33,7 +33,8 @@ def seed():
         return
     for i, (n, desc, rh, sh) in enumerate(DEFAULT_CATEGORIES):
         HelpdeskCategory.objects.create(name=n, description=desc, response_hours=rh, resolve_hours=sh, order=i,
-                                        redirect='complaint' if n.startswith('Complaint') else '', catch_all=(n == 'Other'))
+                                        redirect='complaint' if n.startswith('Complaint') else ('letter' if n.startswith('Letter') else ''),   # v1.106.9 (ESS check):
+                                        catch_all=(n == 'Other'))   # a salary certificate asked in Ask HR became a ticket, not a letter with its PDF
 
 
 def categories(active=True):

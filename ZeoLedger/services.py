@@ -7,7 +7,7 @@ from datetime import date, timedelta
 from decimal import ROUND_HALF_UP, Decimal
 
 from django.apps import apps
-from django.db import transaction
+from django.db import connection, transaction
 from django.db.models import Q, Sum
 from django.utils import timezone
 
@@ -43,6 +43,31 @@ VAT_BOX_LABELS = [
     ('12', 'Total value of due tax for the period'), ('13', 'Total value of recoverable tax for the period'), ('14', 'Payable tax for the period'),
 ]
 EMIRATE_BOX = {'AZ': '1a', 'DU': '1b', 'SH': '1c', 'AJ': '1d', 'UQ': '1e', 'RK': '1f', 'FU': '1g'}
+_EMIRATE_NAMES = {'abu dhabi': 'AZ', 'abudhabi': 'AZ', 'al ain': 'AZ', 'auh': 'AZ', 'dubai': 'DU', 'dxb': 'DU', 'sharjah': 'SH', 'shj': 'SH',
+                  'ajman': 'AJ', 'umm al quwain': 'UQ', 'umm al qaiwain': 'UQ', 'ras al khaimah': 'RK', 'rak': 'RK', 'fujairah': 'FU'}
+
+
+def branch_emirate(branch):
+    """v1.106.9 (bulk test gap 4): the emirate of a branch, from its emirate / state (else its city) – '' when not a UAE emirate.
+    The place of supply falls back to it before the company's emirate: every invoice of the Abu Dhabi and Sharjah branches was tagged
+    Dubai, so VAT 201 boxes 1a and 1c stayed 0."""
+    if not branch:
+        return ''
+    if isinstance(branch, int):
+        from OrganisationManager.models import brnch_mstr
+        branch = brnch_mstr.objects.filter(pk=branch).select_related('br_state_id').first()
+        if branch is None:
+            return ''
+    for v in (getattr(getattr(branch, 'br_state_id', None), 'state_name', '') or '', getattr(branch, 'br_city', '') or ''):
+        k = ' '.join(str(v).lower().replace('-', ' ').split())
+        if k in _EMIRATE_NAMES:
+            return _EMIRATE_NAMES[k]
+    return ''
+
+
+def place_of_supply(emirate='', branch=None):
+    """v1.106.9 (gap 4): the chosen emirate, else the branch's, else the company's"""
+    return emirate or branch_emirate(branch) or settings().emirate
 CT_RATE, CT_THRESHOLD, SBR_REVENUE, SBR_LAST = Decimal('0.09'), Decimal('375000'), Decimal('3000000'), date(2029, 12, 31)
 
 
@@ -103,12 +128,37 @@ def set_schedule(doc):
     return doc
 
 
-def open_instalments(doc):
-    """[{due, open (document currency), label, seq}] – a document without a schedule is one instalment at its due date"""
+def balance_on(doc, on):
+    """v1.106.11 (test item 11 on 1.106.10): what was open on a document at the end of a past day – today's balance plus what was settled on
+    it after that day (receipts / payments dated later, credit / debit notes dated later). Before, an ageing or statement as of a past
+    month-end used today's balance: an invoice paid after the month-end was missing from that month's ageing, which then disagreed with the
+    receivable / payable account at that date."""
+    if on is None or on >= timezone.localdate():
+        return doc.balance
+    back = D0
+    for a in doc.allocations.filter(payment__date__gt=on).exclude(payment__status__in=('reversed', 'bounced', 'cancelled', 'draft')):
+        back += (a.doc_amount or a.amount) + (a.discount or D0)
+    if doc.kind in ('invoice', 'bill'):
+        for n in doc.adjust_notes.filter(date__gt=on).exclude(status__in=('draft', 'cancelled')):
+            paid_by = sum(((x.doc_amount or x.amount) + (x.discount or D0)
+                           for x in n.allocations.exclude(payment__status__in=('reversed', 'bounced', 'cancelled', 'draft'))), D0)
+            back += max(r2(n.total - n.balance - paid_by), D0)   # what the later note settled on this document
+    elif doc.original_id and doc.original is not None and doc.original.date > on:
+        # a note dated before its invoice / bill: it settles it only from the invoice's date – until then the note is open in full
+        paid_by = sum(((x.doc_amount or x.amount) + (x.discount or D0)
+                       for x in doc.allocations.exclude(payment__status__in=('reversed', 'bounced', 'cancelled', 'draft'))), D0)
+        back += max(r2(doc.total - doc.balance - paid_by), D0)
+    return r2(min(doc.balance + back, doc.total))
+
+
+def open_instalments(doc, on=None):
+    """[{due, open (document currency), label, seq}] – a document without a schedule is one instalment at its due date
+    v1.106.11 on: as at the end of that day (balance_on)"""
     from ZeoMasters import terms as T
+    bal = balance_on(doc, on) if on is not None else doc.balance
     if doc.schedule:
-        return T.open_instalments(doc.schedule, doc.total, doc.balance)
-    return [{'seq': 1, 'due': doc.due_date or doc.date, 'open': doc.balance, 'label': '', 'amount': doc.total}] if doc.balance else []
+        return T.open_instalments(doc.schedule, doc.total, bal)
+    return [{'seq': 1, 'due': doc.due_date or doc.date, 'open': bal, 'label': '', 'amount': doc.total}] if bal else []
 
 
 def refresh_due(doc):
@@ -400,6 +450,15 @@ def branch_ids(branch):
     return [int(branch)]
 
 
+def branch_in(ids, field='branch'):
+    """v1.106.9 (test 11, F4) the rows of these branches; 0 = "No branch" (the rows without one) – with it the branches and "No branch"
+    add up to the company"""
+    q = Q(**{f'{field}_id__in': [i for i in ids if i]}) if any(ids) else Q(pk__in=[])
+    if 0 in ids:
+        q |= Q(**{f'{field}__isnull': True})
+    return q
+
+
 def lines(date_from=None, date_to=None, branch=None, cost_centre=None):
     qs = EntryLine.objects.filter(posted=True)
     if date_from:
@@ -408,7 +467,7 @@ def lines(date_from=None, date_to=None, branch=None, cost_centre=None):
         qs = qs.filter(date__lte=date_to)
     ids = branch_ids(branch)
     if ids is not None:
-        qs = qs.filter(branch_id__in=ids)
+        qs = qs.filter(branch_in(ids))
     if cost_centre:
         qs = qs.filter(cost_centre_id=cost_centre)
     return qs
@@ -557,7 +616,7 @@ def post_doc(doc, user=None):
         if cur and cur != base_currency():
             rate = Decimal(o.rate) if o.rate else fx(cur, o.date)
     doc.rate = rate if cur and cur != base_currency() else None
-    emirate = doc.emirate or st.emirate
+    emirate = doc.emirate or branch_emirate(doc.branch_id) or st.emirate   # v1.106.9 gap 4
     out = []
 
     def side(amount_base, is_debit_normal):
@@ -767,7 +826,13 @@ def post_payment(p, user=None):
     fx_total = D0
     ctl_lines = []
     allowed = payable_for(p.partner)
+    # v1.106.9 (bulk test gap 8): the invoices / bills are locked and read again before their open amount is checked. Two receipts posted at the
+    # same moment both saw the full balance and both settled it: the invoice was paid twice, the ageing no longer tied to the ledger.
+    _locked = {d.pk: d for d in Document.objects.select_for_update().filter(pk__in=p.allocations.values('doc_id')).order_by('pk')}
     for a in p.allocations.select_related('doc', 'doc__partner'):
+        if a.doc_id in _locked:
+            _locked[a.doc_id].partner = a.doc.partner
+            a.doc = _locked[a.doc_id]
         doc = a.doc
         must(doc.status in ('posted', 'part_paid'), f'{doc} is not open.')
         must(doc.partner_id in allowed, f'{doc} is of another partner' + (' – a branch settles only its own documents; its head office may settle those of all its branches.'
@@ -870,7 +935,7 @@ def _post_gl_voucher(p, cur, rate, base, pdc, user):
         net, vat = r2(x.amount * rate), r2(x.vat * rate)
         box = ''
         if x.tax_id and x.vat:
-            box = (EMIRATE_BOX.get(settings().emirate, '1b') if x.tax.treatment == 'SR' else '') if sale else ('9' if x.tax.treatment == 'SR' else '')
+            box = (EMIRATE_BOX.get(place_of_supply('', p.branch_id), '1b') if x.tax.treatment == 'SR' else '') if sale else ('9' if x.tax.treatment == 'SR' else '')   # v1.106.9 gap 4
         lines_.append({'account': x.account, 'debit': D0 if sale else net, 'credit': net if sale else D0, 'description': x.description or p.reference,
                        'dims': x.dims or {}, 'tax': x.tax if x.vat else None, 'tax_base': net if x.vat else None, 'vat_box': box,
                        'currency': cur, 'amount_currency': -x.amount if sale else x.amount})
@@ -1020,8 +1085,10 @@ def ageing(on, sale=True, buckets=(30, 60, 90, 120), branch=None):
     kinds = ('invoice', 'credit') if sale else ('bill', 'debit')
     rows = defaultdict(lambda: defaultdict(lambda: D0))
     names = {}
-    for doc in Document.objects.filter(kind__in=kinds, status__in=('posted', 'part_paid'), date__lte=on).filter(_branch_q(branch)).select_related('partner'):
-        for ins in open_instalments(doc):   # v1.89.0 (#198) each instalment in the bucket of its own due date
+    # v1.106.11 a past day: also the documents paid since then, with what was open on them that day (balance_on)
+    sts = ('posted', 'part_paid') if on is None or on >= timezone.localdate() else ('posted', 'part_paid', 'paid')
+    for doc in Document.objects.filter(kind__in=kinds, status__in=sts, date__lte=on).filter(_branch_q(branch)).select_related('partner'):
+        for ins in open_instalments(doc, on):   # v1.89.0 (#198) each instalment in the bucket of its own due date
             amt = r2(ins['open'] * (doc.rate or 1)) * doc_sign(doc)
             days = (on - ins['due']).days
             b = 'current' if days <= 0 else next((f'{lo + 1}-{hi}' for lo, hi in zip((0,) + tuple(buckets), buckets) if days <= hi), f'over {buckets[-1]}')
@@ -1289,9 +1356,15 @@ def return_rows(ret):
 
 
 @transaction.atomic
+@transaction.atomic   # v1.106.9: the lock below holds to the end
 def file_vat(ret, user=None, reference=''):
     """the VAT accounts are cleared into "VAT payable to the FTA" at the end of the period"""
     must(ret.status == 'draft', 'This return is filed already.')
+    # v1.106.9 (flow test): a second return for a period already filed was filed too (two Q3 2025 returns) – one at a time, never twice
+    with connection.cursor() as _c:
+        _c.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", [f'vat-file:{connection.schema_name}'])
+    clash = VatReturn.objects.filter(status='filed', start__lte=ret.end, end__gte=ret.start).exclude(pk=ret.pk).order_by('start').first()
+    must(clash is None, f'The VAT return {clash.start:%d/%m/%Y} – {clash.end:%d/%m/%Y} covering these dates is filed already.' if clash else '')
     rows, due = return_rows(ret)
     ret.boxes = {r['box']: {k: str(r[k]) for k in ('amount', 'vat', 'adjustment')} for r in rows}
     ret.due = due
@@ -1593,7 +1666,7 @@ def control_accounts(sale=True):
 
 def _branch_q(branch, field='branch'):
     ids = branch_ids(branch)   # v1.105.3 one branch or several
-    return Q(**{f'{field}_id__in': ids}) if ids is not None else Q()
+    return branch_in(ids, field) if ids is not None else Q()
 
 
 def partner_ledger(date_from, date_to, sale=True, branch=None, partner=None, include_pdc=True, in_currency=False):
@@ -1608,7 +1681,8 @@ def partner_ledger(date_from, date_to, sale=True, branch=None, partner=None, inc
     qs = EntryLine.objects.filter(posted=True, account_id__in=accs, partner__isnull=False, date__lte=date_to)
     ids = branch_ids(branch)   # v1.105.3 one branch or several
     if ids is not None:
-        qs = qs.filter(Q(branch_id__in=ids) | Q(branch__isnull=True, entry__branch_id__in=ids))
+        qs = qs.filter(Q(branch_id__in=ids) | Q(branch__isnull=True, entry__branch_id__in=ids)
+                       | (Q(branch__isnull=True, entry__branch__isnull=True) if 0 in ids else Q(pk__in=[])))
     if partner:
         qs = qs.filter(partner_id=partner)
     lines_ = list(qs.select_related('entry', 'doc').order_by('date', 'entry_id', 'id'))
@@ -1735,7 +1809,8 @@ def open_items(on, sale=True, branch=None, partner=None, include_pdc=True, in_cu
         else:
             alloc[a.doc_id] += (a.doc_amount or a.amount) + (a.discount or D0)   # v1.89.0 (#198) a discount taken settles too
     applied = defaultdict(lambda: D0)   # credit / debit notes on their original document
-    for n in Document.objects.filter(original__isnull=False, kind__in=kinds, date__lte=on).exclude(status__in=('draft', 'cancelled')):
+    # v1.106.11 a note settles its original only once both exist: a note dated before its invoice / bill is open in full until that date
+    for n in Document.objects.filter(original__isnull=False, kind__in=kinds, date__lte=on, original__date__lte=on).exclude(status__in=('draft', 'cancelled')):
         applied[n.original_id] += r2(n.total - n.balance) if n.status in ('paid', 'part_paid') else D0
     by = defaultdict(lambda: {'items': [], 'pdc': []})
     for d in docs:
@@ -1743,7 +1818,8 @@ def open_items(on, sale=True, branch=None, partner=None, include_pdc=True, in_cu
         if sign > 0:
             open_amt = r2(d.total - alloc[d.pk] - applied[d.pk])
         else:   # a note: what was not applied to its original
-            open_amt = r2(d.total - (r2(d.total - d.balance) if d.original_id and d.status in ('paid', 'part_paid') else D0) - alloc[d.pk])
+            open_amt = r2(d.total - (r2(d.total - d.balance) if d.original_id and d.status in ('paid', 'part_paid')
+                                     and d.original is not None and d.original.date <= on else D0) - alloc[d.pk])
         if open_amt <= Decimal('0.005'):
             continue
         rate = d.rate or Decimal(1)

@@ -62,9 +62,16 @@ def _who(c, question, cq):
     e = S.find_employee(c, question)
     if e is not None:
         return e, None
+    other = S.named_other(c, question, cq)   # v1.106.9: "the payslip of ADW8-001" (another branch / no such code) was answered with the user's own
+    if other:
+        return None, tr('I did not find {0} among the employees you may see. Give the employee code or the full name.', other)
     if c.emp is not None:
         return c.emp, None
     return None, tr('Name the employee (name or employee code), for example: "Explain the payslip of E0002".')
+
+
+AGG_RX = re.compile(r'\b(total|sum|cost|costs|by|per|average|avg|how many|list|which|who|whose|branch|branches|department|departments|company|'
+                    r'employees|staff|everyone|everybody|headcount|all)\b')
 
 
 def _src(d, source, intent):
@@ -85,10 +92,24 @@ def answer(request, conv, question, uploads=(), suite='', branch='', lang='en', 
     from . import agent as AG   # v1.81.0 (#220) a prompt to DO accounting work goes to the AI agent (drafts the user confirms)
     try:
         if AG._apps_on() and AG.wants(question, cq, uploads):
-            return AG.handle(request, c, conv, question, uploads, lang, context)
+            why = AG.unavailable(request, c, lang)
+            if not why:
+                return AG.handle(request, c, conv, question, uploads, lang, context)
+            # v1.106.9 (Ask ZEO check): without the agent (no AI key, or not switched on for the user) the prompt is not refused – the
+            # screens to do it on are shown, with the reason the agent did not do it
+            AG.note(request, 'refused', text=why, conversation=conv, data={'prompt': question[:500]})
+            got = howto(c, question, lang)
+            if got.get('links'):
+                got['text'] = got['text'] + '\n\n_' + why + '_'
+                got['intent'], got['links'] = 'agent', got['links'][:4] + (got.get('agent_links') or [])
+                return got
+            return {'text': why, 'source': 'check', 'intent': 'agent', 'links': AG.unavailable_links(request, c, lang)}
     except changes.Refused as e:
         return {'text': str(e), 'source': 'check', 'intent': 'agent'}
     intent = intent_of(cq)
+    if intent in ('explain_payslip', 'my_payslip', 'explain_settlement', 'explain_gratuity') and AGG_RX.search(cq) \
+            and not re.search(r'\b(my|me|i|mine)\b', cq) and not (S.is_hr(c) and S.find_employee(c, question) is not None):
+        intent = 'data'   # v1.106.9 "What is the total salary cost this month?" is a report question, not the user's own payslip
     if uploads:
         intent = upload_intent(cq, intent, uploads)
     elif intent in ('data', 'howto', 'general', 'guide'):   # 1.73.0: a record number of any app ("explain WO-00012") – read from ZEO itself
@@ -106,6 +127,9 @@ def answer(request, conv, question, uploads=(), suite='', branch='', lang='en', 
         except ai.Unavailable as e:
             log.info('Ask ZEO AI not used: %s', e)
             note = tr("The company's AI could not be used ({0}) – this answer comes from ZEO without it.", str(e), lang=lang)
+    elif intent in ai.AI_INTENTS and ai.ready_without_budget(request) and ai.budget_used():   # v1.106.9 say why the AI was not used
+        note = tr("The company's AI could not be used ({0}) – this answer comes from ZEO without it.",
+                  tr('The monthly AI budget of this company is used up.', lang=lang), lang=lang)
     try:
         out = route(request, c, conv, question, cq, intent, uploads, suite, branch, lang)
     except changes.Refused as e:
@@ -368,6 +392,8 @@ def guide_answer(gs, L):
 
 def warning_howto(c, L):
     """v1.80.4 (#219) how a warning is given: on the employee (Journey), or through a disciplinary case (HR operations)."""
+    if not S.is_hr(c):   # v1.106.9 the steps are HR's screens
+        return {'text': tr('Warnings are given by HR. If something needs a warning, speak to your manager or HR.', lang=L), 'source': 'help', 'intent': 'howto'}
     lines = [tr('**Give an employee a warning**', lang=L),
              '1. ' + tr('Open **Employees** and the employee.', lang=L),
              '2. ' + tr('On the **Journey** tab press **Add a warning** – choose verbal, written or final, the date and the subject. It is kept on the employee\'s timeline.', lang=L)]
@@ -389,11 +415,46 @@ def question_app(cq):
         return ''
 
 
+class _Everyone:
+    """Every screen, as an administrator sees the menu (to say which screen does it when the user's rights do not open it)."""
+    admin, codes, backoffice, emp, branches = True, frozenset(), True, None, None
+
+
+def _not_yours(c, question, sc, gs, L):
+    """v1.106.9 (Ask ZEO check): the user's rights do not open the screen that does it – say so, instead of the best weak match among the
+    user's own screens (an employee asking how to make the WPS file was sent to Settings › Licence)."""
+    if c.admin or gs:
+        return None
+    top = H.find_screens(_Everyone, question, 1)
+    if not top:
+        return None
+    mine = sc[0]['score'] if sc else 0
+    if top[0]['link'] in {s['link'] for s in sc} or mine >= 0.5 * top[0]['score']:
+        return None
+    if sc and re.match(r'(my|me)\b', canon(sc[0]['label'])) and \
+            set(H.tokens(sc[0]['label'])) & set(H.tokens(question)) - H.GENERIC:
+        return None   # the user's own self-service screen ("My requests" for an advance) – v1.106.10: only when it is about what was asked
+                      # ("Add a new customer" sent an employee to "My support jobs")
+    where = top[0]['where'] if L == 'en' else ' › '.join(tr(p, lang=L) for p in top[0]['where'].split(' › '))
+    return {'text': tr('That is done on **{0}**, which your rights do not open. If you need it for your work, ask your administrator or HR.', where, lang=L),
+            'source': 'help', 'intent': 'howto'}
+
+
 def howto(c, question, L):
     sc = H.find_screens(c, question)
     gs = H.find_guides(c, question, 1, app=question_app(canon(question)))
     news = H.find_news(question)
+    other = _not_yours(c, question, sc, gs, L)
+    if other is not None:
+        return other
+    if sc and re.search(r'\b(my|mine|me)\b', canon(question)):   # v1.106.10 check: "… for my advance" is the employee's own – self-service / HR first
+        own = [x for x in sc if re.match(r'(my|me)\b', canon(x['label'])) or x['where'].startswith('HRMS')]
+        sc = own + [x for x in sc if x not in own]
     if not sc and not gs:
+        from . import product   # v1.106.9 (Ask ZEO check): "How do I install ZEO on a new server?" – the guides know it, the menu does not
+        got = product.answer_builtin(c, question, L) if product.may_read_guides(c) else None
+        if got and product.search(question, 1):
+            return got
         return {'text': tr('I did not find a screen for that. Try other words, or open the menu search (Ctrl+K).', lang=L), 'source': 'help', 'intent': 'howto'}
     lines = []
     if L != 'en':   # 1.70.4: the menu path in the user's language (each part as the menu shows it), not in English
@@ -457,11 +518,11 @@ def data_answer(request, c, question, cq, suite, branch, L):
     from DashboardManagement.assistant import ask_basic
     suite = suite or guess_suite(cq)
     try:
-        text, links = ask_basic(request, cq if has_arabic(question) else question, branch, suite or '')
+        text, links = ask_basic(request, cq if has_arabic(question) else question, branch, suite or '', lang=L)
     except Exception:
         log.exception('Ask ZEO data answer failed')
         text, links = tr('I could not answer that from the reports. Try asking it another way, or open Reports.', lang=L), []
-    if text.startswith('I can answer questions about'):
+    if text.startswith(('I can answer questions about', 'يمكنني الإجابة عن أسئلة')):   # v1.106.9 the Arabic answer too
         hs = H.find_screens(c, question, 2)
         if hs:
             return howto(c, question, L)

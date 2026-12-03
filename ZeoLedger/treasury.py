@@ -500,10 +500,22 @@ def accrue_deposit(fd, on, user=None, manager=False):
     return amt
 
 
+def _company_today():
+    """v1.106.9 the company's day (its time zone)"""
+    try:
+        from AttendancePlus.engine import today
+        return today()
+    except Exception:   # noqa: BLE001
+        from django.utils.timezone import localdate
+        return localdate()
+
+
 @transaction.atomic
 def mature_deposit(fd, user=None, renew=False, manager=False):
     """at maturity the bank pays the principal and the interest: the accrued interest cleared, the rest to income"""
     must(fd.status == 'placed', 'Place the deposit first.')
+    must(fd.maturity <= _company_today(), f'The deposit matures on {fd.maturity:%d/%m/%Y}: it is matured on or after that day '
+         '(the bank pays then – the entry was dated a day still to come).')   # v1.106.9
     total = fd_interest(fd, fd.start, fd.maturity)
     rest = r2(total - fd.accrued)
     ls = [{'account': fd.journal.account, 'debit': r2(fd.principal + total), 'description': f'Fixed deposit {fd.reference} matured'},

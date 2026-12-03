@@ -35,7 +35,7 @@ def _emp_qs(c):
     qs = emp_master.objects.all()
     if c.branches is not None and not c.admin:
         qs = qs.filter(emp_branch_id__in=list(c.branches))
-    return qs
+    return _in_locs(qs) if not c.admin else qs   # v1.106.9 + locations
 
 
 def _users():
@@ -157,3 +157,6 @@ class UserEmployeeView(APIView):
                              'user': ujson(u) if u else None, 'employee': ejson(e), **{k: v for k, v in res.items() if k in ('password', 'slip', 'code')}},
                             status=201)
         return Response({'detail': tr('Unknown action.')}, status=400)
+
+
+from AccessControl.access import in_my_locations as _in_locs   # v1.106.9 location-level restriction on the branch-filtered employee lists

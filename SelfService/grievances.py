@@ -85,6 +85,17 @@ def submit(request, emp, data, files=()):
         raise ValidationError({'subject': tr('Give your complaint a short subject.')})
     if len(desc) < 10:
         raise ValidationError({'description': tr('Describe what happened (at least a sentence), so it can be looked into.')})
+    inc = data.get('incident_date') or None   # v1.106.9 (ESS check): a date in the future or not a date was saved as given
+    if inc:
+        from django.utils.dateparse import parse_date as _pd
+        try:
+            inc = _pd(str(inc)[:10])
+        except ValueError:
+            inc = None
+        if inc is None:
+            raise ValidationError({'incident_date': tr('Enter the date it happened as a date.')})
+        if inc > _zt_today():
+            raise ValidationError({'incident_date': tr('The date it happened cannot be in the future.')})
     anon = str(data.get('anonymous', '')).lower() in ('1', 'true', 'yes', 'on')
     conf = str(data.get('confidential', 'true')).lower() not in ('0', 'false', 'no', 'off')
     st = settings_for(cat)
@@ -94,7 +105,7 @@ def submit(request, emp, data, files=()):
     case = Grievance.objects.create(
         number=S.next_number(Grievance, 'GRV'), employee_id=0 if anon else emp.pk, branch_id=emp.emp_branch_id_id, category=cat,
         subject=subject[:200], description=desc, against=(data.get('against') or '')[:200],
-        incident_date=data.get('incident_date') or None, confidential=conf or anon, anonymous=anon, token_hash=token_hash(token) if anon else '',
+        incident_date=inc, confidential=conf or anon, anonymous=anon, token_hash=token_hash(token) if anon else '',
         assigned_user_ids=assigned, sla_days=st.sla_days, due_date=_zt_today() + timedelta(days=st.sla_days or 10))
     GrievanceMessage.objects.create(grievance=case, author_user_id=None if anon else request.user.pk, from_employee=True, event='submitted',
                                     text='Complaint submitted.' + (' (anonymous)' if anon else ''))

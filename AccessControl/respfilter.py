@@ -74,16 +74,35 @@ def _hide_employee(d, pm):
                 d.pop(k, None)
 
 
-def _walk_emp(data, pm):
+# v1.106.9 (rights test L1): what a login WITHOUT the employee right sees of a colleague's record (a manager's team members, the
+# employees they approve for). Before, the whole record came back – with the nested bank accounts, salary, payslips, documents and
+# family of every direct report, also of other branches. Own record: the self-service rules above, as before.
+DIRECTORY = {'id', 'emp_code', 'emp_first_name', 'emp_middle_name', 'emp_last_name', 'emp_gender', 'emp_company_email',
+             'emp_mobile_number_1', 'emp_profile_pic', 'emp_joined_date', 'emp_status', 'is_active', 'emp_branch_id', 'emp_dept_id',
+             'emp_desgntn_id', 'emp_ctgry_id', 'emp_reporting_manager', 'emp_reports_to', 'users', 'name', 'full_name', 'emp_name',
+             'branch_name', 'department_name', 'designation_name', 'emp_branch_name', 'emp_dept_name', 'emp_desgntn_name',
+             'reporting_manager_name', 'work_location'}
+
+
+def _directory_only(d):
+    for k in list(d.keys()):
+        if k not in DIRECTORY:
+            d.pop(k, None)
+
+
+def _walk_emp(data, pm, own_id=None):
     if isinstance(data, list):
         for x in data:
-            _walk_emp(x, pm)
+            _walk_emp(x, pm, own_id)
     elif isinstance(data, dict):
         if 'emp_code' in data and ('emp_first_name' in data or 'emp_branch_id' in data):
-            _hide_employee(data, pm)
+            if own_id is not None and str(data.get('id')) == str(own_id):
+                _hide_employee(data, pm)
+            else:
+                _directory_only(data)
         for k in ('results', 'data', 'rows'):
             if isinstance(data.get(k), (list, dict)):
-                _walk_emp(data[k], pm)
+                _walk_emp(data[k], pm, own_id)
 
 
 def _mask(data, bank, ident, salary, depth=0):
@@ -133,7 +152,7 @@ def apply(request, view, response):
         from EmpManagement.models import emp_master
         if view_model(view) is emp_master and 'view_emp_master' not in c.codes:
             from .ess_guard import policy_map
-            _walk_emp(data, policy_map())
+            _walk_emp(data, policy_map(), own_id=getattr(c.emp, 'id', None))
     except Exception:
         log.exception('hidden fields')
     try:

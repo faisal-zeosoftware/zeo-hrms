@@ -1343,7 +1343,13 @@ class ArchiveBatchView(Base):
         return Response({'batch': AR.batch_json(b), 'items': AR.items_json(b, request.query_params.get('model') or None,
                                                                          (request.query_params.get('q') or '').strip(), page)})
 
-    def post(self, request, pk, action):
+    def post(self, request, pk, action=None):
+
+        if action is None:   # v1.106.9 (sweep) this address without it gave a server error
+
+            from rest_framework.response import Response as _R405
+
+            return _R405({'detail': 'Method "POST" not allowed.'}, status=405)
         from UserManagement.models import company
         from . import archive as AR
         self.need_admin()

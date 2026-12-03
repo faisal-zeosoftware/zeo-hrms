@@ -237,6 +237,16 @@ class Builder:
                              'cr': amount if side == 'credit' else ZERO, 'emp': emp, 'dept': dept, 'branch': branch, 'cost': cost,
                              'level': level, 'group': group or label, 'bp': partner, 'tags': tags or {}})
 
+    def _native_books(self):
+        v = getattr(self, '_native', None)
+        if v is None:
+            try:
+                v = bool(zeo_books()) and self.st.connector not in ('odoo', 'zoho')
+            except Exception:   # noqa: BLE001
+                v = False
+            self._native = v
+        return v
+
     # -- rules
     def keeps(self, e):
         return e['cost'] or self.st.dims_on == 'all'
@@ -247,6 +257,8 @@ class Builder:
         dept = e['dept'] if keep and st.department_mode != 'none' else None
         emp = e['emp'] if keep and st.employee_mode != 'none' else None
         branch = e['branch'] if keep and st.branch_mode != 'none' else None
+        if branch is None and e.get('branch') and self._native_books():   # v1.106.9 (bulk test gap 15): ZEO Accounting keeps the branch on
+            branch = e['branch']   # every line (a branch's profit and loss showed no salary costs); no GL pattern or analytic is applied for it
         account = e['account']
         lvl = e['level']
         # GL patterns – branch, then department, then employee; a specific AccountMap row already chose the account for its level
@@ -1693,6 +1705,22 @@ def on_payroll_paid(run):
         return
     for _b in JournalBatch.objects.filter(source='payroll', source_id=str(run.pk), status='ready').values_list('pk', flat=True):
         transaction.on_commit(lambda pk=_b: _ledger_quiet(pk))
+    # v1.106.9 (bulk test gap 6): and the salary payments journal (Dr salaries payable / Cr bank or cash). Since 1.106.7 a paid run made only
+    # the payroll journal: salaries payable grew every month and the bank never showed the salaries.
+    if st.auto_build:
+        transaction.on_commit(lambda: _pay_journal_quiet(run))
+
+
+def _pay_journal_quiet(run):
+    try:
+        from PayrollPlus.pay_journal import on_run_paid
+        on_run_paid(run)
+    except ImportError:
+        return
+    except Exception:   # noqa: BLE001 – never stop the payment of the run
+        log.exception('salary payments journal for run %s', run.pk)
+    for _b in JournalBatch.objects.filter(source='payroll_pay', source_id__startswith=f'{run.pk}-', status='ready').values_list('pk', flat=True):
+        _ledger_quiet(_b)
 
 
 def on_payroll_status(run):
@@ -1771,9 +1799,13 @@ def month_end_provisions():
 
 
 # ------------------------------------------------------------------ permission groups
-ROLES = {'Accounting – manager': ('manage_accounting', 'post_accounting', 'view_accounting'),
-         'Accounting – accountant': ('post_accounting', 'view_accounting'),
-         'Accounting – viewer': ('view_accounting',)}
+# v1.106.9 (bulk test gap 23): these groups give the payroll journals (Settings › Accounting integration), not ZEO Accounting –
+# named "Accounting – manager / accountant / viewer" they stood next to the six ZEO Accounting roles as a second set
+ROLES = {'Payroll journals – manager': ('manage_accounting', 'post_accounting', 'view_accounting'),
+         'Payroll journals – accountant': ('post_accounting', 'view_accounting'),
+         'Payroll journals – viewer': ('view_accounting',)}
+OLD_ROLE_NAMES = {'Accounting – manager': 'Payroll journals – manager', 'Accounting – accountant': 'Payroll journals – accountant',
+                  'Accounting – viewer': 'Payroll journals – viewer'}
 
 
 def make_roles():
@@ -1784,6 +1816,9 @@ def make_roles():
         from django.contrib.contenttypes.management import create_contenttypes
         create_contenttypes(apps.get_app_config('ZeoAccounting'), verbosity=0)
         create_permissions(apps.get_app_config('ZeoAccounting'), verbosity=0)
+    for old, new in OLD_ROLE_NAMES.items():   # v1.106.9 renamed in place – the users keep their group
+        if not Group.objects.filter(name=new).exists():
+            Group.objects.filter(name=old).update(name=new)
     for name, codes in ROLES.items():
         g, _ = Group.objects.get_or_create(name=name)
         g.permissions.add(*Permission.objects.filter(content_type__app_label='ZeoAccounting', codename__in=codes))

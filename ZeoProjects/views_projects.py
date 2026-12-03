@@ -130,6 +130,8 @@ def project_row(p, prof=None, fin=None, milestones=None, light=True):
     }
 
 
+from .models import Milestone as _ZdMilestone, ChangeRequest as _ZdChangeRequest, ProjectRisk as _ZdProjectRisk, ProjectExpense as _ZdProjectExpense   # noqa: E402  v1.106.9 ZEO Developer
+
 class ProjectListView(Base):
     zeo_model_for = staticmethod(lambda kwargs: __import__('ProjectManagement.models', fromlist=['Project']).Project)   # v1.22.0 extra fields
     @guard
@@ -560,6 +562,8 @@ class TaskDetailView(Base):
 
 # ------------------------------------------------------------------ milestones, change requests, risks, expenses
 class MilestoneView(Base):
+    zeo_model = _ZdMilestone   # v1.106.9 ZEO Developer: scripts create / change it through this screen
+    zeo_parent = 'project_id'   # v1.106.9 ZEO Developer: scripts create / change it through this screen
     @guard
     def post(self, request, pk):
         p = project_for(request, pk)
@@ -575,6 +579,7 @@ class MilestoneView(Base):
 
 
 class MilestoneDetailView(Base):
+    zeo_model = _ZdMilestone   # v1.106.9 ZEO Developer: scripts create / change it through this screen
     @guard
     def patch(self, request, pk):
         m = get_or_404(Milestone, pk)
@@ -642,6 +647,8 @@ class MilestoneStatusView(Base):
 
 
 class ChangeRequestView(Base):
+    zeo_model = _ZdChangeRequest   # v1.106.9 ZEO Developer: scripts create / change it through this screen
+    zeo_parent = 'project_id'   # v1.106.9 ZEO Developer: scripts create / change it through this screen
     @guard
     def post(self, request, pk):
         p = project_for(request, pk)
@@ -677,6 +684,8 @@ class ChangeRequestDecideView(Base):
 
 
 class RiskView(Base):
+    zeo_model = _ZdProjectRisk   # v1.106.9 ZEO Developer: scripts create / change it through this screen
+    zeo_parent = 'project_id'   # v1.106.9 ZEO Developer: scripts create / change it through this screen
     @guard
     def post(self, request, pk):
         p = project_for(request, pk)
@@ -693,6 +702,7 @@ class RiskView(Base):
 
 
 class RiskDetailView(Base):
+    zeo_model = _ZdProjectRisk   # v1.106.9 ZEO Developer: scripts create / change it through this screen
     @guard
     def patch(self, request, pk):
         r = get_or_404(ProjectRisk, pk)
@@ -723,6 +733,8 @@ class RiskDetailView(Base):
 
 
 class ExpenseView(Base):
+    zeo_model = _ZdProjectExpense   # v1.106.9 ZEO Developer: scripts create / change it through this screen
+    zeo_parent = 'project_id'   # v1.106.9 ZEO Developer: scripts create / change it through this screen
     @guard
     def post(self, request, pk):
         p = project_for(request, pk)

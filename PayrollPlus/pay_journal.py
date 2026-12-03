@@ -103,6 +103,13 @@ def _build(run, lines, jdate, ref, undo=False, user=None, label=''):
         hooks_fire('journal.ready', bt) if bt.status == 'ready' else None
     except Exception:
         pass
+    try:   # v1.106.9 (bulk test gap 6): with ZEO Accounting the salary payment is entered in the books at once, like the payroll journal
+        from django.db import transaction as _tx
+        from ZeoAccounting import services as _AS
+        if bt.status == 'ready' and _AS.zeo_books() and _AS.settings().connector not in ('odoo', 'zoho'):
+            _tx.on_commit(lambda pk=bt.pk: _AS._ledger_quiet(pk, user))
+    except Exception:
+        pass
     return bt
 
 

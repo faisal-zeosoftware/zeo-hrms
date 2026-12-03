@@ -298,15 +298,29 @@ def create_workflow_and_default_level(sender, instance, created, **kwargs):
     if not created:
         return
 
-    # 1. Create Workflow
+    if AssetApprovalWorkflow.objects.filter(asset_type=instance).exists():
+        return
+    # 1. Create Workflow – v1.106.10 (ESS check): it was always 'no_approval', so every asset request was approved the moment it was
+    #    sent, by nobody, while the employee read "sent for approval" (general and document requests were fixed in 1.73.1 / 1.88.0).
+    #    Now the reporting manager approves, or "No approval" in a company that chose no approval by default – as for the other types.
     workflow = AssetApprovalWorkflow.objects.create(
         asset_type=instance,
-        approval_type='no_approval'
+        approval_type=__import__('ZeoAdmin.approval_defaults', fromlist=['x']).new_kind()
     )
 
-    # 2. FIX: handle ManyToMany correctly
-    if instance.branch.exists():
-        workflow.branch.set(instance.branch.all())   # ✅ FIXED
+    # 2. the type's branches – v1.106.10: they are saved after the type (the API sets them after this signal), so the chain had none;
+    #    taken when the save is committed, every branch when the type names none
+    def _branches(wid=workflow.pk, tid=instance.pk):
+        try:
+            from OrganisationManager.models import brnch_mstr
+            t = AssetType.objects.filter(pk=tid).first()
+            w = AssetApprovalWorkflow.objects.filter(pk=wid).first()
+            if t is not None and w is not None and not w.branch.exists():
+                w.branch.set(list(t.branch.all()) or list(brnch_mstr.objects.all()))
+        except Exception:   # noqa: BLE001
+            pass
+    from django.db import transaction as _tx
+    _tx.on_commit(_branches)
 
     # 3. Create Default Level
     AssetApprovalLevel.objects.create(
@@ -486,13 +500,26 @@ PAYROLL_CODES = PAYROLL_CODES + [c for c in PAYROLL_CODES_1_67_24 if c not in PA
 #   python manage.py payroll_manager_rights --apply
 PAYROLL_CODES_1_73_2 = ['validate_exitsettlement', 'pay_exitsettlement']
 PAYROLL_CODES = PAYROLL_CODES + [c for c in PAYROLL_CODES_1_73_2 if c not in PAYROLL_CODES]
+# v1.106.9 (bulk test gap 17): the Payroll Manager saw 0 employees and 0 leave requests – the salary, WPS and leave-salary screens
+# list employees. Read-only rights on the employee, the bank details and leave (no change rights).
+PAYROLL_CODES_1_106_9 = ['view_emp_master', 'view_employeebankdetail', 'view_bankextra', 'view_emp_leave_balance',
+                         'view_employee_leave_request', 'view_attendance', 'view_holiday', 'view_holiday_calendar', 'view_assign_holiday']
+PAYROLL_CODES = PAYROLL_CODES + [c for c in PAYROLL_CODES_1_106_9 if c not in PAYROLL_CODES]
+HR_MANAGER_EXCLUDED_APPS = (   # v1.106.9 the apps the standard "HR Manager" group no longer opens (their own role groups do)
+    'ZeoLedger', 'ZeoSales', 'ZeoPurchase', 'ZeoInventory', 'ZeoMasters', 'ZeoPOS', 'ZeoMfg', 'ZeoGarage', 'ZeoJobCost',
+    'ZeoProperty', 'ZeoMaintenance', 'ZeoCRM', 'ZeoProjects', 'ZeoHSE',
+    'ZeoCloud', 'ZeoDeveloper', 'ZeoLicence', 'ZeoGroup', 'oauth2_provider', 'django_celery_beat', 'admin', 'authtoken',
+    'sessions', 'sites', 'contenttypes', 'permissions')
 @receiver(post_migrate)
 def create_default_groups(sender, **kwargs):
     hr_group, _ = Group.objects.get_or_create(name="HR Manager")
+    # v1.106.9 (bulk test gap 3): "HR Manager" held every right of every app (5,613) – an HR manager read and posted in
+    # Accounting, Sales, Purchase, Inventory, POS … It keeps every HR, payroll and shared right; the business apps and the
+    # platform's own administration are given by their own role groups ("Company administrators" still has everything).
     hr_group.permissions.set(
     Permission.objects.exclude(
         codename__in=SETTINGS_CODES
-    )
+    ).exclude(content_type__app_label__in=HR_MANAGER_EXCLUDED_APPS)
 )
     
     payroll_group, _ = Group.objects.get_or_create(name="Payroll Manager")

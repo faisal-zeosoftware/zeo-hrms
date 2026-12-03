@@ -492,7 +492,10 @@ def cost_of_sale(job, user=None):
 
 
 def a_units(o, request, f):
-    n, cost = run(lambda: allocate_units(o, f.s('basis') or 'area'))
+    basis = (f.s('basis') or 'area').strip().lower()
+    if basis not in ('area', 'value', 'equal'):   # v1.106.8 fix (field check): free text was saved as the basis ("A text is longer …")
+        raise AppError('Basis: area, value or equal.', 'basis')
+    n, cost = run(lambda: allocate_units(o, basis))
     return {'message': f'Job cost {money(cost)} spread over {n} unit(s).'}
 
 
@@ -562,7 +565,7 @@ app.regs['job'].links = dict(app.regs['job'].links or {}, lease_id='property.lea
 app.regs['job'].children = tuple(app.regs['job'].children) + (('Crews', 'crew', 'job'), ('Site sheets', 'sitesheet', 'job'), ('Unit costs', 'unitalloc', 'job'))
 app.regs['job'].actions += [
     Act('units', 'Job cost to units', a_units, lambda o, r: bool(o.property_building_id or o.property_unit_id) and app.any(r, *ACC),
-        fields=(('basis', 'Basis: area, value or equal', 'text', False),), shown=lambda r: on('unit_costing')),
+        fields=(('basis', 'Basis', (('area', 'Area'), ('value', 'Sale value'), ('equal', 'Equally')), False),), shown=lambda r: on('unit_costing')),   # v1.106.8 fix: a pick list
     Act('cos', 'Cost of sale of handed-over units', a_cos, lambda o, r: o.unit_allocations.exists() and app.any(r, *ACC), shown=lambda r: on('unit_costing'),
         confirm='Dr cost of properties sold, Cr property under development – the allocated cost of each sold unit handed over.'),
     Act('landlord', 'Settle landlord works', a_landlord, lambda o, r: bool(o.landlord_mode) and app.any(r, *ACC), shown=lambda r: on('landlord_works'),

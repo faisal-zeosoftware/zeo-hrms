@@ -104,7 +104,9 @@ class HoldsView(_B):
 
 
 class HoldView(_B):
-    def post(self, request, pk, action):
+    def post(self, request, pk=None, action=None):
+        if pk is None or action is None:   # v1.106.9 (sweep) a POST to the record without an action gave a server error
+            return Response({'detail': 'Method "POST" not allowed.'}, status=405)
         self.need(RUN_WRITE, 'You do not have the right to hold salaries.')
         from .models import SalaryHold
         h = SalaryHold.objects.filter(pk=pk).first()
@@ -149,7 +151,9 @@ class LocksView(_B):
 
 
 class LockView(_B):
-    def post(self, request, pk, action):
+    def post(self, request, pk=None, action=None):
+        if pk is None or action is None:   # v1.106.9 (sweep) a POST to the record without an action gave a server error
+            return Response({'detail': 'Method "POST" not allowed.'}, status=405)
         from .models import PeriodLock
         lk = PeriodLock.objects.filter(pk=pk).first()
         if lk is None or action != 'unlock':
@@ -207,7 +211,9 @@ class RevisionSalaryView(_B):
 
 
 class RevisionView(_B):
-    def post(self, request, pk, action):
+    def post(self, request, pk=None, action=None):
+        if pk is None or action is None:   # v1.106.9 (sweep) a POST to the record without an action gave a server error
+            return Response({'detail': 'Method "POST" not allowed.'}, status=405)
         from .models import SalaryRevisionRequest
         r = SalaryRevisionRequest.objects.filter(pk=pk).first()
         if r is None:
@@ -254,7 +260,9 @@ class RehireView(_B):
         rows = [r for r in PC.leavers() if self.branch_ok(r['branch_id'])]
         return Response({'rows': rows, 'can_edit': self.can(EMP_WRITE)})
 
-    def post(self, request, pk):
+    def post(self, request, pk=None):
+        if pk is None:   # v1.106.9 (sweep) a POST without the employee gave a server error
+            return Response({'detail': 'Method "POST" not allowed.'}, status=405)
         self.need(EMP_WRITE, 'You do not have the right to re-hire employees.')
         eid = self.emp_or_403(pk)
         e = M('EmpManagement', 'emp_master').objects.filter(pk=eid).first()

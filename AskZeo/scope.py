@@ -90,3 +90,36 @@ def find_employee(c, text):
     if len(best) > 1 and best[0][0] == best[1][0]:
         return None   # two people with that name – ask for the code
     return best[0][1]
+
+
+# v1.106.9 (Ask ZEO check) – a question about somebody the user may not see (or who does not exist) is not answered with the user's own record
+_NOT_NAMES = set(('me my myself mine i you us our the this that last next previous current month year week today tomorrow yesterday all every each '
+                  'everyone employees employee staff company branch department leave payroll payslip salary gratuity settlement certificate letter '
+                  'january february march april may june july august september october november december jan feb mar apr jun jul aug sep sept oct nov dec '
+                  'a an it them him her his').split())
+
+
+def named_other(c, question, cq=None):
+    """The person the question names ("… of E0002", "… for Laith") when he / she is not the user and is not among the employees the
+    user may see; '' when the question names nobody else or the person was found."""
+    import re
+    from .words import canon
+    cq = cq or canon(question)
+    code = re.search(r'\b([a-z]{1,6}-?\d{2,6})\b', cq)
+    name = None
+    for m in re.finditer(r'\b(?:of|for|about)\s+([A-Za-z][\w\-]{2,})(?:\s+([A-Z][\w\-]{2,}))?', question or ''):
+        w = m.group(1).lower()
+        if w in _NOT_NAMES or (m.group(1)[0].islower() and not code):
+            continue
+        name = ' '.join(x for x in m.groups() if x)
+        break
+    ref = code.group(1).upper() if code else name
+    if not ref:
+        return ''
+    if c.emp is not None:
+        own = ' '.join(x for x in (c.emp.emp_first_name, c.emp.emp_last_name) if x).lower()
+        if ref.lower() == (c.emp.emp_code or '').lower() or (own and ref.lower() in own):
+            return ''
+    if find_employee(c, question) is not None:
+        return ''
+    return ref

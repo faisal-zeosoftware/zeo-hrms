@@ -153,7 +153,13 @@ class AIChangeView(V1):
             return self.bad('Not found.', 404)
         return Response(change_json(ch))
 
-    def post(self, request, pk, action):
+    def post(self, request, pk, action=None):
+
+        if action is None:   # v1.106.9 (sweep) this address without it gave a server error
+
+            from rest_framework.response import Response as _R405
+
+            return _R405({'detail': 'Method "POST" not allowed.'}, status=405)
         ch = self._one(pk)
         if ch is None or action != 'withdraw':
             return self.bad('Not found.', 404)

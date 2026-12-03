@@ -82,7 +82,13 @@ class WallCommentView(Base):
         N.notify_celebrant(item, request.user, body)
         return Response(N.comment_json(c, request.user), status=status.HTTP_201_CREATED)
 
-    def delete(self, request, pk):
+    def delete(self, request, pk=None):
+
+        if pk is None:   # v1.106.9 (sweep) this address without it gave a server error
+
+            from rest_framework.response import Response as _R405
+
+            return _R405({'detail': 'Method "DELETE" not allowed.'}, status=405)
         c = WallComment.objects.filter(pk=pk).first()
         if c is None:
             return bad('Comment not found.', status.HTTP_404_NOT_FOUND)

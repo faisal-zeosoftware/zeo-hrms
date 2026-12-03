@@ -429,7 +429,10 @@ class Zoho(Base):
              'sales_quotation': ('estimates', 'estimate', 'customer'), 'sales_invoice': ('invoices', 'invoice', 'customer'),
              'sales_summary': ('invoices', 'invoice', 'customer'), 'credit_note': ('creditnotes', 'creditnote', 'customer'),
              'purchase_bill': ('bills', 'bill', 'vendor'), 'purchase_debit': ('vendorcredits', 'vendor_credit', 'vendor')}
-    CONFIRM = {'purchaseorders': 'open', 'salesorders': 'confirmed', 'invoices': 'sent', 'estimates': 'sent', 'bills': 'open', 'creditnotes': 'open', 'vendorcredits': 'open'}
+    # v1.106.9 a Zoho sales order is confirmed with POST /salesorders/<id>/status/open (there is no status/confirmed: the call failed quietly
+    # and the order stayed a draft in Zoho)
+    CONFIRM = {'purchaseorders': 'open', 'salesorders': 'open', 'invoices': 'sent', 'estimates': 'sent', 'bills': 'open', 'creditnotes': 'open', 'vendorcredits': 'open'}
+    LISTKEY = {'vendorcredits': 'vendor_credits'}   # v1.106.9 the list key Zoho answers with (the duplicate check read 'vendorcredits')
 
     def __init__(self, conn):
         super().__init__(conn)
@@ -567,7 +570,7 @@ class Zoho(Base):
             j = d.get('journal') or {}
             return j.get('journal_id'), j.get('entry_number', '')
         coll, one, who = self.PATHS[t]
-        have = self.req('GET', f'/{coll}', params={'reference_number': self.ref(doc)}).get(coll) or []
+        have = self.req('GET', f'/{coll}', params={'reference_number': self.ref(doc)}).get(self.LISTKEY.get(coll, coll)) or []
         if have:
             return have[0].get(f'{one}_id'), have[0].get(f'{one}_number') or have[0].get('bill_number') or ''
         p = doc.get('partner')
@@ -743,6 +746,14 @@ class BusinessCentral(Base):
             have = self.find(coll, f"{refk} eq '{self.q(doc['number'][:35])}'")
             if have:
                 return have['id'], have.get('number', '')
+        elif link is not None and link.external_id:   # v1.106.9 purchase orders have no reference field in API v2.0: sent again, the
+            try:                                       # order made the first time is found by its id (before, a second order was made)
+                have = self.req('GET', f'{coll}({link.external_id})')
+                if have and have.get('id'):
+                    return have['id'], have.get('number', '')
+            except ConnectorError as e:
+                if '404' not in e.message:
+                    raise
         if not p and t == 'purchase_request':
             p = {'ref': 'request-vendor', 'name': self.opt.get('request_vendor') or 'To be chosen', 'number': ''}
         body = {f'{who}Number': self.party(p, who)}
@@ -849,10 +860,29 @@ class Sage300(Base):
         try:
             self.req('GET', f"IC/ICItems('{num}')")
         except ConnectorError as e:
-            if '404' in e.message:
-                raise ConnectorError(f"Sage 300 has no item {num} – add it in Sage 300 or map it in Integrations › Mapping.", retry=False)
-            raise
+            if '404' not in e.message:
+                raise
+            if not self.opt.get('create_items'):
+                raise ConnectorError(f"Sage 300 has no item {num} – add it in Sage 300, map it in Integrations › Mapping, or turn on "
+                                     f"\"Create missing items\" for this connection.", retry=False)
+            self.make_item(it, num)
         return self.remember('item', it['ref'], num, it['name'])
+
+    def make_item(self, it, num):
+        """v1.106.9 option create_items: a ZEO item that Sage 300 does not have is added to IC Items (category, account set, unit and
+        structure from the connection's options – Sage 300 refuses an item without them)"""
+        need = [k for k in ('item_category', 'item_account_set') if not self.opt.get(k)]
+        if need:
+            raise ConnectorError('Sage 300: to create items, set the item category and account set of this connection '
+                                 '(Settings › Integrations › the connection).', retry=False)
+        unit = (self.opt.get('item_unit') or it.get('unit') or 'EA')[:10]
+        body = {'ItemNumber': num[:24], 'Description': (it.get('name') or num)[:60], 'Category': self.opt['item_category'],
+                'AccountSetCode': self.opt['item_account_set'], 'StockingUnitOfMeasure': unit, 'DefaultPriceListCode': self.opt.get('item_price_list') or '',
+                'UnitsOfMeasure': [{'UnitOfMeasure': unit, 'ConversionFactor': 1}]}
+        if self.opt.get('item_structure'):
+            body['StructureCode'] = self.opt['item_structure']
+        body = {k: v for k, v in body.items() if v != ''}
+        self.req('POST', 'IC/ICItems', body)
 
     def push(self, doc, link, rule):
         t = doc['type']

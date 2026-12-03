@@ -115,6 +115,12 @@ def store_check(o, request, old):
         raise AppError('Enter the store code.', 'code')
     if o.warehouse_id is None:
         raise AppError('Choose the warehouse the store sells from (Inventory).', 'warehouse')
+    if old is None and o.branch_id and (o.emirate or 'DU') == 'DU':   # v1.106.9 (bulk test gap 4): a new store takes its branch's emirate
+        try:
+            from ZeoLedger.services import branch_emirate
+            o.emirate = branch_emirate(o.branch_id) or o.emirate or 'DU'
+        except Exception:
+            pass
 
 
 def store_extra(o, request):
@@ -396,12 +402,21 @@ def a_rq_send(o, request, f):
     st = o.store
     if not st.warehouse_id:
         raise AppError(f'{st} has no warehouse.')
+    if not o.lines:
+        raise AppError('Add the items to request first.', 'lines')
     try:
+        from django.db import transaction as _tx
+        from django.utils import timezone as _tz
         from ZeoInventory.models import Requisition, RequisitionLine
-        rq = Requisition.objects.create(number=f'{o.number}', **({'warehouse_id': st.warehouse_id} if hasattr(Requisition, 'warehouse') else {}),
-                                        **({'note': f'POS replenishment {st}'} if hasattr(Requisition, 'note') else {}))
-        for x in o.lines:
-            RequisitionLine.objects.create(requisition=rq, product_id=x['product'], qty=Decimal(str(x['qty'])), note=f'{st.code}')
+        # v1.106.10 fix (field check): every "Send to Inventory" failed – the requisition's date and "for" were left empty
+        # ("null value in column date"); a failing line also left a half-made requisition behind (now one transaction)
+        with _tx.atomic():
+            rq = Requisition.objects.create(number=f'{o.number}'[:20], date=_tz.localdate(), warehouse_id=st.warehouse_id,
+                                            charge_to=f'POS replenishment {st}'[:120], requested_by=request.user,
+                                            branch_id=getattr(st, 'branch_id', None) or getattr(st.warehouse, 'branch_id', None),
+                                            note=f'POS replenishment {st}')
+            for x in o.lines:
+                RequisitionLine.objects.create(requisition=rq, product_id=x['product'], qty=Decimal(str(x['qty'])), note=f'{st.code}')
         o.inventory_ref = rq.number or str(rq.pk)
     except Exception as e:   # noqa: BLE001
         raise AppError(f'Inventory did not take the request: {e}')

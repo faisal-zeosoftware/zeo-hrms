@@ -205,6 +205,19 @@ class Spec:
                 return False
         return True
 
+    def db_filter(self, qs):
+        """v1.106.9 the `where` of the spec as a database filter. A test of the record (a callable, v1.105.2) is not a field: it is
+        applied through its `q` (a Q made when the query runs) when it has one, and is left to matches() otherwise – before, the callable
+        went into .filter() and API v1 /erp/property.bill/ and "Send the earlier ones" of Property bills ended in a server error."""
+        for k, v in self.where.items():
+            if callable(v):
+                qf = getattr(v, 'q', None)
+                if qf is not None:
+                    qs = qs.filter(qf())
+                continue
+            qs = qs.filter(**({f'{k}__in': v} if isinstance(v, (list, tuple, set)) else {k: v}))
+        return qs
+
     def state_of(self, obj):
         return str(getattr(obj, self.status, '') or '') if self.status else ''
 
@@ -317,6 +330,19 @@ def _mfg_lines(o):
     return [line(prod=m.component, qty=m.planned, description=m.note) for m in o.materials.select_related('component', 'component__tax')]
 
 
+def _bill_dated(b):
+    """a Property invoice goes out on its invoice date (v1.105.2)"""
+    return not b.invoice_date or b.invoice_date <= _today()
+
+
+def _bill_dated_q():
+    from django.db.models import Q
+    return Q(invoice_date__isnull=True) | Q(invoice_date__lte=_today())
+
+
+_bill_dated.q = _bill_dated_q   # v1.106.9 the same test as a database filter (Spec.db_filter)
+
+
 def _crm_partner(q):
     acc = _get(q, 'account')
     p = _get(acc, 'partner') if acc is not None else None
@@ -379,7 +405,10 @@ SPECS = [
     Spec('accounting.document', 'accounting', 'Invoice / bill (Accounting)', 'ZeoLedger.Document', 'sales_invoice', partner='partner',
          lines=rel_lines('lines', tax='tax', more={'account': 'account.code'}), default='posted',
          typer=lambda d: {'invoice': 'sales_invoice', 'credit': 'credit_note', 'bill': 'purchase_bill', 'debit': 'purchase_debit'}.get(d.kind, 'sales_invoice'),
-         fields={'kind': 'kind', 'due_date': 'due_date', 'supplier_ref': 'supplier_ref', 'reference': 'reference', 'balance': 'balance', 'trn': 'bill_to_trn'}),
+         fields={'kind': 'kind', 'due_date': 'due_date', 'supplier_ref': 'supplier_ref', 'reference': 'reference', 'balance': 'balance', 'trn': 'bill_to_trn'},
+         # v1.106.9 hand-off: paid (or partly paid) in the other system shows on the ZEO invoice / bill, so open items, ageing and the
+         # dashboard do not chase it (before: the status was read back but the document stayed "Posted" with its full balance)
+         apply={'paid': lambda d, x: _ledger_paid(d, True), 'part_paid': lambda d, x: _ledger_paid(d, False)}),
     Spec('accounting.payment', 'accounting', 'Receipt / payment', 'ZeoLedger.Payment', 'payment', partner='partner', role='partner', totals=(None, None, 'amount'),
          default='posted', typer=lambda p: 'customer_payment' if p.kind == 'receipt' else ('supplier_payment' if p.kind == 'payment' else 'transfer'),
          fields={'kind': 'kind', 'method': 'method', 'journal': 'journal.code', 'reference': 'reference', 'cheque_no': 'cheque_no', 'cheque_date': 'cheque_date'}),
@@ -410,7 +439,7 @@ SPECS = [
          totals=('amount', 'vat', 'total'), currency=None, default='issued', typer=lambda b: 'credit_note' if b.is_credit else 'sales_invoice',
          apply={'paid': lambda b, d: _set_paid(b, status='paid')}, fields={'unit': 'unit', 'lease': 'lease.number', 'due_date': 'due_date', 'charge': 'charge',
                                                                            'trn': 'party.trn', 'emirate': 'emirate', 'supply_date': 'period_from'},
-         where={'vat_treatment': ('SR', 'ZR', 'EX'), '_dated': lambda b: not b.invoice_date or b.invoice_date <= _today()}),   # v1.105.2 supplies only: a security deposit or a government fee is not an e-invoice
+         where={'vat_treatment': ('SR', 'ZR', 'EX'), '_dated': _bill_dated}),   # v1.105.2 supplies only: a security deposit or a government fee is not an e-invoice
     # ---------------------------------------------------------------- Maintenance, Assets
     Spec('maintenance.workorder', 'maintenance', 'Work order', 'ZeoMaintenance.WorkOrder', 'work_order', date='created_at', partner='vendor', role='supplier', totals=(None, None, 'estimate'),
          currency=None, default='assigned', lock_states=('done', 'closed'), apply={'done': 'done', 'cancelled': 'cancelled'},
@@ -444,6 +473,17 @@ BY_KEY = {s.key: s for s in SPECS}
 def by_model(model):
     lbl = model._meta.label
     return [s for s in SPECS if s.model_label == lbl]
+
+
+def _ledger_paid(doc, full):
+    """v1.106.9 an Accounting invoice / bill handed off and paid in the other system: Paid (balance 0) or Partly paid.
+    Only an open document changes; the receipt itself stays in the other system (its history says where it was paid)."""
+    if doc.status not in ('posted', 'part_paid'):
+        return
+    if full:
+        type(doc).objects.filter(pk=doc.pk).update(status='paid', balance=0)
+    elif doc.status == 'posted':
+        type(doc).objects.filter(pk=doc.pk).update(status='part_paid')
 
 
 def _set_paid(obj, status=None):

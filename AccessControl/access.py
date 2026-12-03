@@ -158,6 +158,69 @@ def request_schema(request):
     return s if s and s != 'public' else None
 
 
+# v1.106.9 rights cache: (schema, user id) → (read at, version, tenant superuser, codes, qualified codes)
+import time
+import threading as _thr
+_RIGHTS = {}
+_RIGHTS_VERSION = [0]
+_RIGHTS_TTL = 60.0
+_RIGHTS_LOCK = _thr.Lock()
+
+
+def _shared_version():
+    """the rights version shared by every server process (the Django cache – Redis in production)"""
+    try:
+        from django.core.cache import cache
+        return cache.get('zeo:rights_version') or 0
+    except Exception:   # noqa: BLE001
+        return 0
+
+
+def _rights_cached(schema, uid):
+    if not uid:
+        return None
+    v = _RIGHTS.get((schema, uid))
+    if v is None or time.monotonic() - v[0] > _RIGHTS_TTL:
+        return None
+    _RIGHTS_VERSION[0] = _shared_version()
+    if v[1] != _RIGHTS_VERSION[0]:
+        return None
+    return v[2], set(v[3]), set(v[4])
+
+
+def forget_rights(*_a, **_k):
+    """any change to groups, permissions or a user's groups: every cached right is read again"""
+    with _RIGHTS_LOCK:
+        _RIGHTS.clear()
+        try:
+            from django.core.cache import cache
+            try:
+                _RIGHTS_VERSION[0] = cache.incr('zeo:rights_version')
+            except ValueError:   # not set yet
+                cache.set('zeo:rights_version', 1, None)
+                _RIGHTS_VERSION[0] = 1
+        except Exception:   # noqa: BLE001
+            _RIGHTS_VERSION[0] += 1
+
+
+def _connect_rights_signals():
+    from django.db.models.signals import m2m_changed, post_save, post_delete
+    from django.contrib.auth.models import Group, Permission
+    try:
+        from tenant_users.tenants.models import UserTenantPermissions as _UTP
+        m2m_changed.connect(forget_rights, sender=_UTP.groups.through, dispatch_uid='zeo_rights_utp_groups')
+        post_save.connect(forget_rights, sender=_UTP, dispatch_uid='zeo_rights_utp_save')
+        post_delete.connect(forget_rights, sender=_UTP, dispatch_uid='zeo_rights_utp_del')
+        if hasattr(_UTP, 'user_permissions'):
+            m2m_changed.connect(forget_rights, sender=_UTP.user_permissions.through, dispatch_uid='zeo_rights_utp_perms')
+    except Exception:   # noqa: BLE001
+        pass
+    m2m_changed.connect(forget_rights, sender=Group.permissions.through, dispatch_uid='zeo_rights_group_perms')
+    for m in (Group, Permission):
+        post_save.connect(forget_rights, sender=m, dispatch_uid=f'zeo_rights_save_{m.__name__}')
+        post_delete.connect(forget_rights, sender=m, dispatch_uid=f'zeo_rights_del_{m.__name__}')
+
+
 class Ctx:
     """Per-request facts about the user (computed once)."""
 
@@ -181,13 +244,27 @@ class Ctx:
         self.admin = bool(u.is_superuser)
         self.codes = set()
         self.qcodes = set()   # v1.105.1 the same rights with their app ('ZeoSales.view_order'): Sales and Purchase both have an "order"
-        utp = UserTenantPermissions.objects.filter(profile=u).prefetch_related('groups__permissions__content_type').first() if self.tenant_schema != 'public' else None
-        if utp:
-            self.admin = self.admin or bool(utp.is_superuser)
-            for g in utp.groups.all():
-                for p in g.permissions.all():
-                    self.codes.add(p.codename)
-                    self.qcodes.add(f'{p.content_type.app_label}.{p.codename}')
+        # v1.106.9 the rights of a user in a company are read once a minute, not on every request (a company administrator has some
+        # 5,000 permission codes: about 0.2 s of every API call); any change to groups, their permissions or a user's groups clears it
+        hit = _rights_cached(self.tenant_schema, getattr(u, 'pk', None)) if self.tenant_schema != 'public' else None
+        if hit is not None:
+            su, self.codes, self.qcodes = hit
+            self.admin = self.admin or su
+        else:
+            utp = UserTenantPermissions.objects.filter(profile=u).first() if self.tenant_schema != 'public' else None
+            if utp:
+                self.admin = self.admin or bool(utp.is_superuser)
+                # v1.106.10 (merged from the 1.106.9 sweep) the codes read as values in one query – building every group, right and content
+                # type as objects took most of the time of a call for a login with many roles
+                from django.contrib.auth.models import Permission
+                gids = list(utp.groups.values_list('id', flat=True))
+                if gids:
+                    for code, label in Permission.objects.filter(group__id__in=gids).values_list('codename', 'content_type__app_label').distinct():
+                        self.codes.add(code)
+                        self.qcodes.add(f'{label}.{code}')
+            if self.tenant_schema != 'public' and getattr(u, 'pk', None):
+                _RIGHTS[(self.tenant_schema, u.pk)] = (time.monotonic(), _shared_version(), bool(utp and utp.is_superuser), frozenset(self.codes), frozenset(self.qcodes))
+                self.codes, self.qcodes = set(self.codes), set(self.qcodes)
         self.emp = Emp.objects.filter(users=u).first() if self.tenant_schema != 'public' else None
         self.backoffice = self.admin or bool(self.codes)
         self.branches = None
@@ -266,7 +343,11 @@ def _values(v):
 def _data(request):
     d = request.data
     try:
-        return d.dict() if hasattr(d, 'dict') else (d if isinstance(d, dict) else {})
+        if hasattr(d, 'lists'):
+            # v1.106.9 (rights test H6): form-data keeps every value of a repeated key. QueryDict.dict() kept only the LAST one, so
+            # "branch=<other>&branch=<own>" passed the branch check while the serializer saved both branches (many-to-many fields).
+            return {k: (v if len(v) > 1 else (v[0] if v else None)) for k, v in d.lists()}
+        return d if isinstance(d, dict) else {}
     except Exception:
         return {}
 
@@ -307,7 +388,7 @@ class ZeoAccess(permissions.BasePermission):
         if model is User and request.method not in permissions.SAFE_METHODS and not user.is_superuser:
             # nobody but a superuser can hand out superuser / staff rights or companies they do not administer
             data = _data(request)
-            if any(str(data.get(k)).lower() in ('true', '1') for k in ('is_superuser', 'is_staff')):
+            if any(str(v).lower() in ('true', '1', 'on', 'yes') for k in ('is_superuser', 'is_staff') for v in _values(data.get(k))):   # v1.106.9 every value of a repeated key
                 self.message = tr('Only a system administrator can grant administrator rights.')
                 return False
             if 'tenants' in data:
@@ -545,7 +626,10 @@ def _branch_or_mine(qs, model, branches, user):
 
 def scope_queryset(request, view, qs):
     """Rows the user may see (rights and branches) – v1.62.0 ui: then narrowed to the branches ticked in the top bar."""
-    return active_only(request, view, narrow_to_pick(request, _scope_queryset(request, view, qs)))
+    qs = active_only(request, view, narrow_to_pick(request, _scope_queryset(request, view, qs)))
+    if getattr(qs, 'model', None) is not None and qs.model._meta.label == 'EmpManagement.emp_master':
+        qs = in_my_locations(qs, request=request)   # v1.106.9 employee lists built on this (org chart, directories) + locations
+    return qs
 
 
 # v1.62.1: inactive masters are left out of lists used for new choices (drop-downs); their own register screens send
@@ -718,6 +802,31 @@ def allowed_branches(request):
     if not request_schema(request):
         return None if user.is_superuser else []
     return ctx(request).branches
+
+
+def in_my_locations(qs, path='', request=None):
+    """v1.106.9 (rights test, location sweep): narrow an employee queryset – or rows linked to an employee through `path` – to the
+    locations of the requesting user (Settings › Organisation › location-level control with "users see only their locations",
+    plus the header switcher). No-op when control is off, for administrators and for users without a location.
+
+    The screens with their own employee lists filtered by branch only (emp_branch_id__in=c.branches): a user of location A1 saw the
+    payroll workspace, attendance days, leave balances, kiosk PINs … of every location of the branch."""
+    try:
+        from OrgStructure import location as LOC
+        if not LOC.enabled():
+            return qs
+        if request is None:
+            request = LOC.current_request()
+        if request is None:
+            return qs
+        locs = LOC.effective_locations(request)
+        if locs is None:
+            return qs
+        key = f'{path}__in' if path else 'id__in'
+        return qs.filter(**{key: LOC.loc_emp_ids(locs)})
+    except Exception:
+        logger.exception('location narrowing')
+        return qs
 
 
 def emp_ids_in_branches(branches):

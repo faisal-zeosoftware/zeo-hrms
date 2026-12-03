@@ -15,6 +15,8 @@ import re
 
 from django.apps import apps as django_apps
 
+from zeo.tz import today as _zt_today   # v1.106.9 the company's day, not the server's UTC day
+
 from Translations.i18n import tr
 
 from . import apicall
@@ -64,7 +66,8 @@ def kit_apps():
 def _active(key):
     try:
         from ZeoApps.services import is_active
-        return bool(is_active(key))
+        # v1.106.9 (Ask ZEO check): HR operations is part of HR (key 'hrms') – is_active('hr') logged a KeyError on every "What is waiting for me?"
+        return bool(is_active({'hr': 'hrms'}.get(key, key)))
     except Exception:
         return True
 
@@ -257,7 +260,7 @@ def _erp_check(key, lang):
             base = MS + 'zeo-ledger/'
             if not M('ZeoLedger', 'GLAccount').objects.exists():
                 add('block', 'No chart of accounts yet – load the chart of your country in the setup.', base + 'setup')
-            if not M('ZeoLedger', 'FiscalYear').objects.filter(start__lte=date.today(), end__gte=date.today()).exists():
+            if not M('ZeoLedger', 'FiscalYear').objects.filter(start__lte=_zt_today(), end__gte=_zt_today()).exists():
                 add('block', 'No financial year for today – make the year in Setup › Financial years.', base + 'r/year')
             if not M('ZeoLedger', 'Journal').objects.filter(kind__in=('bank', 'cash')).exists():
                 add('block', 'No bank or cash account – add one in Setup › Journals (bank and cash).', base + 'r/journal')
@@ -370,6 +373,12 @@ def _projects_check(request, c, lang):
     L = lang
     items = []
     base = MS + 'zeo-projects/'
+    try:   # v1.106.9 (Ask ZEO check): the setup of Projects is for its managers – an employee was told "Projects is set up: nothing missing"
+        from ZeoProjects import access as PA
+        if not (c.admin or PA.can(request, 'setup')):
+            return {'text': tr('You may not see the setup of {0}.', 'Projects', lang=L), 'source': 'check', 'intent': 'app_setup'}
+    except ImportError:
+        pass
     try:
         lk = apicall.call(request, 'get', '/zeo-projects/api/lookups/')
     except apicall.ApiError as e:
@@ -463,7 +472,7 @@ def people_answer(request, c, cq, lang):
             return {'text': e.detail if e.status in (401, 403) else tr('The grievances could not be read.', lang=L), 'source': 'check', 'intent': 'people'}
         closed = ('resolved', 'closed')
         open_ = [r for r in rows if str(r.get('status')) not in closed]
-        late = [r for r in open_ if r.get('due_date') and str(r['due_date'])[:10] < date.today().isoformat()]
+        late = [r for r in open_ if r.get('due_date') and str(r['due_date'])[:10] < _zt_today().isoformat()]
         by = {}
         for r in open_:
             k = r.get('status_label') or str(r.get('status') or '').title()
@@ -489,7 +498,7 @@ def people_answer(request, c, cq, lang):
         W = django_apps.get_model('HRActions', 'EmployeeWarning')
         ids = list(emps.values_list('pk', flat=True))
         qs = W.objects.filter(employee_id__in=ids, status='issued')
-        this_year = qs.filter(date__year=date.today().year)
+        this_year = qs.filter(date__year=_zt_today().year)
         by = {}
         for w in this_year:
             by[w.get_level_display()] = by.get(w.get_level_display(), 0) + 1
@@ -498,7 +507,7 @@ def people_answer(request, c, cq, lang):
         return {'text': text, 'source': 'data', 'intent': 'people', 'links': [{'label': tr('Disciplinary cases', lang=L), 'url': MS + 'zeo-hr/r/case'}]}
     # on notice: resignations and terminations with the last working day still to come
     R = django_apps.get_model('EmpManagement', 'EmployeeResignation')
-    qs = R.objects.filter(employee__in=emps, last_working_date__gte=date.today()).exclude(status__in=('Rejected', 'Withdrawn', 'Cancelled')) \
+    qs = R.objects.filter(employee__in=emps, last_working_date__gte=_zt_today()).exclude(status__in=('Rejected', 'Withdrawn', 'Cancelled')) \
         .select_related('employee').order_by('last_working_date')
     rows = [[f'{r.employee.emp_first_name} {r.employee.emp_last_name or ""} ({r.employee.emp_code})'.strip(), r.get_termination_type_display(), r.status,
              r.last_working_date.strftime('%d/%m/%Y')] for r in qs[:40]]
@@ -517,10 +526,28 @@ HSE_LISTS = (('approvals', 'HSE approvals', 'zeo-hse/my'), ('to_issue', 'Permits
              ('investigations', 'Investigations', 'zeo-hse/my'), ('other', 'Other HSE items', 'zeo-hse/my'))
 
 
-def my_work(request, c, lang):
+MY_KIND = {'lead': r'lead', 'opportunit': r'opportunit|deal', 'deal': r'opportunit|deal', 'quotation': r'quot', 'follow': r'follow|activit|task|call',
+           'ticket': r'ticket', 'work order': r'work order', 'complaint': r'complaint|grievance', 'enquir': r'enquir|inquir|lead'}
+
+
+def _kind_asked(cq):
+    """v1.106.9 (Ask ZEO check) "my leads", "my tickets" … – only that kind of list, not everything waiting in every app"""
+    m = re.search(r'\bmy (leads|opportunities|deals|quotations|follow-?ups|tickets|work orders|complaints|enquiries)\b', cq or '')
+    if not m:
+        return None, ''
+    w = m.group(1)
+    for k, rx in MY_KIND.items():
+        if w.startswith(k):
+            return rx, w
+    return None, ''
+
+
+def my_work(request, c, lang, cq=''):
     """What waits for the user in every active app (the apps' own "My work" lists, with the user's rights)."""
     L = lang
     rows, links = [], []
+    kind_rx, kind_word = _kind_asked(cq)
+    kinds = []   # the English list title of each row (rows are translated)
     for key, (label, title, _) in APPS.items():
         if not _active(key):
             continue
@@ -532,28 +559,43 @@ def my_work(request, c, lang):
                 for grp in apicall.call(request, 'get', f'/{a.slug}/api/my/') or []:
                     for r in (grp.get('rows') or [])[:10]:
                         rows.append([tr(title, lang=L), tr(grp.get('title') or '', lang=L), r.get('title') or '', r.get('badge') or r.get('sub') or ''])
+                        kinds.append(f"{grp.get('title') or ''} {grp.get('kind') or ''}")
                     if grp.get('rows'):
-                        links.append({'label': f"{tr(title, lang=L)} › {tr(grp.get('title') or '', lang=L)}", 'url': f"{a.page}r/{grp.get('kind')}"})
+                        links.append({'label': f"{tr(title, lang=L)} › {tr(grp.get('title') or '', lang=L)}", 'url': f"{a.page}r/{grp.get('kind')}",
+                                      'kind': f"{grp.get('title') or ''} {grp.get('kind') or ''}"})
             elif key == 'projects':
                 d = apicall.call(request, 'get', '/zeo-projects/api/my/')
                 for k, gt, page in PJ_LISTS:
                     for r in (d.get(k) or [])[:10]:
                         rows.append([tr(title, lang=L), tr(gt, lang=L), f"{r.get('number') or ''} {r.get('subject') or r.get('title') or r.get('name') or ''}".strip(),
                                      r.get('priority_label') or r.get('stage_label') or r.get('status_label') or ''])
+                        kinds.append(gt)
                     if d.get(k):
-                        links.append({'label': f"{tr(title, lang=L)} › {tr(gt, lang=L)}", 'url': MS + page})
+                        links.append({'label': f"{tr(title, lang=L)} › {tr(gt, lang=L)}", 'url': MS + page, 'kind': gt})
             elif key == 'hse':
                 d = apicall.call(request, 'get', '/zeo-hse/api/my/')
                 for k, gt, page in HSE_LISTS:
                     for r in (d.get(k) or [])[:10]:
                         rows.append([tr(title, lang=L), tr(gt, lang=L), f"{r.get('number') or ''} {r.get('title') or ''}".strip(), r.get('tag') or r.get('status_label') or ''])
+                        kinds.append(gt)
                     if d.get(k):
-                        links.append({'label': f"{tr(title, lang=L)} › {tr(gt, lang=L)}", 'url': MS + page})
+                        links.append({'label': f"{tr(title, lang=L)} › {tr(gt, lang=L)}", 'url': MS + page, 'kind': gt})
         except apicall.ApiError:
             continue
         except Exception:
             log.info('Ask ZEO my work %s', key, exc_info=True)
             continue
+    if kind_rx:   # rows[i] = [app, list, record, note]; the list's English title decides (it is translated only in the cell)
+        keep = [i for i, kt in enumerate(kinds) if re.search(kind_rx, kt.replace('_', ' '), re.I)]
+        rows = [rows[i] for i in keep]
+        links = [l for l in links if re.search(kind_rx, (l.get('kind') or l['label']).replace('_', ' '), re.I)]
+        if not rows:
+            return {'text': tr('Nothing waits for you in {0}.', tr(f'my {kind_word}', lang=L), lang=L), 'source': 'data', 'intent': 'my_work'}
+        return {'text': tr('**{0}** in your lists ({1}):', len(rows), tr(f'my {kind_word}', lang=L), lang=L), 'source': 'data', 'intent': 'my_work',
+                'cards': [{'type': 'table', 'title': tr('Waiting for you', lang=L), 'columns': [tr('App', lang=L), tr('List', lang=L), tr('Record', lang=L), tr('Note', lang=L)],
+                           'rows': rows[:60]}],
+                'links': [{'label': l['label'], 'url': l['url']} for l in links[:8]]}
+    links = [{'label': l['label'], 'url': l['url']} for l in links]
     if not rows:
         return {'text': tr('Nothing is waiting for you in the other apps.', lang=L), 'source': 'data', 'intent': 'my_work'}
     return {'text': tr('**{0}** item(s) wait for you in the apps:', len(rows), lang=L), 'source': 'data', 'intent': 'my_work',
@@ -565,7 +607,7 @@ def my_work(request, c, lang):
 def route(request, c, conv, question, cq, intent, suite, lang):
     """1.73.0: the answers of this module, or None (the other answers then run)."""
     if intent == 'my_work':
-        return my_work(request, c, lang)
+        return my_work(request, c, lang, cq)
     if intent == 'people':   # v1.80.4 (#219)
         return people_answer(request, c, cq, lang)
     if intent == 'app_setup':

@@ -64,7 +64,7 @@ SUPPLIERS = {'CON': ['Gulf Cement Trading', 'Emirates Steel Supply', 'Al Noor Bu
 
 # v1.101.2 Accounting is activated with the country's chart and VAT codes (as the screen suggests) – "general" has no VAT, so the demo
 # companies of the VAT countries sold and bought without VAT
-LEDGER_PACK = {'AE': 'uae', 'SA': 'gcc_ksa', 'BH': 'gcc_bahrain', 'OM': 'gcc_oman'}
+LEDGER_PACK = {'AE': 'uae', 'SA': 'gcc_ksa', 'BH': 'gcc_bahrain', 'OM': 'gcc_oman', 'IN': 'india'}   # v1.106.9 India: the GST chart (it got 'general' – no GST)
 # v1.105.4 as a real new company (ZeoLedger.app.suggest_pack): a UAE company gets the chart of its industry
 UAE_CHART = {'CON': 'uae_contracting', 'PM': 'uae_real_estate', 'MFG': 'uae_manufacturing', 'HC': 'uae_healthcare', 'RET': 'uae_trading',
              'IT': 'uae_services', 'FIN': 'uae_services', 'FM': 'uae_services', 'EDU': 'uae_services', 'TRD': 'uae_trading', 'FNB': 'uae_trading',
@@ -85,13 +85,34 @@ def ledger_pack(cc, ind):
 SLUG_KEY = {'zeo-manufacturing': 'manufacturing', 'zeo-job-costing': 'jobcosting', 'zeo-garage': 'garage', 'zeo-pos': 'pos'}
 
 
+_LAST = {}   # v1.106.9 (sweep) (year, month) → the last day of the sample period in that month (today's month: yesterday)
+
+
 def _d(y, m, day):
     last = (D(y + (m == 12), m % 12 + 1, 1) - datetime.timedelta(days=1)).day
+    # v1.106.9 (sweep) never after the sample period: receipts were dated the 5th and 15th of today's month on the 2nd (in the future) –
+    # an order reversed or returned today then took the stock of other receipts and the cost went wrong
+    last = min(last, _LAST.get((y, m), last))
     return D(y, m, max(1, min(day, last))).isoformat()
 
 
 def add(B, spec, level, today, ctx, rows, months, br, br_of, customers):
+    _LAST.clear(); _LAST.update({(y_, m_): l_ for (y_, m_, l_) in months})   # v1.106.9 (sweep)
     key, cc, ind, name, code, cities, sub = unpack(spec)
+    # v1.106.9 (test 11, F14): no document after the demo's last day (the current month stops at yesterday) – invoices dated up to the
+    # 26th of the current month made the dashboards' "today" figures differ from the reports
+    _last = {(y_, m_): l_ for y_, m_, l_ in months}
+    _d_any = globals()['_d']
+
+    def _d(y, m, day):   # noqa: F811
+        return _d_any(y, m, min(day, _last.get((y, m), day)))
+    # v1.106.9 (F14) the sample warehouse, store, orders and production belong to the first city's branch (before: no branch, so a
+    # branch's reports and dashboards showed nothing of Accounting, Sales, Purchase or Inventory)
+    try:
+        from .demo_data import branch as _branch_ref
+        main_br = _branch_ref(br_of[cities[0]])
+    except Exception:   # noqa: BLE001
+        main_br = None
     C = COUNTRIES[cc]
     SD = DS.data(ind, sub)                  # v1.105.4 the type of business: its goods, suppliers, service …
     sub_packs, pos_type = DS.packs(ind, sub)   # … and the starting packs of its apps (as a real company of that type)
@@ -130,9 +151,12 @@ def add(B, spec, level, today, ctx, rows, months, br, br_of, customers):
                 act.append({'@endpoint': f'/{slug_}/api/activate/', '@body': body_})
     act = [a for a in act if want(slug_key.get(a['@endpoint'].split('/')[1], ''))]   # v1.105.0 "Only these apps"
     # Settings › Features of the app: what the demo uses beyond the standard features
+    # v1.106.9 in a sheet of its own: "ERP – apps" is skipped by sample data (the apps are chosen on Create company), and with it went
+    # these features – Manufacturing's work centres stayed hidden ("You have no access to work centres")
+    feat = []
     for slug, keys in (('zeo-manufacturing', ['routing']) if ind == 'MFG' else ('zeo-job-costing', ['billing_methods']) if ind == 'CON' else (None, [])),:
         if slug and want(slug_key[slug]):
-            act.append({'@method': 'PATCH', '@endpoint': f'/{slug}/api/features/', '@body': {k: True for k in keys}})
+            feat.append({'@method': 'PATCH', '@endpoint': f'/{slug}/api/features/', '@body': {k: True for k in keys}})
     # v1.101.0 Settings › Setup guide › Approvals: a new company approves requests as they are made (since 1.88.0); the demo's line
     # managers approve leave and late-in / early-out requests – the hierarchy on, the reporting manager chosen for both
     B.nsheet('Approvals – setup', 'action', '', 'setup', A,
@@ -141,10 +165,12 @@ def add(B, spec, level, today, ctx, rows, months, br, br_of, customers):
                                                                               'values': {'chain_0': 'reporting_manager', 'chain_1': 'reporting_manager'}}}],
              'Setup guide › Approvals: the reporting manager approves leave', 'Approvals', 'HRMS')
     B.nsheet('ERP – apps', 'action', '', 'setup', A, act, 'Settings › Apps: Inventory, Accounting, Purchase, Sales and the industry app activated', 'Apps', 'Apps')
+    B.nsheet('ERP – features', 'action', '', 'setup', A, feat, 'Settings › Features of the app: what the demo uses beyond the standard features',
+             'Features', 'Apps')
 
     # ------------------------------------------------------------------ masters: warehouse, customers, suppliers, items
     wh = f'{code}-WH1'
-    mst = [] if not inv else [{'@ref': 'WH1', '@skip_if': _q('ZeoInventory.Warehouse', code=wh), '@endpoint': '/zeo-inventory/api/r/warehouse/', '@body': {'code': wh, 'name': f'{cities[0]} main store', 'address': C['cities'][cities[0]]}}]
+    mst = [] if not inv else [{'@ref': 'WH1', '@skip_if': _q('ZeoInventory.Warehouse', code=wh), '@endpoint': '/zeo-inventory/api/r/warehouse/', '@body': {'code': wh, 'name': f'{cities[0]} main store', 'address': C['cities'][cities[0]], **({'branch': main_br} if main_br else {})}}]
     for k, cu in enumerate(customers):
         mst.append({'@ref': f'CUS{k}', '@skip_if': _q('ZeoMasters.Partner', name=cu), '@endpoint': '/zeo-masters/api/r/partner/', '@body': {
             'kind': 'company', 'name': cu, 'roles': ['customer'], 'city': cities[k % len(cities)], 'country': C['country'],
@@ -194,7 +220,7 @@ def add(B, spec, level, today, ctx, rows, months, br, br_of, customers):
             sref = f'{code}-SI-{y % 100}{m:02d}{t}'
             pur.append({'@month': mo, '@ref': ref, '@date': _d(y, m, d0), '@endpoint': '/zeo-purchase/api/r/order/',
                         '@body': {'supplier': '{ref:SUP' + str(s) + '}', 'date': _d(y, m, d0), 'expected_date': _d(y, m, d0 + 3), 'warehouse': '{ref:WH1}',
-                                  'supplier_ref': f'Q-{_n(sref, 5)}'}})
+                                  'supplier_ref': f'Q-{_n(sref, 5)}', **({'branch': main_br} if main_br else {})}})
             if not inv:   # v1.105.0 Purchase without Inventory: no warehouse, nothing received into stock
                 pur[-1]['@body'].pop('warehouse')
                 # v1.105.2 (merge test, Only these apps without Inventory): nothing is received, so the bill was refused ("Nothing to bill –
@@ -234,7 +260,7 @@ def add(B, spec, level, today, ctx, rows, months, br, br_of, customers):
                 d0 = 6 + t * 9
                 qty = round((150 + 25 * ((k + t) % 3)) * scale)
                 mo_rows.append({'@month': mo, '@ref': ref, '@date': _d(y, m, d0), '@endpoint': '/zeo-manufacturing/api/r/order/',
-                                '@body': {'product': '{ref:ITM' + str(fin_k) + '}', 'bom': '{ref:BOM1}', 'qty': qty, 'warehouse': '{ref:WH1}',
+                                '@body': {'product': '{ref:ITM' + str(fin_k) + '}', 'bom': '{ref:BOM1}', 'qty': qty, 'warehouse': '{ref:WH1}', **({'branch': main_br} if main_br else {}),
                                           'start_date': _d(y, m, d0), 'due_date': _d(y, m, d0 + 3)}})
                 for act_, body, plus in (('release', {}, 0), ('produce', {'qty': qty, 'date': _d(y, m, d0 + 2)}, 2),
                                          ('close', {'date': _d(y, m, d0 + 3)}, 3)):
@@ -252,7 +278,8 @@ def add(B, spec, level, today, ctx, rows, months, br, br_of, customers):
             cu = (k + t) % n_cust
             d0 = 9 + t * 6
             sal.append({'@month': mo, '@ref': ref, '@date': _d(y, m, d0), '@endpoint': '/zeo-sales/api/r/order/',
-                        '@body': {'partner': '{ref:CUS' + str(cu) + '}', 'date': _d(y, m, d0), 'warehouse': '{ref:WH1}', 'reference': f'PO-{_n(ref + code + mo, 5)}'}})
+                        '@body': {'partner': '{ref:CUS' + str(cu) + '}', 'date': _d(y, m, d0), 'warehouse': '{ref:WH1}', 'reference': f'PO-{_n(ref + code + mo, 5)}',
+                                  **({'branch': main_br} if main_br else {})}})
             if not inv:
                 sal[-1]['@body'].pop('warehouse')
                 # v1.105.2 (merge test, Only these apps: Accounting + Sales): nothing is delivered without Inventory, so the invoice of an
@@ -292,6 +319,10 @@ def add(B, spec, level, today, ctx, rows, months, br, br_of, customers):
         trades = SD.get('trades') or ['formwork and shuttering', 'rebar fixing', 'concrete pouring', 'blockwork', 'MEP first fix', 'waterproofing']
         for k, (y, m, last) in enumerate(months):
             mo = f'{y}-{m:02d}'
+            if last < (D(y + (m == 12), m % 12 + 1, 1) - datetime.timedelta(days=1)).day:
+                # v1.106.9 this month so far: the month's subcontract work and its claim come at the month end – not yet (the order of
+                # the 3rd was after today, the claim of the month end then pointed to it: "unknown reference SUBPO6")
+                continue
             sref = f'{code}-SUB-{y % 100}{m:02d}'
             po = f'SUBPO{k}'
             # the subcontractor's work of the month on the job's project: ordered, received (work done), billed and paid
@@ -318,10 +349,13 @@ def add(B, spec, level, today, ctx, rows, months, br, br_of, customers):
     # ------------------------------------------------------------------ POS (retail, food and beverage): store, register, cashier, shifts
     if ind in ('RET', 'FNB') or pos_type:   # v1.105.4 a clinic's pharmacy sells at the POS too
         cash_login = mgr_logins[1] if len(mgr_logins) > 1 else mgr_logins[0]
-        ps = [{'@ref': 'STORE1', '@skip_if': _q('ZeoPOS.Store', code=f'{code}-S1'), '@endpoint': '/zeo-pos/api/r/store/', '@body': {'code': f'{code}-S1', 'name': f'{cities[0]} store', 'warehouse': '{ref:WH1}',
+        # v1.106.9 sample data in the company itself makes no logins: the cashier is the administrator who loads it (the cashier was refused –
+        # user not found – and so were all the POS shifts and sales of a Retail or Restaurant company)
+        cash_user = '{me}' if ctx.get('no_logins') else '{user:' + cash_login + '}'
+        ps = [{'@ref': 'STORE1', '@skip_if': _q('ZeoPOS.Store', code=f'{code}-S1'), '@endpoint': '/zeo-pos/api/r/store/', '@body': {'code': f'{code}-S1', 'name': f'{cities[0]} store', 'warehouse': '{ref:WH1}', **({'branch': main_br} if main_br else {}),
                                                                                 'address': C['cities'][cities[0]], 'cash_journal': _q('ZeoLedger.Journal', kind='cash')}},
               {'@ref': 'REG1', '@skip_if': _q('ZeoPOS.Register', code=f'{code}-R1'), '@endpoint': '/zeo-pos/api/r/register/', '@body': {'store': '{ref:STORE1}', 'code': f'{code}-R1', 'name': 'Counter 1'}},
-              {'@ref': 'CSH1', '@skip_if': '{q:ZeoPOS.Cashier?user=' + ('{user:' + cash_login + '}') + '}', '@endpoint': '/zeo-pos/api/r/cashier/', '@body': {'user': ('{user:' + cash_login + '}'), 'name': 'Counter cashier',
+              {'@ref': 'CSH1', '@skip_if': '{q:ZeoPOS.Cashier?user=' + cash_user + '}', '@endpoint': '/zeo-pos/api/r/cashier/', '@body': {'user': cash_user, 'name': 'Counter cashier',
                                                                                  'role': 'supervisor'}},
               {'@endpoint': '/zeo-pos/api/r/cashier/{ref:CSH1}/do/pin/', '@body': {'pin': '4826'}}]
         B.nsheet('POS – setup', 'action', '', 'setup', AS, ps, 'POS › Store, register and the cashier (PIN)', 'POS', 'POS')
@@ -331,6 +365,8 @@ def add(B, spec, level, today, ctx, rows, months, br, br_of, customers):
             mo = f'{y}-{m:02d}'
             for day in ((5, 14, 23) if big else (12,)):
                 dd = _d(y, m, day)
+                if str(dd) > today.isoformat():   # v1.106.9 no till shift in the future; v1.106.11 the company's day (the server's UTC day is behind in the Gulf)
+                    continue
                 ref = f'SH{k}{day}'
                 tl.append({'@month': mo, '@ref': ref, '@date': dd, '@time': '09:00', '@endpoint': '/zeo-pos/api/pos/open/',
                            '@body': {'register': '{ref:REG1}', 'cashier': '{ref:CSH1}', 'float': money(500), 'offline': True, 'at': f'{dd}T09:00:00{tz}'}})

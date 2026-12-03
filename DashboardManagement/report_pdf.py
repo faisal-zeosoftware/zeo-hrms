@@ -376,7 +376,7 @@ class LeaveStatementView(APIView):
                 return Response({'detail': tr('You may not see the leave statement of other employees.')}, status=status.HTTP_403_FORBIDDEN)
             qs = Emp.objects.all().order_by('emp_first_name', 'emp_last_name')
             if not c.admin and c.branches is not None:
-                qs = qs.filter(emp_branch_id__in=c.branches)
+                qs = _in_locs(qs.filter(emp_branch_id__in=c.branches))   # v1.106.9 and the user's locations
             return Response({'rows': [{'id': e['id'], 'name': f"{e['emp_first_name'] or ''} {e['emp_last_name'] or ''}".strip() + f" ({e['emp_code']})",
                                        'active': e['is_active']} for e in qs.values('id', 'emp_first_name', 'emp_last_name', 'emp_code', 'is_active')]})
         if emp == 'me':
@@ -407,3 +407,6 @@ class LeaveStatementView(APIView):
                 return Response({'detail': tr('The PDF could not be made: {0}', str(exc)[:200])}, status=status.HTTP_503_SERVICE_UNAVAILABLE)
             return _pdf_response(pdf, f'leave-statement-{e.emp_code or e.pk}-{y}.pdf', inline=request.query_params.get('download') != '1')
         return Response(st)
+
+
+from AccessControl.access import in_my_locations as _in_locs   # v1.106.9 location-level restriction on the branch-filtered employee lists

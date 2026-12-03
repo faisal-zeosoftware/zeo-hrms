@@ -510,6 +510,9 @@ def setup(app, MANAGE, VIEW, can_work, PAGE, auto_assign, first_contact, norm_ph
         if nxt is None:
             return None
         due = nxt(o.due_at)
+        if not hasattr(due, 'hour'):   # v1.106.11 add_months gives a date: a monthly / quarterly repeat crashed on "Mark done" and lost its time
+            from datetime import datetime as _dt
+            due = _dt.combine(due, o.due_at.timetz())
         if o.repeat_until and due.date() > o.repeat_until:
             return None
         if Activity.objects.filter(subject=o.subject, owner=o.owner, due_at=due, status='open', contact=o.contact, opportunity=o.opportunity, lead=o.lead).exists():

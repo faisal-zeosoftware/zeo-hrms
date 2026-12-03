@@ -67,13 +67,24 @@ def _working(emp, a, b):
         return {a + timedelta(days=i) for i in range((b - a).days + 1) if (a + timedelta(days=i)).weekday() < 5}
 
 
-def capacity(wc, a, b):
-    """[{date, hours (the work centre's), available, operators, present, absent: [names]}] for each day from a to b"""
+def capacity(wc, a, b, memo=None):
+    """[{date, hours (the work centre's), available, operators, present, absent: [names]}] for each day from a to b;
+    memo (v1.106.11): {'span': (first, last)} – each operator's working days and leave read once for that whole span and kept in it,
+    for a caller that asks week by week (Capacity planning asked the HR calendar again for every week and work centre: 13 s)"""
     days = [a + timedelta(days=i) for i in range((b - a).days + 1)]
     base = Decimal(wc.capacity_hours(1))
     ops = operators(wc, a) if hr_on() else []
-    work = {e.pk: _working(e, a, b) for e in ops}
-    away = {e.pk: _leave(e, a, b) for e in ops}
+    if memo is not None and memo.get('span') and memo['span'][0] <= a and b <= memo['span'][1]:
+        A, B = memo['span']
+        w_all, l_all = memo.setdefault('work', {}), memo.setdefault('leave', {})
+        for e in ops:
+            if e.pk not in w_all:
+                w_all[e.pk], l_all[e.pk] = _working(e, A, B), _leave(e, A, B)
+        work = {e.pk: w_all[e.pk] for e in ops}
+        away = {e.pk: l_all[e.pk] for e in ops}
+    else:
+        work = {e.pk: _working(e, a, b) for e in ops}
+        away = {e.pk: _leave(e, a, b) for e in ops}
     out = []
     for d in days:
         if not ops:

@@ -2,14 +2,15 @@
 debit notes, receipts and payments with allocation and post-dated cheques, bank statements and reconciliation, exchange rates and
 revaluation, cost centres, budgets, recurring entries, financial years and periods, VAT 201, corporate tax, e-invoice data, and the
 journals of the other ZEO apps (Payroll, Inventory, Property …) posted from the accounting outbox."""
+from Translations.i18n import tr   # v1.106.11 (1.106.10 bulk test N3): Accounting home in the user's language
 from decimal import Decimal
 
-from django.db.models import Q, Sum
+from django.db.models import Case, DecimalField, F as DbF, Q, Sum, Value, When
 
 from zeo.appkit.engine import Act, App, AppError, Reg, d, in_branches, today
 
 from . import services as S
-from .models import (ROLES, Allocation, BankLine, BankStatement, Budget, CostCentre, CtReturn, Document, DocumentLine, Entry, EntryLine, FiscalYear, PostingRight, FxRate,
+from .models import (BUDGET_KINDS, ROLES, Allocation, BankLine, BankStatement, Budget, CostCentre, CtReturn, Document, DocumentLine, Entry, EntryLine, FiscalYear, PostingRight, FxRate,
                      GLAccount, Journal, LedgerEvent, LedgerFile, LedgerSequence, LedgerSettings, Payment, Period, Recurring, Tax, VatReturn)
 from .packs import PACKS
 from . import dims as DM   # v1.83.1
@@ -208,7 +209,7 @@ def doc_defaults(o, request):
         o.kind = 'invoice'
     st = S.settings()
     if not o.emirate and o.kind in ('invoice', 'credit'):
-        o.emirate = st.emirate
+        o.emirate = S.place_of_supply('', o.branch_id)   # v1.106.9 gap 4: the branch's emirate before the company's
     if o.partner_id and not o.payment_term_id:   # v1.89.0 (#198) the customer term on invoices, the supplier term on bills
         from ZeoMasters import terms as _T
         t_ = _T.term_for(o.partner, sale=o.kind in ('invoice', 'credit'))
@@ -324,6 +325,15 @@ def dline_defaults(o, request):
         st = S.settings()
         if st.vat_registered:
             o.tax = Tax.objects.filter(use='sale' if o.doc.sale else 'purchase', treatment='SR', is_active=True).order_by('id').first()
+            if not o.doc.sale and o.doc.partner_id:   # v1.106.9 (bulk test gap 16): a supplier outside the UAE – imported goods IM, services RC
+                try:
+                    from ZeoMasters.accounting import country_code_of
+                    cc = country_code_of(o.doc.partner)
+                except Exception:   # noqa: BLE001
+                    cc = ''
+                if cc and cc != 'AE':
+                    svc = not o.product_id or getattr(o.product, 'kind', '') in ('service', 'non_stock') or not getattr(o.product, 'track_stock', True)
+                    o.tax = Tax.objects.filter(code='RC' if svc else 'IM', is_active=True).first() or o.tax
     if not o.account_id and o.product_id:
         o.account = S._product_account(o.product, o.doc.sale)
 
@@ -415,6 +425,8 @@ def alloc_check(o, request, old):
     if o.doc.partner_id not in S.payable_for(o.payment.partner):   # v1.79.6 a head office may settle its branches' documents
         raise AppError('Choose a document of the same partner' + (' (a branch settles only its own documents; its head office settles those of all its branches).'
                                                                   if o.payment.partner.parent_id else ' or of one of its branches.'), 'doc')
+    if not o.doc.number or getattr(o.doc, 'status', '') == 'draft':   # v1.106.8 fix (field check): a draft read "At most 0.00 AED is open on ."
+        raise AppError('Post the invoice or bill first – a draft has nothing open to settle.', 'doc')
     try:
         d_amt = S.to_doc_currency(o.payment, o.doc, o.amount or 0)
     except S.LedgerError as e:
@@ -579,6 +591,9 @@ def a_ct_book(o, request, f):
         raise AppError('The tax is booked already.')
     if not o.tax:
         raise AppError('No corporate tax to book.')
+    from .treasury import _company_today
+    if o.year.end > _company_today():   # v1.106.9 the entry is dated the year end: booked once the year has ended, not a day still to come
+        raise AppError(f'The tax year {o.year} ends on {o.year.end:%d/%m/%Y}: book its corporate tax after the year end.')
     j = Journal.objects.filter(kind='general').order_by('id').first()
     e = run(lambda: S.make_entry(j, o.year.end, [{'account': S.account('ct_expense'), 'debit': o.tax, 'description': f'Corporate tax {o.year}'},
                                                  {'account': S.account('ct_payable'), 'credit': o.tax, 'description': f'Corporate tax {o.year}'}],
@@ -693,6 +708,7 @@ R(Reg('year', FiscalYear, 'Financial year', 'Financial years', 'Setup', cols=('n
            'The latest closed year can also be reopened.'))
 R(Reg('period', Period, 'Period', 'Periods', 'Setup', cols=('year', 'number', 'start', 'end', 'status', 'lock_gl', 'lock_ar', 'lock_ap', 'lock_bank', 'lock_apps'),
       form=('end', 'status', 'lock_gl', 'lock_ar', 'lock_ap', 'lock_bank', 'lock_apps'), manage=MGR, view=ALL,
+      create='none',   # v1.106.8 fix (field check): periods are made by the financial year – "New period" saved nothing ("A required value is missing")
       child_of='year', search=(), filters=('status',), title='start', files=False, check=period_check,
       help='Open: everyone posts. Closed: only the finance manager. Locked: nobody. A locked module (general ledger, customers, suppliers, bank and cash, '
            'other ZEO apps) takes no postings in the period. Users with "may post in locked periods" in Posting rights are not stopped. '
@@ -1069,37 +1085,61 @@ R(Reg('ct', CtReturn, 'Corporate tax', 'Corporate tax', 'Tax', cols=('year', 're
 def dashboard(request):
     # v1.105.3 (multi-branch test): the Accounting home showed the whole company to a user allowed some branches (cash, customers owe,
     # profit, VAT, drafts …) – now the branches the user may see (or ticked in the top bar), as the lists and reports
+    # v1.106.9 (test 11): F1 customers owe / we owe suppliers include the open credit / debit notes (they tie to the receivable / payable
+    # accounts and the ageing); F2 the cards open lists that add up to them; F3 the Branch picked on the dashboard drives every figure
+    # (cash, profit, VAT, the ratios); F7 cash and balances as of today (postings dated later are left out)
     from zeo.appkit.engine import branch_ids as _bids
-    bids = _bids(request)
+    pick = getattr(request, '_zeo_dash_branch', None)
+    bids = [pick] if pick else _bids(request)
     ib = lambda qs: in_branches(qs, request)   # noqa: E731
     st = S.settings()
     t = today()
     y = S.fiscal_year_of(t)
     pl = S.profit_and_loss(y.start, t, branch=bids) if y else None
-    jset = list(ib(Journal.objects.filter(kind__in=('bank', 'cash'), is_active=True).exclude(account__isnull=True)))
-    cash = sum((S.balance(j.account) for j in jset), Decimal(0))
-    ar = ib(Document.objects.filter(kind__in=('invoice',), status__in=('posted', 'part_paid'))).aggregate(s=Sum('balance'))['s'] or 0
-    ap = ib(Document.objects.filter(kind__in=('bill',), status__in=('posted', 'part_paid'))).aggregate(s=Sum('balance'))['s'] or 0
+    # the bank and cash accounts of the branch (an account without a branch: of the whole company), each with its whole balance today –
+    # the same as Daily cash position / Banking home for that branch
+    jset = list(Journal.objects.filter(kind__in=('bank', 'cash'), is_active=True).exclude(account__isnull=True))
+    from zeo.appkit.engine import branch_narrowed
+    if pick:
+        jset = [j for j in jset if j.branch_id == pick]
+    elif bids is not None and branch_narrowed(request):   # an administrator's top-bar branches: their own accounts only
+        jset = [j for j in jset if j.branch_id in bids]
+    elif bids is not None:
+        jset = [j for j in jset if not j.branch_id or j.branch_id in bids]
+    from zeo.appkit.engine import unscoped as _unscoped
+    banks = [{'label': str(j), 'value': round(float(_unscoped(S.balance)(j.account, date_to=t)), 2)} for j in jset]
+    cash = sum((Decimal(str(x['value'])) for x in banks), Decimal(0))
+    sign = Case(When(kind__in=('credit', 'debit'), then=Value(-1)), default=Value(1), output_field=DecimalField())
+    openq = dict(status__in=('posted', 'part_paid'), date__lte=t)
+    ar = ib(Document.objects.filter(kind__in=('invoice', 'credit'), **openq)).aggregate(s=Sum(DbF('balance') * sign))['s'] or 0
+    ap = ib(Document.objects.filter(kind__in=('bill', 'debit'), **openq)).aggregate(s=Sum(DbF('balance') * sign))['s'] or 0
     overdue = ib(Document.objects.filter(kind='invoice', status__in=('posted', 'part_paid'), due_date__lt=t))
     pdc = ib(Payment.objects.filter(status='pdc'))
     vs, ve = S.vat_period(t)
     _, due = S.vat201(vs, ve, branch=bids)
     drafts = ib(Entry.objects.filter(status='draft')).count() + ib(Document.objects.filter(status='draft')).count()
     cur = st.currency
-    banks = [{'label': str(j), 'value': round(float(S.balance(j.account)), 2)} for j in jset]
-    return {'cards': [{'label': f'Cash and bank ({cur})', 'value': f'{cash:,.2f}'},
-                      {'label': f'Customers owe ({cur})', 'value': f'{ar:,.2f}', 'link': 'r/doc?kind=invoice&status=posted'},
-                      {'label': 'Overdue invoices', 'value': overdue.count(), 'tone': 'bad' if overdue.exists() else 'ok', 'link': 'r/doc?kind=invoice&status=posted'},
-                      {'label': f'We owe suppliers ({cur})', 'value': f'{ap:,.2f}', 'link': 'r/doc?kind=bill&status=posted'},
-                      {'label': 'Post-dated cheques held', 'value': pdc.count(), 'link': 'r/payment?status=pdc'},
-                      {'label': f'Profit this year ({cur})', 'value': f'{pl["net"]:,.2f}' if pl else '–'},
-                      {'label': f'VAT this period ({vs:%d/%m} – {ve:%d/%m})', 'value': f'{due:,.2f}', 'link': 'r/vat'},
-                      {'label': 'Drafts to post', 'value': drafts, 'link': 'r/entry?status=draft'},
-                      {'label': 'Journals from other apps waiting', 'value': len(S.outbox_waiting()), 'link': 'r/journal?kind=outbox'}],
-            'bars': [{'title': 'Cash and bank', 'items': banks, 'money': True}],   # v1.105.3 amounts with two decimals
-            'lists': [{'title': 'Overdue invoices', 'kind': 'doc', 'rows': [{'id': x.pk, 'title': f'{x.number} {x.partner}', 'sub': f'due {d(x.due_date)}', 'badge': f'{x.balance:,.2f}'}
+    waiting = len(S.outbox_waiting())
+    profit = {'label': tr('Profit this year ({0})', cur), 'value': f'{pl["net"]:,.2f}' if pl else '–', 'link': f'/main-sidebar/report-options/r/gl-profit-loss?from={y.start}&to={t}' if y else None}
+    if waiting:   # v1.106.9 (F5) journals of Payroll / other apps not posted yet are not in the profit – say so on the card
+        profit['hint'] = tr('{0} journal(s) from other apps not posted yet – not included', waiting)
+        profit['tone'] = 'warn'
+    return {'cards': [{'label': tr('Cash and bank ({0})', cur), 'value': f'{cash:,.2f}', 'link': f'/main-sidebar/report-options/r/gl-cash-position?from={t}&to={t}'},
+                      {'label': tr('Customers owe ({0})', cur), 'value': f'{ar:,.2f}', 'hint': tr('open invoices less open credit notes') + (tr(' – in credit: we owe customers') if ar < 0 else ''),
+                       'link': f'r/doc?kind=invoice,credit&status=posted,part_paid&date_field=date&to={t}'},
+                      {'label': tr('Overdue invoices'), 'value': overdue.count(), 'tone': 'bad' if overdue.exists() else 'ok',
+                       'link': f'r/doc?kind=invoice&status=posted,part_paid&overdue=1'},
+                      {'label': tr('We owe suppliers ({0})', cur), 'value': f'{ap:,.2f}', 'hint': tr('open bills less open debit notes') + (tr(' – in debit: suppliers owe us') if ap < 0 else ''),
+                       'link': f'r/doc?kind=bill,debit&status=posted,part_paid&date_field=date&to={t}'},
+                      {'label': tr('Post-dated cheques held'), 'value': pdc.count(), 'link': 'r/payment?status=pdc'},
+                      profit,
+                      {'label': tr('VAT this period ({0} – {1})', f'{vs:%d/%m}', f'{ve:%d/%m}'), 'value': f'{due:,.2f}', 'link': 'r/vat'},
+                      {'label': tr('Drafts to post'), 'value': drafts, 'link': 'r/entry?status=draft'},
+                      {'label': tr('Journals from other apps waiting'), 'value': waiting, 'link': 'r/journal?kind=outbox'}],
+            'bars': [{'title': tr('Cash and bank'), 'items': banks, 'money': True}],   # v1.105.3 amounts with two decimals
+            'lists': [{'title': tr('Overdue invoices'), 'kind': 'doc', 'rows': [{'id': x.pk, 'title': f'{x.number} {x.partner}', 'sub': f'due {d(x.due_date)}', 'badge': f'{x.balance:,.2f}'}
                                                                          for x in overdue.select_related('partner').order_by('due_date')[:10]]},
-                      {'title': 'Cheques to clear this week', 'kind': 'payment', 'rows': [{'id': x.pk, 'title': f'{x.cheque_no} {x.partner}', 'sub': d(x.cheque_date), 'badge': f'{x.amount:,.2f}'}
+                      {'title': tr('Cheques to clear this week'), 'kind': 'payment', 'rows': [{'id': x.pk, 'title': f'{x.cheque_no} {x.partner}', 'sub': d(x.cheque_date), 'badge': f'{x.amount:,.2f}'}
                                                                                          for x in pdc.filter(cheque_date__lte=t + __import__('datetime').timedelta(days=7)).select_related('partner')[:10]]}]}
 
 
@@ -1505,8 +1545,16 @@ def a_bv_control(o, request, f):
     return {'message': f'{o.code} is the version budget control checks for {o.year}.'}
 
 
+from .models import BUDGET_KINDS   # noqa: E402  v1.106.9
+
+
 def a_bv_copy(o, request, f):
-    return run(lambda: G.copy_version(o, f.s('code').strip(), f.s('name').strip() or o.name, f.s('kind') or 'revised', f.n('pct', 0)))
+    code, kind = f.s('code').strip(), f.s('kind') or 'revised'
+    if not code or len(code) > 20:   # v1.106.9 (sweep) "A text is longer than its field allows"; v1.106.10 an empty code too
+        raise AppError('The code is at most 20 characters.', 'code')
+    if kind not in dict(BUDGET_KINDS):
+        raise AppError('Choose the kind: original, revised or forecast.', 'kind')
+    return run(lambda: G.copy_version(o, code, (f.s('name').strip() or o.name)[:BudgetVersion._meta.get_field('name').max_length or 120], kind, f.n('pct', 0)))
 
 
 R(Reg('budgetv', BudgetVersion, 'Budget version', 'Budget versions', 'Setup', cols=('code', 'name', 'year', 'kind', 'status', 'control'),
@@ -1516,7 +1564,7 @@ R(Reg('budgetv', BudgetVersion, 'Budget version', 'Budget versions', 'Setup', co
       actions=[Act('approve', 'Approve', a_bv_approve, lambda o, r: o.status == 'draft' and app.any(r, *MGR), style='primary'),
                Act('control', 'Use for budget control', a_bv_control, lambda o, r: o.status == 'approved' and not o.control and app.any(r, *MGR)),
                Act('copy', 'Copy as a new version', a_bv_copy, lambda o, r: app.any(r, *MGR),
-                   fields=(('code', 'Code', 'text', True), ('name', 'Name', 'text', False), ('kind', 'Kind (original, revised, forecast)', 'text', False),
+                   fields=(('code', 'Code', 'text', True), ('name', 'Name', 'text', False), ('kind', 'Kind', BUDGET_KINDS, False),   # v1.106.8 fix: a pick list (free text broke the copy)
                            ('pct', 'Change every amount by %', 'decimal', False)))],
       help='Original, revised and forecast budgets of a year, by account and dimensions (BR:DXB DEPT:COM – a level total covers the values under it) and month. '
            'Approve a version and use it for budget control: manual journal entries and purchase orders that take an account over its budget are warned or '
@@ -1766,22 +1814,27 @@ R(Reg('ecl', EclMatrix, 'Expected credit loss', 'Expected credit loss (IFRS 9)',
            'adjusted for the outlook). "Adjust the loss allowance" posts the difference to the allowance already in the books.'))
 
 def dashboard_kpi(request):
-    """v1.83.1.4 the CFO view (also on the phone): the dashboard with the key ratios of the year to date"""
+    """v1.83.1.4 the CFO view (also on the phone): the dashboard with the key ratios of the year to date
+    v1.106.9 (test 11, F3/F10): the ratios of the branch picked on the dashboard; DSO shown only when customers owe money"""
     out = dashboard(request)
     try:
+        from zeo.appkit.engine import branch_ids as _bids
+        pick = getattr(request, '_zeo_dash_branch', None)
+        bids = [pick] if pick else _bids(request)
         t = today()
         y = S.fiscal_year_of(t)
-        pl = S.profit_and_loss(y.start, t)
-        bs = S.balance_sheet(t)
+        pl = S.profit_and_loss(y.start, t, branch=bids)
+        bs = S.balance_sheet(t, branch=bids)
         ca = sum((r['amount'] for r in bs['rows'] if r['group'] in ('cash', 'bank', 'receivable', 'current_asset', 'inventory', 'prepayment')), Decimal(0))
         cl = sum((r['amount'] for r in bs['rows'] if r['group'] in ('payable', 'current_liability', 'tax')), Decimal(0))
         ar = sum((r['amount'] for r in bs['rows'] if r['group'] == 'receivable'), Decimal(0))
         days = max((t - y.start).days + 1, 1)
         out['cards'] += [
-            {'label': 'Gross margin (year to date)', 'value': f'{pl["gross"] / pl["revenue"] * 100:,.1f} %' if pl['revenue'] else '–'},
-            {'label': 'Net margin (year to date)', 'value': f'{pl["net"] / pl["revenue"] * 100:,.1f} %' if pl['revenue'] else '–'},
-            {'label': 'Current ratio', 'value': f'{ca / cl:,.2f}' if cl else '–', 'tone': 'bad' if cl and ca / cl < 1 else 'ok'},
-            {'label': 'Days sales outstanding', 'value': f'{ar / pl["revenue"] * days:,.0f}' if pl['revenue'] else '–'}]
+            {'label': tr('Gross margin (year to date)'), 'value': f'{pl["gross"] / pl["revenue"] * 100:,.1f} %' if pl['revenue'] else '–'},
+            {'label': tr('Net margin (year to date)'), 'value': f'{pl["net"] / pl["revenue"] * 100:,.1f} %' if pl['revenue'] else '–'},
+            {'label': tr('Current ratio'), 'value': f'{ca / cl:,.2f}' if cl > 0 else '–', 'tone': 'bad' if cl > 0 and ca / cl < 1 else 'ok'},
+            {'label': tr('Days sales outstanding'), 'value': f'{ar / pl["revenue"] * days:,.0f}' if pl['revenue'] > 0 and ar > 0 else '–',
+             'hint': '' if ar > 0 else tr('customers owe nothing net (open credit notes)')}]
     except Exception:   # noqa: BLE001 – the ratios never stop the dashboard
         pass
     return out
@@ -1901,13 +1954,26 @@ app.presets = {
 
 
 # ------------------------------------------------------------------ hooks for the other kit apps (Sales 1.77, Purchase 1.78 …)
+NO_VAT_COUNTRIES = ('QA', 'KW', 'QAT', 'KWT')   # v1.106.9 GCC states without VAT
+
+
+def _company_cc():
+    """v1.106.9 the company's own country (ISO code) – the tax country of Accounting stays 'AE' in a company without a VAT pack"""
+    from django.db import connection
+    from UserManagement.models import company as _C
+    t = _C.objects.filter(schema_name=connection.schema_name).select_related('country').first()
+    cc = (getattr(getattr(t, 'country', None), 'country_code', '') or '').upper()
+    name = (getattr(getattr(t, 'country', None), 'country_name', '') or '').lower()
+    return cc or ('QA' if 'qatar' in name else 'KW' if 'kuwait' in name else '')
+
+
 def h_make_doc(*, kind, partner_id, date=None, lines=(), currency='', reference='', supplier_ref='', emirate='', branch_id=None, source='', source_ref='',
                original_id=None, post=True, user=None, payment_term_id=None, delivery_date=None, addresses=None):
     """v1.89.0 (#198): payment_term_id – the order's term (else the partner's); delivery_date – the base of "on delivery" instalments.
     another app makes an invoice / credit note / bill / debit note: lines [{product_id, description, qty, price, discount, tax_code, account_code}]
     → {id, number, total, status}"""
     doc = Document.objects.create(kind=kind, partner_id=partner_id, date=date or today(), currency=currency or '', reference=reference[:60],
-                                  supplier_ref=supplier_ref[:60], emirate=emirate or (S.settings().emirate if kind in ('invoice', 'credit') else ''),
+                                  supplier_ref=supplier_ref[:60], emirate=emirate or (S.place_of_supply('', branch_id) if kind in ('invoice', 'credit') else ''),   # v1.106.9 gap 4
                                   branch_id=branch_id, source=source[:30], source_ref=str(source_ref)[:60], original_id=original_id, created_by=user)
     if doc.currency and doc.currency.upper() == S.base_currency():
         doc.currency = ''
@@ -1938,12 +2004,17 @@ def h_make_doc(*, kind, partner_id, date=None, lines=(), currency='', reference=
     for x in lines:
         # v1.81.1 fix: Sales sends the VAT treatment (SR, ZR, EX) and Accounting's codes are SR-S / SR-P – the invoice of a sales
         # order was made without VAT. A code that is not a tax code is taken as the treatment of a tax of this use.
-        t = (Tax.objects.filter(code=x['tax_code']).first() or Tax.objects.filter(use=use, treatment=x['tax_code'], is_active=True).order_by('id').first()) \
+        # v1.106.9 a UAE-style code (SR-P, ZR-P, EX-P) in a company of another country: the company's code of that treatment
+        t = (Tax.objects.filter(code=x['tax_code']).first() or Tax.objects.filter(use=use, treatment=x['tax_code'], is_active=True).order_by('id').first()
+             or (Tax.objects.filter(use=use, treatment=str(x['tax_code']).upper().split('-')[0], is_active=True).order_by('id').first()
+                 if str(x['tax_code']).upper().split('-')[0] in ('SR', 'ZR', 'EX', 'OS') else None)) \
             if x.get('tax_code') else \
             Tax.objects.filter(use=use, treatment='SR', is_active=True).order_by('id').first() if S.settings().vat_registered else None
         # v1.106.5 a VAT-registered company asked for standard-rated VAT with no such code: refuse (before, the line went out without VAT)
         std = not x.get('tax_code') or str(x['tax_code']).upper() in ('SR', 'S') or str(x['tax_code']).upper().startswith('SR')
-        S.must(t is not None or not std or not S.settings().vat_registered,
+        # v1.106.9 only where VAT exists: Qatar and Kuwait levy none, so a company there (VAT-registered by default) invoices without VAT
+        no_vat_country = _company_cc() in NO_VAT_COUNTRIES
+        S.must(t is not None or not std or not S.settings().vat_registered or no_vat_country,
                f'There is no active standard-rated VAT code for {"sales" if use == "sale" else "purchases"} in Accounting, so this '
                f'{"invoice" if use == "sale" else "bill"} would go out without VAT. Add one on Accounting › Tax codes (or load the country tax pack).', 'tax')
         acc = GLAccount.objects.filter(code=x['account_code']).first() if x.get('account_code') else None
@@ -2406,7 +2477,7 @@ def a_tu_pay(o, request, f):
 
 
 R(Reg('topup', PettyTopUp, 'Petty cash top-up', 'Petty cash top-ups', 'Bank and cash', cols=('number', 'journal', 'date', 'amount', 'status'),
-      form=('journal', 'from_journal', 'date', 'amount', 'notes'), manage=ACC, view=VIEW, create='all', search=('number',), filters=('journal', 'status'), title='number',
+      form=('journal', 'from_journal', 'date', 'amount', 'notes'), manage=ACC, view=VIEW, create=ALL[:4], search=('number',), filters=('journal', 'status'), title='number',   # v1.106.9: viewers / auditors only read (as the journal's top-up action)
       info=('requested_by', 'approved_by', 'payment'), edit_when=lambda o: o.status == 'draft',
       actions=[Act('approve', 'Approve', a_tu_approve, when(('draft',), *MGR), style='primary'),
                Act('reject', 'Reject', a_tu_reject, when(('draft',), *MGR), style='danger'),
@@ -2431,7 +2502,9 @@ def a_cc_done(o, request, f):
 
 
 R(Reg('cashcount', CashCount, 'Cash count', 'Cash counts', 'Bank and cash', cols=('journal', 'date', 'counted', 'book', 'difference', 'status'),
-      form=('journal', 'date', 'counts'), manage=ACC, view=VIEW, create='all', search=(), filters=('journal', 'status'), title='date', defaults=cc_defaults, check=cc_check,
+      form=('journal', 'date', 'counts'), manage=ACC, view=VIEW,
+      create=ACC + ('gl_ar', 'gl_ap', 'gl_vouchers'),   # v1.106.9 was every user of the company – a login with no rights could count a till
+      search=(), filters=('journal', 'status'), title='date', defaults=cc_defaults, check=cc_check,
       info=('counted', 'book', 'difference', 'entry'), edit_when=lambda o: o.status == 'draft', files=False,
       tables={'counts': [('denomination', 'Note / coin (AED)', 'decimal'), ('qty', 'How many', 'decimal')]},
       actions=[Act('done', 'Finish the count', a_cc_done, when(('draft',), *ACC), style='primary', confirm='A difference to the book is posted to cash over and short.')],

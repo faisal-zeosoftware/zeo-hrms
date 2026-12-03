@@ -360,7 +360,7 @@ class PayslipViewSet(viewsets.ModelViewSet):
                 pass
         return rows[0]
 
-    @action(detail=False, methods=['get'], url_path='employee/(?P<emp_code>[^/.]+)/download/(?P<year>\d{4})/(?P<month>\d{1,2})')
+    @action(detail=False, methods=['get'], url_path=r'employee/(?P<emp_code>[^/.]+)/download/(?P<year>\d{4})/(?P<month>\d{1,2})')
     def download_employee_payslip_by_month(self, request, emp_code=None, year=None, month=None):
         """Download a payslip for a specific employee for a given month and year."""
         try:
@@ -393,7 +393,7 @@ class PayslipViewSet(viewsets.ModelViewSet):
         except ValueError:
             return Response({"error": "Invalid year or month format"}, status=status.HTTP_400_BAD_REQUEST)
 
-    @action(detail=False, methods=['get'], url_path='employee/(?P<employee_id>\d+)/filter/(?P<year>\d{4})/(?P<month>\d{1,2})')
+    @action(detail=False, methods=['get'], url_path=r'employee/(?P<employee_id>\d+)/filter/(?P<year>\d{4})/(?P<month>\d{1,2})')
     def filter_employee_payslip_by_month(self, request, employee_id=None, year=None, month=None):
         """Retrieve payslip data for a specific employee for a given month and year."""
         try:
@@ -483,6 +483,19 @@ class PayslipComponentViewSet(viewsets.ModelViewSet):
 class PayrollRunViewSet(viewsets.ModelViewSet):
     queryset = PayrollRun.objects.all().order_by('-year', '-month', '-id')   # v1.20.2: newest payroll first
     serializer_class = PayrollRunSerializer
+
+    def get_queryset(self):
+        # v1.106.9 (bulk test gap 18): a user limited to some branches saw every payroll run of the company (all branches'
+        # salaries); now the runs of their branches only (a run of several branches shows when one of them is theirs)
+        qs = super().get_queryset()
+        try:
+            from AccessControl.access import allowed_branches
+            b = allowed_branches(self.request)
+        except Exception:   # noqa: BLE001
+            b = None
+        if b is not None:
+            qs = qs.filter(pk__in=PayrollRunBranch.objects.filter(branch_id__in=list(b)).values('payroll_run_id'))
+        return qs
     def perform_create(self, serializer):
         with transaction.atomic():
             branches = serializer.validated_data.pop('branch', None)
@@ -548,7 +561,17 @@ class PayrollRunViewSet(viewsets.ModelViewSet):
     def create(self, request, *args, **kwargs):
         # v1.75.1: tell the screen the run is calculated in the background (and the token of its progress)
         self._zeo_progress = None
-        resp = super().create(request, *args, **kwargs)
+        # v1.106.9 (bulk test gap 7): two runs of the same month made 0.5 s apart both passed "Payroll already exists" and were
+        # both paid. The check and the save now run under a lock of the company and the month, so the second waits and is refused.
+        with transaction.atomic():
+            try:
+                from django.db import connection as _cn
+                _y, _m = int(request.data.get('year') or 0), int(request.data.get('month') or 0)
+                with _cn.cursor() as _c:
+                    _c.execute('SELECT pg_advisory_xact_lock(hashtext(%s))', [f'payroll-run:{_cn.schema_name}:{_y}:{_m}'])
+            except (TypeError, ValueError):
+                pass
+            resp = super().create(request, *args, **kwargs)
         if self._zeo_progress and isinstance(resp.data, dict):
             resp.data['background'] = True
             resp.data['progress_token'] = self._zeo_progress

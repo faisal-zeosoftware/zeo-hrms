@@ -449,6 +449,10 @@ CELERY_BROKER_URL = env('ZEO_CELERY_BROKER_URL', 'redis://localhost:6379/0')
 CELERY_RESULT_BACKEND = env('ZEO_CELERY_RESULT_BACKEND', CELERY_BROKER_URL)
 # Set this to ensure retries during startup
 CELERY_BROKER_CONNECTION_RETRY_ON_STARTUP = True
+# v1.106.9: escalation jobs wait days (countdown). On Redis a task not finished within the visibility timeout (default 1 hour)
+# is handed out again – a countdown of days was re-delivered every hour. Set above the longest escalation time.
+CELERY_BROKER_TRANSPORT_OPTIONS = {'visibility_timeout': int(env('ZEO_CELERY_VISIBILITY_TIMEOUT', str(31 * 86400)))}
+CELERY_RESULT_BACKEND_TRANSPORT_OPTIONS = {'visibility_timeout': int(env('ZEO_CELERY_VISIBILITY_TIMEOUT', str(31 * 86400)))}
 
 CELERY_ACCEPT_CONTENT = ['json']
 CELERY_TASK_SERIALIZER = 'json'
@@ -510,6 +514,8 @@ CELERY_BEAT_SCHEDULE = {
         'task': 'LeavePolicy.tasks.leave_escalations',
         'schedule': crontab(minute='*/15'),
     },
+    # v1.106.9 (H2): general-request approval escalation (set up per level, the countdown job was never scheduled)
+    'general-request-escalations': {'task': 'EmpManagement.tasks.general_request_escalations', 'schedule': crontab(minute='*/15')},
     # v1.11.0: training certificate expiry alerts and nomination reminders
     'learning-certificate-expiry-alerts': {'task': 'LearningPlus.tasks.certificate_expiry_alerts', 'schedule': crontab(hour=7, minute=5)},
     'learning-nomination-escalations': {'task': 'LearningPlus.tasks.nomination_escalations', 'schedule': crontab(hour=8, minute=5)},

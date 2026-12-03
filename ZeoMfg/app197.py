@@ -50,6 +50,11 @@ def a_produce2(o, request, f):
 
 def a_split(o, request, f):
     qs = [x.strip() for x in (f.s('qtys') or '').replace(';', ',').split(',') if x.strip()]
+    from decimal import Decimal as _D, InvalidOperation as _Bad
+    try:   # v1.106.9 words instead of numbers: a message, not a server error
+        [_D(x) for x in qs]
+    except (_Bad, ValueError):
+        raise AppError('Enter the quantities of the new orders as numbers, separated by commas (e.g. 40, 30).', 'qtys')
     made = run(lambda: FL.split(o, qs, request.user))
     return {'message': f'Split: {", ".join((x.number or f"draft {x.pk}") + " (" + S.n(x.qty) + ")" for x in made)}; {o.number or "this order"} keeps {S.n(o.qty)}.'}
 

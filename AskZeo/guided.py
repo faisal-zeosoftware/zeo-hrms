@@ -20,8 +20,9 @@ STEPS = [('inputs', 'Additions and deductions'), ('preview', 'Preview'), ('calcu
          ('approval', 'Approval'), ('wps', 'WPS file'), ('payslips', 'Payslips')]
 
 
-def _month_name(y, m):
-    return date(y, m, 1).strftime('%B %Y')
+def _month_name(y, m, lang=None):
+    from .words import month_label   # v1.106.9 in the reader's language
+    return month_label(y, m, lang)
 
 
 def _branches(c):
@@ -71,8 +72,9 @@ def state(request, c, y, m, lang=None):
         n_inputs = sum(1 for r in (mi.get('rows') or []) for v in (r.get('values') or {}).values() if v not in (None, '', 0, '0', '0.00'))
     except apicall.ApiError:
         pass
-    by['inputs'].update(state='done' if run else 'current', link=MS + 'salary-options/monthly-inputs',
-                        text=(tr('{0} amount(s) entered for {1}.', n_inputs, _month_name(y, m), lang=lang) if n_inputs is not None else
+    # v1.106.10 check: one current step – the one the button does (Calculate); inputs entered count as done, else still to do
+    by['inputs'].update(state='done' if (run or n_inputs) else 'todo', link=MS + 'salary-options/monthly-inputs',
+                        text=(tr('{0} amount(s) entered for {1}.', n_inputs, _month_name(y, m, lang), lang=lang) if n_inputs is not None else
                               tr('Enter overtime, bonuses and deductions of the month in Monthly inputs.', lang=lang)))
     # 2 preview
     emps = S.employees(c).filter(is_active=True)
@@ -81,8 +83,8 @@ def state(request, c, y, m, lang=None):
                          text=tr('{0} active employee(s), {1} with a salary, in your branches.', emps.count(), with_salary, lang=lang))
     nxt = None
     if run is None:
-        by['preview']['state'] = 'current'
-        nxt = {'key': 'calculate', 'label': tr('Create and calculate the payroll run of {0}', _month_name(y, m), lang=lang)}
+        by['calculate']['state'] = 'current'
+        nxt = {'key': 'calculate', 'label': tr('Create and calculate the payroll run of {0}', _month_name(y, m, lang), lang=lang)}
     else:
         st = str(run.status or '').lower()
         acts = {a['key']: a for a in (ws or {}).get('actions') or []}
@@ -135,7 +137,7 @@ def state(request, c, y, m, lang=None):
         else:
             nxt = {'key': 'done', 'label': '', 'reason': tr('This payroll month is complete.', lang=lang)}
         del tiles
-    return {'year': y, 'month': m, 'month_name': _month_name(y, m), 'run': ({'id': run.pk, 'name': run.name, 'status': run.status} if run else None),
+    return {'year': y, 'month': m, 'month_name': _month_name(y, m, lang), 'run': ({'id': run.pk, 'name': run.name, 'status': run.status} if run else None),
             'steps': steps, 'next': nxt}
 
 
@@ -144,7 +146,7 @@ def plan(request, c, conv, y, m, key, data=None, lang=None):
     data = data or {}
     runs = _runs(c, y, m)
     run = runs[0] if runs else None
-    title_m = _month_name(y, m)
+    title_m = _month_name(y, m, lang)
     if key == 'calculate':
         if run is not None:
             raise changes.Refused(tr('{0} already has a payroll run.', title_m, lang=lang))

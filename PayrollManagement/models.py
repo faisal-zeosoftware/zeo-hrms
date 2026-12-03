@@ -1470,7 +1470,7 @@ def create_initial_loan_approval(sender, instance, created, **kwargs):
 
             if first_level and _zt_fl(first_level, instance.employee):
 
-                LoanApproval.objects.create(
+                _first = LoanApproval.objects.create(
                     loan_request=instance,
                     approver=_zt_fl(first_level, instance.employee),
                     role=first_level.role,
@@ -1478,6 +1478,9 @@ def create_initial_loan_approval(sender, instance, created, **kwargs):
                     status=LoanApproval.PENDING,
                     employee_id=instance.employee.id
                 )
+                # v1.106.10: the escalation of level 1 was never scheduled (only of level 2 and up)
+                from .utils import loan_schedule_escalation
+                transaction.on_commit(lambda: loan_schedule_escalation(_first, first_level))
 
                 send_notification_email(
                     user=_zt_fl(first_level, instance.employee),
@@ -1949,7 +1952,7 @@ def create_initial_advance_approval(sender, instance, created, **kwargs):
         if not _zt_fl(first_level, instance.employee):
             raise ValidationError(f"No approver configured for level {first_level.level}")
 
-        AdvanceSalaryApproval.objects.create(
+        _first = AdvanceSalaryApproval.objects.create(
             request=instance,
             approver=_zt_fl(first_level, instance.employee),
             role=first_level.role,
@@ -1957,6 +1960,9 @@ def create_initial_advance_approval(sender, instance, created, **kwargs):
             status=AdvanceSalaryApproval.PENDING,
             employee=instance.employee
         )
+        # v1.106.10: the escalation of level 1 was never scheduled (only of level 2 and up)
+        from .utils import schedule_escalation as _adv_sched
+        transaction.on_commit(lambda: _adv_sched(_first, first_level))
 
         send_notification_email(
             user=_zt_fl(first_level, instance.employee),

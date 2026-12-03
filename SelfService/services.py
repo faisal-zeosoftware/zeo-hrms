@@ -349,12 +349,15 @@ def change_json(req, hr=False):
         for k, v in (vals or {}).items():
             if not hr and req.group == 'bank' and k in ('iban_number', 'account_number') and v:
                 v = P.mask(v)
+            v = P.fk_label(k, v)   # v1.106.9 (ESS check): the name, not the id, of a look-up value
             out.append({'key': k, 'label': labels.get(k, k), 'value': v})
         return out
     emp = employee(req.employee_id) if hr else None
     return {'id': req.id, 'number': req.number, 'employee_id': req.employee_id, 'employee': P.person(emp) if emp else None,
-            'group': req.group, 'group_label': g.get('label', req.group), 'record_id': req.record_id, 'action': req.action,
-            'action_label': req.get_action_display(), 'old_values': show(req.old_values), 'new_values': show(req.new_values),
+            'group': req.group, 'group_label': tr(g.get('label', req.group)), 'record_id': req.record_id, 'action': req.action,
+            # v1.106.10 (Arabic check): "Add bank accounts" stayed in English. v1.106.11 (ESS retest): this comment was put in the middle of
+            # the line in 1.106.10 and hid old_values / new_values – HR's review panel had nothing to show and broke (no Approve / Reject)
+            'action_label': tr(req.get_action_display()), 'old_values': show(req.old_values), 'new_values': show(req.new_values),
             'reason': req.reason, 'status': req.status, 'status_label': req.get_status_display(), 'decided_by': uname(req.decided_by_id),
             'decided_at': req.decided_at, 'decision_note': req.decision_note, 'applied_at': req.applied_at, 'created_at': req.created_at,
             'attachments': [{'id': a.id, 'name': a.name or a.file.name.rsplit('/', 1)[-1]} for a in req.attachments.all()]}
@@ -368,12 +371,16 @@ def my_payslips(emp):
 
 def payslip_json(p, lines=False):
     r = p.payroll_run
-    out = {'id': p.id, 'period': f'{r.get_month_display()} {r.year}' if r else '', 'year': r.year if r else None, 'month': r.month if r else None,
+    # v1.106.10 (Arabic check): the month in the user's language. v1.106.11: the comment hid 'year' and 'month' (it was in the middle of the line)
+    out = {'id': p.id, 'period': f'{tr(r.get_month_display())} {r.year}' if r else '', 'year': r.year if r else None, 'month': r.month if r else None,
            'gross': float(p.gross_salary or 0), 'deductions': float(p.total_deductions or 0), 'net': float(p.net_salary or 0),
            'status': p.status, 'days_worked': p.days_worked, 'working_days': p.total_working_days}
-    if lines:
-        out['lines'] = [{'name': c.component.name, 'type': c.component.component_type, 'amount': float(c.amount or 0)}
-                        for c in p.components.select_related('component') if c.component_id and getattr(c.component, 'show_in_payslip', True)]
+    if lines:   # v1.106.9 (ESS check): earnings first, then deductions, with the type in words (was "deduction" / "addition", deductions first)
+        rank = {'addition': 0, 'deduction': 1}
+        rows = [c for c in p.components.select_related('component') if c.component_id and getattr(c.component, 'show_in_payslip', True)]
+        rows.sort(key=lambda c: (rank.get(c.component.component_type, 2), c.component.payroll_category != 'basic', c.component.name))
+        out['lines'] = [{'name': c.component.name, 'type': c.component.get_component_type_display(), 'type_key': c.component.component_type,
+                         'amount': float(c.amount or 0)} for c in rows]
     return out
 
 
@@ -395,7 +402,7 @@ def next_payslip(emp):
         t = _zt_today()
         y, m = t.year, t.month
     preparing = PS.objects.filter(employee=emp, payroll_run__year=y, payroll_run__month=m).exclude(status__in=RELEASED).exists()
-    return {'year': y, 'month': m, 'period': date(y, m, 1).strftime('%B %Y'),
+    return {'year': y, 'month': m, 'period': f"{tr(date(y, m, 1).strftime('%B'))} {y}",   # v1.106.10 (Arabic check)
             'state': 'being prepared' if preparing else 'not started', 'expected': None}
 
 

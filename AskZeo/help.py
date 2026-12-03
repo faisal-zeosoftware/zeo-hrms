@@ -179,8 +179,9 @@ def find_guides(c, question, n=2, app=None):
     for s_, g in sorted(zip(sc, gs), key=lambda x: -x[0]):
         if s_ <= 0.5:
             continue
-        if not (own & set(tokens(g['title']['en']) + tokens(g['words']))):
-            continue
+        title_t, words_t = set(tokens(g['title']['en'])), set(tokens(g['words']))
+        if not (own & title_t) and len(own & words_t) < 2:
+            continue   # v1.106.9 (Ask ZEO check): one shared word of a guide's long word list is not enough ("Add a new customer" got the support-ticket guide)
         ga = g.get('app') or ''
         if app and ga and ga != app and not (app in HR_APPS and ga in HR_APPS):
             continue

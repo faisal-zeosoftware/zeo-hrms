@@ -799,6 +799,21 @@ def apply_defaults(user=None, schema_name=None):
                     kept.append({'kind': 'Salary component', 'name': n, 'detail': 'already there'})
             except Exception as e:   # noqa: BLE001
                 kept.append({'kind': 'Statutory schemes', 'name': '–', 'detail': f'not set: {e}'})
+            # 4a. v1.106.10 (ESS check, open point 247.4): a new company had no Basic Salary component – a payroll run is refused
+            #      without basic (1.106.7), and gratuity, leave salary, overtime and salary certificates are worked out from it
+            try:
+              with transaction.atomic():
+                SC = M('PayrollManagement', 'SalaryComponent')
+                if SC.objects.filter(payroll_category='basic').exists() or SC.objects.filter(code='BASIC').exists() \
+                        or SC.objects.filter(name__iexact='Basic Salary').exists():
+                    kept.append({'kind': 'Salary component', 'name': 'Basic Salary', 'detail': 'already there'})
+                else:
+                    SC.objects.create(name='Basic Salary', code='BASIC', component_type='addition', payroll_category='basic',
+                                      component_value_type='fixed', deduct_leave=True, show_in_payslip=True, branch=None,
+                                      description='Basic salary – fixed monthly amount (gratuity, leave salary and overtime are worked out from it)')
+                    added.append({'kind': 'Salary component', 'name': 'Basic Salary', 'detail': 'fixed monthly amount'})
+            except Exception as e:   # noqa: BLE001
+                kept.append({'kind': 'Salary component', 'name': 'Basic Salary', 'detail': f'not set: {e}'})
             # 4b. v1.26.0 – UAE salary components every UAE payroll uses (Housing, Transport, Other / Food allowance)
             if p['pack'] == 'AE':
                 SC = M('PayrollManagement', 'SalaryComponent')

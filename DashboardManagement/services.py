@@ -306,7 +306,10 @@ def _cancel_word(cur):
 
 
 def can_withdraw(key, obj):
-    if key not in WITHDRAWABLE or _status_key(getattr(obj, 'status', '')) != 'pending':
+    if key == 'leave':   # v1.106.10: a pending leave is withdrawn here too, as on My leave (the row is removed, the days stop waiting)
+        if _status_key(getattr(obj, 'status', '')) != 'pending':
+            return False
+    elif key not in WITHDRAWABLE or _status_key(getattr(obj, 'status', '')) != 'pending':
         return False
     _k, _l, _rm, am, fk, _d, _s = REQ[key]
     AM = M(am)
@@ -322,7 +325,7 @@ def can_withdraw(key, obj):
 def withdraw(emp, key, pk):
     """Returns (ok, message) – the message already in the user's language."""
     from Translations.i18n import tr as _tr
-    if key not in WITHDRAWABLE:
+    if key not in WITHDRAWABLE and key != 'leave':
         return False, _tr('This kind of request is withdrawn on its own screen.')
     _k, label, rm, am, fk, _d, _s = REQ[key]
     RM = M(rm)
@@ -331,6 +334,10 @@ def withdraw(emp, key, pk):
         return False, _tr('Request not found.')
     if not can_withdraw(key, obj):
         return False, _tr('This request is already {0} or an approver has acted on it – it can no longer be withdrawn.', _tr(str(obj.status).lower()))   # v1.73.3: translated
+    if key == 'leave':   # v1.106.10: the same as Withdraw on My leave – the pending request and its open steps are removed
+        number = getattr(obj, 'document_number', '') or ''
+        obj.delete()
+        return True, _tr('{0} {1} withdrawn.', _tr(label), number).replace('  ', ' ')
     word = _cancel_word(obj.status)
     RM.objects.filter(pk=obj.pk).update(status=word)
     AM = M(am)

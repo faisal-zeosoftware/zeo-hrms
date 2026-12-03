@@ -25,7 +25,12 @@ def pick(app, code):
                 return got
         except Exception:   # noqa: BLE001
             pass
-    return app.industry_from_company.get(code, 'general')
+    got = app.industry_from_company.get(code, 'general')
+    # v1.106.8 fix (field check): an app without a "general" pack (POS: retail, food) was offered "general", which it then refused –
+    # "Choose the industry for POS" with nothing valid picked. The suggestion is always one of the app's own packs.
+    if got not in app.packs and app.packs:
+        got = 'general' if 'general' in app.packs else next(iter(app.packs))
+    return got
 
 
 def suggested(app):

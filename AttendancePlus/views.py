@@ -917,6 +917,7 @@ class _V149(APIView):
 
 
 class RegularisationReasonsView(_V149):
+    zeo_model = M.RegularisationReason   # v1.106.9 ZEO Developer: scripts create / change it through this screen
     def get(self, request):
         from . import v149
         rs = v149.reasons()

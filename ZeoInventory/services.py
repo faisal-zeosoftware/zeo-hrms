@@ -214,7 +214,16 @@ def today():
 
 
 def next_seq():
-    with transaction.atomic():
+    """v1.106.9 one UPDATE … RETURNING (the row lock is the same; before: a savepoint, a locked read and a write – 9 ms a value row,
+    4 s of a reversal that re-costs 500 movements)"""
+    from django.db import connection
+    t = connection.ops.quote_name(InvSequence._meta.db_table)
+    with connection.cursor() as cur:
+        cur.execute(f'UPDATE {t} SET "last" = "last" + 1 WHERE "kind" = %s RETURNING "last"', ['_seq'])
+        row = cur.fetchone()
+    if row is not None:
+        return row[0]
+    with transaction.atomic():   # the first value of the company: the row is made once
         s, _ = InvSequence.objects.select_for_update().get_or_create(kind='_seq')
         s.last += 1
         s.save(update_fields=['last'])
@@ -1014,6 +1023,8 @@ def reverse(doc, user=None, on=None):
     if doc.status != 'posted':
         raise InvError('Only a posted document can be reversed.')
     on = on or today()
+    if doc.date and on < doc.date:   # v1.106.9 (sweep) taken back before it happened: the costing took the stock of other receipts
+        raise InvError(f'{doc.number} is dated {doc.date:%d/%m/%Y} – the reversal cannot be dated before it.')
     check_open(on, st)
     if doc.ic_link_id:   # v1.84.0 (#142)
         from . import group as G
@@ -1332,15 +1343,26 @@ def revalue_standard(product, new_cost, on, user=None, note=''):
     return made
 
 
+def _acc_memo(role, m, st):
+    """v1.106.9 the account of a role for a move's item and warehouse, looked up once per operation: re-costing after a reversal or a
+    back-dated document wrote hundreds of value rows and looked up two accounts for each (7 ms each – Reverse took 10–13 s). The memo
+    lives on the settings object of the operation (settings() reads it anew for every operation)."""
+    memo = st.__dict__.setdefault('_zeo_acc_memo', {})
+    k = (role, m.product_id, m.warehouse_id)
+    if k not in memo:
+        memo[k] = account(role, m.product, m.warehouse, st)
+    return memo[k]
+
+
 def _value(m, kind, amount, vd, st, note=''):
-    inv = account('inventory', m.product, m.warehouse, st)
+    inv = _acc_memo('inventory', m, st)
     off_role = m.offset_role or OFFSET.get(m.kind, 'adjustment')
     # v1.105.3 periodic: the opening stock is still journaled (Dr Inventory / Cr Opening balance) – it is a balance brought in, not a change of
     # the period (before: the first closing stock JV booked it as income in "change in inventory")
     gl = 'none' if st.accounting_mode == 'periodic' and m.kind != 'opening' else 'pending'
     return StockValue.objects.create(move=m, doc_id=m.doc_id, product=m.product, warehouse=m.warehouse, costing_key=m.costing_key, valuation_date=vd,
                                      seq=next_seq(), kind=kind, amount=amount, inventory_account=inv, offset_role=off_role,
-                                     offset_account=account(off_role, m.product, m.warehouse, st), gl=gl, note=note[:255])
+                                     offset_account=_acc_memo(off_role, m, st), gl=gl, note=note[:255])
 
 
 # ------------------------------------------------------------------ landed cost

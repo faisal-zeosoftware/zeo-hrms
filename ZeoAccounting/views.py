@@ -759,7 +759,7 @@ class PublicPartnerRef(PublicBase):
     """POST {"accounting_ref": "42"} – the accounting application tells ZEO its id of the partner."""
     def post(self, request, pk):
         from ZeoMasters.models import Partner
-        if not request.user.can_ack:
+        if not getattr(request.user, 'can_ack', False):   # v1.106.9 (sweep) a signed-in user (not an accounting application) gave a server error
             return Response({'detail': 'This application may only read.'}, status=403)
         ref = str(request.data.get('accounting_ref') or '')[:60]
         n = Partner.objects.filter(pk=pk).update(accounting_ref=ref)
@@ -787,7 +787,7 @@ class PublicJournal(PublicBase):
 
 class PublicAck(PublicBase):
     def post(self, request, pk):
-        if not request.user.can_ack:
+        if not getattr(request.user, 'can_ack', False):   # v1.106.9 (sweep) a signed-in user (not an accounting application) gave a server error
             return Response({'detail': 'This application may only read.'}, status=403)
         b = JournalBatch.objects.filter(pk=pk).first()
         if b is None:

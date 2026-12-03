@@ -28,7 +28,7 @@ TARGETS = [
                                                                                  '@also': {'shift': 'to_shift_id', 'to_shift': 'to_shift_id'}}),
     ('/shift-planner/api/on-call/', 'ShiftPlanner.OnCallDuty', ['approve'], {'start_time': '18:00', 'end_time': '23:00', 'hours': 5}),
     ('/self-service/api/letter-templates/', 'SelfService.LetterTemplate', [], {'language': 'en', 'is_active': True,
-                                                                             'body': 'This is to certify that {{employee_name}} is employed with {{company_name}} as {{designation}} since {{joining_date}}.'}),
+                                                                             'body': 'This is to certify that {employee_name} is employed with {company_name} as {designation} since {joining_date}.'}),
     ('/self-service/api/complaints/mine/', 'SelfService.Grievance', [], {'confidential': False, 'anonymous': False, '@as_emp': True}),
     ('/hr-actions/api/warnings/', 'HRActions.EmployeeWarning', [], {}),
     ('/hr-actions/api/transfers/', 'HRActions.EmployeeTransfer', ['approve'], {}),

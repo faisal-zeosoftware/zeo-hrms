@@ -818,7 +818,33 @@ def _emp_qs(request):
     allowed = S.user_branches(request)
     if allowed is not None:
         qs = qs.filter(emp_branch_id__in=allowed)
+    try:   # v1.106.9 (rights test I13): and the user's locations (location-level control, restricted users)
+        from . import location as LOC
+        qs = LOC.filter_qs(request, qs, E)
+    except Exception:
+        pass
     return qs
+
+
+def _loc_problem(request, emp, data=None):
+    """v1.106.9 (rights test I13): a location-restricted HR user may only see / change employees of their locations and only
+    place them in their locations (before, a user of location A1 moved an A2 employee into A1 – branch was checked, location not)."""
+    try:
+        from . import location as LOC
+        allowed = LOC.allowed_locations(request)
+        if allowed is None:
+            return None
+        E = M('EmpManagement', 'emp_master')
+        if not E.objects.filter(pk=emp.pk, id__in=LOC.loc_emp_ids(allowed)).exists():
+            return deny(tr('This employee is in a location you do not manage.'))
+        if isinstance(data, dict):
+            for k in ('location', 'location_id'):
+                v = data.get(k)
+                if v not in (None, '') and str(v).isdigit() and int(v) not in allowed:
+                    return deny(tr('You can only use your own locations.'))
+    except Exception:
+        pass
+    return None
 
 
 def _visible_emp(request, emp_id, write=False):
@@ -831,7 +857,8 @@ def _visible_emp(request, emp_id, write=False):
     if S.is_hr_employees(request, write=write):
         allowed = S.user_branches(request)
         if allowed is None or emp.emp_branch_id_id in allowed:
-            return emp, None
+            bad = _loc_problem(request, emp, getattr(request, 'data', None) if write else None)
+            return (None, bad) if bad else (emp, None)
         return None, deny(tr('This employee is in a branch you do not manage.'))
     if not write and me is not None and me.pk == emp.pk:
         return emp, None
@@ -911,6 +938,8 @@ class EmployeeOrgBulkView(Base, APIView):
         out, ok = [], 0
         for i, r in enumerate(rows, 1):
             emp, err = _visible_emp(request, (r or {}).get('employee'), write=True)
+            if not err:
+                err = _loc_problem(request, emp, r)   # v1.106.9 this row's location must be one of the user's
             if err:
                 out.append({'row': i, 'ok': False, 'errors': {'employee': err.data['detail']}})
                 continue
@@ -948,6 +977,10 @@ class EmployeeOrgImportView(Base, APIView):
                 out.append({'row': i, 'ok': False, 'errors': {'employee_code': f'No employee with code "{code}".' if code else 'Enter the employee code.'}})
                 continue
             emp, err = _visible_emp(request, emp.pk, write=True)
+            if not err and r.get('location_code') not in (None, ''):   # v1.106.9 the imported location must be one of the user's
+                from .models import Location as _Loc
+                _lid = _Loc.objects.filter(code=str(r['location_code']).strip()).values_list('id', flat=True).first()
+                err = _loc_problem(request, emp, {'location': _lid}) if _lid else None
             if err:
                 out.append({'row': i, 'ok': False, 'errors': {'employee_code': err.data['detail']}})
                 continue
@@ -989,6 +1022,7 @@ class HierarchyView(Base, APIView):
         allowed = S.user_branches(request)
         if allowed is not None:
             act = act.filter(emp_branch_id__in=allowed)
+        act = _in_locs(act, request=request)   # v1.106.9 + locations
         emps = {e.pk: e for e in act}
         for o in EmployeeOrg.objects.filter(job_position_id__in=list(nodes), employee_id__in=list(emps)):
             holders[o.job_position_id].append({'id': o.employee_id, 'name': S.emp_name(emps[o.employee_id])})
@@ -1016,6 +1050,7 @@ class HierarchyView(Base, APIView):
         allowed = S.user_branches(request)
         if allowed is not None:
             qs = qs.filter(emp_branch_id__in=allowed)
+        qs = _in_locs(qs, request=request)   # v1.106.9 + locations
         emps = {e.pk: e for e in qs}
         by_user = {e.users_id: e.pk for e in emps.values() if e.users_id}
         cycles = S.manager_cycles()
@@ -1572,3 +1607,6 @@ class HeadcountView(Base, APIView):
         except ValueError as e:
             return deny(str(e), 400)
         return Response({'columns': [{'key': k, 'label': l, 'type': t} for k, l, t in cols], 'rows': rows})
+
+
+from AccessControl.access import in_my_locations as _in_locs   # v1.106.9 location-level restriction on the branch-filtered employee lists

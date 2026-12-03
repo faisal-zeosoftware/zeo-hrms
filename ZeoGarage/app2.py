@@ -23,7 +23,7 @@ try:
 except Exception:   # noqa: BLE001
     pass
 app.option('loan-cars', lambda: LoanCar.objects.filter(is_active=True, status='free'), lambda x: str(x), ('plate', 'name'), LoanCar)
-app.option('version-lines', lambda: JobLine.objects.filter(status='proposed', supplement__gt=0), lambda x: f'{x.description} ({x.net:,.2f})', ('description',), JobLine)
+app.option('version-lines', lambda: JobLine.objects.filter(status='proposed', supplement__gt=0), lambda x: f'{x.description} ({x.net:,.2f})', ('description',))   # v1.106.9 not the default list of job lines (that is the labour lines)
 
 app.settings_fields = tuple(app.settings_fields) + (
     'use_wip', 'wip_account', 'cogs_parts_account', 'cogs_labour_account', 'cogs_sublet_account', 'labour_applied_account', 'rework_account', 'warranty_income_account',
@@ -138,7 +138,12 @@ def job_extra2(o, request):
     out = _job_extra(o, request)
     warn = out.setdefault('warnings', [])
     if o.comeback_of_id and not o.is_comeback and o.status in OPEN:
-        warn.insert(0, f'Possible comeback: {o.vehicle.plate} was delivered on job {o.comeback_of.number} ({o.comeback_of.delivered_at:%d/%m/%Y}) – press "Comeback?".')
+        # v1.106.8 fix (field check): the earlier job picked on the form may not be delivered yet – its empty delivery date stopped the job
+        # card from opening at all (server error)
+        prev = o.comeback_of
+        when = f' ({prev.delivered_at:%d/%m/%Y})' if getattr(prev, 'delivered_at', None) else ''
+        plate = getattr(o.vehicle, 'plate', '') if o.vehicle_id else ''
+        warn.insert(0, f'Possible comeback: {plate or "the vehicle"} was {"delivered" if when else "in"} on job {prev.number}{when} – press "Comeback?".')
     if o.is_comeback:
         warn.insert(0, f'Comeback of {o.comeback_of}: {o.comeback_reason or "the same fault"}.')
     ad = [a for a in o.advances.all()]

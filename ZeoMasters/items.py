@@ -307,8 +307,12 @@ def merge(keep, drop):
     with transaction.atomic():
         for rel in I._meta.related_objects:
             if rel.one_to_many or rel.one_to_one:
+                # v1.106.9 as partners: a one-to-one record of the kept item stays; each move in its own savepoint
+                if rel.one_to_one and rel.field.model.objects.filter(**{rel.field.name: keep}).exists():
+                    continue
                 try:
-                    rel.field.model.objects.filter(**{rel.field.name: drop}).update(**{rel.field.name: keep})
+                    with transaction.atomic():
+                        rel.field.model.objects.filter(**{rel.field.name: drop}).update(**{rel.field.name: keep})
                 except Exception:
                     log.exception('item merge: could not move %s.%s', rel.field.model.__name__, rel.field.name)
         for ext in IEXTS:

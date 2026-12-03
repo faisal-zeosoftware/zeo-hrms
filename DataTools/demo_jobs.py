@@ -9,8 +9,10 @@ A demo company is an ordinary company: made like any new company (the ready temp
 the migrations), then marked as demo, neutralized (no e-mail, no outside AI), allowed to save transactions before its setup
 guide is finished, given the public holidays of the demo months, and loaded with its workbook through the screens' API.
 """
+import json
 import logging
 import os
+import re
 import tempfile
 import threading
 import time
@@ -280,8 +282,22 @@ class _Heartbeat:
 
 
 def _ensure_template(job):
+    """v1.106.9 one process at a time: a second demo started while the template was being made again ran the migrations on the same
+    half-made template ("duplicate key … pg_type") and failed – it now waits for the first one and then finds the template ready"""
     with _Heartbeat(job):
-        return _ensure_template_now(job)
+        with connection.cursor() as cur:
+            cur.execute("SELECT pg_advisory_lock(hashtext('zeo_template_prepare'))")
+        try:
+            try:
+                from ZeoCloud import services as _ZC
+                _ZC._TPL_OK['at'] = 0.0   # read the template's state again after the wait
+            except Exception:   # noqa: BLE001
+                pass
+            return _ensure_template_now(job)
+        finally:
+            connection.set_schema_to_public()
+            with connection.cursor() as cur:
+                cur.execute("SELECT pg_advisory_unlock(hashtext('zeo_template_prepare'))")
 
 
 def _ensure_template_now(job):
@@ -380,8 +396,8 @@ def make_one(job, spec, level, user_id):
     if st.get('state') != 'done':
         raise ValueError(st.get('error') or 'the company could not be created')
     _company_state(job, key, state='loading', schema=schema, step='Loading the demo data')
-    from django.utils import timezone
-    today = timezone.localdate()
+    with schema_context(schema):   # v1.106.9 the company's day (its time zone) – the server's clock is UTC, a day behind Dubai until 4 a.m.
+        today = _company_today()
     period = (cache.get(JOB.format(job)) or {}).get('period') if job else None
     months = months_between(*period) if period else months_for(today, LEVELS[level]['months'])
     with schema_context(schema):
@@ -471,7 +487,7 @@ def prepare(schema, spec, level, user, months):
     from ZeoApps.models import CompanyOption
     from ZeoApps.duplicate import neutralize_company
     CompanyOption.objects.update_or_create(key='demo', defaults={'value': {
-        'on': True, 'key': spec[0], 'code': spec[4], 'spec': list(spec), 'level': level, 'made': datetime.date.today().isoformat(),
+        'on': True, 'key': spec[0], 'code': spec[4], 'spec': list(spec), 'level': level, 'made': _company_today().isoformat(),   # v1.106.9 the company's day (the server's clock is UTC)
         'from': f'{months[0][0]}-{months[0][1]:02d}', 'to': f'{months[-1][0]}-{months[-1][1]:02d}', 'by': getattr(user, 'pk', None)}})
     neutralize_company(getattr(user, 'pk', None))
     from zeo.mailguard import forget
@@ -603,6 +619,104 @@ def _pay_split():
     return out
 
 
+SELF_ONLY = re.compile(r'/do/ack/?$')   # "I received it" (PPE …): only the employee's own login may do it
+
+
+def _sample_rows(schema, data):
+    """v1.106.9 (sample data in the company itself) the rows left out before loading, with every row that refers to them:
+    - a register of a feature the company has switched off (a new company starts simple: People awards and objectives are off) –
+      the screen refused them ("You have no access to awards") and the rows after them failed on the missing reference;
+    - an action only the employee's own login may do (sample data makes no logins)."""
+    from django_tenants.utils import schema_context
+    try:
+        from zeo.appkit import features as FT
+        from zeo.appkit.engine import REGISTRY
+        from AskZeo.allapps import kit_apps
+        kit_apps()   # every kit app imported into the registry
+        with schema_context(schema):
+            hidden = {a.slug: FT.hidden_regs(a) for a in REGISTRY.values() if getattr(a, 'features', None)}
+    except Exception:   # noqa: BLE001 – the features cannot be read: nothing left out, the screens decide
+        log.exception('features of %s (sample data)', schema)
+        hidden = {}
+    rx = re.compile(r'^/([\w-]+)/api/r/([\w-]+)/')
+    gone, left = set(), 0
+
+    def out(row):
+        ep = str(row.get('@endpoint') or '')
+        m = rx.match(ep)
+        if m and m.group(2).replace('-', '_') in {x.replace('-', '_') for x in hidden.get(m.group(1), ())}:
+            return True
+        if SELF_ONLY.search(ep.split('?')[0]) and row.get('@as'):
+            return True
+        txt = json.dumps(row, default=str)
+        return any('{ref:' + r + '}' in txt for r in gone)
+    changed = True
+    while changed:
+        changed = False
+        for sheet, rows in data.items():
+            keep = []
+            for n, row in rows:
+                if out(row):
+                    if row.get('@ref') and row['@ref'] not in gone:
+                        gone.add(str(row['@ref']))
+                        changed = True
+                    left += 1
+                else:
+                    keep.append((n, row))
+            data[sheet] = keep
+    if left:
+        log.info('sample data of %s: %s row(s) left out (features off, own-login actions)', schema, left)
+    return data
+
+
+def _sod_pause(schema):
+    """v1.106.9 payroll segregation of duties off while the sample loads (the sample's "finance approves the run" is done by the same
+    loader user, as sample data makes no logins – refused as soon as the company has a second user, e.g. the server's administrator);
+    → the company's own setting, put back by _sod_restore."""
+    from django_tenants.utils import schema_context
+    try:
+        from PayrollPlus.services import settings as pp_settings
+        with schema_context(schema):
+            st = pp_settings()
+            was = bool(st.segregation)
+            if was:
+                st.segregation = False
+                st.save(update_fields=['segregation'])
+            return was
+    except Exception:   # noqa: BLE001 – Payroll not installed
+        return None
+
+
+def _sod_restore(schema, was):
+    if not was:
+        return
+    from django_tenants.utils import schema_context
+    try:
+        from PayrollPlus.services import settings as pp_settings
+        with schema_context(schema):
+            st = pp_settings()
+            st.segregation = True
+            st.save(update_fields=['segregation'])
+    except Exception:   # noqa: BLE001
+        log.exception('segregation of duties of %s not put back after the sample data', schema)
+
+
+def _sample_reviewed():
+    """v1.106.9 the two industry-pack items the sample's HSE records use (the workplace inspection checklist and the general work permit)
+    count as reviewed – an inspection or permit is refused on a pack item not reviewed yet; every other pack item keeps its review."""
+    from django.apps import apps
+    from django.utils import timezone
+    for label, code in (('ZeoHSE.FormTemplate', 'INS-WORKPLACE'), ('ZeoHSE.PermitType', 'GEN')):
+        try:
+            M = apps.get_model(*label.split('.'))
+            names = {f.name for f in M._meta.fields}
+            if 'review_status' in names:
+                M.objects.filter(code=code).exclude(review_status='reviewed').update(
+                    review_status='reviewed', **({'reviewed_at': timezone.now()} if 'reviewed_at' in names else {}))
+        except Exception:   # noqa: BLE001 – HSE not installed
+            pass
+
+
 def load(schema, path, user, on_sheet=None, on_fraction=None, skip=()):
     """Run the workbook into the company (as `user`, else the company administrator). → (totals, failed rows).
     v1.106.5 on_fraction(0–1, sheet, month): the share of the workbook's rows done, before each sheet (the progress bar)."""
@@ -617,6 +731,11 @@ def load(schema, path, user, on_sheet=None, on_fraction=None, skip=()):
     if skip:   # v1.106.5 sheets left out (sample data: no logins, the company's apps are on already)
         specs = [x for x in specs if x['sheet'] not in skip]
         data = {k: v for k, v in data.items() if k not in skip}
+    if 'Logins' in skip:   # v1.106.9 (sweep) sample data: what the new company has not set up is left out, not failed
+        # v1.106.9 also what only that person may do (PPE "I received it") when the person has no login
+        L.not_set_up = lambda st, msg: (('You have no access to' in msg and st == 403) or ('is switched off' in msg and st == 409) or 'has not been reviewed yet' in msg
+                                        or (getattr(L, 'as_fallback', False) and 'is not possible now' in msg))
+        data = _sample_rows(schema, data)   # v1.106.10 (merged) and the rows of switched-off features left out before loading
     if 'Logins' in skip:   # v1.106.5 no logins for the sample people: what one of them does (a manager approving a leave …) is done by the loader
         _as = L.act_as
 
@@ -624,6 +743,7 @@ def load(schema, path, user, on_sheet=None, on_fraction=None, skip=()):
             try:
                 return _as(name)
             except Exception:   # noqa: BLE001
+                L.as_fallback = True
                 return L.admin
         L.act_as = _act_as
     total, seen = (sum(len(v) for v in data.values()) or 1), [0]
@@ -637,9 +757,45 @@ def load(schema, path, user, on_sheet=None, on_fraction=None, skip=()):
         seen[0] += n or 0
         if on_sheet:
             on_sheet(sheet, month, n)
-    with mailguard.suppressed():
-        run_book(L, specs, data, '', on_sheet=_sheet)
+    pso = _pur_sod_pause(schema)   # v1.106.10 the loader raises AND approves the sample / demo purchase orders (the workflows part's 1.106.10 rule)
+    try:
+        with mailguard.suppressed():
+            run_book(L, specs, data, '', on_sheet=_sheet)
+    finally:
+        _pur_sod_restore(schema, pso)
     return totals(L), [x for x in L.log if x.get('kind') != 'sheet'][:200] + [x for x in L.log if x.get('kind') == 'sheet'][:20]
+
+
+def _pur_sod_pause(schema):
+    """v1.106.10 purchase segregation of duties (the buyer who raised an order cannot approve it – ZeoPurchase.services.sod_problem) off while
+    a workbook loads: the loader raises and approves the demo / sample orders. → the option as it was, put back after."""
+    from django_tenants.utils import schema_context
+    try:
+        from ZeoApps.models import CompanyOption
+        with schema_context(schema):
+            o = CompanyOption.objects.filter(key='purchase_self_approval').first()
+            was = dict(o.value or {}) if o else None
+            if not (was or {}).get('on'):
+                CompanyOption.objects.update_or_create(key='purchase_self_approval', defaults={'value': {**(was or {}), 'on': True}})
+            return ('had', was)
+    except Exception:   # noqa: BLE001 – no Purchase / options in the company
+        return None
+
+
+def _pur_sod_restore(schema, st):
+    if not st:
+        return
+    from django_tenants.utils import schema_context
+    try:
+        from ZeoApps.models import CompanyOption
+        with schema_context(schema):
+            was = st[1]
+            if was is None:
+                CompanyOption.objects.filter(key='purchase_self_approval').delete()
+            else:
+                CompanyOption.objects.update_or_create(key='purchase_self_approval', defaults={'value': was})
+    except Exception:   # noqa: BLE001
+        log.exception('purchase self approval of %s back', schema)
 
 
 # ---------------------------------------------------------------------------------------------- the demo companies
@@ -706,12 +862,19 @@ def retire_login(u):
         log.exception('demo login %s', u.username)
 
 
-def remove(user=None):
-    """Delete every demo company. → the names deleted."""
+def remove(user=None, industry='', country=''):
+    """Delete every demo company – v1.106.9: or only those of one industry and / or country (the command's --industry / --country were
+    ignored, and "remove the trading demo" removed all of them). → the names deleted."""
     if running():
         raise ValueError('Demo companies are being made – wait until the job has finished.')
+    ind, cc = str(industry or '').upper().partition(':')[0], str(country or '').upper()
     gone = []
     for d in demo_companies():
+        sp = list(d.get('spec') or [])
+        if ind and (len(sp) < 3 or str(sp[2]).upper() != ind):
+            continue
+        if cc and (len(sp) < 2 or str(sp[1]).upper() != cc):
+            continue
         _drop(d)
         gone.append(d['name'])
     log.info('demo companies removed by %s: %s', getattr(user, 'username', '?'), gone)
@@ -719,8 +882,25 @@ def remove(user=None):
 
 
 # ================================================================== v1.106.5 sample data in the new company itself
-SAMPLE_SKIP = ('Logins', 'ERP – apps', 'Expenses')   # sample data makes no logins (users of a trial count; an expense claim is its employee's own), the company's apps are on already
+SAMPLE_SKIP = ('Logins', 'ERP – apps', 'Expenses', 'Payroll approver')   # sample data makes no logins (users of a trial count; an expense claim is its employee's own), the company's apps are on already; v1.106.9 the payroll approver is a login
 SAMPLE_LEVELS = {'simple': 'simple', 'full': 'heavy', 'heavy': 'heavy'}   # the form's choice → the demo maker's size ("Full" was "Heavy")
+
+
+def _hidden_screens():
+    """v1.106.9 {url slug: {register kinds}} of the app-kit screens hidden because their feature is switched off in this company"""
+    out = {}
+    try:
+        from zeo.appkit import features as FT
+        from zeo.appkit.engine import REGISTRY
+        for app in (REGISTRY.values() if isinstance(REGISTRY, dict) else REGISTRY):
+            slug = str(getattr(app, 'slug', '') or getattr(app, 'url', '') or '').strip('/').split('/')[0]
+            if slug and getattr(app, 'features', None):
+                h = FT.hidden_regs(app)
+                if h:
+                    out[slug] = sorted(h)
+    except Exception:   # noqa: BLE001 – without it every row is tried, as before
+        log.exception('hidden screens (sample data)')
+    return out
 
 
 def sample_level(value):
@@ -816,26 +996,38 @@ def fill_sample(schema, user=None, level='simple', sub='', progress=None):
                 log.exception('holidays of %s (sample data)', schema)
             today = _company_today()
             ctx = context()
+            _sample_reviewed()
         from ZeoApps.services import active_keys
         with schema_context(schema):
             ctx['only'] = sorted(only_apps(active_keys())) or None   # only the company's own apps
+            ctx['hidden'] = _hidden_screens()   # v1.106.9 and only its own features
+            ctx['no_logins'] = True
+            skip = list(SAMPLE_SKIP)
+            try:   # v1.106.9 HSE: industry-pack checklists and permit types must be reviewed first – their samples wait for that
+                from ZeoHSE import services as HS
+                if HS.settings().require_review:
+                    skip += ['HSE – inspections', 'HSE – work permit']
+            except Exception:   # noqa: BLE001
+                pass
         step(0.08, 'Building the sample data of your type of business')
         raw = build(spec, size, today, ctx, _template_path())
         step(0.15, 'Adding the sample records')
         fd, path = tempfile.mkstemp(suffix='.xlsx', prefix=f'zeo-sample-{schema}-')
         with os.fdopen(fd, 'wb') as fh:
             fh.write(raw)
+        sod = _sod_pause(schema)   # v1.106.9 the loader prepares AND approves the sample runs (no logins) – segregation of duties waits
         try:
             tot, failed = load(schema, path, user, on_fraction=lambda f, sh, mo='': step(0.15 + 0.85 * f, f'{sh} {mo}'.strip()),
-                               skip=SAMPLE_SKIP)
+                               skip=tuple(skip))
         finally:
+            _sod_restore(schema, sod)
             try:
                 os.unlink(path)
             except OSError:
                 pass
         with schema_context(schema):
             v = _sample_mark(state='done', rows=tot.get('ok', 0), failed=tot.get('failed', 0), seconds=int(time.time() - t0),
-                             errors=failed[:50], made=datetime.date.today().isoformat(),
+                             errors=failed[:50], made=(today or _company_today()).isoformat(),   # v1.106.9 the company's day, not the server's (UTC)
                              **{'from': f'{months[0][0]}-{months[0][1]:02d}', 'to': f'{months[-1][0]}-{months[-1][1]:02d}'})
         return {'rows': v['rows'], 'failed': v['failed'], 'level': level}
     except Exception as e:   # noqa: BLE001 – the company stays; the sample data can be tried again

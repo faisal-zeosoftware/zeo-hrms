@@ -129,6 +129,16 @@ def _sod_hint():
     return ' ' + tr('Ask another user with payroll approval rights, or switch off "Segregation of duties" in Payroll → Setup → Payroll controls.')
 
 
+def _sample_loading():
+    """v1.106.9 sample data is being added to this company (Settings › sample data): it makes no logins, so the administrator who
+    prepares the sample runs also approves them – segregation of duties refused every sample payroll approval."""
+    try:
+        v = M('ZeoApps', 'CompanyOption').objects.filter(key='sample').values_list('value', flat=True).first()
+        return isinstance(v, dict) and v.get('state') == 'running'
+    except Exception:   # noqa: BLE001
+        return False
+
+
 def check_run_status_change(run, new_status, user):
     """Segregation of duties: the user who prepared the run may not approve it or mark it paid. Raises Refused."""
     if new_status == 'approved':   # v1.37.0 AI payroll auditor gate (audit required / critical findings open)
@@ -139,14 +149,27 @@ def check_run_status_change(run, new_status, user):
                 raise Refused(tr(msg), status=409)
         except ImportError:
             pass
-    if not sod_on() or user is None:
+    if not sod_on() or user is None or _sample_loading():
         return
     c = control_for(run)
     if c and c.prepared_by_id and c.prepared_by_id == user.pk and new_status in ('approved', 'paid'):
         raise Refused(tr('You prepared this payroll run – somebody else must {0} it (segregation of duties).',
                          tr('approve') if new_status == 'approved' else tr('release the payment of')) + _sod_hint(), status=403)
-    if new_status == 'paid' and c and c.approved_by_id and c.approved_by_id == user.pk:
+    if new_status == 'paid' and c and c.approved_by_id and c.approved_by_id == user.pk and three_way():
         raise Refused(tr('You approved this payroll run – somebody else must release the payment (segregation of duties).'), status=403)
+
+
+def three_way():
+    """v1.106.9 (bulk test gap 14): the approver may not also release the payment only when a third payroll user exists. With two payroll
+    users a run could never be paid (preparer, approver and payer had to be three people) – the preparer still neither approves nor pays."""
+    try:
+        from django.db.models import Q
+        UTP = M('permissions', 'UserTenantPermissions')
+        n = UTP.objects.filter(profile__is_active=True, profile__is_ess=False).filter(
+            Q(is_superuser=True) | Q(groups__permissions__codename__in=('change_payrollrun', 'approve_payrollrun'))).values('profile_id').distinct().count()
+    except Exception:   # noqa: BLE001
+        n = _payroll_users()
+    return n > 2
 
 
 def record_status_change(run, new_status, user, payment_ref=''):
@@ -790,7 +813,8 @@ def compute(st, user=None):
     _stat_on_salary(emp, lines, add, wage, start, lwd)   # v1.106.7
     # 2. notice period
     notice = int(res.notice_period or 0)
-    served = (lwd - res.resigned_on).days if res.resigned_on else 0
+    # v1.106.9 (flow test): the day the notice is given counts – 30 days' notice given on 1 December ends on 30 December (was 1 day short)
+    served = (lwd - res.resigned_on).days + 1 if res.resigned_on else 0
     unserved = max(notice - max(served, 0), 0)
     if eoc:   # v1.62.0 EOS: the fixed-term contract ends on its date – no notice is owed by either side
         unserved = 0

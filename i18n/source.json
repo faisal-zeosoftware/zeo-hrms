@@ -125058,5 +125058,161 @@
   "where": [
    "ZeoLedger (1.83.2.1 bank and cash)"
   ]
+ },
+ {
+  "text": "\"{0}\" is not a quantity – enter numbers separated by commas (e.g. 40, 30).",
+  "where": [
+   "ZeoMfg/floor.py:140"
+  ]
+ },
+ {
+  "text": "{0} – the feature \"{1}\" is switched off. Switch it on in {2} › Setup › Features.",
+  "where": [
+   "zeo/appkit/views.py:345"
+  ]
+ },
+ {
+  "text": "The sample data stopped before it finished.",
+  "where": [
+   "UserManagement/views.py:1140"
+  ]
+ },
+ {
+  "text": "A folder cannot be inside itself or inside one of its own sub-folders.",
+  "where": [
+   "1.106.10 merge"
+  ]
+ },
+ {
+  "text": "A partner cannot be its own company.",
+  "where": [
+   "1.106.10 merge"
+  ]
+ },
+ {
+  "text": "Basis: area, value or equal.",
+  "where": [
+   "1.106.10 merge"
+  ]
+ },
+ {
+  "text": "Choose the parts store in Garage › Setup.",
+  "where": [
+   "1.106.10 merge"
+  ]
+ },
+ {
+  "text": "Enter each quantity as a number.",
+  "where": [
+   "1.106.10 merge"
+  ]
+ },
+ {
+  "text": "Enter the cheque number to cancel (its digits).",
+  "where": [
+   "1.106.10 merge"
+  ]
+ },
+ {
+  "text": "Enter the quantities of the new orders as numbers, separated by commas (e.g. 40, 30).",
+  "where": [
+   "1.106.10 merge"
+  ]
+ },
+ {
+  "text": "Give the quantities by component line.",
+  "where": [
+   "1.106.10 merge"
+  ]
+ },
+ {
+  "text": "Post the invoice or bill first – a draft has nothing open to settle.",
+  "where": [
+   "1.106.10 merge"
+  ]
+ },
+ {
+  "text": "Salary component for the employee share: give a component code (letters, digits, - or _, up to 20) or leave it empty – ZEO then makes BEN-<plan code>.",
+  "where": [
+   "1.106.10 merge"
+  ]
+ },
+ {
+  "text": "The company of a contact must be a company partner.",
+  "where": [
+   "1.106.10 merge"
+  ]
+ },
+ {
+  "text": "The VAT return {0} – {1} covering these dates is filed already.",
+  "where": [
+   "1.106.10 merge"
+  ]
+ },
+ {
+  "text": "The floor name is longer than {0} characters.",
+  "where": [
+   "1.106.10 merge"
+  ]
+ },
+ {
+  "text": "The numbering pattern makes unit numbers like \"{0}\" – at most {1} characters.",
+  "where": [
+   "1.106.10 merge"
+  ]
+ },
+ {
+  "text": "The tax year {0} ends on {1}: book its corporate tax after the year end.",
+  "where": [
+   "1.106.10 merge"
+  ]
+ },
+ {
+  "text": "You cannot add {0}.",
+  "where": [
+   "1.106.10 merge"
+  ]
+ },
+ {
+  "text": "You have no access to {0}.",
+  "where": [
+   "1.106.10 merge"
+  ]
+ },
+ {
+  "text": "You have no right to \"{0}\" – ask a user whose role includes it (Settings › Assign permissions).",
+  "where": [
+   "1.106.10 merge"
+  ]
+ },
+ {
+  "text": "{0} has no bill of materials to take it apart by.",
+  "where": [
+   "1.106.10 merge"
+  ]
+ },
+ {
+  "text": "{0} has no bill of materials to take it apart by – choose one on the order.",
+  "where": [
+   "1.106.10 merge"
+  ]
+ },
+ {
+  "text": "{0} is not a currency code – use the 3-letter ISO code (AED, USD, EUR …).",
+  "where": [
+   "1.106.10 merge"
+  ]
+ },
+ {
+  "text": "{0} is not one of the currencies of Accounting – add it on Accounting › Currencies first.",
+  "where": [
+   "1.106.10 merge"
+  ]
+ },
+ {
+  "text": "{0} was made by {1} – {2} it there: {3}, so its quantities follow.",
+  "where": [
+   "1.106.10 merge"
+  ]
  }
 ]

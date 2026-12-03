@@ -25,11 +25,18 @@ YEARS = (2026, 2027)
 # expected Gregorian dates (UAE moon sighting; 2026 Eid Al Fitr 20 Mar and Arafah / Eid Al Adha 26–29 May match the
 # UAE announcements; the rest are astronomical expectations)
 ISLAMIC = {
+    # v1.106.9 (bulk test gap 29): 2024 and 2025 too – a company starting in 2024 / 2025 had no holidays for those years
+    2024: {'eid_fitr': (date(2024, 4, 10), 3), 'arafah': (date(2024, 6, 15), 1), 'eid_adha': (date(2024, 6, 16), 3),
+           'hijri_new_year': (date(2024, 7, 7), 1), 'prophet_birthday': (date(2024, 9, 15), 1)},
+    2025: {'eid_fitr': (date(2025, 3, 30), 3), 'arafah': (date(2025, 6, 5), 1), 'eid_adha': (date(2025, 6, 6), 3),
+           'hijri_new_year': (date(2025, 6, 26), 1), 'prophet_birthday': (date(2025, 9, 4), 1)},
     2026: {'eid_fitr': (date(2026, 3, 20), 3), 'arafah': (date(2026, 5, 26), 1), 'eid_adha': (date(2026, 5, 27), 3),
            'hijri_new_year': (date(2026, 6, 16), 1), 'prophet_birthday': (date(2026, 8, 25), 1)},
     2027: {'eid_fitr': (date(2027, 3, 9), 3), 'arafah': (date(2027, 5, 15), 1), 'eid_adha': (date(2027, 5, 16), 3),
            'hijri_new_year': (date(2027, 6, 6), 1), 'prophet_birthday': (date(2027, 8, 14), 1)},
 }
+# v1.106.9 (gap 29): dates that match the UAE announcement – loaded without "(expected)" (the 2026 Eids stayed "expected" all year)
+CONFIRMED = {(2026, 'eid_fitr'), (2026, 'arafah'), (2026, 'eid_adha')}
 ISLAMIC_NAMES = {'eid_fitr': 'Eid al-Fitr', 'arafah': 'Arafat Day', 'eid_adha': 'Eid al-Adha',
                  'hijri_new_year': 'Islamic New Year', 'prophet_birthday': "Prophet's Birthday"}
 
@@ -72,8 +79,9 @@ def holidays_for(pack, years=None):
                 continue
             s, days = ISLAMIC[y][k]
             n = ISLAMIC_NAMES[k]
-            out.append({'key': f'{n}|{y}', 'name': n, 'description': f'{n} {y}{EXPECTED_SUFFIX}', 'start_date': s,
-                        'end_date': s + timedelta(days=days - 1), 'expected': True, 'note': EXPECTED_NOTE})
+            sure = (y, k) in CONFIRMED and pack == 'AE'
+            out.append({'key': f'{n}|{y}', 'name': n, 'description': f'{n} {y}' + ('' if sure else EXPECTED_SUFFIX), 'start_date': s,
+                        'end_date': s + timedelta(days=days - 1), 'expected': not sure, 'note': '' if sure else EXPECTED_NOTE})
     out.sort(key=lambda h: (h['start_date'], h['name']))
     return out
 
@@ -107,6 +115,27 @@ def seed_calendar(calendar, pack, from_year=None, user=None):
                          end_date=h['end_date'], note=(h['note'] or None), created_by=user)
         added.append(h)
     return added, skipped
+
+
+def confirm_known(pack, user=None):
+    """v1.106.9 (gap 29): holidays loaded as "(expected)" whose dates are now confirmed (CONFIRMED) lose the suffix and the note.
+    Only a holiday still on the expected dates is changed – a date HR moved is left alone. → number changed."""
+    from django.apps import apps
+    H = apps.get_model('calendars', 'holiday')
+    n = 0
+    for h in holidays_for(pack, sorted({y for y, _k in CONFIRMED})):
+        if h['expected']:
+            continue
+        for x in H.objects.filter(start_date=h['start_date'], end_date=h['end_date'], description__endswith=EXPECTED_SUFFIX):
+            plain = x.description[:-len(EXPECTED_SUFFIX)]
+            if H.objects.filter(description=plain).exclude(pk=x.pk).exists():
+                continue
+            x.description = plain
+            if (getattr(x, 'note', '') or '') == EXPECTED_NOTE:
+                x.note = None
+            x.save()
+            n += 1
+    return n
 
 
 def _base_name(description):

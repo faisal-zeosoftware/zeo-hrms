@@ -182,6 +182,23 @@ def check_source(source):
         raise PrintError('The template is too large (2 MB at most).')
 
 
+def _plain(v, depth=0):
+    """v1.106.9: the print context as plain values – a database object becomes its text (name / number), so a template can never
+    read fields the context did not mean to give it (password hash, tokens, other people's data through relations)."""
+    from django.db.models import Model, QuerySet
+    if depth > 12:
+        return v
+    if isinstance(v, Model):
+        return str(v)
+    if isinstance(v, QuerySet):
+        return [str(x) for x in v[:1000]]
+    if isinstance(v, dict):
+        return {k: _plain(x, depth + 1) for k, x in v.items()}
+    if isinstance(v, (list, tuple)):
+        return [_plain(x, depth + 1) for x in v]
+    return v
+
+
 def render_html(source, context):
     """Template source + context (plain data) → HTML text. PrintError with the line for a template mistake."""
     from django.template import Context, TemplateSyntaxError
@@ -194,6 +211,8 @@ def render_html(source, context):
         if 'Invalid block tag' in msg or 'is not a registered tag library' in msg:
             msg = msg.split(". Did you forget")[0] + ' – only the tags of the placeholder list can be used.'
         raise PrintError(f'Template error: {msg}', dbg.get('line'))
+
+    context = _plain(context)   # v1.106.9: plain data only – a model object in the context exposed every field (a user's password hash)
 
     def go():
         return tpl.render(Context(context, autoescape=True))

@@ -290,13 +290,13 @@ def r_payroll_liability(run):
             s = x['s']
             amt = x['employee'] + x['employer']
             rows.append({**base, 'item': f"{s.name} (employee {_m(x['employee']):,.2f} + employer {_m(x['employer']):,.2f})",
-                         'payable_to': s.authority or s.name, 'amount': _m(amt), 'paid': None, 'outstanding': None, **R.src(pr)})
+                         'payable_to': s.authority or s.name, 'amount': _m(amt), 'paid': 0, 'outstanding': _m(amt), **R.src(pr)})   # v1.106.9 (F11)
     cols = [('period', 'Period', 'text'), ('run', 'Payroll run', 'text'), ('run_status', 'Run status', 'text'), ('employees', 'Employees', 'number'),
             ('item', 'Liability', 'text'), ('payable_to', 'Payable to', 'text'), ('amount', 'Amount (AED)', 'number'),
             ('paid', 'Paid (AED)', 'number'), ('outstanding', 'Not paid yet (AED)', 'number')]
     return cols, rows, {'notes': ['Net salaries payable = net pay − salaries held; paid = the paid marks of Payroll run › Payments (all, once the '
                                   'run is Paid). Statutory schemes: what the payslips withheld plus the employer share – paid to the authority '
-                                  'outside ZEO, so no paid column.']}
+                                  'outside ZEO, so ZEO shows them as not paid; the columns add up (amount = paid + not paid yet).']}
 
 
 def r_payroll_journal(run):
@@ -316,7 +316,8 @@ def r_payroll_journal(run):
         pr = runs.get(rid)
         done.add(rid)
         for ln in bt.lines.all().order_by('seq', 'pk'):
-            if allowed_b is not None and ln.branch_id and ln.branch_id not in allowed_b:
+            if allowed_b is not None and (((ln.branch_id or 0) not in allowed_b) if getattr(run, 'branch_strict', False)   # v1.106.9 (F4)
+                                          else (ln.branch_id and ln.branch_id not in allowed_b)):
                 continue
             rows.append({'period': _period_label(pr) if pr else '', 'run': (pr.name or _period_label(pr)) if pr else rid,
                          'journal': bt.number or f'#{bt.pk}', 'kind': 'Payroll' if bt.source == 'payroll' else 'Salary payment', 'date': bt.date,

@@ -20,8 +20,8 @@ def purchase_reports(a, page):
         qs = Order.objects.filter(status__in=DONE, date__gte=run.date_from, date__lte=run.date_to)
         b = getattr(run, 'branches', None)
         if b:
-            from django.db.models import Q
-            qs = qs.filter(Q(branch_id__in=b) | Q(branch__isnull=True))
+            from zeo.appkit.engine import branch_q   # v1.106.9 a picked branch: only its orders (records without a branch in none)
+            qs = qs.filter(branch_q(Order, list(b), 'branch', strict=getattr(run, 'branch_strict', False)))
         return qs
 
     def by(key, label):

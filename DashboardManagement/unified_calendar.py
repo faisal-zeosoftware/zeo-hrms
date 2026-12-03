@@ -331,7 +331,7 @@ class Cal:
             if self.me and self.me.emp_branch_id_id:
                 q = q.filter(emp_branch_id=self.me.emp_branch_id_id)
             elif self.c.branches is not None:
-                q = q.filter(emp_branch_id__in=self.c.branches)
+                q = _in_locs(q.filter(emp_branch_id__in=self.c.branches))   # v1.106.9 and the user's locations
             people, links = list(q.only('id', 'emp_first_name', 'emp_last_name', 'emp_code', 'emp_date_of_birth')), False
         else:
             people, links = [e for e in self.emps if e.emp_date_of_birth], True
@@ -408,3 +408,6 @@ class CalendarView(APIView):
 
     def get(self, request):
         return Response(Cal(request).build())
+
+
+from AccessControl.access import in_my_locations as _in_locs   # v1.106.9 location-level restriction on the branch-filtered employee lists

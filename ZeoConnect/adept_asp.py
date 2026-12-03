@@ -190,4 +190,7 @@ class AdeptAsp(Base):
         r = self.http('GET', self.url + '/api/v1/documents/' + quote(ref, safe=''), self.h())
         st = str((r or {}).get('status') or '')
         self._mark(rec, st, r.get('uuid') or '')
-        return '', {'einvoice': st, 'asp_reference': r.get('asp_reference'), 'uuid': r.get('uuid'), 'error': r.get('error'), 'final': st in FINAL}
+        # v1.106.9 a final e-invoice status ends the read-back (before: '' every time, so an accepted or rejected e-invoice was read
+        # again at every run of the outbox job for ever, and new e-invoices waited behind them)
+        return (f'einvoice_{st}' if st in FINAL else ''), {'einvoice': st, 'asp_reference': r.get('asp_reference'), 'uuid': r.get('uuid'),
+                                                            'error': r.get('error'), 'final': st in FINAL}

@@ -61,7 +61,9 @@ _add('item', 'form', ('inspect_receipt', 'sample_percent', 'check_list'), after=
 app.settings_fields = tuple(app.settings_fields) + ('expiry_warn_days', 'slow_days', 'dead_days', 'sscc_prefix')
 app.option('containers', lambda: Container.objects.exclude(status__in=('shipped',)), lambda x: f'{x.number} {x.get_kind_display()}'
            + (f' – {x.warehouse.code}' if x.warehouse_id else ''), ('number', 'reference'), Container)
-app.option('consignment-warehouses', lambda: Warehouse.objects.filter(kind='customer', is_active=True), lambda x: str(x), ('code', 'name'), Warehouse)
+# v1.106.9 (sweep) without the model: registered with it, this list became the picker of EVERY warehouse field of Inventory (bins,
+# reorder rules, count plans, reservations, operation types, put-away rules …) – only customer consignment warehouses were offered
+app.option('consignment-warehouses', lambda: Warehouse.objects.filter(kind='customer', is_active=True), lambda x: str(x), ('code', 'name'))
 
 _old_wh_saver = app.regs['warehouse'].saver
 
@@ -328,6 +330,7 @@ R(Reg('cusage', CustomerUsage, 'Consignment usage', 'Consignment usage (customer
 R(Reg('cusage_line', CustomerUsageLine, 'Item used', 'Items used', 'Stock', cols=('product', 'qty', 'price', 'tax_code', 'lot', 'note'),
       form=('usage', 'product', 'qty', 'price', 'tax_code', 'lot', 'note'), manage=ACCT_STORE, view=VIEW, child_of='usage', title='product', filters=(), search=('product__name',),
       defaults=cul_defaults, check=cul_check, edit_when=lambda o: o.usage.status == 'draft', files=False, deletable=True))
+app.regs['cusage'].field_options = {**(getattr(app.regs['cusage'], 'field_options', None) or {}), 'warehouse': 'consignment-warehouses'}   # v1.106.9
 
 
 # ------------------------------------------------------------------ the daily run and the features

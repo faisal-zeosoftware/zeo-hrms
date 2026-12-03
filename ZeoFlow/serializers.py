@@ -51,6 +51,22 @@ class WorkflowSerializer(serializers.ModelSerializer):
     def get_problems(self, o):
         return self.check(o)
 
+    def validate(self, attrs):
+        """v1.106.9 (M11): a rule saved as active must pass the same checks as the Activate button (create / update skipped them)."""
+        attrs = super().validate(attrs)
+        state = attrs.get('state', getattr(self.instance, 'state', 'draft'))
+        if state == 'active':
+            tmp = Workflow(**{f.name: getattr(self.instance, f.name) for f in Workflow._meta.concrete_fields if not f.is_relation}) if self.instance else Workflow()
+            for k, v in attrs.items():
+                try:
+                    setattr(tmp, k, v)
+                except Exception:
+                    pass
+            errs = self.check(tmp)
+            if errs:
+                raise serializers.ValidationError({'detail': 'The rule cannot be active: ' + ' '.join(errs), 'errors': errs})
+        return attrs
+
     @staticmethod
     def check(o):
         errs = []

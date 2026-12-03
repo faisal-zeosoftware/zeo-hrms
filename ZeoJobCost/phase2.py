@@ -106,7 +106,7 @@ def a_mr_issue(o, request, f):
 
 R(Reg('mreq', MaterialRequest, 'Site material request', 'Site material requests', 'Site',
       cols=('number', 'job', 'package', 'date', 'needed_by', 'warehouse', 'status', 'requested_by'),
-      form=('job', 'package', 'task_id', 'needed_by', 'warehouse', 'note'), number=('mreq', 'MR'), manage=MGR, view=ALL, create=ALL,
+      form=('job', 'package', 'task_id', 'needed_by', 'warehouse', 'note'), number=('mreq', 'MR'), manage=MGR, view=ALL, create=tuple(r for r in ALL if r != 'jc_viewer'),   # v1.106.9 a viewer reads only
       search=('number', 'job__number', 'note'), filters=('status', 'job'), title='number', subtitle='job', check=mr_check,
       defaults=lambda o, r: (setattr(o, 'requested_by', r.user), setattr(o, 'date', today())), edit_when=lambda o: o.status == 'draft',
       own=(('requested_by', 'user'),), own_edit=True, info=('stock_doc_id', 'purchase_request_id'), children=(('Items', 'mrline', 'request'),),
@@ -321,6 +321,8 @@ def a_claim_prepare(o, request, f):
 
 def a_claim_submit(o, request, f):
     run(lambda: prepare_claim(o))
+    if dec(o.this_claim) <= 0 and dec(getattr(o, 'certified_amount', None) or 0) <= 0:   # v1.106.9 (flow test): an empty claim was submitted and certified
+        raise AppError('Nothing is claimed – enter the progress (% or quantity to date) on the claim lines first.')
     o.status = 'submitted'
     o.save(update_fields=['status'])
     return {'message': f'{o.number} submitted.'}

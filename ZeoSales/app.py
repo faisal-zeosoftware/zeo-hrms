@@ -123,6 +123,8 @@ def order_defaults(o, request):
         o.valid_until = o.date + timedelta(days=st.quote_days or 30)
     if not o.warehouse_id and st.default_warehouse_id:
         o.warehouse_id = st.default_warehouse_id
+    if not o.warehouse_id:   # v1.106.9: the branch's own warehouse
+        o.warehouse_id = S.branch_warehouse(o.branch_id)
     if o.partner_id:
         p = o.partner
         if not o.payment_term_id and p.payment_term_id:
@@ -468,7 +470,7 @@ def ret_check(o, request, old):
             except (TypeError, ValueError):
                 ln = None
             if ln is None:
-                raise AppError(f'Line {x.get("line")} is not a line of order {o.order.number}.', 'lines')
+                raise AppError(f'Line {x.get("line")} is not a line of order {o.order.number or "(not confirmed yet)"}.', 'lines')   # v1.106.10 fix: a draft order read "order ." 
             x['item'] = ln.description
         o.lines = rows
 
@@ -512,6 +514,19 @@ def own_orders(qs, request):
     """v1.89.0 (#199) a salesperson who sees only own customers: their customers' orders and their own"""
     v = CM.visible_partner_ids(request.user)
     if v is None:
+        # v1.106.9 (bulk test gap 19): a login with only the Salesperson role (no sales manager, billing or viewer role) saw every
+        # order of every salesperson. It now sees the orders it made or is the salesperson of; managers, billing and viewers
+        # still see all, and "sees only own customers" on the salesperson keeps working as before.
+        try:
+            if request is not None and app.any(request, 'sal_user') and not app.any(request, 'sal_manager', 'sal_billing', 'sal_viewer') \
+                    and not app.is_admin(request):
+                me = app.my_emp(request)
+                q = Q(created_by=request.user)
+                if me is not None:
+                    q |= Q(salesperson=me)
+                return qs.filter(q)
+        except Exception:   # noqa: BLE001
+            pass
         return qs
     ids, sp = v
     return qs.filter(Q(partner_id__in=ids) | Q(seller=sp))
@@ -752,13 +767,29 @@ def dashboard(request):
     for o in month.select_related('salesperson'):
         k = str(o.salesperson or '–')
         by_sp[k] = by_sp.get(k, 0) + float(o.net)
-    return {'cards': [{'label': f'Sales this month ({cur})', 'value': f'{sum(float(o.net) for o in month):,.2f}'},
+    # v1.106.9 (test 11, F6): this month's returns (credit notes) are deducted, as in the P&L and the sales reports
+    back_net = back_cost = 0.0
+    for r in Return.objects.filter(status='done', date__gte=t.replace(day=1), date__lte=t, order__in=qs).select_related('order__salesperson'):
+        lines = {ln.pk: ln for ln in r.order.lines.all()}
+        for x in r.lines or []:
+            ln = lines.get(int(x.get('line') or 0))
+            q = float(x.get('qty') or 0)
+            if ln is None or not ln.qty or not q:
+                continue
+            v = float(ln.net) / float(ln.qty) * q if r.refund else 0.0
+            back_net += v
+            back_cost += float(ln.unit_cost) * q if r.restock else 0.0
+            k = str(r.order.salesperson or '–')
+            by_sp[k] = by_sp.get(k, 0) - v
+    sales_m = sum(float(o.net) for o in month) - back_net
+    margin_m = sum(float(o.margin) for o in month) - back_net + back_cost
+    return {'cards': [{'label': f'Sales this month ({cur})', 'value': f'{sales_m:,.2f}', 'hint': 'after returns' if back_net else None},
                       {'label': 'Open quotations', 'value': quotes.count(), 'link': 'r/order?status=quote'},
                       {'label': f'Quotations value ({cur})', 'value': f'{sum(float(o.net) for o in quotes):,.2f}'},
                       {'label': 'Orders to deliver', 'value': to_deliver.count(), 'link': 'r/order?status=confirmed'},
                       {'label': 'To invoice', 'value': len(to_invoice), 'tone': 'bad' if to_invoice else 'ok'},
                       {'label': 'Waiting for approval / on hold', 'value': approval.count(), 'tone': 'bad' if approval.exists() else 'ok', 'link': 'r/order?status=approval'},
-                      {'label': f'Margin this month ({cur})', 'value': f'{sum(float(o.margin) for o in month):,.2f}'}],
+                      {'label': f'Margin this month ({cur})', 'value': f'{margin_m:,.2f}'}],
             'bars': [{'title': 'Sales this month by salesperson', 'items': [{'label': k, 'value': round(v, 2)} for k, v in sorted(by_sp.items(), key=lambda x: -x[1])]}]
                     + _target_bars(t),
             'lists': [{'title': 'To deliver', 'kind': 'order', 'rows': [{'id': o.pk, 'title': f'{o.number} {o.partner}', 'sub': f'promised {d(o.delivery_date)}' if o.delivery_date else '', 'badge': f'{o.total:,.2f}'}
@@ -1805,6 +1836,8 @@ def a_configure(o, request, f):
     cfg = f.obj('configurator', Configurator, True, 'Configurator')
     try:
         picks = _j.loads(f.s('choices') or '{}')
+        if not isinstance(picks, dict):   # v1.106.10 fix (field check): "12" or a list is valid JSON but not choices
+            raise ValueError
     except ValueError:
         raise AppError('The choices are {"OPTION": "CHOICE", …}.', 'choices')
     ln, bom = _srun(lambda: SI.add_configured(o, cfg, picks, f.s('qty') or 1))

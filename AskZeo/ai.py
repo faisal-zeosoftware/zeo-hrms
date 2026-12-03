@@ -58,6 +58,15 @@ def ready(request, feature='ask'):
     return not budget_used()
 
 
+def ready_without_budget(request, feature='ask'):
+    """v1.106.9 the company's AI is connected for Ask ZEO (whatever the budget)."""
+    try:
+        from AISettings.service import feature_mode
+        return feature_mode(feature)[0] == 'external'
+    except Exception:   # noqa: BLE001
+        return False
+
+
 def month_cost():
     from django.db.models import Sum
     from .models import AskUsage
@@ -95,6 +104,31 @@ class Meter:
                                 cached=cached, cost_usd=self.cost.quantize(Decimal('0.00001')))
 
 
+def history_text(shield, m):
+    """v1.106.9 one earlier message of the conversation as it may be sent: identity numbers and names as always; the amounts written in
+    Ask ZEO's own earlier answers become tokens when the company keeps salaries from the AI."""
+    t = shield.text(m.text or '')
+    return shield.money_text(t) if m.role == 'assistant' else t
+
+
+def _family(provider):
+    """The first word of the provider's standard model name (Settings › AI settings), e.g. 'gemini' – how its model names start."""
+    from AISettings.service import DEFAULT_MODELS
+    return (DEFAULT_MODELS.get(provider) or '').split('-')[0].lower()
+
+
+def model_fits(provider, model):
+    """v1.106.9: a model of Ask ZEO settings written for another provider (after the company changed its AI provider) is not sent."""
+    if not model:
+        return True
+    m = str(model).lower().replace('models/', '')
+    own = _family(provider)
+    others = {f for f in (_family(p) for p in ('anthropic', 'openai', 'gemini')) if f and f != own}
+    if provider in ('openai', 'azure'):   # OpenAI-compatible servers run many model names – only the other providers' are refused
+        return not any(m.startswith(f) for f in others - {_family('openai')})
+    return m.startswith(own) if own else True
+
+
 def call(request, meter, system, messages, tools=None, max_tokens=1500, feature='ask', small=False):
     """One call to the company's AI (logged in AISettings' call log, counted against the call limit and the budget)."""
     from AISettings.service import ExternalUnavailable, chat
@@ -103,8 +137,12 @@ def call(request, meter, system, messages, tools=None, max_tokens=1500, feature=
     model = (meter.s.model_small if small else meter.s.model_ask) or None
     sysmsg = system
     try:
-        if _row().provider == 'anthropic':   # prompt caching: the long, unchanging system text is cached by the provider
+        prov = _row().provider
+        if prov == 'anthropic':   # prompt caching: the long, unchanging system text is cached by the provider
             sysmsg = [{'type': 'text', 'text': system, 'cache_control': {'type': 'ephemeral'}}]
+        if model and not model_fits(prov, model):
+            log.warning('Ask ZEO model %s does not fit the provider %s – the AI settings model is used', model, prov)
+            model = None
     except Unavailable:
         pass
     out_text = json.dumps(messages, default=str)
@@ -167,7 +205,9 @@ class AITools:
 
     def schemas(self):
         from DashboardManagement.assistant import all_tools
-        return all_tools() + TOOLS_EXTRA
+        from .product import may_read_guides
+        extra = [t for t in TOOLS_EXTRA if t['name'] != 'zeo_product_docs' or may_read_guides(self.c)]   # v1.106.9 not for self-service users
+        return all_tools() + extra
 
     def run(self, name, args):
         self.used.add(name)
@@ -187,7 +227,9 @@ class AITools:
             return {'results': [{'number': x['number'], 'title': x['title'], 'category': x['category'], 'folder': x['folder_path'], 'expiry': str(x['expiry_date'] or ''),
                                  'found': x['snippet'][:300], 'open': f"/main-sidebar/documents?doc={x['id']}"} for x in r['results']]}
         if name == 'zeo_product_docs':
-            from .product import search
+            from .product import may_read_guides, search
+            if not may_read_guides(self.c):
+                return {'error': 'The product guides are for staff users.'}
             return {'sections': [{'guide': h['doc'], 'section': h['section'], 'text': h['text'][:1800]} for h in search((args or {}).get('q', ''), 5)]}
         if name == 'zeo_help':
             from .help import find_guides, find_screens
@@ -243,8 +285,10 @@ def _finish(request, c, shield, meter, text, links, source, intent, lang, legal=
     return out
 
 
-def _cache_key(c, question, lang, intent):
-    h = hashlib.sha256(f'{question.strip().lower()}|{lang}|{intent}'.encode()).hexdigest()[:24]
+def _cache_key(c, question, lang, intent, branch='', suite=''):
+    # v1.106.9 (Ask ZEO check): the branch filter and the app panel are part of the question – the same words asked for another
+    # branch got the first branch's answer from the cache
+    h = hashlib.sha256(f'{question.strip().lower()}|{lang}|{intent}|{branch}|{suite}'.encode()).hexdigest()[:24]
     return f'askzeo:ai:{connection.schema_name}:{c.user.pk}:{_zt_today().isoformat()}:{h}'
 
 
@@ -266,7 +310,7 @@ def answer(request, c, conv, question, uploads, suite, branch, lang, intent):
         return aiwork.HANDLERS[intent](request, c, conv, question, uploads, lang)
     if intent not in ('data', 'howto', 'general', 'document', 'law', 'product', 'guide'):
         return None
-    key = _cache_key(c, question, lang, intent)
+    key = _cache_key(c, question, lang, intent, branch, suite)
     hit = cache.get(key)
     if hit:
         from .models import AskUsage
@@ -283,7 +327,8 @@ def answer(request, c, conv, question, uploads, suite, branch, lang, intent):
         extra = ('\n- This is a labour-law question: cite at least two sources by name (for example Federal Decree-Law No. 33 of 2021 and its article, '
                  'Cabinet Resolution No. 1 of 2022, the MOHRE website). If you are not sure, say so. Tag the answer [general] unless a tool gave the facts.')
     system = system_prompt(request, c, lang, extra)
-    msgs = [{'role': m.role, 'content': shield.text(m.text)} for m in (conv.messages.order_by('-created_at')[1:9] if conv else [])][::-1]
+    # v1.106.9: the amounts of earlier answers (a payslip explained without the AI) are tokens too when salaries are kept from the AI
+    msgs = [{'role': m.role, 'content': history_text(shield, m)} for m in (conv.messages.order_by('-created_at')[1:9] if conv else [])][::-1]
     while msgs and msgs[0]['role'] != 'user':
         msgs.pop(0)
     msgs.append({'role': 'user', 'content': shield.text(question)})

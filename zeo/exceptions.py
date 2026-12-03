@@ -62,6 +62,19 @@ def custom_exception_handler(exc, context):
             return Response({'detail': tr('A text is longer than its field allows – shorten it and save again.')}, status=status.HTTP_400_BAD_REQUEST)
         return Response({'detail': tr('A value is not valid for its field (too long, too large or the wrong kind).')}, status=status.HTTP_400_BAD_REQUEST)
 
+    # v1.106.11 (4-way test of 1.106.10): a date of the right shape that does not exist – 2026-13-01, 2026-02-31 – in the address of a
+    # list, dashboard or report (?from=, ?to=, ?month=) or in a form reached Python's date() and answered 500 "Server error"; now a 400
+    if isinstance(exc, ValueError) and _NO_SUCH_DATE.fullmatch(str(exc)):
+        from rest_framework.views import set_rollback
+        set_rollback()
+        try:
+            from Translations.i18n import tr
+        except Exception:   # noqa: BLE001
+            def tr(s, *a):
+                return s
+        return Response({'detail': tr('A date does not exist (for example 31/02 or month 13) – choose another date.'), 'code': 'invalid_date'},
+                        status=status.HTTP_400_BAD_REQUEST)
+
     # Call default DRF exception handler
     response = exception_handler(exc, context)
 
@@ -69,6 +82,14 @@ def custom_exception_handler(exc, context):
     if response is None:
         if isinstance(exc, DRFValidationError):
             return Response({"detail": str(exc)}, status=status.HTTP_400_BAD_REQUEST)
+
+    # v1.106.9 "The fields employee, leave_type must make a unique set." (Django's words with the column names, seen in bulk uploads
+    # and on the screens) – in plain words: "This employee + leave type exists already – change that record instead."
+    try:
+        if response is not None:
+            response.data = _unique_set_words(response.data)
+    except Exception:   # noqa: BLE001
+        pass
 
     # v1.62.0 the reason code next to the text (session_ended, bank_change_pending, legal_hold …) – the app acts on it
     try:
@@ -81,6 +102,34 @@ def custom_exception_handler(exc, context):
     except Exception:
         pass
     return response
+
+
+import re as _re0
+# v1.106.11 Python's words for a date or time that does not exist
+_NO_SUCH_DATE = _re0.compile(r'month must be in 1\.\.12|day is out of range for month|year -?\d+ is out of range|hour must be in 0\.\.23|'
+                             r'minute must be in 0\.\.59|second must be in 0\.\.59')
+_WORDS = {'emp': 'employee', 'cntry': 'country', 'dept': 'department', 'desgntn': 'designation', 'brnch': 'branch', 'fiscal_year': 'fiscal year'}
+
+
+def _unique_set_words(data):
+    import re as _re
+    if isinstance(data, dict):
+        return {k: _unique_set_words(v) for k, v in data.items()}
+    if isinstance(data, list):
+        return [_unique_set_words(v) for v in data]
+    if isinstance(data, str):
+        m = _re.fullmatch(r'The fields (.+) must make a unique set\.', data.strip())
+        if m:
+            try:
+                from Translations.i18n import tr
+            except Exception:   # noqa: BLE001
+                def tr(s, *a):
+                    return s.format(*a) if a else s
+            cols = [c.strip() for c in m.group(1).split(',')]
+            words = ' + '.join(_WORDS.get(_re.sub(r'_id$', '', c), _re.sub(r'_id$', '', c).replace('_', ' ')) for c in cols)
+            from rest_framework.exceptions import ErrorDetail
+            return ErrorDetail(tr('This {0} exists already – change that record instead.', words), code=getattr(data, 'code', 'unique'))
+    return data
 
 
 def _label(column):

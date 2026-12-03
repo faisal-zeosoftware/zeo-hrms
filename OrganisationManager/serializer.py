@@ -887,9 +887,25 @@ class FolderSerializer(serializers.ModelSerializer):
             'created_at'
         ]
 
+    def validate_parent(self, parent):
+        """v1.106.8 fix (field check): a folder cannot be put inside itself or inside one of its own sub-folders – the folder list then
+        looped for ever and the server stopped answering."""
+        me = getattr(self, 'instance', None)
+        if parent is not None and me is not None and getattr(me, 'pk', None):
+            p, seen = parent, set()
+            while p is not None and p.pk not in seen:
+                if p.pk == me.pk:
+                    raise serializers.ValidationError('A folder cannot be inside itself or inside one of its own sub-folders.')
+                seen.add(p.pk)
+                p = p.parent
+        return parent
+
     def get_subfolders(self, obj):
+        above = self.context.get('_folder_above') or frozenset()   # v1.106.8 fix a folder never nested inside itself (no endless nesting)
+        if obj.pk in above:
+            return []
         subfolders = obj.subfolders.all().order_by('name')
-        return FolderSerializer(subfolders, many=True, context=self.context).data
+        return FolderSerializer(subfolders, many=True, context=dict(self.context, _folder_above=above | {obj.pk})).data
 
     def get_documents(self, obj):
         docs = obj.documents.all().order_by('-uploaded_at')
@@ -927,6 +943,17 @@ class BranchSerializer(serializers.ModelSerializer):
 
     def create(self, validated_data):
         from OrganisationManager.branch_setup import CHOICE, RESULT
+        if not validated_data.get('br_country'):   # v1.106.9 (bulk test gap 30): a new branch had no country – the other branches' country, else UAE
+            try:
+                from django.db.models import Count
+                from Core.models import cntry_mstr
+                top = brnch_mstr.objects.exclude(br_country__isnull=True).values('br_country').annotate(n=Count('id')).order_by('-n').first()
+                c = cntry_mstr.objects.filter(pk=top['br_country']).first() if top else None
+                c = c or cntry_mstr.objects.filter(country_code__iexact='AE').first()
+                if c is not None:
+                    validated_data['br_country'] = c
+            except Exception:   # noqa: BLE001
+                pass
         src = validated_data.pop('copy_setup_from', None)
         none = validated_data.pop('copy_setup_none', False)
         t1 = CHOICE.set('none' if none else src)

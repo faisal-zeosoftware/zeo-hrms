@@ -69,9 +69,12 @@ def get(view, request, call):
         view._who(request, ALL)
         _feat('drive')
         r = _reg(request, required=False)
-        st = r.store if r else Store.objects.filter(pk=q.get('store')).first()
-        if st is None:
-            raise AppError('Choose the store.', 'store')
+        st = r.store if r else (Store.objects.filter(pk=q.get('store')).first() if str(q.get('store') or '').isdigit() else None)
+        if st is None:   # v1.106.9 (bulk test gap 44): the lane opened with a refused call before a store could be picked
+            act = list(Store.objects.filter(is_active=True).order_by('code')[:50]) if hasattr(Store, 'is_active') else list(Store.objects.order_by('code')[:50])
+            if len(act) != 1:
+                return Response({'cars': [], 'store': '', 'choose': True, 'stores': [{'id': x.pk, 'name': x.name} for x in act]})
+            st = act[0]
         return Response({'cars': P6.drive_queue(st), 'store': st.name})
     if call == 'alerts':
         view._who(request, MGR)

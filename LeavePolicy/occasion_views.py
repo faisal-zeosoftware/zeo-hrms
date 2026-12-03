@@ -105,6 +105,7 @@ def _clean(d, inst=None):
 
 
 class OccasionsView(APIView):
+    zeo_model = LeaveOccasion   # v1.106.9 ZEO Developer: scripts create / change it through this screen
     permission_classes = [IsAuthenticated]
 
     def get(self, request, pk=None):

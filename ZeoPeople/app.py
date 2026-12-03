@@ -253,12 +253,32 @@ def a_claim_paid(o, request, f):
     return o
 
 
+def plan_check(o, request, old):
+    """v1.106.9 the salary component of the employee share is a component CODE: any text was taken, and the first enrolment made a
+    payroll component coded with it (a person's name, "Medical cover 2026" …). Spaces become dashes; an existing component is matched
+    by its code or its name."""
+    import re
+    v = (o.deduction_component or '').strip()
+    if not v:
+        return
+    from PayrollManagement.models import SalaryComponent
+    hit = SalaryComponent.objects.filter(code__iexact=v).first() or SalaryComponent.objects.filter(name__iexact=v).first()
+    if hit is not None and hit.code:
+        o.deduction_component = hit.code
+        return
+    code = re.sub(r'[\s]+', '-', v).upper()
+    if not re.fullmatch(r'[A-Z0-9][A-Z0-9_\-]{0,19}', code):
+        raise AppError('Salary component for the employee share: give a component code (letters, digits, - or _, up to 20) or leave it '
+                       'empty – ZEO then makes BEN-<plan code>.', 'deduction_component')
+    o.deduction_component = code
+
+
 app.reg(Reg('benefit_plan', BenefitPlan, 'Benefit plan', 'Benefit plans', 'Benefits',
             cols=('code', 'name', 'kind', 'provider', 'employee_cost', 'employer_cost', 'eligible_after_months', 'covers_dependants', 'is_active'),   # v1.62.0 talent-ops: no review status column
             form=('code', 'name', 'kind', 'provider', 'policy_no', 'description', 'employee_cost', 'employer_cost', 'eligible_after_months', 'eligible_categories',
                   'covers_dependants', 'max_dependants', 'claim_limit_year', 'deduction_component', 'needs_approval', 'renewal_date', 'documents_note', 'is_active'),
             manage=BEN, view=VIEW + HR + ('ppl_benefits',), public=lambda r: Q(is_active=True), search=('code', 'name', 'provider'), filters=('kind', 'is_active', 'review_status'),
-            title='name', subtitle='provider', review=True, deletable=True, children=(('Enrolments', 'enrolment', 'plan'),),
+            title='name', subtitle='provider', review=True, deletable=True, children=(('Enrolments', 'enrolment', 'plan'),), check=plan_check,
             help='What the company offers. Every employee sees the active plans and can ask to enrol; the employee share is deducted in payroll.'))
 app.reg(Reg('enrolment', Enrolment, 'Enrolment', 'Enrolments', 'Benefits',
             cols=('number', 'plan', 'employee', 'start', 'end', 'employee_cost', 'status'), form=('plan', 'employee', 'start', 'end', 'dependants', 'note'),

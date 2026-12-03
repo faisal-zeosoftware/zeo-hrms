@@ -138,7 +138,14 @@ def _money(v):
 def values(emp, lr):
     fig = P.salary_figures(emp)
     ident = P.employee_identity(emp)
-    bank = M('EmpManagement', 'EmployeeBankDetail').objects.filter(employee=emp, is_active=True).order_by('-id').first()
+    # v1.106.10 (ESS check): the account the salary is paid into, as payroll takes it (PayrollPlus.paysplit) – the one marked primary,
+    # else the first; the newest was taken, so a second account (e.g. a savings account) went into the salary transfer letter
+    _acc = list(M('EmpManagement', 'EmployeeBankDetail').objects.filter(employee=emp, is_active=True).order_by('pk'))
+    try:
+        _prim = set(M('EmployeeProfile', 'BankExtra').objects.filter(employee_id=emp.pk, is_primary=True).values_list('bank_detail_id', flat=True))
+    except Exception:   # noqa: BLE001
+        _prim = set()
+    bank = next((b for b in _acc if b.pk in _prim), _acc[0] if _acc else None)
     try:
         co = company()
         cur = (getattr(co.currency, 'currency_code', None) or 'AED') if getattr(co, 'currency_id', None) else 'AED'
@@ -168,7 +175,7 @@ def values(emp, lr):
         'travel_from': lr.travel_from.strftime('%d/%m/%Y') if lr.travel_from else '', 'travel_to': lr.travel_to.strftime('%d/%m/%Y') if lr.travel_to else '',
         'company_name': company_name(), 'today': _zt_today().strftime('%d/%m/%Y'),
         'reference_no': lr.reference_no or '', 'verification_code': lr.verification_code or '',
-        'last_working_date': leave.strftime('%d/%m/%Y') if leave else 'date',
+        'last_working_date': leave.strftime('%d/%m/%Y') if leave else ('تاريخه' if getattr(lr, 'language', 'en') == 'ar' else 'date'),   # v1.106.10: "… إلى date" in the Arabic letter
     }
     if lr.language == 'ar' and not lr.addressee:
         v['addressee'] = 'إلى من يهمه الأمر'
@@ -212,7 +219,9 @@ def company_name():
 
 
 def fill(text, vals):
-    return re.sub(r'\{(\w+)\}', lambda m: str(vals.get(m.group(1), m.group(0))), text or '')
+    # v1.106.9 {{name}} (the usual mail-merge way – also in the sample letter template) as well as {name}: before, {{employee_name}}
+    # became "{Heba Abdelrahman}"
+    return re.sub(r'\{\{\s*(\w+)\s*\}\}|\{(\w+)\}', lambda m: str(vals.get(m.group(1) or m.group(2), m.group(0))), text or '')
 
 
 # ------------------------------------------------------------------------------------------------ PDF
@@ -382,8 +391,17 @@ def render_pdf(emp, lr, tpl, vals):
 def new_reference():
     year = timezone.now().year
     base = f'HRL-{year}-'
-    last = LetterRequest.objects.filter(reference_no__startswith=base).order_by('-id').values_list('reference_no', flat=True).first()
-    n = int(last.rsplit('-', 1)[1]) + 1 if last else 1
+    # v1.106.9 (ESS check): the last reference was taken by the newest request (-id), not the highest number – letters approved
+    # out of order (request 3, then 2, then 1) gave request 1 the same reference as request 2 (HRL-2026-00002 twice)
+    n = 0
+    for ref in LetterRequest.objects.filter(reference_no__startswith=base).values_list('reference_no', flat=True):
+        try:
+            n = max(n, int(ref.rsplit('-', 1)[1]))
+        except (ValueError, IndexError):
+            continue
+    n += 1
+    while LetterRequest.objects.filter(reference_no=f'{base}{n:05d}').exists():
+        n += 1
     return f'{base}{n:05d}'
 
 
@@ -408,12 +426,37 @@ def validate_request(data):
     return t, lang
 
 
-def issue(lr, user, note=''):
-    """Generate the PDF and mark the letter issued."""
+MUST_HAVE = {   # v1.106.9 (ESS check) details a letter is not issued without unless HR says "Issue anyway"
+    'passport_no': 'passport number', 'designation': 'designation', 'joining_date': 'joining date', 'nationality': 'nationality',
+    'department': 'department', 'emirates_id': 'Emirates ID', 'iban': 'IBAN of the salary account', 'account_number': 'salary account number',
+}
+
+
+def missing_values(emp, lr, tpl=None):
+    """The details used by the letter's text that are empty for this employee (a salary certificate printed
+    "holder of passport number , is employed …" when no passport was recorded)."""
+    tpl = tpl or template_for(lr.letter_type, lr.language, lr.branch_id or emp.emp_branch_id_id)
+    if tpl is None:
+        return []
+    used = set(re.findall(r'\{(\w+)\}', (tpl.title or '') + (tpl.body or '')))
+    vals = values(emp, lr)
+    out = [_tr(label) for k, label in MUST_HAVE.items() if k in used and not str(vals.get(k) or '').strip()]
+    if used & {'basic_salary', 'gross_salary', 'net_salary'} and not P.salary_figures(emp)['gross']:
+        out.append(_tr('salary (no salary structure – the letter would show 0.00)'))
+    return out
+
+
+def issue(lr, user, note='', force=True):
+    """Generate the PDF and mark the letter issued. force=False: refused (code missing_values) while a detail the text uses is empty."""
     emp = M('EmpManagement', 'emp_master').objects.select_related('emp_branch_id', 'emp_desgntn_id', 'emp_dept_id', 'emp_nationality').get(pk=lr.employee_id)
     tpl = template_for(lr.letter_type, lr.language, lr.branch_id)
     if tpl is None:
         raise ValidationError({'template': _tr('There is no active template for this letter type and language – add one in Letter templates.')})
+    if not force:
+        miss = missing_values(emp, lr, tpl)
+        if miss:
+            raise ValidationError({'missing_values': _tr('Not recorded for {0}: {1}. The letter would print these blank – add them to the '
+                                                         'employee\'s profile first, or choose "Issue anyway".', P.person(emp), ', '.join(miss))})
     if not lr.reference_no:
         lr.reference_no = new_reference()
     if not lr.verification_code:

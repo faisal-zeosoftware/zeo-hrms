@@ -14,7 +14,7 @@ class ZeoAccountingConfig(AppConfig):
 
 
 def _roles(sender, using='default', **kw):
-    """The three permission groups (Accounting – manager / accountant / viewer) in every company schema."""
+    """The three permission groups (Payroll journals – manager / accountant / viewer; v1.106.9 was "Accounting – …") in every company schema."""
     from django.db import connection
     if getattr(connection, 'schema_name', 'public') == 'public':
         return

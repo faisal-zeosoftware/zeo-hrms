@@ -33,6 +33,7 @@ UAE_COA = [
     a('3200', 'Retained earnings', 'retained'), a('3900', 'Opening balance equity', 'equity'),
     a('4000', 'Sales revenue', 'revenue'), a('4050', 'Service revenue', 'revenue'), a('4100', 'Sales returns and allowances', 'revenue'),
     a('4900', 'Other income', 'other_income'), a('4910', 'Exchange gain', 'other_income'), a('4920', 'Dividend income', 'other_income', ct_treatment='exempt_income'),
+    a('4930', 'Gain / loss on disposal of fixed assets', 'other_income'),   # v1.106.9 gap 11
     a('5000', 'Cost of goods sold', 'cost_of_sales'), a('5100', 'Purchases', 'cost_of_sales'), a('5110', 'Change in inventory', 'cost_of_sales'),
     a('5810', 'Stock adjustment', 'cost_of_sales'), a('5820', 'Count variance', 'cost_of_sales'), a('5830', 'Scrap and write-off', 'cost_of_sales'),
     a('5840', 'Purchase price variance', 'cost_of_sales'), a('5845', 'Cost variance', 'cost_of_sales'), a('5850', 'Inventory revaluation', 'cost_of_sales'),
@@ -75,8 +76,27 @@ PACKS = {
             'rows': {'account': UAE_COA, 'tax': UAE_TAX, 'journal': JOURNALS}},
     'general': {'label': 'General (no VAT)', 'description': 'The same chart of accounts and journals without VAT codes – for a company not registered for VAT.',
                 'highlights': [f'{len(UAE_COA)} accounts', f'{len(JOURNALS)} journals'],
-                'rows': {'account': UAE_COA, 'journal': JOURNALS}},
+                'rows': {'account': UAE_COA, 'journal': JOURNALS}, 'after': lambda app, user: _no_vat(app)},
 }
+
+
+def _no_vat(app):
+    """v1.106.9 a company set up with "General (no VAT)" (Qatar, Kuwait, …) was left "VAT registered": its invoices picked any 5 % code,
+    and the VAT return and the VAT checks of Accounting applied. Only while it has no active VAT code of another pack."""
+    from .models import Tax
+    s = app.settings()
+    if s.vat_registered and not Tax.objects.filter(is_active=True).exclude(rate=0).exists():
+        s.vat_registered = False
+        s.save(update_fields=['vat_registered'])
+    # v1.106.11 the tax country follows the company's country (Qatar, Kuwait) as the GCC / India packs set theirs: a Qatar company kept
+    # "UAE" and was offered the UAE VAT 201 return
+    try:
+        from .app import _company_cc
+        cc = {'QAT': 'QA', 'KWT': 'KW'}.get(_company_cc(), _company_cc())
+        if cc in ('QA', 'KW'):
+            _tax_country(cc)
+    except Exception:   # noqa: BLE001
+        pass
 
 
 # ------------------------------------------------------------------ v1.83.1.4 Arabic account names, industry charts and GCC tax packs (#146)
@@ -93,7 +113,7 @@ AR_NAMES = {
     '2400': 'دفعات مقدمة وتأمينات العملاء', '2500': 'مبالغ مستحقة للملاك', '2510': 'وسطاء دائنون', '2600': 'مخصص مكافأة نهاية الخدمة',
     '2700': 'قروض بنكية', '2750': 'التزامات عقود الإيجار', '3000': 'رأس المال', '3100': 'الحساب الجاري للملاك', '3150': 'الاحتياطي القانوني',
     '3200': 'الأرباح المحتجزة', '3900': 'حقوق ملكية الأرصدة الافتتاحية', '4000': 'إيرادات المبيعات', '4050': 'إيرادات الخدمات',
-    '4100': 'مردودات ومسموحات المبيعات', '4900': 'إيرادات أخرى', '4910': 'أرباح فروق العملة', '4920': 'إيرادات توزيعات الأرباح',
+    '4100': 'مردودات ومسموحات المبيعات', '4900': 'إيرادات أخرى', '4910': 'أرباح فروق العملة', '4920': 'إيرادات توزيعات الأرباح', '4930': 'أرباح / خسائر بيع الأصول الثابتة',
     '5000': 'تكلفة البضاعة المباعة', '5100': 'المشتريات', '5110': 'التغير في المخزون', '5810': 'تسوية المخزون', '5820': 'فروق الجرد',
     '5830': 'الهالك والشطب', '5840': 'فروق أسعار الشراء', '5845': 'فروق التكلفة', '5850': 'إعادة تقييم المخزون', '5860': 'تخفيض المخزون (صافي القيمة البيعية)',
     '5870': 'الاستهلاك الداخلي', '6000': 'الرواتب والأجور', '6100': 'البدلات', '6150': 'مكافأة نهاية الخدمة', '6160': 'رواتب الإجازات وتذاكر السفر',
@@ -204,7 +224,7 @@ def _gcc_tax(country, rate, p, account_out='@account:2210', account_in='@account
 # Saudi Arabia 15 %, Bahrain 10 %, Oman 5 % – the VAT returns of those countries are not part of these packs (the codes, rates and accounts only)
 for _key, _pfx, _country, _rate, _ar in (('ksa', 'KSA', 'Saudi Arabia', 15, 'السعودية'), ('bahrain', 'BH', 'Bahrain', 10, 'البحرين'), ('oman', 'OM', 'Oman', 5, 'عُمان')):
     PACKS[f'gcc_{_key}'] = {'label': f'{_country} – VAT {_rate} %', 'description': f'The same chart of accounts and journals with the {_country} VAT codes '
-                            f'({_rate} % standard, zero rated, exempt, out of scope, reverse charge, imports). The {_country} VAT return is in Accounting › Reports (v1.97.0).',
+                            f'({_rate} % standard, zero rated, exempt, out of scope, reverse charge, imports). The {_country} VAT return is in Accounting › Reports.',
                             'highlights': [f'{len(UAE_COA)} accounts', '8 VAT codes', f'{len(JOURNALS)} journals'],
                             'rows': {'account': UAE_COA, 'tax': _gcc_tax(_country, _rate, _pfx), 'journal': JOURNALS},
                             'after': (lambda cc: (lambda app, user: _tax_country(cc)))({'KSA': 'SA', 'BH': 'BH', 'OM': 'OM'}[_pfx])}

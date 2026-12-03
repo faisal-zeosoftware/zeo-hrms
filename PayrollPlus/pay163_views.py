@@ -46,7 +46,7 @@ class _V(_B):
     def allowed(self):
         if self.c.branches is None:
             return None
-        return set(M('EmpManagement', 'emp_master').objects.filter(emp_branch_id__in=self.c.branches).values_list('pk', flat=True))
+        return set(_in_locs(M('EmpManagement', 'emp_master').objects.filter(emp_branch_id__in=self.c.branches), request=self.request).values_list('pk', flat=True))   # v1.106.9 + locations
 
 
 # ------------------------------------------------------------------ recoveries (item 28)
@@ -111,7 +111,13 @@ class RecoveryView(_V):
         self.need(REC_READ, 'You do not have the right to see recoveries.')
         return Response(RC.row(self._get(pk), user=request.user, full=True))
 
-    def post(self, request, pk, action):
+    def post(self, request, pk, action=None):
+
+        if action is None:   # v1.106.9 (sweep) this address without it gave a server error
+
+            from rest_framework.response import Response as _R405
+
+            return _R405({'detail': 'Method "POST" not allowed.'}, status=405)
         r = self._get(pk)
         d = request.data or {}
         if action in ('approve', 'reject'):
@@ -219,3 +225,6 @@ class SplitImportView(_V):
             raise PS.Refused(tr('Choose the file.'), problems={'file': tr('Choose the file.')})
         apply = str(request.data.get('apply') or '0') in ('1', 'true', 'True')
         return Response(PS.import_rows(f, f.name, apply=apply, user=request.user, allowed=self.allowed()))
+
+
+from AccessControl.access import in_my_locations as _in_locs   # v1.106.9 location-level restriction on the branch-filtered employee lists

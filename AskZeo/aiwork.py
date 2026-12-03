@@ -38,6 +38,9 @@ def _shield(c):
 
 
 def _done(request, meter, text, intent, source='general', extra=None, shield=None, lang='en'):
+    m = ai.TAG_RX.match(text or '')   # v1.106.9 (Ask ZEO check) a source tag the AI put first ("[document] …") is not shown
+    if m:
+        text = text[m.end():]
     if shield is not None:
         text = shield.restore(text)
     meter.save(request.user)
@@ -122,10 +125,27 @@ def _lookup(model, field, name):
     return Mdl.objects.filter(**{f'{field}__iexact': str(name).strip()}).first() or Mdl.objects.filter(**{f'{field}__icontains': str(name).strip()}).first()
 
 
+def _component_named(SC, comps, said):
+    """v1.106.10 check: the component the AI named, as the company calls it – "Basic Salary" or "basic" is the company's "Basic", "HRA" its
+    "Housing Allowance" (by code); a name that fits no component, or fits several, stays unknown."""
+    if not said or said in comps:
+        return said
+    w = str(said).strip().lower()
+    by_name = [n for n in comps if n.lower() == w]
+    if by_name:
+        return by_name[0]
+    code = set(SC.objects.filter(code__iexact=w).values_list('name', flat=True))
+    if len(code) == 1:
+        return code.pop()
+    stem = re.sub(r'\b(salary|allowance|component|pay)\b', '', w).strip()
+    near = [n for n in comps if stem and (re.sub(r'\b(salary|allowance|component|pay)\b', '', n.lower()).strip() == stem)]
+    return near[0] if len(near) == 1 else said
+
+
 def bulk(request, c, conv, question, uploads, lang):
     if not S.can(c, {'change_employeesalarystructure', 'add_employeesalarystructure'}):
         return {'text': tr('Bulk salary changes need the right to change employee salaries.', lang=lang), 'source': 'check', 'intent': 'bulk'}
-    meter = ai.Meter('bulk')
+    meter, sh = ai.Meter('bulk'), _shield(c)   # v1.106.9 the sentence goes through the shield like every other question (masked names, ids)
     D = M('OrganisationManager', 'dept_master')
     B = M('OrganisationManager', 'brnch_mstr')
     SC = M('PayrollManagement', 'SalaryComponent')
@@ -136,9 +156,13 @@ def bulk(request, c, conv, question, uploads, lang):
               '"value": number, "department": one of departments or null, "branch": one of branches or null, "designation": text or null, '
               '"employees": [employee codes] or [], "effective_from": "YYYY-MM-DD" or null, "understood": "the change in one sentence"}. '
               f'Today is {_zt_today().isoformat()}; "from January" means the next 1 January. Lists: ' + json.dumps(lists, ensure_ascii=False))
-    r = ai.call(request, meter, system, [{'role': 'user', 'content': question}], max_tokens=500, small=True)
+    r = ai.call(request, meter, system, [{'role': 'user', 'content': sh.text(question)}], max_tokens=500, small=True)
     p = ai.json_of(r)
-    comp_name = p.get('component')
+    if isinstance(p, dict) and p.get('employees') and sh.names:   # masked names the AI repeated back
+        p['employees'] = [sh.restore(str(x)) for x in p['employees']]
+    if isinstance(p, dict) and p.get('understood'):
+        p['understood'] = sh.restore(str(p['understood']))
+    comp_name = _component_named(SC, comps, p.get('component') if isinstance(p, dict) else None)
     if comp_name not in comps:
         meter.save(request.user)
         return {'text': tr('I could not tell which salary component to change ({0}). Name it as on Salary components.', comp_name or '–', lang=lang), 'source': 'check', 'intent': 'bulk'}

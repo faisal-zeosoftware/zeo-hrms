@@ -106,17 +106,30 @@ def _example(model, request, limit=8):
         return []
 
 
+# v1.106.9 (bulk test gap 31): the employee template showed column names and their typos ("Employee permenent address", "Employee relegion",
+# "Is ess") and internal columns (face encoding, users)
+FIELD_LABELS = {'emp_permenent_address': 'Permanent address', 'emp_relegion': 'Religion', 'is_ess': 'Self-service login (yes / no)',
+                'emp_present_address': 'Present address', 'emp_father_name': "Father's name", 'emp_mother_name': "Mother's name",
+                'emp_country_id': 'Country', 'emp_state_id': 'State / emirate', 'emp_nationality': 'Nationality', 'emp_branch_id': 'Branch',
+                'emp_dept_id': 'Department', 'emp_desgntn_id': 'Designation', 'emp_ctgry_id': 'Category', 'emp_ot_applicable': 'Overtime applies',
+                'person_id': 'MoHRE person ID'}
+HIDDEN_FIELDS = {'face_encoding', 'users', 'user', 'password'}
+
+
 def _describe(field, name, request):
     many = isinstance(field, serializers.ManyRelatedField)
     rel = field.child_relation if many else field
     from .duplicates import pretty
     lbl = str(field.label or '')
-    d = {'key': name, 'label': pretty(name) if (not lbl or lbl.lower().replace(' ', '_') == name.lower()) else lbl,
+    d = {'key': name, 'label': FIELD_LABELS.get(name) or (pretty(name) if (not lbl or lbl.lower().replace(' ', '_') == name.lower()) else lbl),
          'required': bool(field.required), 'many': many, 'type': type(field).__name__.replace('Field', '').lower(),
          'help': str(field.help_text or '')}
     if isinstance(rel, serializers.RelatedField) and getattr(rel, 'queryset', None) is not None:
         m = rel.queryset.model
-        d.update(type='link', link=str(m._meta.verbose_name).capitalize(), match_by=_natural_fields(m) + ['id'],
+        vn = str(m._meta.verbose_name)
+        # v1.106.11 (1.106.10 bulk test N7): a model without a verbose name gave its table name ("Emp_master – code, name or id")
+        link = d['label'] if ('_' in vn or vn.replace(' ', '') == m.__name__.lower()) else vn.capitalize()
+        d.update(type='link', link=link, match_by=_natural_fields(m) + ['id'],
                  examples=_example(m, request))
     elif isinstance(field, serializers.ChoiceField):
         d.update(type='choice', choices=[{'value': k, 'label': str(v)} for k, v in list(field.choices.items())[:60]])
@@ -130,6 +143,8 @@ def _describe(field, name, request):
         d.update(type='number')
     elif isinstance(field, (serializers.FileField, serializers.ImageField)):
         d.update(type='file')
+    elif isinstance(field, (serializers.ListSerializer, serializers.ListField)):   # v1.106.9 a table inside the record
+        d.update(type='table', help=(d.get('help') + ' ' if d.get('help') else '') + 'Its rows as a JSON list, e.g. [{"level": 1}]')
     return d
 
 
@@ -139,7 +154,9 @@ def writable_fields(cls, request):
     for name, f in ser.fields.items():
         if f.read_only or isinstance(f, serializers.HiddenField):
             continue
-        if name == 'id' or any(k in name for k in ('created', 'updated', 'modified')):
+        # v1.106.10 an internal column is left out only when the screen does not need it: User branch access, posting rights … need the
+        # user (the template had only Branch and every row was refused "User: This field is required")
+        if name == 'id' or any(k in name for k in ('created', 'updated', 'modified')) or (name in HIDDEN_FIELDS and not f.required):
             continue
         out.append(_describe(f, name, request))
     out.sort(key=lambda d: (not d['required'], 0))
@@ -241,7 +258,13 @@ def _resolve_link(model, raw, branch=None, many_out=None):
             pass
     if not q:   # v1.73.4 a record without a code or name (e.g. a nomination): an empty filter matched every row
         return None
-    hits = list(model._default_manager.filter(q).values_list('pk', flat=True)[:50])
+    base = model._default_manager.filter(q)
+    if model._meta.label == 'UserManagement.CustomUser':   # v1.106.9 a login of THIS company only (a user of another company was taken)
+        from django.db import connection as _c
+        _s = getattr(_c, 'schema_name', 'public')
+        if _s and _s != 'public':
+            base = base.filter(tenants__schema_name=_s)
+    hits = list(base.values_list('pk', flat=True)[:50])
     if len(hits) == 1:
         return hits[0]
     if len(hits) > 1 and branch and not s.isdigit():   # v1.62.0 the same code in several branches: the record's branch
@@ -401,6 +424,17 @@ def convert_row(ser, row):
             s = str(raw).strip()
             match = next((k for k, lbl in f.choices.items() if s.lower() in (str(k).lower(), str(lbl).lower())), s)
             data[key] = match
+        elif isinstance(f, (serializers.ListSerializer, serializers.ListField, serializers.Serializer, serializers.DictField, serializers.JSONField)):
+            # v1.106.9 a table inside the record (approval levels …): its rows as a JSON list in the cell – before, the text was sent as it
+            # was and refused with "Expected a list of items but got type str" (the help of the column shows the form)
+            if isinstance(raw, (list, dict)):
+                data[key] = raw
+            else:
+                import json as _json
+                try:
+                    data[key] = _json.loads(str(raw))
+                except ValueError:
+                    problems.append(tr('{0}: write the rows as a list, e.g. {1}', f.label or key, '[{"level": 1, "approver": "…"}]'))
         else:
             data[key] = raw if isinstance(raw, (int, float)) else str(raw).strip()
     if branch is None and any('not found' in p for p in problems):
@@ -420,7 +454,11 @@ def _flatten(errors):
         return out
     if isinstance(errors, (list, tuple)):
         return [m for e in errors for m in _flatten(e)]
-    return [str(errors)]
+    try:   # v1.106.9 the serializer's own check of a row: "The fields employee, date must make a unique set." in words
+        from zeo.exceptions import _unique_set_words
+        return [str(_unique_set_words(str(errors)))]
+    except Exception:   # noqa: BLE001
+        return [str(errors)]
 
 
 # ---- extra fields from the form designers (Chatter.FieldDef, employee custom fields) in templates and imports
@@ -587,7 +625,20 @@ ID_LINKS = {
     'employee_id': ('EmpManagement', 'emp_master', 'Employee'),
     'project_id': ('ProjectManagement', 'Project', 'Project'),
     'department_id': ('OrganisationManager', 'dept_master', 'Department'),
+    'branch_id': ('OrganisationManager', 'brnch_mstr', 'Branch'),   # v1.106.9
+    'designation_id': ('OrganisationManager', 'desgntn_master', 'Designation'),
+    'course_id': ('LearningManagement', 'Course', 'Course'),
+    'session_id': ('LearningManagement', 'TrainingSession', 'Session'),
+    'shift_id': ('calendars', 'Shift', 'Shift'),
+    'country_id': ('Core', 'cntry_mstr', 'Country'),
+    'head_employee_id': ('EmpManagement', 'emp_master', 'Head (employee)'),
+    'in_charge_employee_id': ('EmpManagement', 'emp_master', 'In charge (employee)'),
+    'ooo_delegate_id': ('EmpManagement', 'emp_master', 'Delegate (employee)'),
 }
+# v1.106.9 a plain number column of these names is a link on every list (attendance devices, kiosks, rules, IP limits …): the branch is
+# given by its name or code – before, the file had to carry the branch's database id ("Branch id: A valid integer is required")
+GENERIC_ID_LINKS = ('branch_id', 'employee_id', 'department_id', 'designation_id', 'course_id', 'session_id', 'shift_id', 'country_id',
+                    'head_employee_id', 'in_charge_employee_id', 'ooo_delegate_id', 'project_id')
 
 TEMPLATE_OVERRIDES = {
     '/organisation/api/asset-type/': {'hide': ['min_approvals_required']},   # v1.37.1: not asked on the screen either
@@ -627,7 +678,7 @@ def _id_link_field(f, request):
 def _id_links(path, base):
     """v1.67.17: codes in the id-link columns -> ids (a number stays as it is); problems for codes not found."""
     problems = []
-    for key in _overrides(path).get('id_links', []):
+    for key in list(_overrides(path).get('id_links', [])) + [k for k in GENERIC_ID_LINKS if k not in _overrides(path).get('id_links', [])]:
         raw = base.get(key)
         if raw in (None, '') or (isinstance(raw, (int, float)) and not isinstance(raw, bool)):
             continue
@@ -649,8 +700,10 @@ def _auto_user_fields(ser, request, data):
     from django.contrib.auth import get_user_model
     U = get_user_model()
     for name, f in ser.fields.items():
-        if name in data or f.read_only or not f.required or not any(k in name for k in ('created', 'updated', 'modified')):
+        if name in data or f.read_only or not any(k in name for k in ('created', 'updated', 'modified')):
             continue
+        if not f.required and not name.startswith('created'):   # v1.106.9 "created by" filled even when the serializer does not ask for it:
+            continue                                            # the model's own check refused the row (shift patterns: "Created by: This field cannot be blank")
         rel = getattr(f, 'queryset', None)
         if rel is not None and rel.model is U:
             data[name] = request.user.pk
@@ -672,7 +725,8 @@ class FieldsView(APIView):
         from AccessControl.access import view_model
         ov = _overrides(path)
         fields = [f for f in writable_fields(cls, request) if f['key'] not in set(ov.get('hide', []))] + list(ov.get('extra', []))
-        fields = [_id_link_field(f, request) if f['key'] in ov.get('id_links', []) else f for f in fields]   # v1.67.17
+        fields = [_id_link_field(f, request) if f['key'] in ov.get('id_links', []) or (f['key'] in GENERIC_ID_LINKS and f.get('type') in ('integer', 'number'))
+                  else f for f in fields]   # v1.67.17, v1.106.9 the branch id of any list
         return Response({'endpoint': path, 'fields': fields + extra_fields(view_model(cls()))})
 
 
@@ -869,7 +923,9 @@ class ImportView(APIView):
                     unresolved = {k for k, v in data.items() if v is None or v == []}
                     vs = _serializer(cls, request, data={k: v for k, v in data.items() if k not in unresolved})
                     if not vs.is_valid():
-                        problems += [m for m in _flatten({k: e for k, e in vs.errors.items() if k not in unresolved}) if m not in problems]
+                        said = {str(m).split(':')[0] for m in problems}   # v1.106.9: a column already explained is not also "required"
+                        problems += [m for m in _flatten({k: e for k, e in vs.errors.items() if k not in unresolved})
+                                     if m not in problems and str(m).split(':')[0] not in said]
                 except Exception:   # noqa: BLE001
                     pass
                 results.append({'row': i, 'ok': False, 'errors': problems})
@@ -949,7 +1005,13 @@ class ImportJobView(APIView):
             out['results'] = import_jobs.results(token)
         return Response(out)
 
-    def post(self, request, token, action):
+    def post(self, request, token, action=None):
+
+        if action is None:   # v1.106.9 (sweep) this address without it gave a server error
+
+            from rest_framework.response import Response as _R405
+
+            return _R405({'detail': 'Method "POST" not allowed.'}, status=405)
         from . import import_jobs
         job, bad = self._job(request, token)
         if bad:
@@ -1000,10 +1062,21 @@ def _sub_request(factory, path, schema, data, request=None):
     return _share_ctx(request, _sub_request_raw(factory, path, schema, data, request))
 
 
+def _takes_json(path):
+    """v1.106.9 does the screen's create read JSON? (a view limited to forms answered "Unsupported media type" to every row)"""
+    try:
+        from rest_framework.parsers import JSONParser
+        cls = getattr(resolve(path.split('?')[0]).func, 'cls', None)
+        pcs = getattr(cls, 'parser_classes', None) if cls is not None else None
+        return pcs is None or any(issubclass(p, JSONParser) for p in pcs)
+    except Exception:   # noqa: BLE001
+        return True
+
+
 def _sub_request_raw(factory, path, schema, data, request=None):
     from django.core.files.base import File
     host = {'HTTP_HOST': request.get_host()} if request is not None else {}
-    if _has_files(data):
+    if _has_files(data) or not _takes_json(path):   # v1.106.9 a screen that reads forms only (Nationality): its rows as a form
         flat = {}
         for k, v in data.items():
             if v is None:

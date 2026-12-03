@@ -2375,11 +2375,17 @@ def _process_payroll(
         # CREATE PAYSLIP
         # ====================================================
 
+        # v1.106.9 (bulk test gap 38): the payslip keeps whole days – 0.97 (a joiner on the 31st, share of the month) was cut to 0 and the
+        # payslip said "0/30 days" though one day was paid; rounded, and at least 1 when any day is paid. The pay uses the exact days.
+        from decimal import ROUND_HALF_UP as _RHU
+        _dw_shown = int(Decimal(days_worked).quantize(Decimal('1'), rounding=_RHU))
+        if _dw_shown == 0 and Decimal(days_worked) > 0:
+            _dw_shown = 1
         payslip = Payslip.objects.create(
             payroll_run=instance,
             employee=employee,
             total_working_days=total_days,
-            days_worked=days_worked,
+            days_worked=_dw_shown,
         )
         variables["paid_days"] = days_worked   # v1.20.2: the payslip's paid days (after unpaid leave, absence, joining / leaving)
 

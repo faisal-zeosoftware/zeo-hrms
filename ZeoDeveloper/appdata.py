@@ -41,7 +41,7 @@ MONEY_WORDS = ('invoice', 'payment', 'receipt', 'bill', 'journal', 'payout', 'co
                'refund', 'deposit', 'cheque', 'pdc', 'creditnote', 'quotation', 'salesorder', 'price', 'budget', 'cost',
                'purchaseorder', 'claim', 'reward', 'depreciation', 'closingjv', 'valuation')   # v1.80.6 (#218)
 # v1.80.6 (#218): every record of these apps holds money – Accounting (journals, invoices, payments), Sales and Purchase documents
-MONEY_APPS = ('ZeoAccounting', 'PayrollPlus', 'ZeoLedger', 'ZeoSales', 'ZeoPurchase')
+MONEY_APPS = ('ZeoAccounting', 'PayrollPlus', 'ZeoLedger', 'ZeoSales', 'ZeoPurchase', 'PayrollExtras')   # v1.106.9 + payroll extras (commission, bonuses, advances)
 HIDDEN_FIELDS = {'password', 'otp', 'otp_created_at', 'face_encoding', 'secret', 'token', 'api_key', 'key_hash', 'refresh_token', 'access_token',
                  'client_secret', 'private_key'}
 # v1.80.6 (#218): the shared tables of the server – the list of companies and their web addresses – are never read by a script,
@@ -138,14 +138,27 @@ def routes():
                     actions = getattr(cb, 'actions', None)
                     if cls is None:
                         continue
+                    qual = f'{cls.__module__}.{cls.__name__}'
+                    if qual in KIND_VIEWS:   # v1.106.9 one view for many record types (HSE registers and masters, Projects masters)
+                        _kind_routes(qual, '/' + _join(prefix, p.pattern))
+                        continue
                     if cls.__name__ in ('RegisterListView', 'RegisterDetailView') and str(p.pattern).count('<') == (1 if cls.__name__ == 'RegisterListView' else 2):
                         _kit_routes(cb, cls, '/' + _join(prefix, p.pattern))   # CRM, Property, Maintenance, Assets, People … (app kit)
+                        continue
+                    if cls.__name__ == 'RegisterActionView' and str(p.pattern).endswith('do/<str:action>/'):
+                        _kit_routes(cb, cls, '/' + _join(prefix, p.pattern))   # v1.106.9 the record actions of the app kit
                         continue
                     if actions is None:   # an APIView: the methods it has (Projects, CRM … screens)
                         actions = {mth: mth for mth in ('post', 'patch', 'put') if hasattr(cls, mth)}
                     if not actions:
                         continue
                     m = getattr(cls, 'zeo_model', None)
+                    if isinstance(m, str):   # v1.106.9 'App.Model' – a screen that names its record type without importing it
+                        try:
+                            from django.apps import apps as _apps
+                            m = _apps.get_model(m)
+                        except Exception:   # noqa: BLE001
+                            m = None
                     if m is None:
                         try:
                             from AccessControl.access import view_model
@@ -158,6 +171,11 @@ def routes():
                     path = '/' + _join(prefix, p.pattern)
                     if '(?P<format>' in path or '\\.' in path:
                         continue
+                    parent = getattr(cls, 'zeo_parent', None)
+                    if parent and 'post' in actions and re.fullmatch(r'[^<(]*<(?:int:)?pk>[^<(]*', path):
+                        # v1.106.9 a record made under its parent (a project's milestones, a ticket's messages): POST …/<pk>/…/
+                        _routes.setdefault(k, {}).setdefault('nested', (re.sub(r'<(?:int:)?pk>', '{parent}', path), parent))
+                        continue
                     if 'post' in actions and 'pk' not in path and '(?P<' not in path and '<' not in path:
                         _routes.setdefault(k, {}).setdefault('list', path)
                     elif ('patch' in actions or 'put' in actions) and re.search(r'\(\?P<(pk|id)>[^)]*\)|<int:(pk|id)>|<(pk|id)>', path) and path.count('(?P<') + path.count('<int:') + path.count('<str:') <= 1:
@@ -169,6 +187,42 @@ def routes():
 
 
 _kit = {}   # model key → (kit app, register): the apps built on zeo.appkit keep their own rules of who sees what
+_acts = {}  # v1.106.9 model key → (how, register, path of its actions with {pk} and {action}): the record actions scripts may run
+
+# v1.106.9: views that serve several record types by a <str:kind> in their path – {view: (module attribute {kind: …}, list / detail / do)}.
+# Before, their record types (most of HSE, the Projects and HSE masters) could be read by scripts but never created or changed.
+KIND_VIEWS = {
+    'ZeoHSE.registers.RegisterListView': ('REGS', 'list'), 'ZeoHSE.registers.RegisterDetailView': ('REGS', 'detail'),
+    'ZeoHSE.registers.RegisterActionView': ('REGS', 'do'),
+    'ZeoHSE.views.MasterListView': ('MASTER', 'list'), 'ZeoHSE.views.MasterDetailView': ('MASTER', 'detail'),
+    'ZeoProjects.views.MasterListView': ('MASTERS', 'list'), 'ZeoProjects.views.MasterDetailView': ('MASTERS', 'detail'),
+}
+
+
+def _kind_routes(qual, path):
+    import importlib
+    mod_name, _, _cls = qual.rpartition('.')
+    attr, what = KIND_VIEWS[qual]
+    try:
+        kinds = getattr(importlib.import_module(mod_name), attr, None) or {}
+    except Exception:   # noqa: BLE001
+        return
+    for kind, r in kinds.items():
+        m = getattr(r, 'model', None) or (r[0] if isinstance(r, (tuple, list)) and r else None)
+        if m is None:
+            continue
+        try:
+            k = registry().model_key(m)
+        except Exception:   # noqa: BLE001
+            continue
+        p = path.replace('<str:kind>', kind).replace('<int:pk>', '{pk}')
+        if what == 'list':
+            if getattr(r, 'create', 'manage') != 'none':
+                _routes.setdefault(k, {}).setdefault('list', p)
+        elif what == 'detail':
+            _routes.setdefault(k, {}).setdefault('detail', p)
+        elif what == 'do' and getattr(r, 'actions', None):
+            _acts.setdefault(k, ('hse', r, p.replace('<str:action>', '{action}')))
 
 
 def _kit_routes(cb, cls, path):
@@ -187,9 +241,13 @@ def _kit_routes(cb, cls, path):
         if cls.__name__ == 'RegisterListView':
             if getattr(r, 'create', 'manage') != 'none':
                 _routes.setdefault(k, {})['list'] = path.replace('<str:kind>', kind)
-        else:
+        elif cls.__name__ == 'RegisterDetailView':
             _routes.setdefault(k, {})['detail'] = path.replace('<str:kind>', kind).replace('<int:pk>', '{pk}')
             _routes[k].pop('detail_method', None)
+        elif cls.__name__ == 'RegisterActionView' and r.actions:   # v1.106.9 the record's actions (Confirm, Approve, Close …)
+            prev = _acts.get(k)
+            if prev is None or (prev[1].child_of and not r.child_of):
+                _acts[k] = ('kit', r, path.replace('<str:kind>', kind).replace('<int:pk>', '{pk}').replace('<str:action>', '{action}'))
 
 
 # ------------------------------------------------------------------ reading
@@ -258,7 +316,7 @@ class AppRecord(SafeObject):
 
     @property
     def zeo_public(self):
-        return frozenset(self._vals) | {'id', 'key', 'label', 'data', 'get', 'update', 'link'}
+        return frozenset(self._vals) | {'id', 'key', 'label', 'data', 'get', 'update', 'link', 'actions', 'do', 'url'}
 
     def __getattr__(self, name):
         if name.startswith('_'):
@@ -277,10 +335,7 @@ class AppRecord(SafeObject):
 
     @property
     def label(self):
-        try:
-            return str(self._obj)[:255]
-        except Exception:   # noqa: BLE001
-            return f'#{self._obj.pk}'
+        return record_label(self._obj)
 
     @property
     def data(self):
@@ -307,6 +362,25 @@ class AppRecord(SafeObject):
             return None
         k = registry().model_key(f.related_model)
         return DataAPI(self._ctx).get(k, pk)
+
+    @property
+    def url(self):
+        """v1.106.9 the address of the record's page (for e-mails and notifications)"""
+        try:
+            return registry().record_link(self._key, self._obj.pk)
+        except Exception:   # noqa: BLE001
+            return ''
+
+    def actions(self):
+        """v1.106.9 the actions of the record's screen"""
+        return record_actions(type(self._obj), self._obj, self._ctx)
+
+    def do(self, name, values=None):
+        """v1.106.9 runs an action of the record's screen (record.do("confirm"))"""
+        r = DataAPI(self._ctx).action(self._key, self._obj.pk, name, values)
+        if isinstance(r, ActionResult) and r.record is not None:
+            self._obj, self._vals = r.record._obj, r.record._vals
+        return r
 
     def update(self, values=None, **kw):
         vals = dict(values or {})
@@ -354,7 +428,7 @@ def _filter_rows(qs, m, filters, ctx):
 
 class DataAPI(SafeObject):
     zeo_label = 'data'
-    zeo_public = frozenset({'apps', 'models', 'fields', 'search', 'get', 'count', 'create', 'update'})
+    zeo_public = frozenset({'apps', 'models', 'fields', 'search', 'get', 'count', 'create', 'update', 'actions', 'action', 'recent'})
 
     def __init__(self, ctx):
         self._ctx = ctx
@@ -421,6 +495,52 @@ class DataAPI(SafeObject):
         self._ctx.count_read()
         return AppRecord(obj, self._ctx, registry().model_key(m))
 
+    def recent(self, key, limit=20):
+        """v1.106.9 the newest records of a type the user may see (like data.search without filters)"""
+        return self.search(key, None, limit)
+
+    def actions(self, key, pk):
+        """v1.106.9 the actions of the record's screen (Confirm, Approve, Close …): [{"name", "label", "possible", "approval", "fields"}]"""
+        from .sandbox import ScriptError
+        m = self._model(key)
+        obj = scoped(m, self._ctx).filter(pk=_pk(pk, self._ctx)).first()
+        if obj is None:
+            raise ScriptError(f'{registry().model_key(m)} #{getattr(pk, "id", pk)} was not found (or you may not see it).', self._ctx._line())
+        return record_actions(m, obj, self._ctx)
+
+    def action(self, key, pk, name, values=None):
+        """v1.106.9 runs an action of the record's screen as the user (the app's own checks); on records that hold money, and on actions
+        that invoice, bill, pay or post, it waits for an administrator's approval."""
+        from .sandbox import ScriptError
+        from . import actions as A
+        m = self._model(key, write=True)
+        k = registry().model_key(m)
+        pk = _pk(pk, self._ctx)
+        obj = scoped(m, self._ctx).filter(pk=pk).first()
+        if obj is None:
+            raise ScriptError(f'{k} #{pk} was not found (or you may not see it).', self._ctx._line())
+        acts = record_actions(m, obj, self._ctx)
+        if not acts:
+            raise ScriptError(f'{k} has no actions scripts can run (use data.update for its fields).', self._ctx._line())
+        a = next((x for x in acts if x['name'] == str(name)), None)
+        if a is None:
+            raise ScriptError(f'{k} has no action "{name}" – its actions: {", ".join(x["name"] for x in acts)}.', self._ctx._line())
+        if not a['possible']:
+            raise ScriptError(f'"{a["label"]}" is not possible now on {k} #{pk} (its state, or your rights).', self._ctx._line())
+        if values is not None and not isinstance(values, dict):
+            raise ScriptError('data.action(key, id, name, values): values is a dictionary.', self._ctx._line())
+        from .api import _to_store
+        vals = _to_store(values or {})
+        miss = [f['label'] for f in a['fields'] if f['required'] and f['type'] not in ('bool', 'file', 'files') and vals.get(f['key']) in (None, '')]
+        if miss:
+            raise ScriptError(f'"{a["label"]}" needs: {", ".join(miss)}.', self._ctx._line())
+        try:
+            res = A.request('app_action', {'key': k, 'pk': pk, 'action': a['name'], 'values': vals}, self._ctx)
+        except A.ActionRefused as e:
+            raise ScriptError(e.message, self._ctx._line())
+        self._ctx.count_change({'action': 'action', 'record': f'{k} #{pk}', 'module': k, 'to': a['name'], 'values': vals})
+        return ActionResult(res, self._ctx, m, k, pk)
+
     def create(self, key, values=None):
         return self._write(key, None, values)
 
@@ -436,14 +556,20 @@ class DataAPI(SafeObject):
         if not isinstance(values, dict) or not values:
             raise ScriptError(f'data.{"update" if pk else "create"}: give the values as a dictionary.', self._ctx._line())
         r = routes().get(k, {})
-        if not r.get('detail' if pk else 'list'):
+        if not (r.get('detail') if pk else (r.get('list') or r.get('nested'))):
             raise ScriptError(f'{k} cannot be {"changed" if pk else "created"} by scripts (it has no screen API for it).', self._ctx._line())
         vals = _to_store(values)
+        if pk is None and not r.get('list') and r.get('nested') and vals.get(r['nested'][1]) in (None, ''):
+            raise ScriptError(f'{k} is made under its parent: give "{r["nested"][1]}".', self._ctx._line())
         bad = [x for x in vals if x in HIDDEN_FIELDS]
         if bad:
             raise ScriptError(f'"{bad[0]}" cannot be set by scripts.', self._ctx._line())
         if pk is not None and not scoped(m, self._ctx).filter(pk=pk).exists():
             raise ScriptError(f'{k} #{pk} was not found (or you may not see it).', self._ctx._line())
+        names = {f.name for f in m._meta.concrete_fields} | {f.attname for f in m._meta.concrete_fields} | {f.name for f in m._meta.many_to_many}
+        unknown = [x for x in vals if x not in names]
+        if unknown:   # v1.106.9 the app's screen may ignore a name it does not know – say so in the run log
+            self._ctx.log.append(f'note: {k} has no field {", ".join(unknown[:5])} – the app may ignore it (data.fields("{k}") lists the fields).')
         try:
             res = A.request('app_write', {'key': k, 'pk': pk, 'values': vals}, self._ctx)
         except A.ActionRefused as e:
@@ -456,6 +582,132 @@ class DataAPI(SafeObject):
         return Planned(res)
 
 
+def _pk(v, ctx):
+    from .sandbox import ScriptError
+    try:
+        return int(getattr(v, 'id', v))
+    except (TypeError, ValueError):
+        raise ScriptError(f'"{v}" is not a record id.', ctx._line())
+
+
+# v1.106.9 actions that make money move – they wait for an administrator's approval whatever the record type
+MONEY_ACTION_WORDS = ('invoice', 'bill', 'pay', 'post', 'refund', 'receipt', 'journal', 'credit', 'debit', 'settle', 'commission', 'deposit',
+                      'cheque', 'charge', 'write_off', 'writeoff', 'claim', 'reverse', 'void')
+
+
+def action_is_money(m, name, label=''):
+    n = f'{name} {label}'.lower()
+    return is_money(m) or any(w in n for w in MONEY_ACTION_WORDS)
+
+
+def record_actions(m, obj, ctx):
+    """The single-record actions of the record's screen, with whether each is possible now for the running user."""
+    routes()
+    k = registry().model_key(m)
+    a = _acts.get(k)
+    if a is None:
+        return []
+    how, r, _path = a
+    req = ctx.request()
+    out = []
+    for x in r.actions:
+        if getattr(x, 'many', False):
+            continue
+        try:
+            if how == 'kit':
+                if not x.offered(req):
+                    continue
+                from zeo.appkit.engine import action_ok
+                ok = action_ok(r, x, obj, req)
+            else:
+                ok = x.allowed is None or bool(x.allowed(obj, req))
+        except Exception:   # noqa: BLE001 – a rule that needs more of a request than a script has: the app's own call decides
+            ok = True
+        out.append({'name': x.name, 'label': str(x.label), 'possible': bool(ok), 'approval': action_is_money(m, x.name, str(x.label)),
+                    'fields': [{'key': f[0], 'label': str(f[1]), 'type': f[2], 'required': bool(f[3])} for f in (x.fields or ()) if len(f) >= 4]})
+    return out
+
+
+def _created_key(c):
+    """{'app': slug, 'kind', 'id'} of an app-kit action → {'key': 'ZeoLedger.invoice', 'id': …}"""
+    if not isinstance(c, dict) or not c.get('id'):
+        return None
+    try:
+        from zeo.appkit.engine import REGISTRY
+        for a in REGISTRY.values():
+            if c.get('app') and a.slug != c.get('app'):
+                continue
+            r = a.regs.get(c.get('kind'))
+            if r is not None:
+                return {'key': registry().model_key(r.model), 'id': c['id'], 'number': c.get('number') or ''}
+    except Exception:   # noqa: BLE001
+        pass
+    if c.get('kind') in ('action', 'incident'):   # HSE
+        return {'key': 'ZeoHSE.' + c['kind'], 'id': c['id'], 'number': c.get('number') or ''}
+    try:
+        from ZeoHSE.registers import REGS
+        r = REGS.get(c.get('kind'))
+        if r is not None:
+            return {'key': registry().model_key(r.model), 'id': c['id'], 'number': c.get('number') or ''}
+    except Exception:   # noqa: BLE001
+        pass
+    return None
+
+
+def run_action(user, key, pk, name, values):
+    """Runs an app_action safe action: POST to the record's action of the app's API as the user."""
+    from .internal import call, ApiRefused
+    routes()
+    m = known(key)
+    a = _acts.get(registry().model_key(m)) if m is not None else None
+    if a is None:
+        raise ApiRefused(f'{key} has no actions scripts can run.', 400)
+    _st, data = call(user, 'post', a[2].replace('{pk}', str(pk)).replace('{action}', str(name)), values or {})
+    out = {'record_id': pk, 'action': name}
+    if isinstance(data, dict):
+        res = data.get('result')
+        if isinstance(res, dict):
+            out['message'] = str(res.get('message') or '')[:300]
+        c = _created_key(data.get('created'))
+        if c:
+            out['created'] = c
+    return out
+
+
+class ActionResult(SafeObject):
+    """What data.action / record.do give back: status "done", "pending" (waits for approval) or "dry" (a test run); record = the record
+    after the action; created = {"key", "id", "number"} of a record the action made (an invoice, a delivery …); message."""
+    zeo_label = 'action result'
+    zeo_public = frozenset({'status', 'record', 'created', 'message', 'needs_approval', 'action_id'})
+
+    def __init__(self, res, ctx, m, key, pk):
+        st = res.get('status') or ''
+        self.status = 'dry' if st == 'test' else st
+        self.needs_approval = bool(res.get('needs_approval'))
+        self.action_id = res.get('id')
+        self.message = res.get('message') or ''
+        self.created = res.get('created')
+        self.record = None
+        if self.status == 'done':
+            obj = m._default_manager.filter(pk=pk).first()
+            self.record = AppRecord(obj, ctx, key) if obj is not None else None
+
+    def zeo_text(self):
+        return f'action {self.status}' + (f' – created {self.created["key"]} #{self.created["id"]}' if self.created else '')
+
+
+def record_label(obj):
+    """str(record) – or, for a record type without its own name ("Milestone object (1)"), its number / name / title / subject."""
+    try:
+        t = str(obj)
+    except Exception:   # noqa: BLE001
+        t = ''
+    if not t or t == f'{type(obj).__name__} object ({obj.pk})':
+        parts = [str(getattr(obj, f, '') or '') for f in ('number', 'code', 'name', 'title', 'subject') if getattr(obj, f, None)]
+        t = ' '.join(dict.fromkeys(parts))[:255] or f'{obj._meta.verbose_name} #{obj.pk}'
+    return t[:255]
+
+
 class Planned(SafeObject):
     """What data.create / update gives back when the write did not happen yet: in a test run (dry run), or waiting for an
     administrator's approval (a record type that holds money). id is None until it is done."""
@@ -464,7 +716,7 @@ class Planned(SafeObject):
 
     def __init__(self, res):
         self.id = res.get('record_id') if res.get('status') == 'done' else None
-        self.status = res.get('status') or ''
+        self.status = 'dry' if res.get('status') == 'test' else (res.get('status') or '')   # v1.106.9 "dry" as the Help says (it gave "test")
         self.label = res.get('label') or ''
         self.needs_approval = bool(res.get('needs_approval'))
         self.action_id = res.get('id')
@@ -478,7 +730,10 @@ def write(user, key, pk, values):
     from .internal import call
     m = known(key)
     r = routes().get(registry().model_key(m), {})
-    if pk is None:
+    if pk is None and not r.get('list') and r.get('nested'):   # v1.106.9 under its parent
+        path, fk = r['nested']
+        _st, data = call(user, 'post', path.replace('{parent}', str(int(getattr(values.get(fk), 'id', values.get(fk))))), values)
+    elif pk is None:
         _st, data = call(user, 'post', r['list'], values)
     else:
         _st, data = call(user, r.get('detail_method', 'patch'), r['detail'].replace('{pk}', str(pk)), values)
@@ -606,6 +861,43 @@ def on_script_change(sender, instance=None, **kw):
 _local = threading.local()
 
 
+def _watched(sender):
+    if connection.schema_name == 'public' or sender._meta.app_label in PROTECTED_APPS or getattr(_local, 'busy', False):
+        return False
+    if sender.__module__ == '__fake__' or sender._meta.app_label == 'migrations':
+        return False
+    try:
+        return bool(scripts_for(registry().model_key(sender)))
+    except Exception:   # noqa: BLE001
+        return False
+
+
+def on_pre_save(sender, instance, raw=False, **kw):
+    """v1.106.9: the values before the change, for scripts "when a record of an app is changed" (trigger["old"], trigger["changed"],
+    "Only when this field changes") – read only for record types that have such a script."""
+    if raw or not getattr(instance, 'pk', None) or not _watched(sender):
+        return
+    try:
+        from django.db import transaction
+        with transaction.atomic():
+            old = sender._default_manager.filter(pk=instance.pk).first()
+        instance._zeo_dev_old = values_of(old) if old is not None else None
+    except Exception:   # noqa: BLE001
+        instance._zeo_dev_old = None
+
+
+def _changes(instance):
+    old = getattr(instance, '_zeo_dev_old', None)
+    if old is None:
+        return {}, {}
+    try:
+        new = values_of(instance)
+    except Exception:   # noqa: BLE001
+        return {}, {}
+    ch = {k: v for k, v in old.items() if k in new and new[k] != v and k not in ('updated_at', 'modified_at', 'last_modified', 'write_date')}
+    return ch, {k: new[k] for k in ch}
+
+
 def on_save(sender, instance, created=False, raw=False, **kw):
     if raw or connection.schema_name == 'public' or sender._meta.app_label in PROTECTED_APPS or getattr(_local, 'busy', False):
         return
@@ -624,6 +916,11 @@ def on_save(sender, instance, created=False, raw=False, **kw):
     from django.db import transaction
     event = 'app_create' if created else 'app_update'
     pk = instance.pk
+    old_vals, new_vals = ({}, {}) if created else _changes(instance)   # v1.106.9 what this save changed
+    try:
+        del instance._zeo_dev_old
+    except AttributeError:
+        pass
 
     def go():
         from .models import Script
@@ -646,9 +943,12 @@ def on_save(sender, instance, created=False, raw=False, **kw):
         _local.busy = True   # a script's own writes do not start the triggers again
         try:
             for s in Script.objects.filter(pk__in=ids, trigger=event, active=True, stopped=False):
+                if event == 'app_update' and s.move_key and s.move_key not in old_vals:   # v1.106.9 "Only when this field changes"
+                    continue
                 try:
                     S.run_code(s.code, user, script=s, trigger=event, record=None, app_record=(key, obj),
-                               trigger_info={'event': event, 'key': key, 'id': pk}, record_ref=f'{key} #{pk}')
+                               trigger_info={'event': event, 'key': key, 'id': pk, 'changed': sorted(old_vals), 'old': dict(old_vals),
+                                             'new': dict(new_vals)}, record_ref=f'{key} #{pk}')
                 except S.DevError:
                     pass
         finally:

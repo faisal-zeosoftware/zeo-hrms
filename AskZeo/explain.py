@@ -39,9 +39,15 @@ def _comps(ps):
     return out
 
 
-def _period(ps):
+def _ml(y, m, lang=None):
+    from .words import month_label
+    return month_label(y, m, lang)
+
+
+def _period(ps, lang=None):
+    from .words import month_label
     r = ps.payroll_run
-    return date(r.year, r.month, 1).strftime('%B %Y') if r else ''
+    return month_label(r.year, r.month, lang) if r else ''
 
 
 def previous_payslip(c, ps):
@@ -62,8 +68,8 @@ def payslip(c, emp, ym=None, lang=None):
     if ps is None:
         if c.emp and emp.pk == c.emp.pk and not (c.admin or 'view_payslip' in c.codes):
             return {'error': tr('No released payslip found for you{0}. Payslips show here once the payroll is approved.',
-                                (' ' + tr('for {0}', date(ym[0], ym[1], 1).strftime('%B %Y'), lang=lang)) if ym else '', lang=lang)}
-        return {'error': tr('No payslip found for {0}{1}.', S.emp_label(emp), (' – ' + date(ym[0], ym[1], 1).strftime('%B %Y')) if ym else '', lang=lang)}
+                                (' ' + tr('for {0}', _ml(ym[0], ym[1], lang), lang=lang)) if ym else '', lang=lang)}
+        return {'error': tr('No payslip found for {0}{1}.', S.emp_label(emp), (' – ' + _ml(ym[0], ym[1], lang)) if ym else '', lang=lang)}
     comps = _comps(ps)
     lines = []
     for name, v in sorted(comps.items(), key=lambda x: ({'addition': 0, 'deduction': 1}.get(x[1]['type'], 2), x[0])):
@@ -72,7 +78,7 @@ def payslip(c, emp, ym=None, lang=None):
         lines.append({'label': name, 'kind': v['type'], 'amount': money(v['amount'])})
     unpaid = sum((_d(x.days) for x in ps.leave_details.select_related('leave_type').all() if (x.leave_type.type or '') == 'unpaid'), D0)
     leave_lines = [{'label': str(x.leave_type), 'days': f'{_d(x.days).normalize():f}'} for x in ps.leave_details.select_related('leave_type').all()]
-    t = [tr('**Payslip of {0} – {1}** (status {2}).', S.emp_label(emp), _period(ps), tr(ps.status or '', lang=lang), lang=lang),
+    t = [tr('**Payslip of {0} – {1}** (status {2}).', S.emp_label(emp), _period(ps, lang), tr(ps.status or '', lang=lang), lang=lang),
          tr('Gross pay {0}, deductions {1}, **net pay {2}**.', money(ps.gross_salary), money(ps.total_deductions), money(ps.net_salary), lang=lang)]
     if ps.total_working_days and (ps.days_worked or 0) < ps.total_working_days:
         t.append(tr('Paid for {0} of {1} days of the month.', ps.days_worked, ps.total_working_days, lang=lang))
@@ -109,7 +115,7 @@ def payslip(c, emp, ym=None, lang=None):
     else:
         t.append(tr('There is no payslip of the month before to compare with.', lang=lang))
     link = f'{MS}salary-options/payroll-details/{ps.pk}' if (c.admin or 'view_payslip' in c.codes) else f'{MS}self-service/payslips'
-    card = {'type': 'explain', 'title': tr('Payslip {0}', _period(ps), lang=lang), 'lines': lines, 'leave': leave_lines, 'diff': diff,
+    card = {'type': 'explain', 'title': tr('Payslip {0}', _period(ps, lang), lang=lang), 'lines': lines, 'leave': leave_lines, 'diff': diff,
             'totals': {'gross': money(ps.gross_salary), 'deductions': money(ps.total_deductions), 'net': money(ps.net_salary)}, 'link': link}
     return {'text': '\n\n'.join(t), 'card': card, 'links': [{'label': tr('Open the payslip', lang=lang), 'url': link}], 'payslip_id': ps.pk,
             'figures': {'net': str(ps.net_salary), 'gross': str(ps.gross_salary)}}

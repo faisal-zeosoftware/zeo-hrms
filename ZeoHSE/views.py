@@ -291,7 +291,7 @@ class LookupsView(Base):
                            'usable': (t.review_status == 'reviewed' or not s.require_review)} for t in tpls],
             'categories': [{'id': c.pk, 'code': c.code, 'name': c.name, 'kind': c.kind, 'restricted': c.restricted}
                            for c in IncidentCategory.objects.filter(is_active=True)],
-            'employees': [{'id': e.pk, 'name': S.emp_name(e), 'code': e.emp_code} for e in A.in_branches(emp_master.objects.filter(is_active=True), request, 'emp_branch_id').order_by('emp_first_name')[:3000]]
+            'employees': [{'id': e.pk, 'name': S.emp_name(e), 'code': e.emp_code} for e in _in_locs(A.in_branches(emp_master.objects.filter(is_active=True), request, 'emp_branch_id'), request=request).order_by('emp_first_name')[:3000]]   # v1.106.9 + locations
             if hasattr(emp_master, 'is_active') else [{'id': e.pk, 'name': S.emp_name(e), 'code': e.emp_code} for e in emp_master.objects.all()[:3000]],
             'matrix': {'likelihood': s.likelihood_labels, 'severity': s.severity_labels, 'bands': s.risk_bands, 'size': s.matrix_size or 5},   # v1.67.27 size
             'roles': choices(ROLES), 'industries': choices(INDUSTRIES),
@@ -1738,3 +1738,6 @@ try:
     _rs(Action, lambda request, qs: qs.filter(pk__in=action_scope(request).values('pk')))
 except Exception:   # Chatter not installed
     pass
+
+
+from AccessControl.access import in_my_locations as _in_locs   # v1.106.9 location-level restriction on the branch-filtered employee lists

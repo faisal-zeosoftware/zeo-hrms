@@ -562,6 +562,7 @@ R(Reg('plan', PreventivePlan, 'Preventive plan', 'Preventive plans', 'Planning',
 R(Reg('asset', Asset, 'Asset', 'Assets', 'Planning', cols=('code', 'name', 'category', 'location', 'property_unit_id', 'warranty_until', 'status'),
       form=('code', 'name', 'category', 'location', 'property_unit_id', 'make', 'model_no', 'serial', 'installed_on', 'warranty_until', 'status'),
       manage=COORD, view=STAFF, search=('code', 'name', 'serial'), filters=('status', 'category', 'location'), title='name', subtitle='code',
+      saver=coded('asset', 'AST'),   # v1.106.9 (bulk test gap 42): an asset saved without a code is numbered (the second one was refused as a duplicate)
       links={'property_unit_id': 'property.units'}, children=(('Work orders', 'work_order', 'asset'),),
       help='Equipment you maintain (AC units, pumps, lifts, generators …).'))
 R(Reg('location', Location, 'Location', 'Locations', 'Planning', cols=('code', 'name', 'parent', 'property_unit_id', 'property_building_id', 'is_active'),

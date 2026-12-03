@@ -2591,12 +2591,13 @@ class EmployeeResignation(models.Model):
                 note=last_approval.note if last_approval else None
             )
             send_notification_email(
+                            user=_ap,   # v1.106.10: the next level's approver – the notice went to the employee ("waiting for your Approval")
                             employee=self.employee,
                             branch=self.branch,
                             title="Request Created",
                             notification_type="resignation",
-                            message=(f"Your ResignationRequest {self.termination_type}"
-                                    f"(Document No: {self.document_number})waiting for your Approval."),
+                            message=(f"Resignation request {self.termination_type} of {self.employee} "
+                                    f"(Document No: {self.document_number}) is waiting for your approval."),
                             template_type="resignation_created",
                             context={
                                 **get_employee_context(self.employee),

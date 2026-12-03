@@ -7,6 +7,7 @@
     python manage.py make_demo_data --level heavy --from 2025-10 --to 2026-03      v1.101.0 a fixed period of full months
     python manage.py make_demo_data --refresh [--level heavy]         the demo companies again with fresh dates
     python manage.py make_demo_data --remove                          delete every demo company (only companies marked as demo)
+    python manage.py make_demo_data --remove --industry TRD --country AE   only that one (v1.106.9)
     python manage.py make_demo_data --list                            the demo companies on this server
 
 Industries: CON FM PM OG RET HC MFG FIN EDU IT AUT FNB TRD SRV (v1.101.0 automotive – Garage, food and beverage – POS; v1.105.4 trading,
@@ -55,8 +56,8 @@ class Command(BaseCommand):
                 self.stdout.write(f"{d['name']:45} {d['schema']:40} {d.get('level', '')}: {d.get('from', '')} – {d.get('to', '')} "
                                   f"rows {d.get('rows', 0)}, skipped {d.get('failed', 0)}")
             return
-        if o['remove']:
-            gone = J.remove()
+        if o['remove']:   # v1.106.9 with --industry / --country: only those demo companies
+            gone = J.remove(industry=o['industry'], country=o['country'] if any(a.startswith('--country') for a in __import__('sys').argv) else '')
             self.stdout.write(self.style.SUCCESS(f'{len(gone)} demo companies removed.'))
             return
         user = CustomUser.objects.filter(username=o['user']).first() if o['user'] else \

@@ -224,15 +224,31 @@ class Run:
         self.today = _date(q.get('as_of')) or today   # v1.20.2: provisions (gratuity, leave) as of a date, e.g. the month end
         allowed = self.c.branches  # None = every branch
         picked = [int(x) for x in re.findall(r'\d+', q.get('branch', '') or '')]
+        if picked and allowed is None:
+            # v1.106.9 every branch ticked (the report page sends the top bar's ticks) = the whole company, not a filter – before the
+            # strict rule this made no difference; now it must not leave out the records without a branch
+            try:
+                from OrganisationManager.models import brnch_mstr as _B
+                if set(_B.objects.values_list('id', flat=True)) <= set(picked):
+                    picked = []
+            except Exception:   # noqa: BLE001
+                pass
+        if 'none' in str(q.get('branch', '') or '').lower() and allowed is None:
+            picked.append(0)   # v1.106.9 ?branch=none – the records without a branch (0 = "No branch")
         if allowed is None:
             self.branches = picked or None
         else:
             self.branches = [b for b in picked if b in allowed] if picked else list(allowed)
+        # v1.106.9 (test 11, F4): branches picked by a user who sees every branch are a filter – a record without a branch is in no branch,
+        # so Head office + Dubai + Sharjah add up to the company. A branch user still sees the records shared by every branch.
+        self.branch_strict = allowed is None and bool(picked)
+        self.no_branch_ok = allowed is None   # v1.106.9 the report page offers "No branch" to a user who sees every branch
+        self.no_branch = 0 in (self.branches or [])
         Emp = M('EmpManagement', 'emp_master')
         qs = Emp.objects.select_related('emp_branch_id', 'emp_dept_id', 'emp_desgntn_id', 'emp_ctgry_id', 'emp_nationality',
                                         'emp_reporting_manager')
         if self.branches is not None:
-            qs = qs.filter(emp_branch_id__in=self.branches)
+            qs = _in_locs(qs.filter(emp_branch_id__in=self.branches))   # v1.106.9 and the user's locations
         # v1.73.24: ?visa_branch=1,2 – employees whose visa branch (Employee › Visa location; the working branch when none) is one of them
         self.visa_branches = [int(x) for x in re.findall(r'\d+', q.get('visa_branch', '') or '')] or None
         if self.visa_branches:
@@ -1130,7 +1146,7 @@ def r_recruitment(run):
     rows = []
     qs = M('RecruitmentManagement', 'JobOpening').objects.select_related('branch', 'department', 'designation')
     if run.branches is not None:
-        qs = qs.filter(Q(branch__in=run.branches) | Q(branch__isnull=True))
+        qs = qs.filter(run_branch_q(run))
     for j in qs:
         s = stages[j.id]
         opened = j.published_on.date() if hasattr(j.published_on, 'date') else j.published_on
@@ -1655,7 +1671,8 @@ def employer_cost(p, struct_basic=0.0):
     contributory = sum(money(c.amount) for c in comps if c.component.payroll_category in PENSION_CATS and c.component.component_type != 'deduction') or basic
     pension = contributory * PENSION_EMPLOYER if uae_pension and is_national(p.employee) else 0
     gross = money(p.gross_salary)
-    return {'basic': round(basic, 2), 'gross': gross, 'gratuity': round(gratuity, 2), 'leave_accrual': round(leave, 2), 'pension': round(pension, 2),
+    gratuity, leave, pension = round(gratuity, 2), round(leave, 2), round(pension, 2)   # v1.106.9 (F12) the cost is the sum of the parts shown
+    return {'basic': round(basic, 2), 'gross': gross, 'gratuity': gratuity, 'leave_accrual': leave, 'pension': pension,
             'cost': round(gross + gratuity + leave + pension, 2)}
 
 
@@ -1753,7 +1770,7 @@ def r_payroll_variance(run):
 def _jobs(run):
     qs = M('RecruitmentManagement', 'JobOpening').objects.select_related('branch', 'department', 'designation', 'requisition')
     if run.branches is not None:
-        qs = qs.filter(Q(branch__in=run.branches) | Q(branch__isnull=True))
+        qs = qs.filter(run_branch_q(run))
     return qs
 
 
@@ -2266,7 +2283,36 @@ class ReportListView(APIView):
 COUNTRY_FEATURE_REPORTS = {'wps': 'wps_sif'}
 
 
+def run_branch_q(run, field='branch'):
+    """v1.106.9 (test 11, F4) the rows of the report's branches: picked by a user who sees every branch – those branches only (0 = the rows
+    without a branch); otherwise also the rows shared by every branch (no branch)"""
+    b = list(run.branches or [])
+    if getattr(run, 'branch_strict', False):
+        q = Q(**{f'{field}__in': [x for x in b if x]})
+        if 0 in b:
+            q |= Q(**{f'{field}__isnull': True})
+        return q
+    return Q(**{f'{field}__in': b}) | Q(**{f'{field}__isnull': True})
+
+
 COUNTRY_PACK_REPORTS = {'in-bonus': 'IN', 'in-min-wage': 'IN'}   # v1.73.22 only for a company on that country pack
+
+
+# v1.106.9 (test 11, F15) the tax returns of Accounting follow Accounting › Settings › Tax country (returns, e-invoices): a UAE company no
+# longer lists – and runs – the Saudi, Bahrain and Oman VAT returns, zakat or India's GSTR / TDS (and a Saudi company not the UAE VAT 201)
+LEDGER_TAX_REPORTS = {'gl-vat201': 'AE', 'gl-vat-sa': 'SA', 'gl-zakat': 'SA', 'gl-vat-bh': 'BH', 'gl-vat-om': 'OM',
+                      'gl-gstr1': 'IN', 'gl-gstr3b': 'IN', 'gl-tds': 'IN'}
+
+
+def _ledger_tax_country():
+    try:
+        from django.apps import apps as _ap
+        if not _ap.get_model('ZeoLedger', 'LedgerSettings').objects.exists():
+            return None
+        from ZeoLedger import services as LS
+        return (LS.settings().tax_country or '').upper() or None
+    except Exception:   # noqa: BLE001 – no Accounting: nothing hidden for it
+        return None
 
 
 def _country_hidden():
@@ -2274,9 +2320,13 @@ def _country_hidden():
         from CountryPack.services import feature, pack_code
         out = {k for k, f in COUNTRY_FEATURE_REPORTS.items() if not feature(f)}
         pk = pack_code()
-        return out | {k for k, p in COUNTRY_PACK_REPORTS.items() if p != pk}
+        out = out | {k for k, p in COUNTRY_PACK_REPORTS.items() if p != pk}
     except Exception:
-        return set(COUNTRY_PACK_REPORTS)
+        out = set(COUNTRY_PACK_REPORTS)
+    tc = _ledger_tax_country()
+    if tc:
+        out = out | {k for k, c in LEDGER_TAX_REPORTS.items() if c != tc}
+    return out
 
 
 def _country_list(out):
@@ -2331,9 +2381,11 @@ class ReportView(APIView):
         if key in _apps_hidden():   # v1.22.0
             return Response({'detail': 'This app is not active in the company (Settings → Apps).'}, status=status.HTTP_400_BAD_REQUEST)
         if key in _country_hidden():
-            if key in COUNTRY_PACK_REPORTS:   # v1.104.0 (checklist): a report of another country's law says which country (was the WPS message)
-                cn = {'IN': 'India', 'AE': 'the UAE', 'SA': 'Saudi Arabia', 'OM': 'Oman', 'KW': 'Kuwait', 'BH': 'Bahrain', 'QA': 'Qatar'}.get(COUNTRY_PACK_REPORTS[key], COUNTRY_PACK_REPORTS[key])
-                return Response({'detail': f'This report is for companies in {cn} (the company\'s country pack, Settings → Country settings).'}, status=status.HTTP_400_BAD_REQUEST)
+            if key in COUNTRY_PACK_REPORTS or key in LEDGER_TAX_REPORTS:   # v1.104.0 (checklist): a report of another country's law says which country (was the WPS message)
+                cc = COUNTRY_PACK_REPORTS.get(key) or LEDGER_TAX_REPORTS[key]
+                cn = {'IN': 'India', 'AE': 'the UAE', 'SA': 'Saudi Arabia', 'OM': 'Oman', 'KW': 'Kuwait', 'BH': 'Bahrain', 'QA': 'Qatar'}.get(cc, cc)
+                where = 'Accounting › Settings › Tax country' if key in LEDGER_TAX_REPORTS else 'the company\'s country pack, Settings → Country settings'
+                return Response({'detail': f'This report is for companies in {cn} ({where}).'}, status=status.HTTP_400_BAD_REQUEST)
             from CountryPack.services import WPS_SIF_OFF
             return Response({'detail': WPS_SIF_OFF}, status=status.HTTP_400_BAD_REQUEST)
         from DataTools.request_jobs import report_in_background   # v1.79.2 a long report: in the background after 20 s
@@ -2386,6 +2438,8 @@ class ReportView(APIView):
                                           'columns': columns, 'rows': rows, 'totals': totals, 'count': len(rows),
                                           'location': run.locations,   # v1.31.1 location level: the locations the report was run for
                                           'visa_branch': run.visa_branches,   # v1.73.24
+                                          'no_branch_ok': getattr(run, 'no_branch_ok', False),   # v1.106.9 "No branch" choice on the report page
+                                          'no_branch': getattr(run, 'no_branch', False),
                                           'visa_branches': _visa_options(run, key, section),
                                           'notes': [n for n in (extra.get('notes') or []) if n],
                                           'options': extra.get('options') or None,   # v1.79.3 report options (buttons): [{key, label, value, choices}]
@@ -2617,3 +2671,6 @@ try:   # v1.68.0 UAE payroll extras
     _r168_register(REPORTS, REPORT_MODELS)
 except ImportError:
     pass
+
+
+from AccessControl.access import in_my_locations as _in_locs   # v1.106.9 location-level restriction on the branch-filtered employee lists

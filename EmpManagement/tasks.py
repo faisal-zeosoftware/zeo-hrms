@@ -333,6 +333,56 @@ def get_all_tenant_schemas():
     TenantModel = get_tenant_model()
     return TenantModel.objects.values_list('schema_name', flat=True)
 
+def general_level_rule(approval):
+    from .models import ApprovalWorkflow
+    """v1.106.9 (H3): the ApprovalLevel of a general-request approval, in the workflow chosen when the request was made."""
+    gr = approval.general_request
+    if getattr(gr.request_type, 'use_common_workflow', False):
+        return None   # the common workflow has no escalation settings
+    branch = getattr(gr.employee, 'emp_branch_id', None)
+    wf = (ApprovalWorkflow.objects.filter(request_type=gr.request_type, branch=branch).first()
+          or ApprovalWorkflow.objects.filter(request_type=gr.request_type).first())
+    if wf is None:
+        return None
+    return wf.levels.filter(level=approval.level).first()
+
+
+def escalate_due_general(now=None):
+    """v1.106.9 (H2): general-request escalation. "Escalate to / after" could be set on every level, but the countdown job was
+    never scheduled (EmpManagement.utils.schedule_escalation was not called), so nothing was escalated. Every 15 minutes
+    (Celery beat) the pending steps past their level's escalation time are escalated – like leave (LeavePolicy.approvers)."""
+    now = now or timezone.now()
+    done = []
+    for ap in (Approval.objects.filter(status=Approval.PENDING, escalated=False, is_escalation=False)
+               .select_related('general_request', 'general_request__request_type', 'general_request__employee')):
+        rule = general_level_rule(ap)
+        if rule is None or not rule.escalate_to_id:
+            continue
+        secs = (rule.escalate_after_days or 0) * 86400 + (rule.escalate_after_hours or 0) * 3600 + (rule.escalate_after_minutes or 0) * 60
+        if secs <= 0 or ap.created_at is None or now < ap.created_at + timedelta(seconds=secs):
+            continue
+        if rule.escalate_to_id == ap.approver_id:
+            continue
+        from django.db import connection
+        escalate_approval_task(ap.pk, connection.schema_name)
+        done.append({'approval_id': ap.pk, 'request': ap.general_request.document_number, 'to': rule.escalate_to_id})
+    return done
+
+
+@shared_task
+def general_request_escalations():
+    """v1.106.9 (H2): Celery beat every 15 minutes, for every company."""
+    off = set(_zeo_off() or [])
+    for sch in get_all_tenant_schemas():
+        if sch == 'public' or sch in off:
+            continue
+        try:
+            with schema_context(sch):
+                escalate_due_general()
+        except Exception:
+            traceback.print_exc()
+
+
 @shared_task
 def escalate_approval_task(approval_id, schema_name):
     """
@@ -348,12 +398,9 @@ def escalate_approval_task(approval_id, schema_name):
             if approval.status != Approval.PENDING or approval.escalated:
                 return
 
-            # Find escalation rule
-            level_rule = ApprovalLevel.objects.filter(
-                workflow__request_type=approval.general_request.request_type,
-                workflow__branch=approval.general_request.employee.emp_branch_id,
-                level=approval.level
-            ).first()
+            # Find escalation rule – v1.106.9 (H3): in the workflow the request actually used (the branch's own, else the
+            # fallback workflow of another branch), it looked at the employee's branch only and found nothing for the fallback
+            level_rule = general_level_rule(approval)
 
             if not level_rule or not level_rule.escalate_to:
                 return  # No escalation rule defined
@@ -383,7 +430,7 @@ def escalate_approval_task(approval_id, schema_name):
             # Send escalation notification email
             send_notification_email(
                 user=new_approver,
-                employee=None,
+                employee=approval.general_request.employee,   # v1.106.9 (M3): the template of the employee's branch
                 message=f"This request has been escalated to you for approval: {approval.general_request.request_type.name}",
                 template_type="request_created",
                 context={

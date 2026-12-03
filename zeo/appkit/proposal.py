@@ -85,7 +85,10 @@ def words(v, unit='dirhams', sub='fils'):
 
 
 def C(h):
-    return colors.HexColor(h)
+    try:
+        return colors.HexColor(h)
+    except (ValueError, TypeError, AttributeError):   # v1.106.11 a colour saved as text ("xxxxxxx") failed the whole proposal PDF
+        return colors.HexColor('#16324f')
 
 
 class Kit:

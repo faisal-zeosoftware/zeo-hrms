@@ -28,7 +28,8 @@ def _assets(run):
     for a in assets:
         p, h, s = prof.get(a.pk), emp.get(a.pk), sh.get(a.pk)
         b = (p.branch_id if p else None) or (h.employee.emp_branch_id_id if h else (s.branch_id if s else None))
-        if run.branches is not None and b is not None and b not in run.branches:
+        if run.branches is not None and (((b or 0) not in run.branches) if getattr(run, 'branch_strict', False)   # v1.106.9 (F4) picked: an
+                                         else (b is not None and b not in run.branches)):                     # asset without a branch under "No branch"
             continue
         out.append((a, p, h, s, b))
     return out

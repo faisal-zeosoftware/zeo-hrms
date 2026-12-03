@@ -1,7 +1,7 @@
 from celery import shared_task
 from django_tenants.utils import schema_context
 from django.utils import timezone
-from .models import AssetApproval,AssetApprovalLevel,AssetEmailTemplate
+from .models import AssetApproval,AssetApprovalLevel,AssetEmailTemplate,AssetNotification
 from EmpManagement .models import RequestNotification
 import logging
 from django_tenants.utils import schema_context
@@ -29,6 +29,10 @@ def asset_escalate_approval_task(approval_id, schema_name):
                 workflow__branch=approval.asset_request.employee.emp_branch_id,
                 level=approval.level
             ).first()
+            if level_rule is None:   # v1.106.10: the fallback workflow (another branch's) the request used when its branch has none
+                from .models import AssetApprovalWorkflow
+                wf = AssetApprovalWorkflow.objects.filter(asset_type=approval.asset_request.asset_type).first()
+                level_rule = wf.asset_levels.filter(level=approval.level).first() if wf else None
 
             if not level_rule or not level_rule.escalate_to:
                 return  # No escalation rule defined
@@ -60,13 +64,15 @@ def asset_escalate_approval_task(approval_id, schema_name):
                 user=new_approver,
                 employee=None,
                 message=f"This request has been escalated to you for approval: {approval.asset_request.asset_type.name}",
-                template_type="request_created",
+                template_type="asset_created",  # v1.106.9 (M4): a type the template screen offers
                 context={
                     **get_employee_context(approval.asset_request.employee),
-                    'asset_type': approval.asset_request.asset_type.name
+                    'asset_type': approval.asset_request.asset_type.name,
+                    'doc_number': getattr(approval.asset_request, 'document_number', '') or '',   # v1.106.10
+                    'reason': approval.asset_request.reason,
                 },
                 email_template_model=AssetEmailTemplate,
-                notification_model=RequestNotification
+                notification_model=AssetNotification   # v1.106.10: was the general-request notice list
             )
 
             print(f"⚡ Escalation triggered for {approval.asset_request.asset_type} → {new_approver.username}")

@@ -777,8 +777,10 @@ def tasks_from_plan(job, tpl, start=None, user=None):
         days = int(st.get('days') or 1)
         seq += 10
         stage_id = getattr(wp, 'stage_id', None)
+        PS = M('ProjectManagement.ProjectStage')
+        if stage_id and not PS.objects.filter(pk=stage_id, project_id=job.project_id).exists():
+            stage_id = None   # v1.106.9 (sweep) the work package's stage was deleted or is of another project: a database error
         if not stage_id:   # v1.101.2 a task needs a stage: a work package with no project stage ended in "A required value is missing."
-            PS = M('ProjectManagement.ProjectStage')
             ps = PS.objects.filter(project_id=job.project_id, is_end_stage=False).order_by('sequence', 'id').first() or PS.objects.create(project_id=job.project_id, title='Works', sequence=10)
             stage_id = ps.pk
         t = T.objects.create(title=str(st.get('name'))[:200], project_id=job.project_id, stage_id=stage_id, description=f'{tpl.code} – {job.number}',

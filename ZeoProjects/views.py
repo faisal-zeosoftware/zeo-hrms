@@ -1,6 +1,7 @@
 """Projects staff API (/zeo-projects/api/...). Rights: see access.py. Customer portal: portal.py."""
 from rest_framework.exceptions import APIException
 import json
+import logging   # v1.106.9
 from datetime import timedelta
 from decimal import Decimal, InvalidOperation
 
@@ -48,6 +49,8 @@ def guard(fn):
     wrapper.__doc__ = fn.__doc__
     return wrapper
 
+
+from .models import TicketMessage as _ZdTicketMessage, Contact as _ZdContact   # noqa: E402  v1.106.9 ZEO Developer
 
 class ProjectsOff(APIException):
     status_code = 409
@@ -220,7 +223,7 @@ class LookupsView(Base):
     def get(self, request):
         from EmpManagement.models import emp_master
         s = S.settings()
-        emps = A.in_branches(emp_master.objects.filter(is_active=True), request).only('id', 'emp_first_name', 'emp_last_name', 'emp_code').order_by('emp_first_name')
+        emps = _in_locs(A.in_branches(emp_master.objects.filter(is_active=True), request), request=request).only('id', 'emp_first_name', 'emp_last_name', 'emp_code').order_by('emp_first_name')
         return Response({
             'rights': A.rights(request),
             'currency': s.currency,
@@ -446,8 +449,14 @@ def save_master(kind, o, f):
                 SLAPolicy.objects.exclude(pk=o.pk).update(is_default=False)
             if f.has('targets'):
                 raw = f.d.get('targets')
-                if isinstance(raw, str):
-                    raw = json.loads(raw or '[]')
+                # v1.106.10 fix (field check): text that is not JSON, or JSON that is not a list of targets, was a server error
+                try:
+                    if isinstance(raw, str):
+                        raw = json.loads(raw or '[]')
+                except ValueError:
+                    raw = None
+                if not isinstance(raw or [], list) or not all(isinstance(t, dict) for t in raw or []):
+                    raise S.ProjectsError('Targets as [{"priority": …, "response_minutes": …, "resolution_minutes": …}].', 'targets')
                 for t in raw or []:
                     pr = t.get('priority')
                     if pr not in S.PRIORITY_ORDER:
@@ -615,12 +624,53 @@ class PartnerSearchView(Base):
                           'label': f'{p.name} ({p.number})'} for p in qs.order_by('name')[:25]])
 
 
+def customers_from_partners(user=None):
+    """v1.106.9 (bulk test gap 22): the first time the Projects customer list is opened and it is empty, the business partners with the
+    customer role become Projects customers (linked to the partner) – the list started empty although 41 customers existed, and each had to
+    be made again. Only while no Projects customer exists; → number made."""
+    if Customer.objects.exists():
+        return 0
+    from ZeoMasters.models import Partner
+    from ZeoMasters.partners import role_codes
+    from django.core.validators import validate_email
+    n = 0
+    for p in Partner.objects.filter(status__in=('active', 'approved', '')).exclude(merged_into__isnull=False).order_by('name')[:2000]:
+        if 'customer' not in role_codes(p) or Customer.objects.filter(code=p.number).exists():
+            continue
+        # v1.106.11 (1.106.10 bulk test, gap 22): one partner at a time – an e-mail Masters accepted but Projects refuses
+        # (ap1@emiratesfit-.example) stopped the copy of all 40 customers; that e-mail is now left out, and a partner that still
+        # fails is skipped and logged
+        email = (p.email or '').strip()
+        try:
+            if email:
+                validate_email(email)
+        except Exception:   # noqa: BLE001
+            email = ''
+        try:
+            with transaction.atomic():
+                Customer.objects.create(code=p.number[:30], name=p.name[:200], trn=(p.tax_id or '')[:30], email=email, phone=(p.phone or p.mobile or '')[:40],
+                                        city=(p.city or '')[:100], country=(p.country or '')[:100] or 'United Arab Emirates', partner=p, created_by=user)
+            n += 1
+        except Exception:   # noqa: BLE001
+            log.warning('Projects customer from business partner %s not made', p.number, exc_info=True)
+    return n
+
+
+log = logging.getLogger(__name__)
+
+
 class CustomerListView(Base):
     zeo_model = Customer   # v1.22.0: extra fields (form designer) and record panel for this screen
     @guard
     def get(self, request):
         A.need(request, 'customer_view')
         q = request.query_params
+        if not Customer.objects.exists() and A.can(request, 'customer_add'):   # v1.106.9 gap 22
+            try:
+                with transaction.atomic():
+                    customers_from_partners(request.user)
+            except Exception:   # noqa: BLE001 – never stop the list
+                log.exception('Projects customers from business partners')
         qs = A.in_branches(Customer.objects.all(), request).select_related('account_manager')
         if q.get('q'):
             s = q['q']
@@ -731,6 +781,7 @@ def save_contact(c, f):
 
 
 class ContactListView(Base):
+    zeo_model = _ZdContact   # v1.106.9 ZEO Developer: scripts create / change it through this screen
     @guard
     def get(self, request):
         A.need(request, 'customer_view')
@@ -748,6 +799,7 @@ class ContactListView(Base):
 
 
 class ContactDetailView(Base):
+    zeo_model = _ZdContact   # v1.106.9 ZEO Developer: scripts create / change it through this screen
     @guard
     def patch(self, request, pk):
         A.need(request, 'customer_change')
@@ -943,6 +995,8 @@ class TicketStageView(Base):
 
 
 class TicketMessageView(Base):
+    zeo_model = _ZdTicketMessage   # v1.106.9 ZEO Developer: scripts create / change it through this screen
+    zeo_parent = 'ticket'   # v1.106.9 ZEO Developer: scripts create / change it through this screen
     @guard
     def post(self, request, pk):
         t = ticket_for(request, pk)
@@ -1591,3 +1645,6 @@ try:
                                                                          or A.can(request, 'dev_commercial')) else qs.none())
 except Exception:
     pass
+
+
+from AccessControl.access import in_my_locations as _in_locs   # v1.106.9 location-level restriction on the branch-filtered employee lists

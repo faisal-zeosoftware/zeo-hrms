@@ -31,7 +31,7 @@ Special columns (start with @; every other column is a field of the screen – i
   @method, @endpoint, @body, @expect – action rows.
   @until (YYYY-MM-DD) – the row is for a future day (the screen refuses past days): after that day it is left out and counted as "date passed".
   @example  v1.62.0 workbook: any value (e.g. "example") – the row is an example of the template and is never loaded.
-Placeholders in any cell:  {ref:NAME}  {q:App.Model?field=value&field2=value}  (id of the newest match)  {user:username}  {me} (the user who loads it)  {today}  {today:+N} (N days after the load day)
+Placeholders in any cell:  {ref:NAME}  {q:App.Model?field=value&field2=value}  (id of the newest match; {qopt:…} or {qo:…} the same, empty when nothing matches)  {user:username}  {me} (the user who loads it)  {today}  {today:+N} (N days after the load day)
                            {company} (id of the company being loaded)   {schema}
 Cells that start with [ or { are JSON (lists of lines, several values).
 
@@ -64,6 +64,10 @@ TS_FIELDS = ('created_at', 'created', 'created_on', 'updated_at', 'reported_at',
 # v1.62.0 workbook: sheets of a workbook that are never loaded (help, lists)
 SYSTEM_SHEETS = ('read me', 'readme', 'index', 'columns', 'logins', 'columns help', 'lists', 'summary', 'mapping')
 MONTHS = {m: i for i, m in enumerate(('jan', 'feb', 'mar', 'apr', 'may', 'jun', 'jul', 'aug', 'sep', 'oct', 'nov', 'dec'), start=1)}
+
+
+class SkipRow(Exception):
+    """v1.106.9 a row that needs a row left out (sample data: a feature off in the company)"""
 
 
 class Stopped(Exception):
@@ -171,6 +175,8 @@ class Loader:
         self.APIClient = APIClient
         self.clients = {}
         self.refs = {}
+        self.skipped_refs = set()   # v1.106.9 the refs of rows left out
+        self.not_set_up = None   # v1.106.9 sample data: fn(status, message) → the refusal means "not set up in this company"
         self.colmap = {}
         self.fields = {}
         self.log = []
@@ -346,7 +352,7 @@ class Loader:
         if not isinstance(v, str) or '{' not in v:
             return v
         # innermost placeholders first, so {q:…{ref:X}…} and {q:…} inside longer text both resolve
-        pat = re.compile(r'\{(ref|q|user|today|company|schema|me)(?::([^{}]*))?\}')
+        pat = re.compile(r'\{(ref|qopt|qo|q|user|today|company|schema|me)(?::([^{}]*))?\}')
         s = v.strip()
         while True:
             ms = list(pat.finditer(s))
@@ -367,6 +373,8 @@ class Loader:
         if kind == 'schema':
             return self.schema
         if kind == 'ref':
+            if arg not in self.refs and arg in getattr(self, 'skipped_refs', ()):   # v1.106.9 the row that makes it was left out
+                raise SkipRow(arg)
             if arg not in self.refs:
                 raise ValueError(f'unknown reference {{ref:{arg}}}')
             return self.refs[arg]
@@ -376,6 +384,8 @@ class Loader:
             return self.admin.pk
         if kind == 'q':
             return self.lookup(arg, required=True)
+        if kind in ('qopt', 'qo'):   # v1.106.10 {qo:…} the same (two teams' spelling); v1.106.9 an optional lookup: the id, or empty (e.g. an existing business partner to link, else a new one is made)
+            return self.lookup(arg, required=False)
         return ''
 
     def lookup(self, spec, required=False):
@@ -908,6 +918,7 @@ class Loader:
                     if self.on_row:
                         self.on_row(sheet)
                     continue
+                self.as_fallback = False   # v1.106.9 sample data: set when the row's person has no login and the administrator acts instead
                 user = self.act_as(row['@as']) if row.get('@as') else (self.act_as(default_as) if default_as else self.admin)
                 if how == 'action':
                     method = (row.get('@method') or 'POST').upper()
@@ -959,6 +970,13 @@ class Loader:
                 expect = str(row.get('@expect') or '').strip()
                 good = (str(st) in [x.strip() for x in expect.split(',')]) if expect else st < 400
                 if not good:
+                    if getattr(self, 'not_set_up', None) and st in (400, 403) and self.not_set_up(st, self.flat(res)):
+                        # v1.106.9 (sweep) sample data in a new company: a screen of a feature that is off, a checklist or permit type
+                        # of the industry pack not reviewed yet – the row (and the rows that need it) are left out, not failed
+                        if row.get('@ref'):
+                            self.skipped_refs.add(row['@ref'])
+                        self.note(sheet, rn, 'skipped')
+                        continue
                     self.note(sheet, rn, 'failed', f'{method} {path} → {st} {self.flat(res)}')
                     continue
                 if spec.get('wrap') and isinstance(res, dict) and isinstance(res.get('errors'), list):   # "Row 1: …" of a one-row body
@@ -983,6 +1001,10 @@ class Loader:
                 self.note(sheet, rn, 'ok')
             except Stopped:
                 raise
+            except SkipRow:   # v1.106.9 it needs a row that was left out
+                if row.get('@ref'):
+                    self.skipped_refs.add(row['@ref'])
+                self.note(sheet, rn, 'skipped')
             except Exception as ex:   # noqa: BLE001 – one bad row never stops the load
                 self.note(sheet, rn, 'failed', f'{type(ex).__name__}: {ex}' if not isinstance(ex, ValueError) else str(ex))
 

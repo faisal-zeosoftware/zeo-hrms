@@ -212,6 +212,8 @@ class RunView(Base):
         st = DeveloperSettings.get()
         if not st.developer_mode:
             return bad(_tr('Developer mode is off in this company (Settings › Developer mode).'), 409)
+        if s.trigger == 'app_button':   # v1.106.9 a button on a record of an app (its page)
+            return self._app_button(request, s, d, dry, st)
         record = None
         if d.get('record'):
             if not s.module_key:
@@ -237,6 +239,71 @@ class RunView(Base):
             out['record'] = C.record_json(record, request)
         return Response(out, status=200 if run.status == 'ok' else 422)
 
+    def _app_button(self, request, s, d, dry, st):
+        from .appdata import known, scoped, registry
+        from .api import RunContext
+        if not (self.c.admin or s.active) or (s.stopped and not dry):
+            return bad(_tr('The script is switched off.'), 409)
+        if dry and not self.c.admin:
+            return bad(_tr('Only a company administrator may test scripts.'), 403)
+        m = known(s.model_key)
+        try:
+            rid = int(d.get('record_id') or 0)
+        except (TypeError, ValueError):
+            rid = 0
+        obj = scoped(m, RunContext(request.user, self.c, st)).filter(pk=rid).first() if (m is not None and rid) else None
+        if obj is None:
+            return bad(_tr('Record not found (or you may not see it).'), 404)
+        key = registry().model_key(m)
+        run = S.run_code(s.code, request.user, script=s if not dry else None, trigger='app_button', app_record=(key, obj), dry_run=dry,
+                         trigger_info={'event': 'button', 'key': key, 'id': obj.pk}, record_ref=f'{key} #{obj.pk}')
+        if dry:
+            run.script_name = s.name
+        out = S.run_json(run)
+        out['label'] = s.button_label or s.name
+        return Response(out, status=200 if run.status == 'ok' else 422)
+
+
+class RecordsView(Base):
+    """v1.106.9 GET ?model=ZeoCRM.lead – the newest 30 records of an app's type the administrator sees (Test on sample data picks one)"""
+
+    @guarded
+    def get(self, request):
+        from .appdata import known, scoped
+        from .api import RunContext
+        m = known(request.query_params.get('model') or '')
+        if m is None:
+            return bad(_tr('Choose the record type of an active app (e.g. ZeoCRM.lead).'))
+        q = str(request.query_params.get('q') or '').strip()
+        rows = []
+        for o in scoped(m, RunContext(request.user, self.c, DeveloperSettings.get())).order_by('-pk')[:300 if q else 30]:
+            from .appdata import record_label
+            lbl = record_label(o)[:120]
+            if q and q.lower() not in lbl.lower() and q != str(o.pk):
+                continue
+            rows.append({'id': o.pk, 'label': lbl})
+            if len(rows) >= 30:
+                break
+        return Response({'records': rows})
+
+
+def app_buttons(model, pk, user):
+    """v1.106.9 the script buttons of a record of an app – for its page (ZeoFlow's record strip). [] when Developer mode is off."""
+    try:
+        from django.db import transaction
+        with transaction.atomic():
+            if not DeveloperSettings.get().developer_mode:
+                return []
+            from .appdata import known, registry
+            m = known(model)
+            if m is None:
+                return []
+            key = registry().model_key(m)
+            return [{'script': x.pk, 'label': x.button_label or x.name}
+                    for x in Script.objects.filter(trigger='app_button', model_key__iexact=key, active=True, stopped=False).order_by('name')]
+    except Exception:   # noqa: BLE001 – before the tables exist
+        return []
+
 
 class TestView(Base):
     """POST {code, module, record} – "Test on sample data": runs the text in a transaction that is rolled back."""
@@ -257,8 +324,11 @@ class TestView(Base):
             if obj is None:
                 return bad(_tr('Record not found (or you may not see it).'), 404)
             app_record = (registry().model_key(m), obj)
+        info = {'event': d.get('event') or 'test'}
+        if app_record is not None:   # v1.106.9 the same trigger values as a real run (no change made: old = the values now)
+            info.update({'key': app_record[0], 'id': app_record[1].pk, 'changed': [], 'old': {}, 'new': {}})
         run = S.run_code(code, request.user, trigger='test', record=record, dry_run=True, app_record=app_record,
-                         trigger_info={'event': d.get('event') or 'test'}, record_ref=f'{d.get("module")} {d.get("record")}' if record else '')
+                         trigger_info=info, record_ref=f'{d.get("module")} {d.get("record")}' if record else (f'{app_record[0]} #{app_record[1].pk}' if app_record else ''))
         return Response(S.run_json(run))
 
 
@@ -287,7 +357,7 @@ class HelpView(Base):
 class ModelsView(Base):
     @guarded
     def get(self, request):
-        from .appdata import registry, is_protected, is_money, routes, NOT_READ
+        from .appdata import registry, is_protected, is_money, routes, NOT_READ, _acts, visible_fields
         app = request.query_params.get('app') or None
         r = routes()
         out = []
@@ -296,7 +366,9 @@ class ModelsView(Base):
                 continue
             m = registry().get_model(d['key'])
             out.append({'key': d['key'], 'label': d['label'], 'app': d['module'], 'readable': True, 'writable': not is_protected(m) and bool(r.get(d['key'])),
-                        'approval': is_money(m)})
+                        'creatable': not is_protected(m) and bool(r.get(d['key'], {}).get('list') or r.get(d['key'], {}).get('nested')),   # v1.106.9
+                        'approval': is_money(m), 'actions': (not is_protected(m)) and d['key'] in _acts,   # v1.106.9 data.action / record.do
+                        'fields': [f.name for f in visible_fields(m)] if request.query_params.get('fields') == '1' else None})
         return Response({'apps': registry().modules(), 'models': out})
 
 

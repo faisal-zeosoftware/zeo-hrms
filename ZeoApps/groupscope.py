@@ -28,7 +28,19 @@ from django.db.models import Count, Q
 
 STANDARD_GROUP_NAMES = ('HR Manager', 'Payroll Manager')
 STANDARD_GROUP_PREFIXES = ('Projects – ', 'CRM – ', 'Property – ', 'Maintenance – ', 'HSE – ', 'Asset Management – ',
-                           'Accounting – ', 'People – ', 'HR operations – ', 'Business partners – ')
+                           'Accounting – ', 'People – ', 'HR operations – ', 'Business partners – ',
+                           # v1.106.9: the role groups of these apps were in no company (Assign permissions refused them)
+                           'Sales – ', 'Purchase – ', 'Inventory – ', 'Manufacturing – ', 'Garage – ', 'Job Costing – ',
+                           'POS – ', 'Documents – ', 'Payroll journals – ')
+
+
+def _kit_prefixes():
+    """v1.106.9: every app-kit app's role groups ("<App title> – <role>") are standard, so a new kit app is never left out."""
+    try:
+        from zeo.appkit.engine import REGISTRY
+        return tuple(f'{a.title} – ' for a in REGISTRY.values() if getattr(a, 'title', None))
+    except Exception:
+        return ()
 SUFFIX = re.compile(r' \[([a-z0-9_]+)\]$')
 SUFFIX_SQL = r' \[[a-z0-9_]+\]$'
 TTL = 10.0
@@ -53,7 +65,7 @@ def is_standard_name(name):
     """A shared standard role group (never a company copy, whose name ends with " [<schema>]")."""
     if not name or SUFFIX.search(name):
         return False
-    return name in STANDARD_GROUP_NAMES or name.startswith(STANDARD_GROUP_PREFIXES)
+    return name in STANDARD_GROUP_NAMES or name.startswith(STANDARD_GROUP_PREFIXES) or name.startswith(_kit_prefixes() or STANDARD_GROUP_PREFIXES)
 
 
 def forget():
@@ -114,7 +126,8 @@ def foreign_ids():
         from django.contrib.auth.models import Group
         mine = set(rows())
         with connection.cursor() as cur:
-            cur.execute("select table_schema from information_schema.tables where table_name='ZeoApps_companygroup' and table_schema<>%s", [sch])
+            cur.execute("select n.nspname from pg_class c join pg_namespace n on n.oid = c.relnamespace "   # v1.106.9 an index lookup
+                        "where c.relname = 'ZeoApps_companygroup' and c.relkind in ('r', 'p') and n.nspname <> %s", [sch])
             others = [r[0] for r in cur.fetchall()]
             if others:
                 cur.execute(' union '.join(f'select group_id from "{o}"."ZeoApps_companygroup"' for o in others))
@@ -130,7 +143,7 @@ def foreign_ids():
             if m and m.group(1) != sch:
                 out.add(gid)
         out -= mine
-        # v1.67.31: the shared standard groups ("CRM – Sales agent", "Accounting – viewer" …) are never foreign. Every company
+        # v1.67.31: the shared standard groups ("CRM – Sales agent", "Payroll journals – viewer" …) are never foreign. Every company
         # made after 1.22 registered all unused groups of the server as its own (ZeoApps 0002), so in the older companies the
         # standard groups counted as "another company's" and were taken away from their users: a group ticked in Assign
         # permissions was saved but gave no rights and showed as "No group"
@@ -169,7 +182,7 @@ def visible_ids():
     from django.contrib.auth.models import Group
     mine = set(rows())
     q = Q(name__in=STANDARD_GROUP_NAMES) | Q(pk__in=mine) | Q(user__profile__in=own_members())
-    for p in STANDARD_GROUP_PREFIXES:
+    for p in set(STANDARD_GROUP_PREFIXES) | set(_kit_prefixes()):
         q |= Q(name__startswith=p)
     ids = set(Group.objects.filter(q).exclude(Q(name__regex=SUFFIX_SQL) & ~Q(pk__in=mine)).values_list('pk', flat=True))
     return ids - set(copy_map())
@@ -242,7 +255,8 @@ def _registered_elsewhere(gid):
     sch = schema()
     try:
         with connection.cursor() as cur:
-            cur.execute("select table_schema from information_schema.tables where table_name='ZeoApps_companygroup' and table_schema<>%s", [sch])
+            cur.execute("select n.nspname from pg_class c join pg_namespace n on n.oid = c.relnamespace "   # v1.106.9 an index lookup
+                        "where c.relname = 'ZeoApps_companygroup' and c.relkind in ('r', 'p') and n.nspname <> %s", [sch])
             schemas = [r[0] for r in cur.fetchall()]
             for s in schemas:
                 cur.execute(f'select 1 from "{s}"."ZeoApps_companygroup" where group_id=%s limit 1', [gid])

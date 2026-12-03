@@ -616,6 +616,17 @@
          "country": ""
         },
         {
+         "label": "Mail merge",
+         "link": "/main-sidebar/self-service/mail-merge",
+         "hint": "One letter to many employees",
+         "perms": [
+          "change_emp_master",
+          "change_letterrequest",
+          "change_documentrequest"
+         ],
+         "country": ""
+        },
+        {
          "label": "Complaints / grievances",
          "link": "/main-sidebar/self-service/hr-complaints",
          "hint": "",
@@ -14352,7 +14363,7 @@
          "perms": [
           "sal_manager"
          ],
-         "country": "feat:sales.commission_plans"
+         "country": "feat:sales.commissions"
         },
         {
          "label": "Warranties",
@@ -14755,7 +14766,8 @@
           "gl_manager",
           "gl_accountant",
           "gl_ar",
-          "gl_viewer"
+          "gl_viewer",
+          "gl_auditor"
          ],
          "country": ""
         },
@@ -14767,7 +14779,8 @@
           "gl_manager",
           "gl_accountant",
           "gl_ar",
-          "gl_viewer"
+          "gl_viewer",
+          "gl_auditor"
          ],
          "country": ""
         },
@@ -14779,7 +14792,8 @@
           "gl_manager",
           "gl_accountant",
           "gl_ar",
-          "gl_viewer"
+          "gl_viewer",
+          "gl_auditor"
          ],
          "country": ""
         },
@@ -14793,6 +14807,7 @@
           "gl_ar",
           "gl_ap",
           "gl_viewer",
+          "gl_auditor",
           "mst_manager",
           "mst_viewer"
          ],
@@ -14806,7 +14821,8 @@
           "gl_manager",
           "gl_accountant",
           "gl_ar",
-          "gl_viewer"
+          "gl_viewer",
+          "gl_auditor"
          ],
          "country": ""
         },
@@ -14818,7 +14834,8 @@
           "gl_manager",
           "gl_accountant",
           "gl_ar",
-          "gl_viewer"
+          "gl_viewer",
+          "gl_auditor"
          ],
          "country": ""
         },
@@ -14830,7 +14847,8 @@
           "gl_manager",
           "gl_accountant",
           "gl_ar",
-          "gl_viewer"
+          "gl_viewer",
+          "gl_auditor"
          ],
          "country": ""
         }
@@ -14856,7 +14874,8 @@
           "gl_manager",
           "gl_accountant",
           "gl_ap",
-          "gl_viewer"
+          "gl_viewer",
+          "gl_auditor"
          ],
          "country": ""
         },
@@ -14868,7 +14887,8 @@
           "gl_manager",
           "gl_accountant",
           "gl_ap",
-          "gl_viewer"
+          "gl_viewer",
+          "gl_auditor"
          ],
          "country": ""
         },
@@ -14880,7 +14900,8 @@
           "gl_manager",
           "gl_accountant",
           "gl_ap",
-          "gl_viewer"
+          "gl_viewer",
+          "gl_auditor"
          ],
          "country": ""
         },
@@ -14892,7 +14913,8 @@
           "gl_manager",
           "gl_accountant",
           "gl_ap",
-          "gl_viewer"
+          "gl_viewer",
+          "gl_auditor"
          ],
          "country": ""
         },
@@ -14904,7 +14926,8 @@
           "gl_manager",
           "gl_accountant",
           "gl_ap",
-          "gl_viewer"
+          "gl_viewer",
+          "gl_auditor"
          ],
          "country": ""
         },
@@ -14916,7 +14939,8 @@
           "gl_manager",
           "gl_accountant",
           "gl_ap",
-          "gl_viewer"
+          "gl_viewer",
+          "gl_auditor"
          ],
          "country": ""
         }
@@ -14943,7 +14967,8 @@
           "gl_accountant",
           "gl_ar",
           "gl_ap",
-          "gl_viewer"
+          "gl_viewer",
+          "gl_auditor"
          ],
          "country": ""
         },
@@ -14956,7 +14981,8 @@
           "gl_accountant",
           "gl_ar",
           "gl_ap",
-          "gl_viewer"
+          "gl_viewer",
+          "gl_auditor"
          ],
          "country": "feat:accounting.pdc"
         },
@@ -14966,7 +14992,8 @@
          "hint": "",
          "perms": [
           "gl_manager",
-          "gl_accountant"
+          "gl_accountant",
+          "gl_auditor"
          ],
          "country": ""
         },
@@ -14976,7 +15003,8 @@
          "hint": "Match automatically, book charges",
          "perms": [
           "gl_manager",
-          "gl_accountant"
+          "gl_accountant",
+          "gl_auditor"
          ],
          "country": "feat:accounting.bank_rec"
         },
@@ -14986,7 +15014,8 @@
          "hint": "",
          "perms": [
           "gl_manager",
-          "gl_accountant"
+          "gl_accountant",
+          "gl_auditor"
          ],
          "country": ""
         },
@@ -14996,7 +15025,8 @@
          "hint": "",
          "perms": [
           "gl_manager",
-          "gl_accountant"
+          "gl_accountant",
+          "gl_auditor"
          ],
          "country": "feat:accounting.bank_rec"
         },
@@ -15006,7 +15036,8 @@
          "hint": "",
          "perms": [
           "gl_manager",
-          "gl_accountant"
+          "gl_accountant",
+          "gl_auditor"
          ],
          "country": "feat:accounting.bank_rec"
         },
@@ -15016,7 +15047,8 @@
          "hint": "",
          "perms": [
           "gl_manager",
-          "gl_accountant"
+          "gl_accountant",
+          "gl_auditor"
          ],
          "country": ""
         },
@@ -15026,7 +15058,8 @@
          "hint": "",
          "perms": [
           "gl_manager",
-          "gl_accountant"
+          "gl_accountant",
+          "gl_auditor"
          ],
          "country": ""
         },
@@ -15036,7 +15069,8 @@
          "hint": "",
          "perms": [
           "gl_manager",
-          "gl_accountant"
+          "gl_accountant",
+          "gl_auditor"
          ],
          "country": "feat:accounting.pdc_slips"
         },
@@ -15046,7 +15080,8 @@
          "hint": "",
          "perms": [
           "gl_manager",
-          "gl_accountant"
+          "gl_accountant",
+          "gl_auditor"
          ],
          "country": "feat:accounting.pdc"
         },
@@ -15056,7 +15091,8 @@
          "hint": "",
          "perms": [
           "gl_manager",
-          "gl_accountant"
+          "gl_accountant",
+          "gl_auditor"
          ],
          "country": "feat:accounting.pdc"
         },
@@ -15066,7 +15102,8 @@
          "hint": "",
          "perms": [
           "gl_manager",
-          "gl_accountant"
+          "gl_accountant",
+          "gl_auditor"
          ],
          "country": "feat:accounting.bank_accounts"
         },
@@ -15079,7 +15116,8 @@
           "gl_accountant",
           "gl_ar",
           "gl_ap",
-          "gl_viewer"
+          "gl_viewer",
+          "gl_auditor"
          ],
          "country": "feat:accounting.petty_cash"
         },
@@ -15089,7 +15127,8 @@
          "hint": "",
          "perms": [
           "gl_manager",
-          "gl_accountant"
+          "gl_accountant",
+          "gl_auditor"
          ],
          "country": "feat:accounting.petty_cash"
         },
@@ -15099,7 +15138,8 @@
          "hint": "",
          "perms": [
           "gl_manager",
-          "gl_accountant"
+          "gl_accountant",
+          "gl_auditor"
          ],
          "country": "feat:accounting.card_settlements"
         },
@@ -15109,7 +15149,8 @@
          "hint": "",
          "perms": [
           "gl_manager",
-          "gl_accountant"
+          "gl_accountant",
+          "gl_auditor"
          ],
          "country": "feat:accounting.bank_accounts"
         },
@@ -15122,7 +15163,8 @@
           "gl_accountant",
           "gl_ar",
           "gl_ap",
-          "gl_viewer"
+          "gl_viewer",
+          "gl_auditor"
          ],
          "country": "feat:accounting.cash_forecast"
         },
@@ -15135,7 +15177,8 @@
           "gl_accountant",
           "gl_ar",
           "gl_ap",
-          "gl_viewer"
+          "gl_viewer",
+          "gl_auditor"
          ],
          "country": "feat:accounting.cash_forecast"
         },
@@ -15148,7 +15191,8 @@
           "gl_accountant",
           "gl_ar",
           "gl_ap",
-          "gl_viewer"
+          "gl_viewer",
+          "gl_auditor"
          ],
          "country": "feat:accounting.cash_forecast"
         },
@@ -15158,7 +15202,8 @@
          "hint": "",
          "perms": [
           "gl_manager",
-          "gl_accountant"
+          "gl_accountant",
+          "gl_auditor"
          ],
          "country": "feat:accounting.cash_forecast"
         },
@@ -15171,7 +15216,8 @@
           "gl_accountant",
           "gl_ar",
           "gl_ap",
-          "gl_viewer"
+          "gl_viewer",
+          "gl_auditor"
          ],
          "country": "feat:accounting.loans"
         },
@@ -15184,7 +15230,8 @@
           "gl_accountant",
           "gl_ar",
           "gl_ap",
-          "gl_viewer"
+          "gl_viewer",
+          "gl_auditor"
          ],
          "country": "feat:accounting.loans"
         },
@@ -15194,7 +15241,8 @@
          "hint": "",
          "perms": [
           "gl_manager",
-          "gl_accountant"
+          "gl_accountant",
+          "gl_auditor"
          ],
          "country": "feat:accounting.loans"
         },
@@ -15207,7 +15255,8 @@
           "gl_accountant",
           "gl_ar",
           "gl_ap",
-          "gl_viewer"
+          "gl_viewer",
+          "gl_auditor"
          ],
          "country": "feat:accounting.fixed_deposits"
         },
@@ -15220,7 +15269,8 @@
           "gl_accountant",
           "gl_ar",
           "gl_ap",
-          "gl_viewer"
+          "gl_viewer",
+          "gl_auditor"
          ],
          "country": "feat:accounting.facilities"
         },
@@ -15233,7 +15283,8 @@
           "gl_accountant",
           "gl_ar",
           "gl_ap",
-          "gl_viewer"
+          "gl_viewer",
+          "gl_auditor"
          ],
          "country": "feat:accounting.facilities"
         }
@@ -15260,7 +15311,8 @@
           "gl_accountant",
           "gl_ar",
           "gl_ap",
-          "gl_viewer"
+          "gl_viewer",
+          "gl_auditor"
          ],
          "country": ""
         },
@@ -15270,7 +15322,8 @@
          "hint": "",
          "perms": [
           "gl_manager",
-          "gl_accountant"
+          "gl_accountant",
+          "gl_auditor"
          ],
          "country": "feat:accounting.recurring"
         },
@@ -15280,7 +15333,8 @@
          "hint": "Payroll, inventory, property … waiting to be posted",
          "perms": [
           "gl_manager",
-          "gl_accountant"
+          "gl_accountant",
+          "gl_auditor"
          ],
          "country": ""
         },
@@ -15290,7 +15344,8 @@
          "hint": "",
          "perms": [
           "gl_manager",
-          "gl_accountant"
+          "gl_accountant",
+          "gl_auditor"
          ],
          "country": "feat:accounting.allocations"
         },
@@ -15300,7 +15355,8 @@
          "hint": "",
          "perms": [
           "gl_manager",
-          "gl_accountant"
+          "gl_accountant",
+          "gl_auditor"
          ],
          "country": "feat:accounting.journal_templates"
         },
@@ -15310,7 +15366,8 @@
          "hint": "",
          "perms": [
           "gl_manager",
-          "gl_accountant"
+          "gl_accountant",
+          "gl_auditor"
          ],
          "country": "feat:accounting.schedules"
         },
@@ -15320,7 +15377,8 @@
          "hint": "",
          "perms": [
           "gl_manager",
-          "gl_accountant"
+          "gl_accountant",
+          "gl_auditor"
          ],
          "country": "feat:accounting.netting"
         },
@@ -15330,7 +15388,8 @@
          "hint": "",
          "perms": [
           "gl_manager",
-          "gl_accountant"
+          "gl_accountant",
+          "gl_auditor"
          ],
          "country": "feat:accounting.writeoffs"
         },
@@ -15340,7 +15399,8 @@
          "hint": "",
          "perms": [
           "gl_manager",
-          "gl_accountant"
+          "gl_accountant",
+          "gl_auditor"
          ],
          "country": "feat:accounting.close_checklist"
         },
@@ -15350,7 +15410,8 @@
          "hint": "",
          "perms": [
           "gl_manager",
-          "gl_accountant"
+          "gl_accountant",
+          "gl_auditor"
          ],
          "country": "feat:accounting.asset_gl"
         },
@@ -15360,7 +15421,8 @@
          "hint": "",
          "perms": [
           "gl_manager",
-          "gl_accountant"
+          "gl_accountant",
+          "gl_auditor"
          ],
          "country": "feat:accounting.intercompany"
         },
@@ -15370,7 +15432,8 @@
          "hint": "",
          "perms": [
           "gl_manager",
-          "gl_accountant"
+          "gl_accountant",
+          "gl_auditor"
          ],
          "country": "feat:accounting.leases"
         },
@@ -15394,7 +15457,8 @@
          "hint": "VAT 201 by emirate; file and clear",
          "perms": [
           "gl_manager",
-          "gl_accountant"
+          "gl_accountant",
+          "gl_auditor"
          ],
          "country": ""
         },
@@ -15404,7 +15468,8 @@
          "hint": "9 % above AED 375,000; small business relief",
          "perms": [
           "gl_manager",
-          "gl_accountant"
+          "gl_accountant",
+          "gl_auditor"
          ],
          "country": "feat:accounting.corporate_tax"
         }
@@ -15431,6 +15496,7 @@
           "gl_accountant",
           "gl_ar",
           "gl_viewer",
+          "gl_auditor",
           "gl_ap"
          ],
          "country": ""
@@ -15444,6 +15510,7 @@
           "gl_accountant",
           "gl_ar",
           "gl_viewer",
+          "gl_auditor",
           "gl_ap"
          ],
          "country": ""
@@ -15462,7 +15529,8 @@
           "gl_accountant",
           "gl_ar",
           "gl_ap",
-          "gl_viewer"
+          "gl_viewer",
+          "gl_auditor"
          ],
          "country": ""
         },
@@ -15475,7 +15543,8 @@
           "gl_accountant",
           "gl_ar",
           "gl_ap",
-          "gl_viewer"
+          "gl_viewer",
+          "gl_auditor"
          ],
          "country": ""
         },
@@ -15488,7 +15557,8 @@
           "gl_accountant",
           "gl_ar",
           "gl_ap",
-          "gl_viewer"
+          "gl_viewer",
+          "gl_auditor"
          ],
          "country": ""
         },
@@ -15501,7 +15571,8 @@
           "gl_accountant",
           "gl_ar",
           "gl_ap",
-          "gl_viewer"
+          "gl_viewer",
+          "gl_auditor"
          ],
          "country": ""
         },
@@ -15514,7 +15585,8 @@
           "gl_accountant",
           "gl_ar",
           "gl_ap",
-          "gl_viewer"
+          "gl_viewer",
+          "gl_auditor"
          ],
          "country": ""
         },
@@ -15527,7 +15599,8 @@
           "gl_accountant",
           "gl_ar",
           "gl_ap",
-          "gl_viewer"
+          "gl_viewer",
+          "gl_auditor"
          ],
          "country": ""
         },
@@ -15540,7 +15613,8 @@
           "gl_accountant",
           "gl_ar",
           "gl_ap",
-          "gl_viewer"
+          "gl_viewer",
+          "gl_auditor"
          ],
          "country": "feat:accounting.budgets"
         }
@@ -15558,7 +15632,8 @@
           "gl_accountant",
           "gl_ar",
           "gl_ap",
-          "gl_viewer"
+          "gl_viewer",
+          "gl_auditor"
          ],
          "country": ""
         },
@@ -15571,7 +15646,8 @@
           "gl_accountant",
           "gl_ar",
           "gl_ap",
-          "gl_viewer"
+          "gl_viewer",
+          "gl_auditor"
          ],
          "country": ""
         },
@@ -15584,7 +15660,8 @@
           "gl_accountant",
           "gl_ar",
           "gl_ap",
-          "gl_viewer"
+          "gl_viewer",
+          "gl_auditor"
          ],
          "country": ""
         },
@@ -15597,7 +15674,8 @@
           "gl_accountant",
           "gl_ar",
           "gl_ap",
-          "gl_viewer"
+          "gl_viewer",
+          "gl_auditor"
          ],
          "country": ""
         },
@@ -15610,7 +15688,8 @@
           "gl_accountant",
           "gl_ar",
           "gl_ap",
-          "gl_viewer"
+          "gl_viewer",
+          "gl_auditor"
          ],
          "country": "feat:accounting.cost_centres"
         },
@@ -15623,7 +15702,8 @@
           "gl_accountant",
           "gl_ar",
           "gl_ap",
-          "gl_viewer"
+          "gl_viewer",
+          "gl_auditor"
          ],
          "country": ""
         },
@@ -15636,7 +15716,8 @@
           "gl_accountant",
           "gl_ar",
           "gl_ap",
-          "gl_viewer"
+          "gl_viewer",
+          "gl_auditor"
          ],
          "country": "feat:accounting.cost_centres"
         },
@@ -15649,7 +15730,8 @@
           "gl_accountant",
           "gl_ar",
           "gl_ap",
-          "gl_viewer"
+          "gl_viewer",
+          "gl_auditor"
          ],
          "country": ""
         },
@@ -15662,7 +15744,8 @@
           "gl_accountant",
           "gl_ar",
           "gl_ap",
-          "gl_viewer"
+          "gl_viewer",
+          "gl_auditor"
          ],
          "country": ""
         },
@@ -15675,7 +15758,8 @@
           "gl_accountant",
           "gl_ar",
           "gl_ap",
-          "gl_viewer"
+          "gl_viewer",
+          "gl_auditor"
          ],
          "country": ""
         },
@@ -15688,7 +15772,8 @@
           "gl_accountant",
           "gl_ar",
           "gl_ap",
-          "gl_viewer"
+          "gl_viewer",
+          "gl_auditor"
          ],
          "country": ""
         },
@@ -15701,7 +15786,8 @@
           "gl_accountant",
           "gl_ar",
           "gl_ap",
-          "gl_viewer"
+          "gl_viewer",
+          "gl_auditor"
          ],
          "country": ""
         },
@@ -15714,7 +15800,8 @@
           "gl_accountant",
           "gl_ar",
           "gl_ap",
-          "gl_viewer"
+          "gl_viewer",
+          "gl_auditor"
          ],
          "country": "feat:accounting.budgets"
         },
@@ -15727,7 +15814,8 @@
           "gl_accountant",
           "gl_ar",
           "gl_ap",
-          "gl_viewer"
+          "gl_viewer",
+          "gl_auditor"
          ],
          "country": ""
         },
@@ -15737,7 +15825,8 @@
          "hint": "",
          "perms": [
           "gl_manager",
-          "gl_accountant"
+          "gl_accountant",
+          "gl_auditor"
          ],
          "country": "feat:accounting.multi_currency"
         },
@@ -15750,7 +15839,8 @@
           "gl_accountant",
           "gl_ar",
           "gl_ap",
-          "gl_viewer"
+          "gl_viewer",
+          "gl_auditor"
          ],
          "country": "feat:accounting.currencies"
         },
@@ -15763,7 +15853,8 @@
           "gl_accountant",
           "gl_ar",
           "gl_ap",
-          "gl_viewer"
+          "gl_viewer",
+          "gl_auditor"
          ],
          "country": "feat:accounting.currencies"
         },
@@ -15776,7 +15867,8 @@
           "gl_accountant",
           "gl_ar",
           "gl_ap",
-          "gl_viewer"
+          "gl_viewer",
+          "gl_auditor"
          ],
          "country": "feat:accounting.dimensions"
         },
@@ -15789,7 +15881,8 @@
           "gl_accountant",
           "gl_ar",
           "gl_ap",
-          "gl_viewer"
+          "gl_viewer",
+          "gl_auditor"
          ],
          "country": "feat:accounting.hierarchies"
         },
@@ -15802,7 +15895,8 @@
           "gl_accountant",
           "gl_ar",
           "gl_ap",
-          "gl_viewer"
+          "gl_viewer",
+          "gl_auditor"
          ],
          "country": "feat:accounting.audit_period"
         },
@@ -15815,7 +15909,8 @@
           "gl_accountant",
           "gl_ar",
           "gl_ap",
-          "gl_viewer"
+          "gl_viewer",
+          "gl_auditor"
          ],
          "country": ""
         },
@@ -15828,7 +15923,8 @@
           "gl_accountant",
           "gl_ar",
           "gl_ap",
-          "gl_viewer"
+          "gl_viewer",
+          "gl_auditor"
          ],
          "country": "feat:accounting.budget_versions"
         },
@@ -15841,7 +15937,8 @@
           "gl_accountant",
           "gl_ar",
           "gl_ap",
-          "gl_viewer"
+          "gl_viewer",
+          "gl_auditor"
          ],
          "country": "feat:accounting.asset_gl"
         },
@@ -15854,7 +15951,8 @@
           "gl_accountant",
           "gl_ar",
           "gl_ap",
-          "gl_viewer"
+          "gl_viewer",
+          "gl_auditor"
          ],
          "country": "feat:accounting.intercompany"
         },
@@ -15867,7 +15965,8 @@
           "gl_accountant",
           "gl_ar",
           "gl_ap",
-          "gl_viewer"
+          "gl_viewer",
+          "gl_auditor"
          ],
          "country": "feat:accounting.consolidation"
         },
@@ -15880,7 +15979,8 @@
           "gl_accountant",
           "gl_ar",
           "gl_ap",
-          "gl_viewer"
+          "gl_viewer",
+          "gl_auditor"
          ],
          "country": "feat:accounting.parallel_books"
         },
@@ -15893,7 +15993,8 @@
           "gl_accountant",
           "gl_ar",
           "gl_ap",
-          "gl_viewer"
+          "gl_viewer",
+          "gl_auditor"
          ],
          "country": ""
         },
@@ -15906,7 +16007,8 @@
           "gl_accountant",
           "gl_ar",
           "gl_ap",
-          "gl_viewer"
+          "gl_viewer",
+          "gl_auditor"
          ],
          "country": "feat:accounting.statement_notes"
         },
@@ -15919,7 +16021,8 @@
           "gl_accountant",
           "gl_ar",
           "gl_ap",
-          "gl_viewer"
+          "gl_viewer",
+          "gl_auditor"
          ],
          "country": "feat:accounting.leases"
         }
@@ -15937,7 +16040,8 @@
           "gl_accountant",
           "gl_ar",
           "gl_ap",
-          "gl_viewer"
+          "gl_viewer",
+          "gl_auditor"
          ],
          "country": "feat:accounting.report_designer"
         }
@@ -15952,7 +16056,8 @@
          "hint": "",
          "perms": [
           "gl_manager",
-          "gl_accountant"
+          "gl_accountant",
+          "gl_auditor"
          ],
          "country": ""
         },
@@ -15962,7 +16067,8 @@
          "hint": "",
          "perms": [
           "gl_manager",
-          "gl_accountant"
+          "gl_accountant",
+          "gl_auditor"
          ],
          "country": ""
         },
@@ -15972,7 +16078,8 @@
          "hint": "",
          "perms": [
           "gl_manager",
-          "gl_accountant"
+          "gl_accountant",
+          "gl_auditor"
          ],
          "country": "feat:accounting.corporate_tax"
         },
@@ -15982,7 +16089,8 @@
          "hint": "",
          "perms": [
           "gl_manager",
-          "gl_accountant"
+          "gl_accountant",
+          "gl_auditor"
          ],
          "country": ""
         }
@@ -16009,7 +16117,8 @@
           "gl_accountant",
           "gl_ar",
           "gl_ap",
-          "gl_viewer"
+          "gl_viewer",
+          "gl_auditor"
          ],
          "country": ""
         },
@@ -16022,7 +16131,8 @@
           "gl_accountant",
           "gl_ar",
           "gl_ap",
-          "gl_viewer"
+          "gl_viewer",
+          "gl_auditor"
          ],
          "country": ""
         },
@@ -16035,7 +16145,8 @@
           "gl_accountant",
           "gl_ar",
           "gl_ap",
-          "gl_viewer"
+          "gl_viewer",
+          "gl_auditor"
          ],
          "country": "feat:accounting.bank_channels"
         },
@@ -16048,7 +16159,8 @@
           "gl_accountant",
           "gl_ar",
           "gl_ap",
-          "gl_viewer"
+          "gl_viewer",
+          "gl_auditor"
          ],
          "country": ""
         },
@@ -16061,7 +16173,8 @@
           "gl_accountant",
           "gl_ar",
           "gl_ap",
-          "gl_viewer"
+          "gl_viewer",
+          "gl_auditor"
          ],
          "country": "feat:accounting.cost_centres"
         },
@@ -16074,7 +16187,8 @@
           "gl_accountant",
           "gl_ar",
           "gl_ap",
-          "gl_viewer"
+          "gl_viewer",
+          "gl_auditor"
          ],
          "country": "feat:accounting.budgets"
         },
@@ -16096,7 +16210,8 @@
           "gl_accountant",
           "gl_ar",
           "gl_ap",
-          "gl_viewer"
+          "gl_viewer",
+          "gl_auditor"
          ],
          "country": "feat:accounting.multi_currency"
         },
@@ -16109,7 +16224,8 @@
           "gl_accountant",
           "gl_ar",
           "gl_ap",
-          "gl_viewer"
+          "gl_viewer",
+          "gl_auditor"
          ],
          "country": "feat:accounting.currencies"
         },
@@ -16122,7 +16238,8 @@
           "gl_accountant",
           "gl_ar",
           "gl_ap",
-          "gl_viewer"
+          "gl_viewer",
+          "gl_auditor"
          ],
          "country": "feat:accounting.currencies"
         },
@@ -16135,7 +16252,8 @@
           "gl_accountant",
           "gl_ar",
           "gl_ap",
-          "gl_viewer"
+          "gl_viewer",
+          "gl_auditor"
          ],
          "country": ""
         },
@@ -16158,7 +16276,8 @@
           "gl_accountant",
           "gl_ar",
           "gl_ap",
-          "gl_viewer"
+          "gl_viewer",
+          "gl_auditor"
          ],
          "country": "feat:accounting.dimensions"
         },
@@ -16171,7 +16290,8 @@
           "gl_accountant",
           "gl_ar",
           "gl_ap",
-          "gl_viewer"
+          "gl_viewer",
+          "gl_auditor"
          ],
          "country": "feat:accounting.dimensions"
         },
@@ -16181,7 +16301,8 @@
          "hint": "",
          "perms": [
           "gl_manager",
-          "gl_accountant"
+          "gl_accountant",
+          "gl_auditor"
          ],
          "country": "feat:accounting.dimensions"
         },
@@ -16194,7 +16315,8 @@
           "gl_accountant",
           "gl_ar",
           "gl_ap",
-          "gl_viewer"
+          "gl_viewer",
+          "gl_auditor"
          ],
          "country": "feat:accounting.hierarchies"
         },
@@ -16204,7 +16326,8 @@
          "hint": "",
          "perms": [
           "gl_manager",
-          "gl_accountant"
+          "gl_accountant",
+          "gl_auditor"
          ],
          "country": "feat:accounting.allocations"
         },
@@ -16217,7 +16340,8 @@
           "gl_accountant",
           "gl_ar",
           "gl_ap",
-          "gl_viewer"
+          "gl_viewer",
+          "gl_auditor"
          ],
          "country": "feat:accounting.budget_versions"
         },
@@ -16257,7 +16381,8 @@
           "gl_accountant",
           "gl_ar",
           "gl_ap",
-          "gl_viewer"
+          "gl_viewer",
+          "gl_auditor"
          ],
          "country": "feat:accounting.bank_accounts"
         },
@@ -16267,7 +16392,8 @@
          "hint": "",
          "perms": [
           "gl_manager",
-          "gl_accountant"
+          "gl_accountant",
+          "gl_auditor"
          ],
          "country": "feat:accounting.bank_import"
         },

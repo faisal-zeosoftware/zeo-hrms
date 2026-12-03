@@ -975,8 +975,11 @@ class LatinEarlyApprovalWorkflowSerializer(serializers.ModelSerializer):
                 qs = qs.exclude(id=instance.id)
 
             if qs.exists():
+                # v1.106.9 the branch by its name (the message showed the database id: "branch 11")
+                from OrganisationManager.models import brnch_mstr as _Br
+                _b = _Br.objects.filter(pk=branch_id).values_list('branch_name', flat=True).first() or branch_id
                 raise serializers.ValidationError(
-                    f"Workflow already exists for branch {branch_id}"
+                    f"The branch {_b} already has a late-in / early-out workflow – change that one instead."
                 )
 
         return data
@@ -1175,6 +1178,7 @@ class ShiftPatternSerializer(serializers.ModelSerializer):
     class Meta:
         model = ShiftPattern
         fields = '__all__'
+        extra_kwargs = {'created_by': {'required': False, 'allow_null': True}}   # v1.106.9 (flow test): set from the user, as the other masters
 
     def validate(self, attrs):   # v1.67.19 (shift check 3): a shift switched off is not put into a pattern again
         try:
@@ -1182,6 +1186,13 @@ class ShiftPatternSerializer(serializers.ModelSerializer):
         except ImportError:
             return attrs
         cfg = attrs.get('pattern_config', None)
+        if isinstance(cfg, str):   # v1.106.9 (sweep) a file import gives the configuration as text: kept as data, not as a string
+            import json as _json
+            try:
+                cfg = _json.loads(cfg) if cfg.strip() else None
+            except ValueError:
+                raise serializers.ValidationError({'pattern_config': 'The pattern configuration is not valid (JSON).'})
+            attrs['pattern_config'] = cfg
         if cfg is None:
             return attrs
         had = set(pattern_shift_ids(self.instance)) if self.instance is not None else set()

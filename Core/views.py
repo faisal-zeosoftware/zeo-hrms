@@ -20,7 +20,7 @@ from ZeoCloud.sharedrows import SharedMasterMixin, visible as _shared_visible   
 
 #STATE CRUD
 class StateViewSet(SharedMasterMixin, viewsets.ModelViewSet):   # v1.62.0 isolation
-    queryset = state_mstr.objects.all()
+    queryset = state_mstr.objects.all().order_by('state_name', 'id')   # v1.106.9 gap 30: a stable order across pages
     serializer_class = StateSerializer
     # authentication_classes = [SessionAuthentication,]
     # permission_classes = [StatePermission,] 
@@ -115,7 +115,8 @@ class StateBulkuploadViewSet(SharedMasterMixin, viewsets.ModelViewSet):   # v1.6
     
 #COUNTRY CRUD
 class CountryViewSet(SharedMasterMixin, viewsets.ModelViewSet):   # v1.62.0 isolation
-    queryset = cntry_mstr.objects.all()
+    # v1.106.9 (bulk test gap 30): a stable order – unordered pages repeated 55 countries after Z (and left others out)
+    queryset = cntry_mstr.objects.all().order_by('country_name', 'id')
     serializer_class = CountrySerializer
     # authentication_classes = [SessionAuthentication,]
     # permission_classes = [CountryPermission,]

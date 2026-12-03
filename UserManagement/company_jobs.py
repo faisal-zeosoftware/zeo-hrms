@@ -51,6 +51,12 @@ def creating(schema):
     d = cache.get(JOB.format(job)) or {}
     if d.get('state') != 'running':
         return None
+    try:   # v1.106.9 (sweep) the job's process stopped (a restart while adding the sample data): its beat stops – the company is not kept
+        import time as _t   # closed for 12 hours ("It can be opened when it is ready")
+        if d.get('beat') and _t.time() - float(d['beat']) > 600:
+            return None
+    except (TypeError, ValueError):
+        pass
     return {'job': job, 'percent': d.get('percent'), 'step': d.get('step'), 'detail': d.get('detail')}
 
 

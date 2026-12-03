@@ -35,6 +35,8 @@ def can(request, codes):
     return c.admin or bool(c.codes & codes)
 
 
+from .models import LeaveCategory as _ZdLeaveCategory, BlackoutPeriod as _ZdBlackoutPeriod   # noqa: E402  v1.106.9 ZEO Developer
+
 class LeaveHR(BasePermission):
     message = 'You may not manage leave policies.'
 
@@ -582,10 +584,10 @@ class PlannerView(APIView):
             ids = set(team_ids(request.user)) | ({c.emp.pk} if c.emp else set())
             emps = emps.filter(pk__in=ids)
         if c.branches is not None and not team_only:
-            emps = emps.filter(emp_branch_id__in=c.branches)
+            emps = _in_locs(emps.filter(emp_branch_id__in=c.branches))   # v1.106.9 and the user's locations
         branches = [int(x) for x in (q.get('branch') or '').split(',') if x.strip().isdigit()]
         if branches:
-            emps = emps.filter(emp_branch_id__in=branches)
+            emps = _in_locs(emps.filter(emp_branch_id__in=branches))   # v1.106.9 and the user's locations
         if q.get('department'):
             emps = emps.filter(emp_dept_id=q['department'])
         statuses = [s for s in (q.get('status') or 'approved,pending').split(',') if s in ('approved', 'pending')]
@@ -878,6 +880,10 @@ class BalanceExplainedView(APIView):
     def get(self, request):
         c = _ctx(request)
         emp = _emp(request.query_params.get('employee')) if request.query_params.get('employee') else c.emp
+        if emp is None and not request.query_params.get('employee'):
+            # v1.106.11 (1.106.10 bulk test N6): a login with no employee record (an accountant, a buyer …) opening the
+            # self-service leave page – nothing to explain, not a refused call
+            return Response({'employee': None, 'policy': None, 'types': [], 'detail': tr('No employee record is linked to your login.')})
         if emp is None:
             return Response({'detail': tr('Employee not found.')}, status=404)
         if not (c.admin or (c.emp and c.emp.pk == emp.pk) or (c.codes & READ and (c.branches is None or emp.emp_branch_id_id in c.branches))):
@@ -976,6 +982,7 @@ class LeaveCheckView(APIView):
 
 class ConflictSettingsView(APIView):
     """GET / PUT the conflict settings and the blackout periods; POST blackouts/ adds one, DELETE blackouts/<id>/ removes it."""
+    zeo_model = _ZdBlackoutPeriod   # v1.106.9 ZEO Developer: scripts create / change it through this screen
     permission_classes = [IsAuthenticated]
 
     def _row(self, p):
@@ -1055,6 +1062,7 @@ def _lcat(c, used):
 
 class LeaveCategoriesView(APIView):
     """GET the leave categories (with how many leave types use each); POST a company category."""
+    zeo_model = _ZdLeaveCategory   # v1.106.9 ZEO Developer: scripts create / change it through this screen
     permission_classes = [LeaveHR]
 
     def get(self, request):
@@ -1149,3 +1157,6 @@ class LeaveCategoryOneView(APIView):
             return Response({'detail': f'{n} leave types use this category – move them to another category first.'}, status=409)
         c.delete()
         return Response(status=204)
+
+
+from AccessControl.access import in_my_locations as _in_locs   # v1.106.9 location-level restriction on the branch-filtered employee lists

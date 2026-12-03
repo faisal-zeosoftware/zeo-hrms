@@ -1,5 +1,6 @@
 """v1.102.0 – Settings › Integrations (company administrators): connections, hand-off rules, mapping, the outbox."""
 from django.core.paginator import Paginator
+from django.utils import timezone
 from django.db import transaction
 from django.db.models import Count, Q
 from django.utils.dateparse import parse_date
@@ -16,7 +17,8 @@ from .models import KINDS, LINK_STATES, MAP_KINDS, MODES, Connection, Link, Mapp
 
 OPTION_KEYS = ('api', 'tenant', 'token_url', 'scope', 'accounts_url', 'journal', 'request_vendor', 'walkin_partner', 'misc_item', 'ticket_project', 'paths', 'path',
                'test_path', 'auth_header', 'auth_prefix', 'no_poll', 'vendor_group', 'customer_group', 'walkin_number',
-               'credit_reason_code')   # v1.104.0 UAE e-invoicing (Adept ASP Connector)
+               'credit_reason_code',
+               'create_items', 'item_category', 'item_account_set', 'item_unit', 'item_structure', 'item_price_list')   # v1.106.9 Sage 300 creates items   # v1.104.0 UAE e-invoicing (Adept ASP Connector)
 
 
 def bad(msg, code=400, field=None):
@@ -164,7 +166,7 @@ class ConnectionsView(Base):
 def _rule_from(r, d):
     if 'connection' in d:
         r.connection = Connection.objects.filter(pk=d.get('connection')).first()
-    if r.connection is None:
+    if getattr(r, 'connection_id', None) is None or r.connection is None:   # v1.106.9 (sweep) no connection chosen: a server error
         raise ValueError('Choose the connection.')
     if 'doc' in d:
         r.doc = str(d.get('doc') or '')
@@ -323,8 +325,10 @@ class OutboxView(Base):
         if x is None:
             return bad('Not found.', 404)
         if action == 'send':
-            if x.direction != 'out' or x.state in ('sending',):
+            if x.direction != 'out':
                 return bad('This one is not sent from here.')
+            if x.state == 'sending' and not (x.next_try and x.next_try <= timezone.now()):   # v1.106.9 an interrupted send can be sent again
+                return bad('It is being sent now – try again in a few minutes.')
             if x.state == 'sent':
                 return bad('It is sent already.')
             x.state, x.next_try = 'queued', None

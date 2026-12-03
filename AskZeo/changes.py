@@ -74,13 +74,21 @@ def preview(request, conversation, kind, title, plan, summary='', group='setup',
                                  before=before, after=after, undoable=undoable)
 
 
+def _field_label(model, f, lang=None):
+    """v1.106.9 the field's name on the screen ("Amount"), not its database name ("amount", "emp_basic_salary")."""
+    try:
+        return tr(str(apps.get_model(model)._meta.get_field(f).verbose_name).strip().capitalize(), lang=lang)
+    except Exception:   # noqa: BLE001
+        return f
+
+
 def card(ch, lang=None):
     """The preview card shown in the chat."""
     rows = []
     for i, a in enumerate(ch.after or []):
         b = (ch.before[i]['values'] if i < len(ch.before or []) else {})
         for f, v in a['values'].items():
-            rows.append({'record': a.get('label') or '', 'field': f, 'before': b.get(f, '–') if b else '–', 'after': v})
+            rows.append({'record': a.get('label') or '', 'field': _field_label(a.get('model'), f, lang), 'before': b.get(f, '–') if b else '–', 'after': v})
     if ch.plan.get('mail'):   # v1.81.1 (#220) the whole e-mail on the card before it is sent
         from .agent_sales import mail_rows
         rows += mail_rows(ch.plan['mail'], lang)

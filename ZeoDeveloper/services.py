@@ -71,7 +71,8 @@ def save_script(data, user, s=None):
     if trigger in ('create', 'update', 'move', 'button') and not module_key:
         raise DevError(_tr('A script that runs on a record belongs to a custom module – choose the module.'), field='module_key')
     model_key = str(data.get('model_key', getattr(s, 'model_key', '')) or '')
-    if trigger in ('app_create', 'app_update'):
+    mm = None
+    if trigger in ('app_create', 'app_update', 'app_button'):
         from .appdata import known, registry
         mm = known(model_key)
         if mm is None:
@@ -83,8 +84,14 @@ def save_script(data, user, s=None):
     if trigger == 'move' and move_key:
         if move_key not in {t['key'] for t in m.blueprint.get('transitions', [])}:
             raise DevError(_tr('The module has no move "{0}".', move_key), field='move_key')
+    elif trigger == 'app_update' and move_key:   # v1.106.9 only when this field changes
+        from .appdata import visible_fields
+        if move_key not in {f.name for f in visible_fields(mm)}:
+            raise DevError(_tr('{0} has no field "{1}".', model_key, move_key), field='move_key')
+    elif trigger != 'move':
+        move_key = ''
     button = str(data.get('button_label', getattr(s, 'button_label', '')) or '').strip()
-    if trigger == 'button' and not button:
+    if trigger in ('button', 'app_button') and not button:
         raise DevError(_tr('Write the text of the button.'), field='button_label')
     dom = int(data.get('day_of_month', getattr(s, 'day_of_month', 1)) or 1)
     hour = int(data.get('hour', getattr(s, 'hour', 2)) or 0)

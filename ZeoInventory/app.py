@@ -392,7 +392,23 @@ def a_deliver(o, request, f):
     return {'message': f'{o.number}: {o.get_delivery_status_display().lower()}.'}
 
 
+_ORIGIN_WHERE = {'purchase': 'Purchase (Supplier returns, or the receipt of the order)', 'sales': 'Sales (Returns, or the delivery of the order)',
+                 'manufacturing': 'Manufacturing (the production order: Return components, Undo output)', 'pos': 'POS (a refund of the sale)',
+                 'garage': 'Garage (the job card)', 'maintenance': 'Maintenance (the work order)', 'jobcosting': 'Job Costing (the job)',
+                 'projects': 'Projects', 'property': 'Property', 'assets': 'Asset Management'}
+
+
+def _own_doc(o, what):
+    """v1.106.9 (sweep) a stock document made by another app is corrected in that app: reversed or returned here, the app's own quantities
+    (received, delivered, returned, issued) stayed as they were – a receipt of a purchase order reversed in Inventory was returned to the
+    supplier a second time from the order (the stock and its value went wrong)."""
+    if o.origin_app and o.origin_app not in ('inventory', 'intercompany'):
+        where = _ORIGIN_WHERE.get(o.origin_app, o.origin_app.capitalize())
+        raise AppError(f'{o.number} was made by {where.split(" (")[0]} – {what} it there: {where}, so its quantities follow.')
+
+
 def a_reverse(o, request, f):
+    _own_doc(o, 'reverse')
     on = f.dt('date') or today()
     rev = run(lambda: S.reverse(o, request.user, on))
     app.event('doc', o.pk, f'Reversed by {rev.number}' + (f': {f.s("note")}' if f.s('note') else ''), request.user)
@@ -430,6 +446,7 @@ def a_cancel(o, request, f):
 
 
 def a_return(o, request, f):
+    _own_doc(o, 'return')
     kind = 'return_in' if o.kind == 'delivery' else 'return_out'
     op = o.operation.return_type if o.operation_id and o.operation.return_type_id else \
         OperationType.objects.filter(warehouse=o.warehouse, kind=kind, is_active=True).order_by('sequence').first()
@@ -1613,7 +1630,8 @@ R(Reg('kit', KitComponent, 'Kit component', 'Kit components', 'Setup', cols=('ki
       manage=MGR, view=ALL, search=('kit__name', 'component__name'), filters=('kit',), title='kit', subtitle='component', check=kit_check, files=False, deletable=True,
       help='Kits / bundles: delivering or issuing the kit takes its components out of stock.'))
 R(Reg('requisition', Requisition, 'Material requisition', 'Material requisitions', 'Stock', cols=('number', 'date', 'charge_to', 'warehouse', 'needed_by', 'status'),
-      form=('date', 'warehouse', 'charge_to', 'needed_by', 'note'), manage=ALL, view=ALL, search=('number', 'charge_to'), filters=('status', 'warehouse'),
+      form=('date', 'warehouse', 'charge_to', 'needed_by', 'note'), manage=tuple(r for r in ALL if r != 'inv_viewer'), view=ALL,   # v1.106.9 a viewer reads only
+      search=('number', 'charge_to'), filters=('status', 'warehouse'),
       title='number', subtitle='charge_to', saver=req_saver, edit_when=lambda o: o.status == 'draft', files=True, deletable=True,
       children=(('Items', 'req_line', 'requisition'),),
       actions=[Act('submit', 'Submit', a_req_submit, lambda o, r: o.status == 'draft'),
@@ -1770,7 +1788,7 @@ app.features = [
     _F('costing_level', 'Costing per branch or per warehouse', 'Costing', 'One cost per item for each branch or warehouse instead of the company.',
        settings=('costing_level',), in_use=lambda: int(S.settings().costing_level != 'company')),
     _F('periodic', 'Periodic accounting', 'Costing', 'No stock journals; a closing stock JV at the month end.', regs=('closing',),
-       settings=('accounting_mode', 'posting_timing'), in_use=lambda: int(S.settings().accounting_mode != 'perpetual')),
+       settings=('accounting_mode',), in_use=lambda: int(S.settings().accounting_mode != 'perpetual')),   # v1.106.9 the journal timing is a perpetual setting – shown without this feature
     _F('landed_estimates', 'Landed cost estimates and %', 'Costing', 'Estimated charges at receipt (accrual) settled by the bills; charges as a % of the goods value.',
        fields={'landed': ('kind', 'estimate'), 'charge': ('percent',)}, in_use=_ex(LandedCost, kind='estimate')),
     _F('fx', 'Costs in foreign currencies', 'Costing', 'Receipts and landed charges in USD, EUR … with the exchange rate; the cost is kept in the company currency.',

@@ -45,7 +45,7 @@ def visible_employee_ids(request):
     if is_hr(request):
         if x.branches is None:
             return None
-        return set(emp_master.objects.filter(emp_branch_id__in=x.branches).values_list('id', flat=True)) | own | team_ids(request)
+        return set(_in_locs(emp_master.objects.filter(emp_branch_id__in=x.branches), request=request).values_list('id', flat=True)) | own | team_ids(request)   # v1.106.9 + locations
     return own | team_ids(request)
 
 
@@ -90,3 +90,6 @@ class LPPermission(BasePermission):
             return True
         self.message = tr('Only L&D / HR can change this.')
         return False
+
+
+from AccessControl.access import in_my_locations as _in_locs   # v1.106.9 location-level restriction on the branch-filtered employee lists

@@ -43,9 +43,18 @@ class MastersApp(App):
             return True
         if role == 'any_app':
             return any(code in c.codes for code in _all_codes()) or 'mst_viewer' in c.codes or 'mst_manager' in c.codes
+        if role == 'any_app_edit':   # v1.106.9 adding a partner or an item needs a working role – a read-only role (viewer, auditor)
+            # of another app only sees them (before, a Sales viewer could add customers and items, on the screen and by bulk upload)
+            return any(code in c.codes for code in _all_codes() if not _read_only(code)) or 'mst_manager' in c.codes
         if role == 'app_manager':
             return any(code in c.codes for code in _manager_codes())
         return role in c.codes
+
+
+def _read_only(code):
+    """v1.106.9 a role that only reads (Sales viewer, Accounting auditor, view_customer …)"""
+    c = str(code).lower()
+    return c.endswith(('viewer', '_auditor', '_reader', '_view', 'readonly', 'read_only')) or c.startswith('view_')
 
 
 def _apps():
@@ -132,6 +141,33 @@ def _credit_fields_guard(o, request, old):
             raise AppError('Credit limits are set by an approved request: Sales › Credit approvals › New credit limit request.', f)
 
 
+# v1.106.9 (bulk test gap 25): ISO 4217 currency codes – a partner's currency was free text ("Cur" was accepted and its invoice was refused later)
+ISO_CURRENCIES = set('''AED AFN ALL AMD ANG AOA ARS AUD AWG AZN BAM BBD BDT BGN BHD BIF BMD BND BOB BRL BSD BTN BWP BYN BZD CAD CDF CHF CLP CNY COP
+CRC CUP CVE CZK DJF DKK DOP DZD EGP ERN ETB EUR FJD FKP GBP GEL GHS GIP GMD GNF GTQ GYD HKD HNL HTG HUF IDR ILS INR IQD IRR ISK JMD JOD JPY KES
+KGS KHR KMF KPW KRW KWD KYD KZT LAK LBP LKR LRD LSL LYD MAD MDL MGA MKD MMK MNT MOP MRU MUR MVR MWK MXN MYR MZN NAD NGN NIO NOK NPR NZD OMR PAB
+PEN PGK PHP PKR PLN PYG QAR RON RSD RUB RWF SAR SBD SCR SDG SEK SGD SHP SLE SOS SRD SSP STN SVC SYP SZL THB TJS TMT TND TOP TRY TTD TWD TZS UAH
+UGX USD UYU UZS VES VND VUV WST XAF XAG XAU XCD XOF XPF YER ZAR ZMW ZWG'''.split())
+
+
+def check_currency(code, field='currency'):
+    """an ISO currency code in capitals ('' stays empty); also one of Accounting's currencies when it lists them"""
+    c = (code or '').strip().upper()
+    if not c:
+        return ''
+    if c not in ISO_CURRENCIES:
+        raise AppError(f'{code} is not a currency code – use the 3-letter ISO code (AED, USD, EUR …).', field)
+    try:
+        from django.apps import apps as _apps
+        Cur = _apps.get_model('ZeoLedger', 'Currency')
+        if Cur.objects.exists() and not Cur.objects.filter(code=c).exists():
+            from ZeoLedger import services as _LS
+            if c != _LS.base_currency():
+                raise AppError(f'{c} is not one of the currencies of Accounting – add it on Accounting › Currencies first.', field)
+    except LookupError:
+        pass
+    return c
+
+
 def partner_check(o, request, old):
     s = app.settings()
     if o.kind == 'individual':
@@ -142,10 +178,14 @@ def partner_check(o, request, old):
     else:
         o.first_name = o.middle_name = o.last_name = ''
         o.gender, o.date_of_birth = '', None
-    need(o.name.strip(), 'Enter the name.')
+    # v1.106.8 fix (field check): these are form checks – answered as a message on the field (400), not as "no access" (403)
+    if not o.name.strip():
+        raise AppError('Enter the name.', 'name')
     if o.parent_id:
-        need(o.parent_id != o.pk, 'A partner cannot be its own company.')
-        need(o.parent.kind == 'company', 'The company of a contact must be a company partner.')
+        if o.parent_id == o.pk:
+            raise AppError('A partner cannot be its own company.', 'parent')
+        if o.parent.kind != 'company':
+            raise AppError('The company of a contact must be a company partner.', 'parent')
     if o.email:
         o.email = o.email.strip().lower()
     codes = PT.role_codes(o)
@@ -156,6 +196,8 @@ def partner_check(o, request, old):
     if o.status == 'blocked' and not o.blocked_reason:
         raise AppError('Say why the partner is blocked.', 'blocked_reason')
     _credit_fields_guard(o, request, old)   # v1.89.0 (#197)
+    if old is None or (old.currency or '').strip().upper() != (o.currency or '').strip().upper():   # v1.106.9 (bulk test gap 25): a new or changed currency
+        o.currency = check_currency(o.currency, 'currency')
     # v1.44.0 tax number by country, e-invoice defaults
     o.country_code = (o.country_code or '').strip().upper()[:2]
     bad = ACC.clean_tax_id(o)
@@ -328,7 +370,7 @@ def partner_extra(o, request):
 preg = app.reg(Reg(
     'partner', Partner, 'Business partner', 'Business partners', 'Partners',
     cols=('number', 'name', 'kind', 'roles_text', 'mobile', 'email', 'tax_id', 'apps_text', 'balance_receivable', 'balance_overdue', 'status'),
-    form=PARTNER_FORM, number=None, manage=EDIT, view=VIEW, create=('any_app',),
+    form=PARTNER_FORM, number=None, manage=EDIT, view=VIEW, create=('any_app_edit',),
     restricted=('id_number', 'date_of_birth', 'balance_receivable', 'balance_payable', 'balance_overdue'),
     can_restricted=lambda request, obj=None: app.any(request, *EDIT),
     extra=partner_extra,
@@ -382,7 +424,7 @@ app.reg(Reg('partner_address', PartnerAddress, 'Saved address', 'Saved addresses
             cols=('partner', 'kind', 'label', 'company_name', 'contact_name', 'phone', 'city', 'emirate', 'tax_id', 'is_default_invoice', 'is_default_delivery', 'is_active'),
             form=('partner', 'kind', 'label', 'company_name', 'contact_name', 'phone', 'email', 'street', 'address', 'city', 'emirate', 'country', 'po_box', 'tax_id',
                   'is_default_invoice', 'is_default_delivery', 'is_active'),
-            manage=EDIT, view=VIEW, create=('any_app',), child_of='partner', check=address_check, saver=address_saver, deletable=True, files=False,
+            manage=EDIT, view=VIEW, create=('any_app_edit',), child_of='partner', check=address_check, saver=address_saver, deletable=True, files=False,
             search=('label', 'company_name', 'contact_name', 'address', 'city', 'partner__name'), filters=('kind', 'emirate', 'is_active'), title='label', subtitle='partner',
             help='Invoice (Bill to), delivery (Ship to) and site addresses with their contact and TRN. Documents keep a copy of the address they were issued with.'))
 app.option('partner-addresses', lambda: PartnerAddress.objects.filter(is_active=True).select_related('partner'), lambda x: f'{x.partner} – {x}',
@@ -516,7 +558,7 @@ ITEM_FORM = ('kind', 'code', 'name', 'arabic_name', 'category', 'uom', 'barcode'
 
 ireg = app.reg(Reg('item', Product, 'Item', 'Items', 'Items',
             cols=('number', 'code', 'name', 'kind', 'category', 'uom', 'sale_price', 'preferred_supplier', 'apps_text', 'is_active'),
-            form=ITEM_FORM, manage=EDIT, view=VIEW, create=('any_app',), restricted=('cost_price', 'purchase_price', 'standard_cost', 'stock_value'),
+            form=ITEM_FORM, manage=EDIT, view=VIEW, create=('any_app_edit',), restricted=('cost_price', 'purchase_price', 'standard_cost', 'stock_value'),
             readonly=_CostLock(),
             can_restricted=lambda request, obj=None: app.any(request, *EDIT),
             search=('number', 'code', 'name', 'arabic_name', 'barcode', 'manufacturer_no', 'supplier_code'),

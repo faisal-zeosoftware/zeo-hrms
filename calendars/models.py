@@ -1307,14 +1307,7 @@ class employee_leave_request(models.Model):
     def save(self, *args, **kwargs):
         # v1.22.1: requests made without the leave screen (late / early penalties) take the next number from the
         # branch's Document Numbering setup – they were saved without a number, and the second one failed
-        if not self.document_number:
-            from OrganisationManager.models import DocumentNumbering
-            branch = self.branch or getattr(self.employee, 'emp_branch_id', None)
-            self.document_number = DocumentNumbering.next_for(
-                branch, 'leave_request', taken=lambda n: employee_leave_request.objects.filter(document_number=n).exists()) or ''
-            if not self.document_number:
-                raise ValidationError(f'Set up document numbering for leave requests of branch {getattr(branch, "branch_name", "")} '
-                                      '(Settings › Document numbering).')
+        # v1.106.9: the number is taken after the checks below (clean) – a leave refused by them used up a number (gaps)
         # Calculate leave days based on start and end date
         # v1.62.6 (item 22): an approved leave's day count is frozen – it was counted again on every save, so a later weekend /
         # roster / holiday change silently changed number_of_days of a leave already taken from the balance. It is counted
@@ -1328,6 +1321,12 @@ class employee_leave_request(models.Model):
             self.number_of_days = _prev['number_of_days']
         else:
             self.number_of_days = self.calculate_leave_days()
+        # v1.106.9 (ESS check): a pending request whose dates, type or half day the employee changed kept the applied days of
+        # the first version (28–30/12 changed to 28–31/12: 4 days shown, 3 counted as waiting, 3 offered for approval)
+        if (_prev and self.status != 'approved' and getattr(self.leave_type, 'unit', 'days') != 'hours'
+                and (_prev['start_date'], _prev['end_date'], _prev['leave_type_id'], _prev['dis_half_day'])
+                != (self.start_date, self.end_date, self.leave_type_id, self.dis_half_day)):
+            self.applied_days = self.number_of_days
         # If applied_days not set, initialize with requested number_of_days
         if not self.applied_days or self.applied_days == 0:
             self.applied_days = self.number_of_days
@@ -1335,6 +1334,14 @@ class employee_leave_request(models.Model):
         if self.status == 'approved' and not self.approved_days:
             self.approved_days = self.applied_days or self.number_of_days
         self.clean()
+        if not self.document_number:
+            from OrganisationManager.models import DocumentNumbering
+            branch = self.branch or getattr(self.employee, 'emp_branch_id', None)
+            self.document_number = DocumentNumbering.next_for(
+                branch, 'leave_request', taken=lambda n: employee_leave_request.objects.filter(document_number=n).exists()) or ''
+            if not self.document_number:
+                raise ValidationError(f'Set up document numbering for leave requests of branch {getattr(branch, "branch_name", "")} '
+                                      '(Settings › Document numbering).')
         # Check if the status changed to "approved"
         previous_instance = type(self).objects.filter(pk=self.pk).first()
         status_changed_to_approved = (
@@ -1343,8 +1350,18 @@ class employee_leave_request(models.Model):
         status_changed_to_rejected = (
         previous_instance and previous_instance.status == 'approved'
         ) and self.status == 'rejected'
+        _creating = self.pk is None
         with transaction.atomic():
             super().save(*args, **kwargs)
+            if _creating:   # v1.106.9 (ESS check): applied_on (auto_now_add) is the server's UTC day – a request made at 02:41 in Dubai
+                try:        # showed the day before in My requests; the company's / user's day is kept (zeo.tz, v1.73.16)
+                    from zeo.tz import today as _zt_today
+                    _d = _zt_today()
+                    if self.applied_on != _d:
+                        type(self).objects.filter(pk=self.pk).update(applied_on=_d)
+                        self.applied_on = _d
+                except Exception:
+                    pass
             if status_changed_to_approved:
                 self.deduct_leave_balance()
             # elif status_changed_to_rejected:

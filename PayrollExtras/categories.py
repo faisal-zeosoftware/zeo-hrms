@@ -50,10 +50,17 @@ def ensure():
     if Mo is None:
         return
     have = set(Mo.objects.filter(key__in=list(SYSTEM)).values_list('key', flat=True))
+    from django.db import IntegrityError, transaction
     for k, (name, kind, order, *fl) in SYSTEM.items():
         if k not in have:
-            Mo.objects.create(key=k, name=name, name_ar=AR.get(k, ''), kind=kind, order=order, system=True, active=True,
-                              **dict(zip(FLAGS, fl)))
+            # v1.106.9 two requests on a new company (two tabs, a screen that loads two lists) made the same category at once: the
+            # second ended in "Key … is already used" (400 on a plain GET) – the one made by the other request is kept
+            try:
+                with transaction.atomic():
+                    Mo.objects.create(key=k, name=name, name_ar=AR.get(k, ''), kind=kind, order=order, system=True, active=True,
+                                      **dict(zip(FLAGS, fl)))
+            except IntegrityError:
+                pass
 
 
 _ROWS = {}   # v1.105.2 schema → (time, rows): a report of 7,000 employees read the categories twice per employee

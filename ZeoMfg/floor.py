@@ -18,7 +18,7 @@
 import random
 from collections import defaultdict
 from datetime import datetime as DT, time as TM, timedelta
-from decimal import ROUND_CEILING, Decimal
+from decimal import ROUND_CEILING, Decimal, InvalidOperation
 
 from django.contrib.auth.hashers import check_password, make_password
 from django.core import signing
@@ -139,8 +139,12 @@ def split(o, qtys, user=None):
     """an order not started yet into several: the quantities given are new orders, the order keeps what is left"""
     must(o.status in ('draft', 'released'), 'Only a draft or released order is split.')
     must(_untouched(o), 'Nothing must be issued, reported or made on the order to split it.')
-    qs = [Decimal(str(x)) for x in qtys if str(x).strip() not in ('', '0')]
-    must(qs and all(x > 0 for x in qs), 'Enter the quantities of the new orders (e.g. 40, 30).', 'qtys')
+    try:   # v1.106.9 a quantity that is not a number ("ten", "4O") was a server error – now the message below
+        toks = [t for x in qtys for t in str(x).replace(',', ' ').split()]   # v1.106.10 commas or spaces between the quantities
+        qs = [Decimal(t) for t in toks if t not in ('', '0')]
+    except (ArithmeticError, ValueError):
+        qs = []
+    must(qs and all(x.is_finite() and x > 0 for x in qs), 'Enter the quantities of the new orders as numbers (e.g. 40, 30).', 'qtys')
     must(sum(qs, D0) < Decimal(o.qty), f'The new orders take less than the {n(o.qty)} of the order.', 'qtys')
     was = o.status
     made = []
@@ -278,6 +282,9 @@ def holidays(a, b):
     return out
 
 
+_holidays = holidays
+
+
 def off_periods(wc, a, b, with_holidays=True):
     """[(start, end)] the work centre is closed between two moments"""
     out = [(x.start, x.end) for x in WorkCentreTimeOff.objects.filter(work_centre=wc, start__lt=b, end__gt=a)]
@@ -310,14 +317,49 @@ def trim_window(wc, w, with_holidays=True):
     return max(parts, key=lambda p: p[1] - p[0])
 
 
+def _cut(w, offs):
+    """the longest free part of a working window w after the closed periods offs (None: closed all day)"""
+    parts = [w]
+    for s, e in offs:
+        if e <= w[0] or s >= w[1]:
+            continue
+        nxt = []
+        for a, b in parts:
+            if e <= a or s >= b:
+                nxt.append((a, b))
+                continue
+            if s > a:
+                nxt.append((a, s))
+            if e < b:
+                nxt.append((e, b))
+        parts = nxt
+    parts = [p for p in parts if p[1] > p[0]]
+    if not parts:
+        return None
+    return max(parts, key=lambda p: p[1] - p[0])
+
+
 def off_hours(wc, d1, d2, holidays=True):
-    """working hours lost to time off (and the public holidays) between two dates"""
+    """working hours lost to time off (and the public holidays) between two dates.
+    v1.106.9: the time off and the holidays are read once for the period (they were read, with the settings, for every day: the
+    Work centre calendar and Capacity planning reports took 10–22 s over six months) – the same result as trim_window day by day"""
     lost = D0
+    if d2 < d1:
+        return lost
+    a = timezone.make_aware(DT.combine(d1, TM.min))
+    b = timezone.make_aware(DT.combine(d2 + timedelta(days=2), TM.min))   # a 3-shift day runs into the next one
+    offs = [(x.start, x.end) for x in WorkCentreTimeOff.objects.filter(work_centre=wc, start__lt=b, end__gt=a)]
+    if wc.use_holidays and holidays:
+        for d in _holidays(d1, d2 + timedelta(days=1)):
+            s = timezone.make_aware(DT.combine(d, TM.min))
+            offs.append((s, s + timedelta(days=1)))
+    offs.sort()
+    st = S.settings()
     d = d1
     while d <= d2:
-        w = S._work_window_raw(wc, d)
+        w = S._work_window_raw(wc, d, st)
         if w is not None:
-            t = trim_window(wc, w, holidays)
+            t = _cut(w, offs)
             full = Decimal((w[1] - w[0]).total_seconds()) / 3600
             free = Decimal((t[1] - t[0]).total_seconds()) / 3600 if t else D0
             lost += full - free
@@ -889,6 +931,9 @@ def from_production(o, user=None):
         mins = Decimal(op.planned_min) - Decimal(op.actual_min)
         if r is None or mins <= 0 or PlanSlot.objects.filter(order=o, role=r, note__startswith=f'{op.seq} ').exists():
             continue
+        # v1.106.11 an operation of hundreds of millions of minutes (a mistyped quantity) overflowed the shift's hours: a clear message
+        S.must(mins / 60 < Decimal('1000000'), f'Operation {op.seq} {op.name} needs {r2(mins / 60):,} hours – check the quantity of {o.number} '
+               f'and the minutes of the operation before planning people.', 'quantity')
         s = op.sched_start or t
         e = op.sched_end or (s + timedelta(minutes=float(mins)))
         made.append(PlanSlot.objects.create(role=r, start=s, end=e, hours=r2(mins / 60), source='production', order=o, project=o.project,

@@ -16,6 +16,7 @@ import time
 from datetime import timedelta
 
 from django.db import connection, transaction
+from django.db.models import Q
 from django.utils import timezone
 
 from . import specs as SP
@@ -23,8 +24,11 @@ from .connectors import ConnectorError, of, supported
 
 log = logging.getLogger(__name__)
 BACKOFF = [60, 300, 1800, 7200, 21600]
-FINAL = ('paid', 'cancelled', 'done', 'won', 'lost')
+FINAL = ('paid', 'cancelled', 'done', 'won', 'lost',
+         'einvoice_accepted', 'einvoice_delivered', 'einvoice_rejected', 'einvoice_failed', 'einvoice_excluded')   # v1.106.9 UAE e-invoicing (Adept ASP)
 LIVE = ('queued', 'sending', 'sent', 'failed', 'stopped')
+SENDING_STALE = 15   # v1.106.9 minutes after which a send counts as interrupted
+QUEUED_STALE = 2     # v1.106.9 minutes after which a queued document is sent by the outbox job
 _local = threading.local()
 _rules = {}   # schema → (until, {doc: [(rule id, trigger, branches)]})
 
@@ -159,10 +163,15 @@ def send(lid):
     from .models import Connection, Link
     with transaction.atomic():
         link = Link.objects.select_for_update(of=('self',)).select_related('connection', 'rule').filter(pk=lid).first()
-        if link is None or link.state not in ('queued', 'failed', 'stopped') or link.direction != 'out':
+        if link is None or link.direction != 'out':
             return link
-        link.state = 'sending'
-        link.save(update_fields=['state'])
+        stale = link.state == 'sending' and link.next_try is not None and link.next_try <= timezone.now()
+        if link.state not in ('queued', 'failed', 'stopped') and not stale:
+            return link
+        # v1.106.9 'sending' carries the time after which it counts as interrupted (the server restarted or the worker was stopped
+        # while it was sent): the outbox job then sends it again. Before, such a document stayed "Sending" for ever, still blocked.
+        link.state, link.next_try = 'sending', timezone.now() + timedelta(minutes=SENDING_STALE)
+        link.save(update_fields=['state', 'next_try'])
     spec, obj = obj_of(link)
     conn = link.connection
     try:
@@ -246,7 +255,10 @@ def poll(now=None):
     from .models import Connection, Link
     now = now or timezone.now()
     out = {'sent': 0, 'failed': 0, 'status': 0}
-    for lid in Link.objects.filter(direction='out', state='failed', next_try__lte=now).values_list('pk', flat=True)[:200]:
+    # v1.106.9 also the documents whose send never ran (queued, the process ended before it) or was interrupted (sending too long)
+    due = (Q(state='failed', next_try__lte=now) | Q(state='sending', next_try__lte=now)
+           | Q(state='queued', next_try__isnull=True, created_at__lte=now - timedelta(minutes=QUEUED_STALE)))
+    for lid in Link.objects.filter(due, direction='out').order_by('pk').values_list('pk', flat=True)[:200]:
         r = send(lid)
         out['sent' if r and r.state == 'sent' else 'failed'] += 1
     for c in Connection.objects.filter(active=True, poll_minutes__gt=0):
@@ -357,8 +369,7 @@ def backfill(rule, since=None, user=None, limit=500):
     qs = m.objects.all()
     if spec.status and rule.trigger != SP.ANY:
         qs = qs.filter(**{spec.status: rule.trigger})
-    for k, v in spec.where.items():
-        qs = qs.filter(**({f'{k}__in': v} if isinstance(v, (list, tuple, set)) else {k: v}))
+    qs = spec.db_filter(qs)   # v1.106.9 (a callable test of `where` ended in a server error)
     if since and spec.date:
         f = spec.date.split('.')[0]
         try:
@@ -368,6 +379,8 @@ def backfill(rule, since=None, user=None, limit=500):
             pass
     n = 0
     for obj in qs.order_by('pk')[:limit]:
+        if not spec.matches(obj):   # v1.106.9 the record tests that have no database form
+            continue
         if rule.branches and spec.branch_id(obj) not in [int(b) for b in rule.branches]:
             continue
         before = _count(rule, spec, obj)

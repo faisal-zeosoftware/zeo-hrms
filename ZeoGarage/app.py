@@ -25,7 +25,7 @@ app = App(
     links=(('ZeoInventory', 'Inventory', 'Parts are issued to the job and returned from the parts store; the cost goes on the job.'),
            ('ZeoPurchase', 'Purchase', 'Parts that are not in the store become a purchase request.'),
            ('ZeoLedger', 'Accounting', 'The tax invoices of the customer and of the insurer are made in Accounting; delivery checks the balance.'),
-           ('ZeoSales', 'Sales', 'v1.93.0: the invoices are made where Sales › "Invoices are made in" says (also a ZEO tax invoice without Accounting); '
+           ('ZeoSales', 'Sales', 'The invoices are made where Sales › "Invoices are made in" says (also a ZEO tax invoice without Accounting); '
                                  'Sales › credit control checks the customer\'s credit before the invoice.'),
            ('ZeoCRM', 'CRM', 'Customers and fleet companies are the shared business partners of CRM and Sales.')),
     page=PAGE,

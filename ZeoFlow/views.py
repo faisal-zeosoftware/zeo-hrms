@@ -72,6 +72,32 @@ def can_view(request, code='view_workflow'):
     return bool(c and (c.admin or code in c.codes or code.replace('view_', 'change_') in c.codes))
 
 
+def _may_submit(request, obj):
+    """v1.106.9 (M7): who may send a record for approval – an administrator, the record's owner / its employee / its creator, or a
+    user with the right to change that kind of record. Any member could submit any record of the company before."""
+    from . import engine as E
+    c = _ctx(request)
+    if c is None:
+        return False
+    if c.admin:
+        return True
+    u = request.user
+    try:
+        if E._owner_user(obj) == u:
+            return True
+        emp = E._employee_of(obj)
+        if emp is not None and getattr(emp, 'users_id', None) == u.pk:
+            return True
+        for name in ('created_by', 'submitted_by', 'requested_by'):
+            if getattr(obj, name + '_id', None) == u.pk:
+                return True
+        if getattr(obj, 'owner_id', None) == u.pk:
+            return True
+    except Exception:
+        pass
+    return f'change_{obj._meta.model_name}' in (c.codes or ())
+
+
 def audit(request, kind, obj_id, act, detail=None):
     try:
         FlowAudit.objects.create(kind=kind, object_id=str(obj_id), action=act, user=request.user, detail=detail or {})
@@ -533,6 +559,8 @@ class ApprovalViewSet(viewsets.ReadOnlyModelViewSet):
         obj = model._default_manager.filter(pk=request.data.get('id')).first() if model else None
         if obj is None:
             return bad('Record not found.')
+        if not _may_submit(request, obj):   # v1.106.9 (M7)
+            return bad('You can submit only your own records, or records you may change.', 403)
         try:
             req = AP.submit(request.data.get('flow'), obj, user=request.user, note=request.data.get('note') or '')
         except AP.Refused as e:
@@ -591,8 +619,18 @@ class ApprovalViewSet(viewsets.ReadOnlyModelViewSet):
     @action(detail=False, methods=['get'])
     def record(self, request):
         """The approval requests of one record (for the record page)."""
-        qs = ApprovalRequest.objects.filter(model=request.GET.get('model', ''), object_id=str(request.GET.get('id', '')))
+        qs = _visible_approvals(request, ApprovalRequest.objects.filter(model=request.GET.get('model', ''), object_id=str(request.GET.get('id', ''))))
         return Response(ApprovalRequestSerializer(qs[:20], many=True, context={'user': request.user}).data)
+
+
+def _visible_approvals(request, qs):
+    """v1.106.11: the approval requests of a record the user may see – the same rule as Approvals › All: whoever may view
+    approval flows sees all; others only the requests they submitted, approve (also delegated or escalated to them) or decided.
+    The record panel and the record list showed every request of any record to every member (note, comments, amounts)."""
+    if can_view(request, 'view_approvalflow'):
+        return qs
+    u = request.user
+    return qs.filter(Q(submitted_by=u) | Q(steps__approver=u) | Q(steps__delegate=u) | Q(steps__escalated_to=u)).distinct()
 
 
 class RecordFlowView(APIView):
@@ -608,7 +646,8 @@ class RecordFlowView(APIView):
         if not model:
             return Response({'model': '', 'approvals': [], 'flows': [], 'rules': [], 'runs': []})
         ctx = {'user': request.user}
-        approvals = ApprovalRequestSerializer(ApprovalRequest.objects.filter(model__iexact=model, object_id=pk).order_by('-pk')[:10], many=True, context=ctx).data if pk else []
+        approvals = ApprovalRequestSerializer(_visible_approvals(request, ApprovalRequest.objects.filter(model__iexact=model, object_id=pk)).order_by('-pk')[:10],
+                                              many=True, context=ctx).data if pk else []   # v1.106.11: only the requests the user may see
         open_ = [a for a in approvals if a.get('status') in ('pending', 'changes')]
         flows = list(ApprovalFlow.objects.filter(model__iexact=model, active=True).order_by('name').values('id', 'name', 'description')) if not open_ else []
         rules = list(Workflow.objects.filter(model__iexact=model, state='active').order_by('name').values('id', 'name', 'trigger'))
@@ -616,7 +655,14 @@ class RecordFlowView(APIView):
         if pk and can_view(request):
             runs = [{'id': r.pk, 'workflow': r.workflow.name, 'status': r.status, 'started_at': r.started_at, 'error': r.error[:200], 'trigger': r.trigger}
                     for r in WorkflowRun.objects.filter(model__iexact=model, object_id=pk).select_related('workflow').order_by('-pk')[:10]]
-        return Response({'model': model, 'approvals': approvals, 'flows': flows, 'rules': rules, 'runs': runs,
+        scripts = []
+        if pk:   # v1.106.9 ZEO Developer: script buttons on this record type ("A button on a record of an app")
+            try:
+                from ZeoDeveloper.views import app_buttons
+                scripts = app_buttons(model, pk, request.user)
+            except Exception:   # noqa: BLE001
+                scripts = []
+        return Response({'model': model, 'approvals': approvals, 'flows': flows, 'rules': rules, 'runs': runs, 'scripts': scripts,
                          'can_manage': can_view(request, 'view_approvalflow') or can_view(request)})
 
 

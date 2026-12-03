@@ -96,6 +96,21 @@ class EmployeeSalaryStructureSerializer(serializers.ModelSerializer):
     def get_emp_name(self, obj):
         return f"{obj.employee.emp_first_name} {obj.employee.emp_last_name}"
 
+    def validate(self, attrs):
+        # v1.106.9 (bulk test gaps 9 and 27): a component of another branch (each branch has its own "Basic", listed 3 times) and a fixed
+        # amount left empty were both saved – an Abu Dhabi employee got Dubai's Basic, and a Basic of 0.00
+        emp = attrs.get('employee') or getattr(self.instance, 'employee', None)
+        comp = attrs.get('component') or getattr(self.instance, 'component', None)
+        if emp is not None and comp is not None and comp.branch_id and emp.emp_branch_id_id and comp.branch_id != emp.emp_branch_id_id:
+            mine = SalaryComponent.objects.filter(branch_id=emp.emp_branch_id_id, name=comp.name).first()
+            raise serializers.ValidationError({'component': f'{comp.name} of {comp.branch} is for that branch – {emp} works in {emp.emp_branch_id}.'
+                                               + (f' Choose {comp.name} of {emp.emp_branch_id}.' if mine else '')})
+        if comp is not None and getattr(comp, 'component_value_type', 'fixed') == 'fixed' and not self.instance:   # a new line
+            amt = attrs.get('amount')
+            if amt is None or Decimal(str(amt)) <= 0:
+                raise serializers.ValidationError({'amount': f'Enter the amount of {comp.name}.'})
+        return attrs
+
     def to_representation(self, instance):
         rep = super().to_representation(instance)
         # Replace employee ID with employee code in output

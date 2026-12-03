@@ -541,7 +541,7 @@ class NineBoxView(_APIView):
         qs = emp_master.objects.filter(is_active=True).select_related('emp_dept_id', 'emp_branch_id', 'emp_desgntn_id')
         if hr:
             if c.branches is not None:
-                qs = qs.filter(emp_branch_id__in=c.branches)
+                qs = _in_locs(qs.filter(emp_branch_id__in=c.branches))   # v1.106.9 and the user's locations
         else:
             qs = qs.filter(emp_reporting_manager=request.user)
         can_hr = bool(c.admin or 'change_goalsheet' in c.codes)
@@ -593,3 +593,6 @@ class NineBoxView(_APIView):
         tp.potential, tp.note, tp.set_by, tp.set_on = pot, note, request.user, _zt_today()
         tp.save()
         return self.get(request)
+
+
+from AccessControl.access import in_my_locations as _in_locs   # v1.106.9 location-level restriction on the branch-filtered employee lists

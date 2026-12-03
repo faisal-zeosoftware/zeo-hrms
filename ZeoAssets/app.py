@@ -919,7 +919,7 @@ R(Reg('location', Location, 'Location', 'Locations', 'Setup', cols=('code', 'nam
 
 
 def cat_saver(o, request, creating, old):
-    if o.capitalise and not (o.gl_asset and o.gl_accumulated and o.gl_expense):   # v1.105.6 the standard chart's accounts when left empty
+    if o.capitalise and not (o.gl_asset and o.gl_accumulated and o.gl_expense and o.gl_disposal):   # v1.105.6 the standard chart's accounts when left empty (v1.106.9 + disposal)
         SV.fill_category_accounts([o]) if o.pk else None
         if not o.pk:
             a, acc, exp = SV.account_for(o.code)
@@ -930,6 +930,7 @@ def cat_saver(o, request, creating, old):
             o.gl_asset = o.gl_asset or (a if a in codes else '')
             o.gl_accumulated = o.gl_accumulated or (acc if acc in codes else '')
             o.gl_expense = o.gl_expense or (exp if exp in codes else '')
+            o.gl_disposal = o.gl_disposal or SV._disposal_code()   # v1.106.9 gap 11
     o.save()
     with SV.hr_errors():
         SV.ensure_hr_type(o)
@@ -974,7 +975,10 @@ def dashboard(request):
     t = today()
     overdue = live.filter(status='assigned', due_back__lt=t)
     by_status = dict(live.values_list('status').annotate(n=Count('id')))
-    cats = live.values('category__name').annotate(n=Count('id')).order_by('-n')[:8]
+    cats_all = list(live.values('category__name').annotate(n=Count('id')).order_by('-n'))
+    cats = cats_all[:8]
+    if len(cats_all) > 8:   # v1.106.9 (test 11, F13) the bar adds up to the assets: the smaller categories under "Other"
+        cats = cats + [{'category__name': 'Other', 'n': sum(x['n'] for x in cats_all[8:])}]
     fin = app.is_admin(request) or app.any(request, *FIN)
     out_cards = [{'label': 'Assets', 'value': live.count(), 'link': 'r/asset'},
                  {'label': 'Checked out', 'value': by_status.get('assigned', 0), 'link': 'r/asset?status=assigned'},
@@ -983,8 +987,26 @@ def dashboard(request):
                  {'label': 'Lost / stolen', 'value': by_status.get('lost', 0), 'tone': 'bad' if by_status.get('lost') else '', 'link': 'r/asset?status=lost'},
                  {'label': 'Counts in progress', 'value': in_branches(Audit.objects.all(), request).filter(status__in=('counting', 'review')).count(), 'link': 'r/audit?open=1'}]
     if fin:
-        nbv = live.aggregate(c=Sum('purchase_cost'), b=Sum('book_value'))
-        out_cards.append({'label': f'Net book value ({cur()})', 'value': f'{float(nbv["b"] or 0):,.0f}', 'hint': f'cost {float(nbv["c"] or 0):,.0f}'})
+        # v1.106.9 (test 11, F8): the same figures as the fixed-asset schedule (capitalised categories; cost after revaluations and
+        # impairments, accumulated depreciation of the posted runs) – before, the stored book value of every card, which disagreed with it
+        try:
+            from AssetPlus.reports import _events
+            disp = {}
+            try:
+                disp = dict(djapps.get_model('AssetPlus', 'AssetDisposal').objects.filter(status='approved').values_list('asset_id', 'disposal_date'))
+            except LookupError:
+                pass
+            cost = acc = Decimal(0)
+            for c in cards.exclude(status='cwip').filter(category__capitalise=True).select_related('category'):
+                ev = [e for e in _events(c, disp) if e[0] <= t]
+                cost += sum((e[2] + e[3] for e in ev), Decimal(0))
+                acc += sum((e[4] for e in ev), Decimal(0))
+            nb, nc = float(cost - acc), float(cost)
+        except Exception:   # noqa: BLE001
+            nbv = live.aggregate(c=Sum('purchase_cost'), b=Sum('book_value'))
+            nb, nc = float(nbv['b'] or 0), float(nbv['c'] or 0)
+        out_cards.append({'label': f'Net book value ({cur()})', 'value': f'{nb:,.0f}', 'hint': f'cost {nc:,.0f}',
+                          'link': f'/main-sidebar/report-options/r/ast-schedule?from={t.replace(month=1, day=1)}&to={t}'})
         out_cards.append({'label': 'Under construction', 'value': by_status.get('cwip', 0), 'link': 'r/asset?status=cwip'})
     reqs = requests_pending()
     lists = [{'title': 'Overdue returns', 'kind': 'asset', 'rows': [{'id': c.pk, 'title': f'{c.code} {c.name}', 'sub': c.holder, 'badge': d(c.due_back)}

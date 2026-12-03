@@ -6,7 +6,7 @@ with the workbook's Index sheet is uploaded and checked with the workbook's own 
 in the chat and sent with the same API as Self service › My leave.
 """
 import re
-from datetime import date
+from datetime import date, datetime
 
 from Translations.i18n import tr
 
@@ -34,6 +34,12 @@ def letter(request, c, conv, cq, question, lang):
         return {'text': tr('Which letter do you need? {0}', ', '.join(tr(v, lang=lang) for k, v in LETTER_TYPES if k not in ('increment', 'general')), lang=lang),
                 'links': [{'label': tr('My letters', lang=lang), 'url': MS + 'self-service/letters'}], 'intent': 'letter'}
     emp = S.find_employee(c, question) if S.is_hr(c) else None
+    other = S.named_other(c, question, cq) if emp is None else ''
+    if other:   # v1.106.9 (Ask ZEO check): a letter "for ADW8-001" (not found / not in the user's branches) became the user's OWN letter request
+        if S.is_hr(c):
+            return {'text': tr('I did not find {0} among the employees you may see. Give the employee code or the full name.', other, lang=lang), 'intent': 'letter'}
+        return {'text': tr('I can request letters for you only. For a colleague\'s letter, ask HR.', lang=lang), 'intent': 'letter',
+                'links': [{'label': tr('My letters', lang=lang), 'url': MS + 'self-service/letters'}]}
     llang = 'ar' if lang == 'ar' or re.search(r'\barabic\b', cq) else 'en'
     if emp is not None and (c.emp is None or emp.pk != c.emp.pk):
         try:
@@ -45,6 +51,8 @@ def letter(request, c, conv, cq, question, lang):
                 'cards': [{'type': 'letter', 'title': d.get('title'), 'body': d.get('body'), 'lang': llang}],
                 'links': [{'label': tr('HR letters', lang=lang), 'url': MS + 'self-service/hr-letters'}], 'intent': 'letter'}
     if c.emp is None:
+        if not S.is_hr(c):   # v1.106.9 a staff login without an employee record (not HR) – naming somebody would not help
+            return {'text': tr('Your login is not linked to an employee, so you cannot ask for a letter.', lang=lang), 'intent': 'letter'}
         return {'text': tr('Name the employee (name or code) for the letter, e.g. "Salary certificate for E0002".', lang=lang), 'intent': 'letter'}
     needs = {'salary_transfer': 'bank_name', 'bank_account': 'bank_name', 'noc_travel': 'destination'}
     body = {'letter_type': t, 'language': llang, 'purpose': '', 'addressee': ''}
@@ -160,7 +168,7 @@ def leave_form(request, c, lang):
                 {'key': 'leave_type', 'label': tr('Leave type', lang=lang), 'type': 'select', 'options': types, 'required': True},
                 {'key': 'start_date', 'label': tr('First day', lang=lang), 'type': 'date', 'required': True},
                 {'key': 'end_date', 'label': tr('Last day', lang=lang), 'type': 'date', 'required': True},
-                {'key': 'reason', 'label': tr('Reason', lang=lang), 'type': 'text', 'required': False, 'max': 500},
+                {'key': 'reason', 'label': tr('Reason', lang=lang), 'type': 'text', 'required': True, 'max': 500},   # v1.106.9 the leave screen needs it
                 {'key': 'document', 'label': tr('Supporting document', lang=lang), 'type': 'file', 'required': False}]}],
             'links': [{'label': tr('My leave', lang=lang), 'url': MS + 'self-service/leave'}], 'intent': 'form'}
 
@@ -185,16 +193,24 @@ def submit_form(request, c, conv, form, values, lang):
     lt = values.get('leave_type')
     if not str(lt or '').isdigit():
         err['leave_type'] = tr('Choose the leave type.', lang=lang)
+    else:   # v1.106.9 (Ask ZEO check): only a leave type of the form (the employee's own) – an unknown id failed only at Confirm, in technical words
+        form = leave_form(request, c, lang)
+        allowed = {o['value'] for f in ((form.get('cards') or [{}])[0].get('fields') or []) if f['key'] == 'leave_type' for o in f.get('options') or []}
+        if form.get('cards') and int(lt) not in allowed:
+            err['leave_type'] = tr('Choose one of your leave types.', lang=lang)
     ds = {}
     for k in ('start_date', 'end_date'):
-        try:
-            ds[k] = date.fromisoformat(str(values.get(k) or ''))
+        v = str(values.get(k) or '').strip()
+        try:   # the date field gives yyyy-mm-dd; a typed dd/mm/yyyy is read too
+            ds[k] = date.fromisoformat(v) if re.fullmatch(r'\d{4}-\d{2}-\d{2}', v) else datetime.strptime(v, '%d/%m/%Y').date()
         except ValueError:
             err[k] = tr('Give the date as dd/mm/yyyy.', lang=lang)
-    if not err and ds['end_date'] < ds['start_date']:
+    if 'start_date' not in err and 'end_date' not in err and ds['end_date'] < ds['start_date']:
         err['end_date'] = tr('The last day cannot be before the first day.', lang=lang)
-    reason = str(values.get('reason') or '')
-    if len(reason) > 500:
+    reason = str(values.get('reason') or '').strip()
+    if not reason:
+        err['reason'] = tr('Give the reason for the leave.', lang=lang)
+    elif len(reason) > 500:
         err['reason'] = tr('At most 500 characters.', lang=lang)
     doc = values.get('document')
     from .models import Upload
@@ -206,7 +222,7 @@ def submit_form(request, c, conv, form, values, lang):
     if 'leave_type' not in err and int(lt) in _doc_types(c.emp) and up is None:
         err['document'] = tr('This leave type needs a supporting document – attach it.', lang=lang)
     if err:
-        e = changes.Refused('; '.join(err.values()))
+        e = changes.Refused(' '.join(dict.fromkeys(err.values())))   # v1.106.10 check: each message once
         e.fields = err
         raise e
     body = {'employee': c.emp.pk, 'leave_type': int(lt), 'start_date': ds['start_date'].isoformat(), 'end_date': ds['end_date'].isoformat(),

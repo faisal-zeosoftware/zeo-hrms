@@ -155,6 +155,14 @@ def a_generate_units(o, request, f):
     if f2 < f1 or per < 1 or per > 60 or (f2 - f1) > 150:
         raise AppError('Check the floors and the units per floor.', 'per_floor')
     pattern = f.s('pattern') or '{floor}{nn}'
+    # v1.106.9 (sweep) a long pattern or floor name ended in "A text is longer than its field allows" – say which and how long
+    mx = Unit._meta.get_field('unit_no').max_length or 20
+    longest = pattern.replace('{floor}', str(f2)).replace('{nn}', f'{per:02d}').replace('{n}', str(per)).replace('{floor2}', f'{f2:02d}')
+    if len(longest) > mx:
+        raise AppError(f'The numbering pattern makes unit numbers like "{longest[:40]}" – at most {mx} characters.', 'pattern')
+    fmx = Floor._meta.get_field('name').max_length or 60
+    if len(f.s('floor_name').replace('{floor}', str(f2))) > fmx:
+        raise AppError(f'The floor name is longer than {fmx} characters.', 'floor_name')
     ut = f.i('unit_type')
     made, skipped = 0, 0
     for fl in range(f1, f2 + 1):

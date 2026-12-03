@@ -483,6 +483,7 @@ def schedule_material_aware(user=None):
     t0 = timezone.make_aware(DT.combine(S.today(), TM(hour=min(23, st.day_start or 8))))
     free, late, waiting = {}, [], []
     k = 0
+    cache = S.WindowCache()   # v1.106.11 the calendars read once, not for every day of every operation
     for o in ProductionOrder.objects.filter(status__in=('released', 'in_progress')).order_by('due_date', 'number'):
         ready = material_ready(o)
         if ready is None:
@@ -503,7 +504,7 @@ def schedule_material_aware(user=None):
             best = None
             for wc in [x for x in (op.work_centre, op.alt_work_centre) if x is not None]:
                 a = max(earliest, free.get(wc.pk, t0))
-                s, e = S._place(wc, a, mins) if mins > 0 else (a, a)
+                s, e = S._place(wc, a, mins, cache) if mins > 0 else (a, a)
                 if best is None or e < best[2]:
                     best = (wc, s, e)
             wc, s, e = best

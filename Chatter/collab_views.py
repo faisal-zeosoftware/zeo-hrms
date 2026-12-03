@@ -88,7 +88,9 @@ def _approvals(user):
     except Exception:
         return []
     out = []
-    qs = ApprovalStep.objects.filter(Q(approver=user) | Q(delegate=user), status='pending', request__status='pending').select_related('request')[:200]
+    # v1.106.9 (H5): also the steps escalated to the user (he may decide them; they were missing from his Inbox)
+    qs = ApprovalStep.objects.filter(Q(approver=user) | Q(delegate=user) | Q(escalated_to=user), status='pending',
+                                     request__status='pending').select_related('request')[:200]
     pages = {}
     for s in qs:
         r = s.request
@@ -136,6 +138,25 @@ def _hr_approvals(user, request=None):
     return out
 
 
+def _erp_approvals(user, request=None):
+    """v1.106.9 (M2): purchase / sales orders, journal entries, write-offs and credit approvals waiting for the user – they were
+    listed only in the Group inbox, so a company outside a group never saw them in its Inbox."""
+    try:
+        from ZeoGroup.alerts import erp_waiting
+        rows = erp_waiting(user)
+    except Exception:
+        return []
+    out = []
+    for a in rows:
+        d = a.get('date')
+        at = timezone.make_aware(datetime.datetime.combine(d, datetime.time(8, 0))) if isinstance(d, datetime.date) and not isinstance(d, datetime.datetime) else (d or None)
+        out.append({'key': f'e{a.get("module")}{a.get("document_number")}', 'id': a.get('document_number'), 'source': 'approval', 'kind': 'approval',
+                    'kind_label': 'Approval', 'app': a.get('module_label') or 'ERP', 'title': f'Approve {(a.get("module_label") or "").lower()} {a.get("document_number") or ""}'.strip(),
+                    'body': a.get('summary') or '', 'from': '', 'record': a.get('document_number') or '', 'page': a.get('route') or '',
+                    'model': a.get('module'), 'object_id': str(a.get('document_number') or ''), 'at': at, 'unread': True, 'done': False})
+    return out
+
+
 def _activities(user):
     out = []
     today = _zt_today()
@@ -163,7 +184,7 @@ class InboxView(APIView):
         items = InboxItem.objects.filter(user=u)
         if q.get('done') != '1':
             items = items.filter(done=False)
-        rows = [_item(i) for i in items[:500]] + _activities(u) + _approvals(u) + _hr_approvals(u, request)   # v1.73.19 (item 6)
+        rows = [_item(i) for i in items[:500]] + _activities(u) + _approvals(u) + _hr_approvals(u, request) + _erp_approvals(u, request)   # v1.73.19 (item 6); v1.106.9
         apps = sorted({r['app'] for r in rows})
         if q.get('app'):
             rows = [r for r in rows if r['app'] == q['app']]

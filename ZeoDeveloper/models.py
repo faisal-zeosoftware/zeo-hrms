@@ -14,6 +14,7 @@ TRIGGERS = (
     ('monthly', 'Every month'),
     ('app_create', 'When a record of an app is created'),   # all apps: CRM leads, Projects tickets, HSE incidents …
     ('app_update', 'When a record of an app is changed'),
+    ('app_button', 'A button on a record of an app'),   # v1.106.9 shown on the record's page (Workflow strip of the record panel)
 )
 
 
@@ -56,9 +57,10 @@ class Script(models.Model):
     name = models.CharField(max_length=120)
     description = models.CharField(max_length=300, blank=True, default='')
     module_key = models.CharField(max_length=40, blank=True, default='', db_index=True, help_text='custom module the script belongs to (empty = company)')
-    model_key = models.CharField(max_length=80, blank=True, default='', db_index=True, help_text='app_create / app_update: the record type, e.g. ZeoCRM.lead')
+    model_key = models.CharField(max_length=80, blank=True, default='', db_index=True, help_text='app_create / app_update / app_button: the record type, e.g. ZeoCRM.lead')
     trigger = models.CharField(max_length=12, choices=TRIGGERS, default='manual')
-    move_key = models.CharField(max_length=40, blank=True, default='', help_text='trigger "move": only this move (empty = every move)')
+    move_key = models.CharField(max_length=40, blank=True, default='', help_text='trigger "move": only this move (empty = every move); '
+                                'v1.106.9 trigger "app_update": only when this field changes (empty = every change)')
     button_label = models.CharField(max_length=40, blank=True, default='')
     day_of_month = models.PositiveSmallIntegerField(default=1, help_text='monthly scripts: the day they run')
     hour = models.PositiveSmallIntegerField(default=2, help_text='daily / monthly scripts: the hour (company time) they run')

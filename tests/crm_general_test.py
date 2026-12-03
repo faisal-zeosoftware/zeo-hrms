@@ -89,6 +89,11 @@ def run():
     p = Product.objects.create(code='RACK42', name='42U rack – colocation', sale_price=3500, uom=uom) if not Product.objects.filter(code='RACK42').exists() else Product.objects.get(code='RACK42')
 
     # ---------------------------------------------------------------- enquiry
+    # 1.106.8: a new company starts without approvals (1.88.0) – this test switches "Enquiries need approval" on itself
+    _s = app.settings()
+    if not _s.enquiry_approval:
+        _s.enquiry_approval = True
+        _s.save(update_fields=['enquiry_approval'])
     r = post('enquiry', {'title': 'Colocation 10 racks', 'account': acc.pk, 'contact': c.pk, 'classification': 'service', 'industry': 'data_center',
                          'items': [{'product': p.pk, 'description': '42U rack', 'qty': 10, 'uom': 'Rack'}], 'requirement': '10 racks, 2N power',
                          'estimated_value': 420000, 'technical_owner': emp.pk, 'site_visit': True, 'x_dc_racks': 10, 'x_dc_power_kw': 60})

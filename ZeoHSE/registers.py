@@ -103,6 +103,10 @@ class Reg:
         self.kind, self.model, self.label, self.plural, self.group = kind, model, label, plural, group
         self.cols, self.form, self.number, self.manage, self.view, self.create, self.own = cols, form, number, manage, view, create, own
         self.public, self.restricted, self.private, self.search, self.filters = public, restricted, private, search, filters
+        # v1.106.9 (sweep) the default search names only the fields the record has: a Management review has no title – searching its
+        # list gave a server error
+        _own = {f.name for f in model._meta.get_fields()}
+        self.search = tuple(x for x in self.search if x.split('__')[0] in _own)
         self.edit_when, self.locked, self.actions, self.children, self.extra = edit_when, locked, list(actions), children, extra
         self.saver, self.check, self.source, self.child_of, self.widgets = saver, check, source, child_of, widgets or {}
         self.title, self.subtitle, self.help, self.defaults, self.files = title, subtitle, help, defaults, files

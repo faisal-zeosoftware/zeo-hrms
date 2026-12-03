@@ -64,7 +64,7 @@ class PunchMapView(APIView):
         Emp = M('EmpManagement', 'emp_master')
         eq = Emp.objects.all()
         if branches is not None:
-            eq = eq.filter(emp_branch_id__in=branches)
+            eq = _in_locs(eq.filter(emp_branch_id__in=branches))   # v1.106.9 and the user's locations
         if q.get('employee'):
             if not str(q.get('employee')).isdigit():
                 return Response({'detail': tr('Unknown employee.')}, status=400)
@@ -110,3 +110,6 @@ class PunchMapView(APIView):
             g['employees'] = len(g.pop('_emps'))
             g.pop('_bids')
         return Response({'date': day.isoformat(), 'fences': fences, 'punches': out, 'summary': summary})
+
+
+from AccessControl.access import in_my_locations as _in_locs   # v1.106.9 location-level restriction on the branch-filtered employee lists

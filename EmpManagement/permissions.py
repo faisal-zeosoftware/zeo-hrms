@@ -429,6 +429,12 @@ class NotificationPermission(permissions.BasePermission):
         if user_permissions.is_superuser:
             return True
 
+        # v1.106.9 (bulk test gap 41): reading is open to every user of the company – NotificationViewset.get_queryset already
+        # limits a user without the notification / employee-document right to the notifications of their own documents
+        # (the bell of an accountant, a salesperson or a buyer got 403 on every page)
+        if view.action in ('list', 'retrieve'):
+            return True
+
         # Map view actions to required permissions
         action_permissions = {
             'list': 'view_notification',

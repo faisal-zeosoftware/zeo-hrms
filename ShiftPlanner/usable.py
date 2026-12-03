@@ -50,6 +50,14 @@ def pattern_shift_ids(p):
     """Every shift a calendars.ShiftPattern uses."""
     out = []
     cfg = p.pattern_config or {} if p is not None else {}
+    if isinstance(cfg, str):   # v1.106.9 (sweep) a configuration kept as text (imported from a file)
+        import json as _json
+        try:
+            cfg = _json.loads(cfg) if cfg.strip() else {}
+        except ValueError:
+            cfg = {}
+    if not isinstance(cfg, dict):
+        cfg = {}
     for w in cfg.get('weeks') or []:
         out += [r.get('shift_id') for r in w.get('rules') or []]
     for m in cfg.get('months') or []:
@@ -63,6 +71,14 @@ def pattern_shift_ids(p):
 
 def config_shift_ids(cfg):
     out = []
+    if isinstance(cfg, str):   # v1.106.9 (sweep) a pattern imported from a file: its configuration is text – a server error
+        import json as _json
+        try:
+            cfg = _json.loads(cfg) if cfg.strip() else {}
+        except ValueError:
+            cfg = {}
+    if not isinstance(cfg, dict):
+        cfg = {}
     for w in (cfg or {}).get('weeks') or []:
         out += [r.get('shift_id') for r in w.get('rules') or []]
     for m in (cfg or {}).get('months') or []:

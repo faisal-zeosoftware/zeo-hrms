@@ -34,7 +34,9 @@ APP_KEY = {'ZeoInventory': 'inventory', 'ZeoLedger': 'accounting', 'ZeoPurchase'
 
 # screens never filled here: connections, keys and outside services, the archive, screens that only a job writes
 SKIP = {
-    'ZeoLedger': {'channel', 'exchange', 'ibanchange', 'closetask', 'consgroup', 'iclink', 'iccharge', 'year', 'period', 'currency'},
+    # v1.106.9 + 'tax': invented VAT codes ("COD01182", zero rated at 5 %, 12.5 %) were picked by invoices – the company's VAT codes come
+    # from its country pack only
+    'ZeoLedger': {'channel', 'exchange', 'ibanchange', 'closetask', 'consgroup', 'iclink', 'iccharge', 'year', 'period', 'currency', 'tax'},
     'ZeoSales': {'webstore', 'qpage'},
     'ZeoPurchase': {'punchout', 'edipartner', 'edimsg', 'portal_invoice'},
     'ZeoInventory': {'archive', 'groupco', 'rfid'},
@@ -103,6 +105,9 @@ HINTS = {
     'ZeoInventory.reorder': {'min_qty': 5, 'max_qty': 60, 'reorder_qty': 25, 'safety_qty': 2},
     'ZeoInventory.template': {'code_pattern': '{code}-{values}', 'name_pattern': '{name} {values}'},
     'ZeoLedger.dimtype': {'slot': lambda c, i: (i % 6) + 1},
+    # v1.106.9: a demo rule never makes a dimension required or blocked – a random "required" on gift cards or cash over / short
+    # stopped every POS shift of the demo company from closing ("… Dimension 6 is required on this account")
+    'ZeoLedger.accdim': {'rule': 'optional'},
     'ZeoLedger.chequebook': {'first_no': lambda c, i: 100000 + i * 1000, 'last_no': lambda c, i: 100000 + i * 1000 + 49,
                              'next_no': lambda c, i: 100000 + i * 1000, 'digits': 6, '@parents': {'kind': 'bank'}},
     'ZeoLedger.signatory': {'@parents': {'kind': 'bank'}},
@@ -122,6 +127,7 @@ HINTS = {
     'ZeoLedger.allocrule': {'accounts': lambda c, i: gl(c, ('expense',), i), 'to_account': lambda c, i: gl(c, ('expense',), i + 3),
                             'targets': None},
     'ZeoLedger.partnercur': {'currency': lambda c, i: ['USD', 'EUR', 'GBP', 'SAR', 'INR'][i % 5], 'allowed': None},
+    'ZeoPeople.benefit_plan': {'deduction_component': None},   # v1.106.9 empty: ZEO makes BEN-<plan code> (it got a person's name)
     'ZeoPurchase.tender': {'price_weight': 60, 'criteria': [{'name': 'Delivery time', 'weight': 25}, {'name': 'Quality', 'weight': 15}]},
     'ZeoPurchase.asn': {'number': lambda c, i: f'ASN{2400 + i}', 'lines': None},
     'ZeoSales.carrier': {'tracking_url': 'https://track.demo-carrier.example/{0}'},
@@ -255,6 +261,14 @@ def gl(c, kinds=None, i=0):
         from django.apps import apps as _apps
         A = _apps.get_model('ZeoLedger', 'GLAccount')
         qs = A.objects.filter(is_heading=False, is_active=True, control='')
+        try:   # v1.106.9: never the stock accounts – a demo schedule or template posting to Inventory put the GL off the stock valuation
+            from ZeoInventory import services as _inv
+            st = _inv.settings()
+            stock = {_inv.account(k, st=st) for k in ('inventory', 'grni')}
+            stock |= set(_apps.get_model('ZeoInventory', 'StockValue').objects.values_list('inventory_account', flat=True).distinct())
+            qs = qs.exclude(code__in=[x for x in stock if x])
+        except Exception:   # noqa: BLE001 – no Inventory in the company
+            pass
         if kinds:
             qs = qs.filter(type__in=kinds)
         codes = list(qs.order_by('code').values_list('code', flat=True)[:200])
@@ -589,6 +603,31 @@ def _backdate(r, pk, c, k):
         for f in r.model._meta.fields:
             if f.name in ('created_at', 'created', 'created_on') and f.get_internal_type() == 'DateTimeField':
                 upd[f.name] = ts
+        # v1.106.9 the record's own date that the screen does not ask for (it takes today: a plan's or quality alert's date, an estimate
+        # version's day) – the day of the demo months as well; dates ahead (valid until, due, next …) are left as they are
+        own = [f for f in r.model._meta.fields if f.get_internal_type() == 'DateField' and f.name not in (r.form or ())
+               and (getattr(f, 'auto_now_add', False) or f.has_default() or f.name in ('date', 'doc_date', 'raised_on', 'opened_on', 'reported_on'))
+               and not re.search(r'valid|expir|due|until|end|next|review|renew|birth|join|planned|target|deadline|horizon', f.name)]
+        if own and any(f.name in ('entry', 'journal', 'posting', 'gl_entry', 'move', 'stock_move') for f in r.model._meta.fields):
+            own = []   # a record posted on its day (accounting, stock) keeps it
+        if own:
+            # v1.106.11 (test item 11 on 1.106.10) never before the record it belongs to: a return dated before its order made a credit note
+            # dated before the invoice it settles (the order's date, or its parent's own date, is the earliest day)
+            try:
+                obj = r.model.objects.get(pk=pk)
+                for f in r.model._meta.fields:
+                    if f.is_relation and f.many_to_one and f.related_model is not None and f.name not in ('branch', 'company', 'created_by', 'user'):
+                        par = getattr(obj, f.name, None)
+                        pd_ = getattr(par, 'date', None) if par is not None else None
+                        if isinstance(pd_, datetime.date) and not isinstance(pd_, datetime.datetime) and pd_ > d:
+                            d = pd_
+            except Exception:   # noqa: BLE001
+                pass
+            have = r.model.objects.filter(pk=pk).values(*[f.name for f in own]).first() or {}
+            for f in own:
+                v = have.get(f.name)
+                if v is not None and v >= c.end - datetime.timedelta(days=1):   # took the day it was made
+                    upd[f.name] = d
         if upd:
             r.model.objects.filter(pk=pk).update(**upd)
             from . import demo_record

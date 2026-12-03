@@ -155,7 +155,7 @@ def render(text, ctx):
             return display(ctx[head])
         if head in ctx and rest:
             return display(get_value(ctx[head], '__'.join(rest)))
-        return m.group(0)
+        return ''   # v1.106.9: an unknown placeholder is left blank (it was sent as "{{ … }}" in the e-mail)
     return VAR.sub(one, str(text))
 
 
@@ -470,6 +470,16 @@ def _send_mail(subject, body, to):
     from django.core.mail import EmailMessage
     if not to:
         return 'no recipient'
+    try:   # v1.106.9 (M12): say so when the company's e-mails are off – the log said "sent to …" while nothing went out
+        from zeo import mailguard as MG
+        if MG.is_neutralized():
+            return f'not sent – this company is a test copy (e-mails neutralised); would go to {", ".join(to)}'
+        if MG.is_mail_off() and not MG.is_essential():
+            return f'not sent – company e-mails are switched off (Settings › E-mail configuration); would go to {", ".join(to)}'
+        if MG.is_suppressed():
+            return f'not sent – e-mails suppressed for this job; would go to {", ".join(to)}'
+    except Exception:
+        pass
     msg = EmailMessage(subject or '(no subject)', body or '', to=to)
     if '<' in (body or '') and '>' in (body or ''):
         msg.content_subtype = 'html'
@@ -837,6 +847,20 @@ def resume(sa):
         sa.status, sa.done_at = 'cancelled', timezone.now()
         sa.save()
         return
+    if sa.kind == 'delay' and obj is not None:
+        # v1.106.9 (M8): a delayed start checks the rule's conditions again when it fires – the record may have changed meanwhile
+        try:
+            ok = eval_group(wf.conditions or {}, obj, None)
+        except Exception:
+            ok = True
+        if not ok:
+            sa.status, sa.note, sa.done_at = 'cancelled', 'conditions no longer met', timezone.now()
+            sa.save()
+            run.status, run.error, run.finished_at = 'skipped', 'conditions no longer met when the delay ended', timezone.now()
+            run.steps = (run.steps or []) + [{'index': '0', 'type': 'delay', 'label': 'Delayed start', 'status': 'skipped',
+                                               'detail': 'conditions no longer met when the delay ended'}]
+            run.save()
+            return
     ctx = context_for(obj, None, run.initiated_by, run)
     run.status = 'running'
     run.save(update_fields=['status'])
@@ -987,7 +1011,7 @@ def _due_now(cfg, now, last_run_at):
     return True
 
 
-def run_due(limit_records=500):
+def run_due(limit_records=5000):
     """Every 15 minutes (Celery beat) or `manage.py run_workflows`: waits and delays that are due, date triggers of the
     day, scheduled rules, approval reminders / escalations. Returns counts."""
     from .models import ScheduledAction, Workflow, WorkflowRun
@@ -1017,7 +1041,12 @@ def run_due(limit_records=500):
             log.exception('date trigger %s', wf.name)
             continue
         done = set(WorkflowRun.objects.filter(workflow=wf, day=today).values_list('object_id', flat=True))
-        for obj in qs[:limit_records]:
+        # v1.106.9: records already run today are left out of the query, so a day with more records than the limit continues
+        # with the next ones on the following sweep (it took the same first 500 every time)
+        done_pks = [int(x) for x in done if str(x).isdigit()]
+        if done_pks:
+            qs = qs.exclude(pk__in=done_pks)
+        for obj in qs.order_by('pk')[:limit_records]:
             if str(obj.pk) in done:
                 continue
             r = start_run(wf, obj, 'date', None, None, 'schedule')
@@ -1034,7 +1063,7 @@ def run_due(limit_records=500):
             r = start_run(wf, None, 'schedule', None, None, 'schedule', check_conditions=False)
             n += 1 if r else 0
         else:
-            for obj in model._default_manager.all()[:limit_records]:
+            for obj in model._default_manager.all().order_by('pk').iterator(chunk_size=500):   # v1.106.9: every record (was the first 500)
                 r = start_run(wf, obj, 'schedule', None, None, 'schedule')
                 if r is not None and r.status != 'skipped':
                     n += 1

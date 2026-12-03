@@ -34,7 +34,7 @@ def _manager_user(emp):
             return None, None
         mu = getattr(m, 'users', None)
         return m, (mu if mu is not None and mu.is_active else None)
-    m = E.objects.filter(users=u).first() or E.objects.filter(emp_code=u.username).first()
+    m = E.objects.filter(users=u).first() or E.objects.filter(emp_code=u.username, users__isnull=True).first()   # v1.106.9 never another login's employee
     return m, (u if u.is_active else None)
 
 
@@ -182,8 +182,13 @@ def escalate_due(now=None, dry=False):
             from EmpManagement.utils import send_notification_email, get_employee_context
             send_notification_email(user=target, employee=None, branch=emp.emp_branch_id, title='Request Escalated', notification_type='lv_request',
                                     message=f'Leave request {a.leave_request.document_number} ({a.leave_request.leave_type.name}) of {emp.emp_first_name} '
-                                            f'was escalated to you – waiting since {started:%d/%m/%Y %H:%M}.',
-                                    template_type='request_created', context={**get_employee_context(emp), 'request_type': a.leave_request.leave_type.name},
+                                            f'was escalated to you – waiting since {timezone.localtime(started):%d/%m/%Y %H:%M}.',
+                                    # v1.106.9 (M5): the template's {{ doc_number }}, {{ reason }} and dates were empty in the escalation e-mail
+                                    template_type='request_created', context={**get_employee_context(emp), 'request_type': a.leave_request.leave_type.name,
+                                                                              'doc_number': a.leave_request.document_number or '',
+                                                                              'reason': getattr(a.leave_request, 'reason', '') or '',
+                                                                              'start_date': a.leave_request.start_date, 'end_date': a.leave_request.end_date,
+                                                                              'number_of_days': getattr(a.leave_request, 'number_of_days', '')},
                                     email_template_model=M('calendars', 'LvEmailTemplate'), notification_model=M('calendars', 'LvApprovalNotify'))
         except Exception:
             log.exception('escalation notice failed for approval %s', new.pk)

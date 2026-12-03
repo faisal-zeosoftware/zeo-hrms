@@ -31,7 +31,24 @@ def country_code_of(p):
     c = (p.country or '').strip()
     if len(c) == 2:
         return c.upper()
-    return COUNTRY_NAMES.get(c.lower(), '')
+    if c.lower() in COUNTRY_NAMES:
+        return COUNTRY_NAMES[c.lower()]
+    # v1.106.9 (bulk test gap 16): any other country by its name (a supplier in "China" had no code, so its bills were not imports)
+    if not c:
+        return ''
+    try:
+        from CountryPack.packs import iso2
+        v = iso2(name=c)
+        if v:
+            return v
+    except Exception:   # noqa: BLE001
+        pass
+    try:
+        from Core.models import cntry_mstr
+        v = cntry_mstr.objects.filter(country_name__iexact=c).values_list('country_code', flat=True).first()
+        return (v or '').strip().upper()[:2] if v and len(v.strip()) == 2 else ''
+    except Exception:   # noqa: BLE001
+        return ''
 
 
 def clean_tax_id(p):

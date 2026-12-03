@@ -64,6 +64,7 @@ AR = {
     'تراجع': 'undo', 'الغاء': 'undo', 'غير': 'change', 'عدل': 'change', 'حدث': 'update',
     # 1.73.0 every app
     'ماذا ينتظرني': 'what is waiting for me', 'ما الذي ينتظرني': 'what is waiting for me', 'مهامي': 'my tasks', 'جاهزه': 'ready', 'جاهز': 'ready',
+    'التشغيل الفعلي': 'go live', 'للتشغيل الفعلي': 'go live', 'هل انا': 'am i',   # v1.106.9 "هل أنا جاهز للتشغيل الفعلي؟"
     'اعداد': 'setup', 'افحص': 'check', 'فحص': 'check', 'اداره العملاء': 'crm', 'العقارات': 'property', 'الصيانه': 'maintenance',
     'اداره الاصول': 'asset management', 'الصحه والسلامه': 'hse', 'المشاريع': 'projects', 'التذكره': 'ticket', 'امر العمل': 'work order',
     # 1.74.0 development
@@ -72,7 +73,8 @@ AR = {
 # v1.80.4 (#219) Accounting, Sales, Purchase, Inventory, Manufacturing and People – written as usual, normalised as the questions are
 ERP_AR = {
     'الميزان التجريبي': 'trial balance', 'ميزان المراجعة': 'trial balance', 'الأرباح والخسائر': 'profit and loss', 'الارباح والخسائر': 'profit and loss',
-    'قائمة الدخل': 'income statement', 'الميزانية العمومية': 'balance sheet', 'المركز المالي': 'balance sheet', 'رصيد البنك': 'bank balance',
+    'قائمة الدخل': 'income statement', 'الميزانية العمومية': 'balance sheet', 'ميزانية عمومية': 'balance sheet',   # v1.106.9 without "ال"
+    'ميزان مراجعة': 'trial balance', 'ارباح وخسائر': 'profit and loss', 'أرباح وخسائر': 'profit and loss', 'المركز المالي': 'balance sheet', 'رصيد البنك': 'bank balance',
     'الرصيد البنكي': 'bank balance', 'أرصدة البنوك': 'bank balance', 'رصيد النقدية': 'cash position', 'التدفق النقدي': 'cash flow',
     'الذمم المدينة': 'receivables', 'المدينون': 'receivables', 'الذمم الدائنة': 'payables', 'الدائنون': 'payables', 'أعمار الذمم': 'ageing',
     'ضريبة القيمة المضافة': 'vat', 'كشف حساب العميل': 'customer statement', 'كشف حساب المورد': 'supplier statement', 'الموازنة': 'budget',
@@ -197,7 +199,10 @@ INTENTS = [
     ('my_leave', I(r'\bmy (leave|leave balance|balance)\b|\bhow many (leave )?days (do i|have i)\b|\bmy leave balance\b')),
     ('my_payslip', I(r'\bmy (payslip|salary|net pay|last payslip)\b')),
     ('my_documents', I(r'\bmy (documents|passport|visa|emirates id)\b')),
-    ('form', I(r'\b(apply for|request|raise|book|ask for)\b.*\b(leave|vacation|letter|document|loan|advance|air ticket)\b|\bi want (a |to take )?(leave|day off)\b')),
+    ('form', I(r'\b(apply for|request|raise|book|ask for)\b.*\b(leave|vacation|letter|document|loan|advance|air ticket)\b|\bi want (a |to take )?(leave|day off)\b|'
+               r'\b(create|make|submit|send|new|put in|file)\b.*\bleave( request| application)?\b(?!.*\b(report|policy|policies|type|types|rule|rules)\b)')),   # v1.106.9 "Create a leave request for tomorrow"
+    # v1.106.9 "Add a new customer", "Record my attendance" – how to do it, not a report of the records
+    ('howto', I(r'^\s*(please )?(add|create|register|enter|record|mark|punch|make|set up)\b (a |an |the |my )?(new )?(?!report|dashboard|chart)\w+')),
     ('guide', I(r'\b(guide|steps|step by step|checklist|walk ?through|procedure)\b')),
     ('howto', I(r'\b(how (do|can|to|should) (i|we|you)?|how to|where (is|are|do|can|to)|which (screen|menu|page)|where can i|can i|find the|open the)\b')),
 ]
@@ -236,6 +241,8 @@ def month_in(question, today=None):
     if m and 1 <= int(m.group(2)) <= 12:
         return int(m.group(1)), int(m.group(2))
     for name, num in sorted(MONTHS.items(), key=lambda x: -len(x[0])):
+        if name == 'may' and not re.search(r'\b(in|for|of|from|to|since|until|till|during|last|this|next)\s+may\b|\bmay\s+(20\d\d|\d{1,2})\b|\bmay\s*[?.!]?\s*$', q):
+            continue   # v1.106.9 (Ask ZEO check): "May I see my payslip?" is not the month of May
         if re.search(r'(?<![a-z])' + name + r'(?![a-z])', q):
             y = re.search(r'\b(20\d\d)\b', q)
             year = int(y.group(1)) if y else (today.year if num <= today.month else today.year - 1)
@@ -261,3 +268,10 @@ def stem(w):
 
 def tokens(s):
     return [stem(w) for w in re.findall(r'[a-z0-9]+', canon(s)) if w not in STOP and len(w) > 1]
+
+
+def month_label(y, m, lang=None):
+    """v1.106.9 "November 2026" in the reader's language ("نوفمبر 2026") – the month names were always English."""
+    from datetime import date as _date
+    from Translations.i18n import tr
+    return f"{tr(_date(y, m, 1).strftime('%B'), lang=lang)} {y}"

@@ -134,7 +134,23 @@ def store_price(product, store, qty=1, on=None, customer=None, book=None, regist
         x = _book_price(pb, product, qty)
         if x is not None:
             return x
-    return product.sale_price
+    return list_price_on_till(product, register)
+
+
+def list_price_on_till(product, register=None):
+    """v1.106.9 (bulk test gap 20): the item's list price as the till shows prices. The list price is without VAT unless the item's tax code
+    says "prices include tax" (as Sales reads it); a till with VAT-inclusive shelf prices took it as gross, so the same item sold 5 % cheaper
+    at the till than on a sales order. Price lists, markdowns and the order type's prices are shelf prices and are not changed."""
+    price = product.sale_price or D0
+    t, rate = tax_of(product)
+    if not price or not rate:
+        return price
+    item_incl, till_incl = bool(getattr(t, 'inclusive', False)), inclusive(register)
+    if till_incl and not item_incl:
+        return (Decimal(price) * (100 + rate) / 100).quantize(Decimal('0.01'))
+    if item_incl and not till_incl:
+        return (Decimal(price) * 100 / (100 + rate)).quantize(Decimal('0.0001'))
+    return price
 
 
 def split_vat(gross, rate, inclusive=True):
@@ -924,7 +940,8 @@ def _payments(sale, pays, cashier, pin, offline, add=False):
     total_due = sale.total - (sale.paid if add else D0)
     got, tips, change = D0, D0, D0
     for x in pays:
-        m = PayMethod.objects.filter(pk=x.get('method')).first() or PayMethod.objects.filter(code=x.get('method')).first()
+        _mk = str(x.get('method') or '').strip()   # v1.106.9 (flow test): a method by its code ("cash") was a server error 500
+        m = (PayMethod.objects.filter(pk=int(_mk)).first() if _mk.isdigit() else None) or (PayMethod.objects.filter(code__iexact=_mk).first() if _mk else None)
         must(m is not None and m.is_active, 'Choose the payment method.', 'payments')
         if offline:
             must(m.offline_ok and m.kind not in ('credit', 'giftcard', 'points', 'link', 'bnpl'), f'{m.name} waits for the internet.')

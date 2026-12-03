@@ -96,7 +96,13 @@ class FaresView(AtBase):
             _refused(ex)
         return Response({'fare': row, 'fares': AP.fares()})
 
-    def delete(self, request, pk):
+    def delete(self, request, pk=None):
+
+        if pk is None:   # v1.106.9 (sweep) this address without it gave a server error
+
+            from rest_framework.response import Response as _R405
+
+            return _R405({'detail': 'Method "DELETE" not allowed.'}, status=405)
         self.need(SETUP)
         try:
             AP.delete_fare(pk)
@@ -119,7 +125,7 @@ class CheckView(AtBase):
         E = M('EmpManagement', 'emp_master')
         qs = E.objects.filter(is_active=True)
         if self.c.branches is not None:
-            qs = qs.filter(emp_branch_id__in=self.c.branches)
+            qs = _in_locs(qs.filter(emp_branch_id__in=self.c.branches))   # v1.106.9 and the user's locations
         eid = request.query_params.get('employee_id')
         if not eid:
             return Response({'employees': [{'id': e.pk, 'code': e.emp_code, 'name': emp_name(e)} for e in qs.order_by('emp_code')[:2000]]})
@@ -250,3 +256,6 @@ class RelationsView(AtBase):
         except AP.Refused as ex:
             _refused(ex)
         return Response({'id': request.data.get('id'), 'set': k})
+
+
+from AccessControl.access import in_my_locations as _in_locs   # v1.106.9 location-level restriction on the branch-filtered employee lists

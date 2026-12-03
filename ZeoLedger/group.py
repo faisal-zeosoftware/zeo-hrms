@@ -647,8 +647,20 @@ def register_tie(on):
         runs_all[ln['card_id']] += ln['amount']
         if ln['run__period_to'] <= on:
             runs_to[ln['card_id']] += ln['amount']
+    # v1.106.9 (test 11, F8): the register is read with the fixed-asset schedule's own movements (purchase, additions, revaluations,
+    # impairments, part disposals, disposal, opening depreciation and runs) – before, impairments were left out of the cost and the tie
+    # disagreed with the schedule by the impairments
+    try:
+        from AssetPlus.reports import _events
+    except Exception:   # noqa: BLE001
+        _events = None
     for c in Card.objects.exclude(status='cwip').filter(purchase_date__lte=on).select_related('category'):
         if not c.category.capitalise:
+            continue
+        if _events is not None:
+            ev = [e for e in _events(c, gone) if e[0] <= on]
+            reg[(c.category.gl_asset, c.category.gl_accumulated)]['cost'] += sum((e[2] + e[3] for e in ev), D0)
+            reg[(c.category.gl_asset, c.category.gl_accumulated)]['acc'] += sum((e[4] for e in ev), D0)
             continue
         if c.status == 'disposed' and gone.get(c.hr_asset_id) and gone[c.hr_asset_id] <= on:
             continue

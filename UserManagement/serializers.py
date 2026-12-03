@@ -47,6 +47,13 @@ class CustomUserSerializer(serializers.ModelSerializer):
             pass
         return set(u.tenants.values_list('id', flat=True))
 
+    def validate_tenants(self, value):
+        """v1.106.9 (sweep): the public schema is the installation itself, not a company – giving it to a login broke the save
+        ("current transaction is aborted")."""
+        if any(getattr(c, 'schema_name', '') == 'public' for c in (value or [])):
+            raise serializers.ValidationError('"Public" is not a company – choose the companies this user may open.')
+        return value
+
     def get_allocated_tenants(self, obj):
         tenants = obj.tenants.all().select_related('country', 'currency')   # v1.28.1
         ids = self._visible_ids_memo()

@@ -369,8 +369,12 @@ class LeaveRequestviewset(viewsets.ModelViewSet):
             # Return only requests related to the ESS user's employee record (v1.13.0: through the login link –
             # the username is not always the employee code, which made edit / delete answer 404) and their team's
             user = self.request.user
-            return self.queryset.filter(Q(employee__users=user) | Q(employee__emp_code=user.username)
-                                        | Q(employee__emp_reporting_manager=user)).distinct()
+            # v1.106.9 (rights test): the username → employee code match only for a login with no employee linked, and only
+            # to an employee that has no login of its own (before, a username equal to a colleague's code showed their leave)
+            mine = Q(employee__users=user)
+            if not self.queryset.model.employee.field.related_model.objects.filter(users=user).exists():
+                mine |= Q(employee__emp_code=user.username, employee__users__isnull=True)
+            return self.queryset.filter(mine | Q(employee__emp_reporting_manager=user)).distinct()
         return super().get_queryset()  # Non-ESS users can access as per their permissions
     @action(detail=False, methods=['get'], url_path='approved-leaves')
     def approved_leaves(self, request):
@@ -520,6 +524,9 @@ class ShiftPatternViewSet(viewsets.ModelViewSet):
     serializer_class = ShiftPatternSerializer
     permission_classes = [ShiftPatternPermission]
 
+    def perform_create(self, serializer):   # v1.106.9 (flow test): a pattern made through the API was refused "created_by: This field cannot be blank"
+        serializer.save(created_by=serializer.validated_data.get('created_by') or (self.request.user if self.request.user.is_authenticated else None))
+
 class ShiftOverrideViewSet(viewsets.ModelViewSet):
     queryset = ShiftOverride.objects.all()
     serializer_class = ShiftOverrideSerializer
@@ -538,6 +545,9 @@ class EmployeeShiftScheduleViewSet(viewsets.ModelViewSet):
     queryset = EmployeeShiftSchedule.objects.select_related('shift_pattern').order_by('-start_date', 'schedule_name', 'id')   # v1.67.5 (bugs) S3
     serializer_class = EmployeeShiftScheduleSerializer
     permission_classes = [EmployeeShiftSchedulePermission]   # v1.12.0: was commented out (open to anybody)
+
+    def perform_create(self, serializer):   # v1.106.9 (flow test): the schedule checks itself on save and refused "created_by: This field cannot be blank"
+        serializer.save(created_by=serializer.validated_data.get('created_by') or (self.request.user if self.request.user.is_authenticated else None))
     @action(detail=True, methods=['get'])
     def get_shift_for_day(self, request, *args, **kwargs):
         """

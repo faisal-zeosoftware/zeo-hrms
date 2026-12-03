@@ -3,6 +3,7 @@ generic register API. An app module builds one App(...) and calls app.urls() in 
 from zeo.tz import today as _zt_today   # v1.73.16 the user's / company's day, not the server's UTC day
 import json
 import logging
+import re
 import time
 from datetime import date, datetime, timedelta
 from decimal import Decimal, InvalidOperation
@@ -83,6 +84,13 @@ def branch_ids(request):
     return None if c.branches is None else list(c.branches)
 
 
+def branch_narrowed(request):
+    """v1.106.9 (test 11, F4) an administrator ticked some branches in the top bar: a filter – the figures of those branches only (a
+    record without a branch is in no branch). A branch user's own branches are an access rule: they keep the shared records."""
+    c = ctx(request) if request is not None else None
+    return bool(c is not None and c.admin and getattr(c, 'pick', None))
+
+
 def has_branch(model):
     try:
         f = model._meta.get_field('branch')
@@ -134,7 +142,27 @@ def branch_of(obj):
 # ------------------------------------------------------------------ v1.105.1 reports and dashboards of a branch user
 import contextvars as _cv   # noqa: E402
 SCOPE_BRANCHES = _cv.ContextVar('zeo_scope_branches', default=None)
+# v1.106.9 (test 11, F4): True while a report / dashboard runs for branches PICKED by a user who sees every branch – then a record
+# without a branch belongs to no branch (before, it was counted in every branch and the branches added up to more than the company)
+SCOPE_STRICT = _cv.ContextVar('zeo_scope_strict', default=False)
 _SCOPED_LABELS = set()
+# v1.106.9 set-up records (accounts, journals, warehouses, stores …) stay shared by every branch even in a strict run – a branch's
+# figures still need the company's chart of accounts and its warehouses / stores without a branch to be looked up
+SHARED_MASTERS = {
+    'ZeoLedger': {'GLAccount', 'CostCentre', 'Journal', 'Budget', 'BudgetLine', 'AccountDimRule', 'Recurring', 'BankRule', 'Signatory', 'ChequeBook',
+                  'EclMatrix', 'BankChannel', 'BankExchange', 'Schedule'},
+    'ZeoInventory': {'Warehouse', 'Bin', 'PutawayRule', 'OperationType', 'ReorderRule', 'CountPlan'},
+    'ZeoSales': {'PriceAgreement', 'AgreementLine'},
+    'ZeoPurchase': {'SupplierAgreement', 'ApprovalRule', 'VmiAgreement'},
+    'ZeoPOS': {'Store', 'Register', 'StoreItem', 'Floor', 'Table', 'Station', 'Driver', 'ShelfPrice'},
+    'ZeoAssets': {'Location', 'Team', 'MaintenancePlan', 'Part'},
+    'ZeoCRM': {'Contact', 'Listing', 'Territory', 'CustomerProfile', 'CustomerSite', 'Segment'},
+    'ZeoMasters': {'Account', 'Location'},
+}
+
+
+def is_shared_master(model):
+    return model.__name__ in SHARED_MASTERS.get(model._meta.app_label, ())
 
 
 def install_branch_scope(label):
@@ -166,16 +194,34 @@ def install_branch_scope(label):
             mgr.get_queryset = types.MethodType(get_queryset, mgr)
 
 
-def scoped(fn, branches_of):
-    """fn(x) run with SCOPE_BRANCHES = branches_of(x) (None: every branch – nothing changes)"""
+def unscoped(fn):
+    """v1.106.9 fn run without the report's branch scope – for reports of whole accounts (a bank account belongs to one branch, or to
+    "No branch", and its balance is the account's balance, not the lines of the branch that happened to use it)"""
+    def run_(*a, **k):
+        tok = SCOPE_BRANCHES.set(None)
+        tok2 = SCOPE_STRICT.set(False)
+        try:
+            return fn(*a, **k)
+        finally:
+            SCOPE_STRICT.reset(tok2)
+            SCOPE_BRANCHES.reset(tok)
+    run_.__name__ = getattr(fn, '__name__', 'report')
+    return run_
+
+
+def scoped(fn, branches_of, strict_of=None):
+    """fn(x) run with SCOPE_BRANCHES = branches_of(x) (None: every branch – nothing changes); v1.106.9 strict_of(x): the branches were
+    picked by a user who sees every branch – records without a branch are left out (see SCOPE_STRICT)"""
     def run_(x, *a, **k):
         b = branches_of(x)
         if b is None:
             return fn(x, *a, **k)
         tok = SCOPE_BRANCHES.set(list(b))
+        tok2 = SCOPE_STRICT.set(bool(strict_of(x)) if strict_of else False)
         try:
             return fn(x, *a, **k)
         finally:
+            SCOPE_STRICT.reset(tok2)
             SCOPE_BRANCHES.reset(tok)
     run_.__name__ = getattr(fn, '__name__', 'report')
     run_.__wrapped__ = fn
@@ -204,8 +250,18 @@ def location_save_ok(request, model, creating):
         return True, ''
 
 
-def branch_q(model, branches, path='branch'):
-    """Rows of these branches plus rows without a branch (shared by every branch)."""
+def branch_q(model, branches, path='branch', strict=None):
+    """Rows of these branches plus rows without a branch (shared by every branch).
+    v1.106.9 strict (default: the running report / dashboard's rule): only rows of these branches – a branch id of 0 means "No branch"
+    (the rows without a branch); set-up records (SHARED_MASTERS) stay shared."""
+    if strict is None:
+        strict = SCOPE_STRICT.get()
+    if strict and not (model is not None and is_shared_master(model)):
+        ids = [b for b in branches if b]
+        q = Q(**{f'{path}__in': ids}) if ids else Q(pk__in=[])
+        if 0 in branches:
+            q |= Q(**{f'{path}__isnull': True})
+        return q
     return Q(**{f'{path}__in': branches}) | Q(**{f'{path}__isnull': True})
 
 
@@ -219,21 +275,30 @@ def in_branches(qs, request, path='branch'):
             return qs
     pick = getattr(request, '_zeo_dash_branch', None) if request is not None else None
     if pick:
-        # v1.38.0: a branch picked on the dashboard shows that branch plus the shared rows (no branch) – the same
-        # figures a user limited to that branch sees on their own dashboard
-        qs = qs.filter(branch_q(model, [pick], path))
+        # v1.38.0: a branch picked on the dashboard showed that branch plus the shared rows (no branch); v1.106.9 (test 11, F3/F4) only
+        # that branch – a record without a branch is counted under no branch, so the branches add up to the company
+        qs = qs.filter(branch_q(model, [pick], path, strict=True))
     b = branch_ids(request)
     if b is None:
         return qs
     return qs.filter(branch_q(model, b, path))
 
 
+def safe_date(v):
+    """v1.106.11 a date from the address (?from=, ?to=): None when it is empty, not a date or a day that does not exist (2026-13-01 was a
+    server error on the dashboards and the lists)"""
+    try:
+        return parse_date(str(v or '')[:10])
+    except ValueError:
+        return None
+
+
 def dash_period(request):
     """(from, to) of a dashboard: ?from=&to= (default: this month)."""
     t = today()
     q = getattr(request, 'query_params', {}) or {}
-    frm = parse_date(str(q.get('from') or '')[:10]) or t.replace(day=1)
-    to = parse_date(str(q.get('to') or '')[:10]) or (add_months(t.replace(day=1), 1) - timedelta(days=1))
+    frm = safe_date(q.get('from')) or t.replace(day=1)
+    to = safe_date(q.get('to')) or (add_months(t.replace(day=1), 1) - timedelta(days=1))
     return (frm, to) if frm <= to else (to, frm)
 
 
@@ -484,6 +549,14 @@ class In:
         if not v:
             return default
         key = next((c for c in dict(choices) if str(c) == v), None)   # v1.105.4 a number choice comes as text
+        if key is None:   # v1.106.9 a number choice sent as a number of another spelling (0.5 for 0.50, 0.0 for 0)
+            from decimal import Decimal, InvalidOperation
+            try:
+                dv = Decimal(v)
+                key = next((c for c in dict(choices) if isinstance(c, (int, float, Decimal)) and not isinstance(c, bool)
+                            and Decimal(str(c)) == dv), None)
+            except (InvalidOperation, ValueError):
+                key = None
         if key is None:
             raise AppError(f'"{v}" is not a valid {k.replace("_", " ")}.', k)
         return key
@@ -523,6 +596,23 @@ def bad(msg, code=status.HTTP_400_BAD_REQUEST, field=None, data=None):
     return Response(body, status=code)
 
 
+def _db_column(text, pattern):
+    """v1.106.9 a database column as words: "product_id" -> "Product", "valid_from" -> "Valid from" """
+    import re as _re
+    name = text
+    if pattern:
+        m = _re.search(pattern, text)
+        if not m:
+            return ''
+        name = m.group(1)
+    name = _re.sub(r'_id$', '', name).replace('_', ' ').strip()
+    return name[:1].upper() + name[1:] if name else ''
+
+
+def _db_field(col):
+    return col.lower().replace(' ', '_') if col else None
+
+
 def guard(fn):
     def wrapper(self, request, *a, **k):
         try:
@@ -541,7 +631,13 @@ def guard(fn):
             if 'check constraint' in str(e).lower():   # v1.67.19 (field check): a value out of range is no duplicate
                 return bad('A value is outside what is allowed (for example a number below 0).')
             if 'not-null' in str(e).lower() or 'null value' in str(e).lower():
-                return bad('A required value is missing.')
+                col = _db_column(str(e), r'column "([^"]+)"')   # v1.106.9 which value (a bulk upload row said only "A required value is missing")
+                return bad(f'A required value is missing: {col}.' if col else 'A required value is missing.', field=_db_field(col))
+            dup = re.search(r'Key \(([^)]+)\)=\(([^)]*)\) already exists', str(e))   # v1.106.9 which value is taken
+            if dup:
+                cols = [_db_column(c.strip(), None) for c in dup.group(1).split(',')]
+                vals = dup.group(2)
+                return bad(f'{" + ".join(cols)} “{vals[:80]}” exists already – use another value, or change the record that has it.')
             return bad('A record with the same code / number already exists, or the record is still in use.')
     wrapper.__name__, wrapper.__doc__ = fn.__name__, fn.__doc__
     return wrapper
@@ -711,6 +807,8 @@ class App:
         return bool(c and c.admin)
 
     def has(self, request, role):
+        if _ROLES_PASS.get():   # v1.106.9 (gap 37): asking "would the state allow it?" for a refused action
+            return True
         c = ctx(request)
         return bool(c and (c.admin or self.code(role) in c.codes))
 
@@ -891,6 +989,9 @@ class App:
     def urls(self):
         from . import views as V
         a = self
+        for r in self.regs.values():   # v1.106.9 a form set again after the register was made (Property buildings, owners, parties,
+            if has_branch(r.model) and 'branch' not in r.form and 'branch' not in (r.readonly or ()):   # commissions …) had lost its
+                r.form = tuple(r.form) + ('branch',)   # Branch field: a company with several branches could not give them a branch
         return [
             path('api/app/', V.AppInfoView.as_view(app=a)),
             path('api/features/', V.FeaturesView.as_view(app=a)),   # v1.75.0 Settings › Features
@@ -905,6 +1006,7 @@ class App:
             path('api/files/<int:pk>/', V.FileView.as_view(app=a)),
             path('api/r/<str:kind>/', V.RegisterListView.as_view(app=a)),
             path('api/r/<str:kind>/export/', V.RegisterExportView.as_view(app=a)),
+            path('api/r/<str:kind>/preview/', V.RegisterPreviewView.as_view(app=a)),   # v1.106.9 gap 26
             path('api/r/<str:kind>/<int:pk>/', V.RegisterDetailView.as_view(app=a)),
             path('api/r/<str:kind>/<int:pk>/do/<str:action>/', V.RegisterActionView.as_view(app=a)),
             path('api/r/<str:kind>/<int:pk>/files/', V.RegisterFileView.as_view(app=a)),
@@ -1182,11 +1284,18 @@ def dyn_value(df, raw, name):
             n = Decimal(str(raw).replace(',', ''))
         except (InvalidOperation, ValueError):
             raise AppError(f'{label}: enter a number.', name)
-        return int(n) if n == n.to_integral_value() and abs(n) < 10 ** 15 else float(n)
+        if not n.is_finite() or abs(n) >= 10 ** 15:   # v1.106.11 "NaN", "Infinity" or 1e30 were stored (NaN is not valid JSON)
+            raise AppError(f'{label}: enter a number below 1,000,000,000,000,000.', name)
+        if n < 0:   # v1.106.11 industry fields are quantities and amounts (racks, users, weight, built-up area, monthly charge): -1 was stored
+            raise AppError(f'{label} cannot be below 0.', name)
+        return int(n) if n == n.to_integral_value() else float(n)
     if t == 'date':
-        dd = parse_date(str(raw)[:10])
+        try:
+            dd = parse_date(str(raw)[:10])
+        except ValueError:   # v1.106.11 a date of the right shape that does not exist (2026-13-01, 2026-02-31) was a server error
+            dd = None
         if dd is None:
-            raise AppError(f'{label}: enter a date.', name)
+            raise AppError(f'{label}: enter a date that exists (YYYY-MM-DD).', name)
         return dd.isoformat()
     s = str(raw).strip()
     if t == 'choice':
@@ -1353,13 +1462,77 @@ def opt_label(app, model_name, obj):
     return str(obj)
 
 
+# v1.106.9 (bulk test gap 32): fields the record's own check always demands although the column may be empty – the form now marks them *
+# (fields that are needed only with another choice – "an account or a contact" – are not listed: a * would mislead)
+MUST = {
+    'zeo-assets': {'audit_line': ('card',), 'capital_cost': ('card',), 'reservation': ('card',), 'work_order': ('card',), 'stock_move': ('to_location',)},
+    'zeo-crm': {'campaign_send': ('campaign',), 'contract': ('account',), 'customer_profile': ('account',), 'customer_site': ('account',)},
+    'zeo-garage': {'inspection': ('job',), 'job': ('vehicle',), 'line': ('job',), 'reminder': ('vehicle',), 'time': ('job',), 'tyres': ('vehicle',)},
+    'zeo-hr': {'functional_review': ('sheet',)},
+    'zeo-job-costing': {'backcharge': ('subcontract',), 'sline': ('subcontract',), 'subcert': ('subcontract',), 'taskqty': ('task_id',)},
+    'zeo-manufacturing': {'bomoutput': ('product',), 'downtime': ('machine',), 'ebr': ('order',), 'planres': ('employee',), 'reading': ('machine',)},
+    'zeo-masters': {'partner_address': ('address',)},
+    'zeo-people': {'claim': ('enrolment',), 'key_result': ('objective',)},
+    'zeo-pos': {'table': ('floor',)},
+    'zeo-property': {'agreement': ('owner',), 'portal_request': ('party', 'text'), 'purchase_order': ('vendor',), 'reading': ('meter',),
+                     'recurring': ('party',), 'statement': ('owner',)},
+}
+
+
+# v1.106.9 (gap 32): fields needed only with another choice – the rule is shown under the field instead of a *
+HINTS = {
+    ('zeo-assets', 'plan', 'card'): 'Needed unless a category is chosen.',
+    ('zeo-assets', 'plan', 'category'): 'Needed unless an asset is chosen.',
+    ('zeo-crm', 'complaint', 'account'): 'Choose the account or a contact.',
+    ('zeo-crm', 'complaint', 'contact'): 'Choose the account or a contact.',
+    ('zeo-hr', 'pro', 'employee'): 'Needed unless the service is for the company.',
+    ('zeo-maintenance', 'inspection', 'location'): 'Choose the unit or the location.',
+    ('zeo-maintenance', 'inspection', 'unit'): 'Choose the unit or the location.',
+    ('zeo-people', 'sign_request', 'employee'): "Needed unless the outside signer's name and e-mail are given.",
+    ('zeo-property', 'portal_request', 'party'): 'The tenant / buyer or the owner who asks.',
+    ('zeo-job-costing', 'sheetline', 'employee'): 'Needed unless the manpower supplier of an agency worker is chosen.',
+}
+
+
+_NOTE_LEAD = __import__('re').compile(r'^\s*v\d+\.\d+(?:\.\d+)*(?:\s*\([^)]*\))?\s*(?:[:–-]\s*)?')
+_NOTE_PAREN = __import__('re').compile(r'\s*\(v\d+\.\d+(?:\.\d+)*\)')
+
+
+def clean_note(text):
+    """v1.106.9: the developers' version notes are not shown on the screens – a leading "v1.22.0: …" and a "(v1.97.0)"; a version named
+    inside a sentence is left as it is"""
+    t = str(text or '')
+    if 'v1.' not in t and 'v2.' not in t:
+        return t
+    c = _NOTE_PAREN.sub('', _NOTE_LEAD.sub('', t)).strip()
+    return c[:1].upper() + c[1:] if c != t.strip() and c[:1].islower() else c
+
+
+def _help(r, name, text=''):
+    try:
+        h = HINTS.get((r.app.slug, r.kind, name))
+    except Exception:   # noqa: BLE001
+        h = None
+    t = clean_note(text)
+    return (t + ' ' + h).strip() if h and h not in t else t
+
+
+def must_fill(r, name):
+    try:
+        if name == getattr(r, 'child_of', None):   # the parent of a child form comes from the page it is opened on
+            return False
+        return name in MUST.get(r.app.slug, {}).get(r.kind, ()) or name in (getattr(r, 'must', ()) or ())
+    except Exception:   # noqa: BLE001
+        return False
+
+
 def fmeta(r, name):
     f = field_of(r.model, name)
     if name in r.links:
-        return {'name': name, 'label': label_of(f), 'type': 'fk', 'options': 'link:' + r.links[name], 'help': str(f.help_text or ''),
-                'restricted': False, 'required': False, 'link': OPTION_PROVIDERS.get(r.links[name], ('',))[0]}
+        return {'name': name, 'label': label_of(f), 'type': 'fk', 'options': 'link:' + r.links[name], 'help': _help(r, name, f.help_text),
+                'restricted': False, 'required': must_fill(r, name), 'link': OPTION_PROVIDERS.get(r.links[name], ('',))[0]}
     t = ftype(f)
-    m = {'name': name, 'label': label_of(f), 'type': t, 'help': str(f.help_text or ''), 'restricted': name in r.restricted}
+    m = {'name': name, 'label': label_of(f), 'type': t, 'help': _help(r, name, f.help_text), 'restricted': name in r.restricted}
     if t in ('fk', 'm2m'):
         rm = f.related_model.__name__
         m['options'] = 'employees' if rm == 'emp_master' else ('users' if rm in ('CustomUser', 'User') else
@@ -1369,7 +1542,7 @@ def fmeta(r, name):
             m['options'] = fo[name]
     if t == 'choice':
         m['choices'] = [{'value': k, 'label': str(v)} for k, v in f.choices if k != '']
-    m['required'] = bool(not f.blank and t not in ('bool', 'bool3', 'json', 'm2m') and f.default is M.NOT_PROVIDED)
+    m['required'] = bool(not f.blank and t not in ('bool', 'bool3', 'json', 'm2m') and f.default is M.NOT_PROVIDED) or must_fill(r, name)
     m['readonly'] = name in r.readonly
     if getattr(f, 'max_length', None) and t not in ('fk', 'm2m', 'choice', 'json'):   # v1.67.19 (field check): the form stops at the length
         m['max'] = f.max_length
@@ -1585,7 +1758,13 @@ def detail(r, obj, request):
     out['files'] = r.app.files(r.kind, obj.pk) if r.files else []
     out['restricted_hidden'] = (not r.show_restricted(request, obj) and bool(r.restricted)) or bool(_fh)
     if r.extra:
-        out.update(r.extra(obj, request))
+        ex = r.extra(obj, request) or {}
+        # v1.106.9 (sweep) the record's own information never takes the place of a form field's stored value: the form is filled from
+        # this answer – an Item's costing method showed "FIFO – first in, first out" and Save refused it as "not a valid costing method",
+        # its tags came back as text. Such information goes under <field>_info.
+        for k_ in [k for k in ex if k in r.form and k in out]:
+            ex[k_ + '_info'] = ex.pop(k_)
+        out.update(ex)
     return jsonable(out)
 
 
@@ -1671,10 +1850,10 @@ def assign(r, obj, f, request, creating):
         elif t == 'choice':
             v = f.s(n)
             if v:   # v1.105.4 (wizard check): a number choice (receipt paper 80 / 58 mm …) came as text and was refused – "80" ≠ 80
-                key = next((c for c in dict(fld.choices) if str(c) == v), None)
-                if key is None:
+                try:   # v1.106.9 the same check as the settings: 0.5 is the choice 0.50
+                    v = f.choice(n, fld.choices)
+                except AppError:
                     raise AppError(f'"{v}" is not a valid {label_of(fld).lower()}.', n)
-                v = key
             setattr(obj, n, v if v not in ('', None) else (fld.default if fld.default is not M.NOT_PROVIDED else ''))
         elif t == 'bool':
             setattr(obj, n, f.b(n))
@@ -1735,7 +1914,55 @@ DATE_PAIRS = (('start', 'end'), ('start_date', 'end_date'), ('date_from', 'date_
               ('period_start', 'period_end'), ('date_start', 'date_end'), ('start_at', 'end_at'), ('publish_from', 'publish_to'), ('listed_from', 'listed_to'), ('show_from', 'show_to'))   # v1.73.19 (item 289): CRM › Sales targets saved "To" before "From"
 
 
+# v1.106.11 (4-way test of 1.106.10, wrong values field by field): amounts, weights, rates and factors that cannot be below zero took
+# -1 (a unit of measure with the factor -1 turned every quantity round); (app, register) → fields at least 0, or above 0
+NOT_NEGATIVE = {
+    ('ZeoCRM', 'opportunity'): ('value',), ('ZeoCRM', 'contract'): ('value',), ('ZeoCRM', 'assignment_rule'): ('min_value',),
+    ('ZeoInventory', 'container'): ('weight',), ('ZeoMasters', 'item'): ('weight_kg',),
+    ('ZeoJobCost', 'contract'): ('value',), ('ZeoJobCost', 'job'): ('contract_value',), ('ZeoJobCost', 'taskqty'): ('weight',),
+    ('ZeoJobCost', 'cashplan'): ('inflow', 'outflow'), ('ZeoJobCost', 'labourrate'): ('ot_mult', 'night_mult', 'weekend_mult', 'holiday_mult'),
+    ('ZeoLedger', 'journal'): ('overdraft_limit', 'float_amount'), ('ZeoMfg', 'workcentre'): ('cleanup_min',),
+    ('ZeoSales', 'commission_plan'): ('cap',), ('ZeoSales', 'carrier'): ('free_above',), ('ZeoSales', 'loyalty'): ('points_per_unit', 'value_per_point'),
+    ('ZeoSales', 'giftcard'): ('initial',),
+}
+ABOVE_ZERO = {('ZeoCRM', 'uom'): ('factor',), ('ZeoMasters', 'uom'): ('factor',)}
+
+
+def _limits(r, obj):
+    key = (getattr(r.app, 'label', ''), r.kind)
+    for names, strict in ((NOT_NEGATIVE.get(key, ()), False), (ABOVE_ZERO.get(key, ()), True)):
+        for n in names:
+            if n not in r.form:
+                continue
+            v = getattr(obj, n, None)
+            try:
+                bad = v is not None and v != '' and (Decimal(str(v)) <= 0 if strict else Decimal(str(v)) < 0)
+            except (InvalidOperation, ValueError):
+                bad = False
+            if bad:
+                lab = label_of(field_of(r.model, n))
+                raise AppError(f'{lab} must be more than 0.' if strict else f'{lab} cannot be below 0.', n)
+    # v1.106.11 a colour (proposal design main / accent / cover colour, tag, work centre … colour) took any text, and the proposal PDF
+    # then failed ("xxxxxxx" is no colour); a short text field named …colour / …color takes #rgb, #rrggbb or #rrggbbaa (or empty)
+    for n in r.form:
+        if not (n.endswith('colour') or n.endswith('color')):
+            continue
+        try:
+            fld = r.model._meta.get_field(n)
+        except Exception:   # noqa: BLE001
+            continue
+        if not isinstance(fld, M.CharField) or fld.choices or (fld.max_length or 99) > 9:
+            continue
+        v = (getattr(obj, n, '') or '').strip()
+        if v and not _COLOUR.fullmatch(v):
+            raise AppError(f'{label_of(fld)}: enter a colour such as #0f8b8d.', n)
+
+
+_COLOUR = re.compile(r'#([0-9a-fA-F]{3}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})')
+
+
 def validate(r, obj):
+    _limits(r, obj)
     for n in r.form:
         if r.link_off(n) or n in r.links:
             continue
@@ -1859,6 +2086,24 @@ def must_choose_branch(r, request):
     except Exception:   # noqa: BLE001
         return False
     return bool(b) and len(b) > 1 and 'branch' in tuple(r.form) and not r.link_off('branch')
+
+
+import contextvars as _cv   # noqa: E402
+_ROLES_PASS = _cv.ContextVar('zeo_roles_pass', default=False)
+
+
+def refused_for_rights(a, obj, request):
+    """v1.106.9 (bulk test gap 37): True when a refused action would be allowed with the roles of the app – the refusal is about the
+    user's rights, not the record's state (a salesperson invoicing got '"Invoice" is not possible now.')"""
+    if a.allowed is None:
+        return True
+    tok = _ROLES_PASS.set(True)
+    try:
+        return bool(a.allowed(obj, request))
+    except Exception:   # noqa: BLE001
+        return False
+    finally:
+        _ROLES_PASS.reset(tok)
 
 
 def action_ok(r, a, obj, request):

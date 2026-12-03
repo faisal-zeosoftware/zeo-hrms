@@ -37,6 +37,11 @@ def search(question, n=4):
     return [dict(secs[i], score=round(sc[i], 2)) for i in best if sc[i] > 2.0]
 
 
+def may_read_guides(c):
+    """v1.106.9 the product guides: company administrators and staff users (any right), not self-service only."""
+    return bool(getattr(c, 'admin', False) or getattr(c, 'backoffice', False))
+
+
 DOC_NAMES = {'README-UPDATE': 'Update guide', 'INSTALL': 'Install guide', 'DEVELOPER-SETUP': 'Developer guide'}
 
 
@@ -70,7 +75,9 @@ def _snippet(text, question, size=600):
 
 
 def answer_builtin(c, question, lang):
-    hits = search(question, 3)
+    # v1.106.9 (Ask ZEO check): the package guides (install, update, developer setup – server settings, file paths, version history) are for
+    # the people who run and set up ZEO; an employee gets the ready guides and the screens only
+    hits = search(question, 3) if may_read_guides(c) else []
     screens = H.find_screens(c, question, 2)
     guides = H.find_guides(c, question, 1)
     if not hits and not screens and not guides:

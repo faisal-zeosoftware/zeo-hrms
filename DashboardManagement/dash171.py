@@ -105,7 +105,20 @@ def skey(code):
     return 'pending' if c in PENDING else 'approved' if c in DONE else 'rejected' if c in REFUSED else (c or 'pending')
 
 
+def _tr_parts(text):
+    """v1.106.10 (Arabic check of self service): a summary is put together from parts ("Experience certificate · purpose",
+    "Bank · Add") – the whole never matched a term, so it stayed in English; each part is translated on its own (data stays as typed)."""
+    if not text or not isinstance(text, str):
+        return text
+    try:
+        from Translations.i18n import tr as _t
+        return ' · '.join(_t(x) if x.strip() else x for x in text.split(' · '))
+    except Exception:   # noqa: BLE001
+        return text
+
+
 def _row(key, label, obj, emp, summary, d, level='', approver='', doc=None, model=None, pk=None, due=None, branch_id=None):
+    summary = _tr_parts(summary)
     st = getattr(obj, 'status', None) or getattr(obj, 'approval_status', '')
     try:
         st_label = obj.get_status_display() if hasattr(obj, 'get_status_display') else (obj.get_approval_status_display())

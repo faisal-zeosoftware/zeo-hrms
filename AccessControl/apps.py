@@ -13,6 +13,8 @@ class AccesscontrolConfig(AppConfig):
         from .approvals import install_steps   # v1.73.19 (item 5)
         install_steps()
         install_record_names()   # v1.73.21
+        from .decide_once import install as install_decide_once   # v1.106.13 (QA 5/16) an approval level is decided once
+        install_decide_once()
 
 
 def _numbered_str(self):

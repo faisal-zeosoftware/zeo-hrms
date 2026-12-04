@@ -49,6 +49,13 @@ def heartbeat():
 
 
 @shared_task
+def health_alert():
+    """v1.106.12 fix (QA 15): red health checks e-mailed to ZEO_ALERT_EMAILS (zeo/alerts.py)"""
+    from zeo.alerts import health_alert as run
+    return run()
+
+
+@shared_task
 def daily(schema=None):
     from .delegation import daily as ooo
     out = _each(ooo, 'ZeoAdmin_outofoffice', schema)

@@ -232,7 +232,12 @@ def doc_check(o, request, old):
         rows = _T.schedule(o.payment_term if o.payment_term_id else None, o.date, o.total or 0, delivery=o.supply_date)
         o.due_date = rows[0]['due'] if rows else o.date
     if o.kind in ('bill', 'debit') and o.supplier_ref:
-        dup = Document.objects.filter(kind=o.kind, partner_id=o.partner_id, supplier_ref=o.supplier_ref).exclude(pk=o.pk).exclude(status='cancelled')
+        # v1.106.13 (QA 5/16): one user at a time per supplier and number (two users entering the same bill at the same instant both
+        # passed the check: the bill was entered twice); the number compared without case and outer spaces (INV-7 = inv-7 )
+        from zeo.appkit.engine import xact_lock
+        o.supplier_ref = o.supplier_ref.strip()
+        xact_lock('ledger-supplier-ref', o.kind, o.partner_id, o.supplier_ref.upper())
+        dup = Document.objects.filter(kind=o.kind, partner_id=o.partner_id, supplier_ref__iexact=o.supplier_ref).exclude(pk=o.pk).exclude(status='cancelled')
         if dup.exists():
             raise AppError(f'Bill {o.supplier_ref} of this supplier is already entered ({dup.first().number or "draft"}).', 'supplier_ref')
     if o.currency and o.currency.upper() == S.base_currency():
@@ -1124,7 +1129,19 @@ def dashboard(request):
     if waiting:   # v1.106.9 (F5) journals of Payroll / other apps not posted yet are not in the profit – say so on the card
         profit['hint'] = tr('{0} journal(s) from other apps not posted yet – not included', waiting)
         profit['tone'] = 'warn'
-    return {'cards': [{'label': tr('Cash and bank ({0})', cur), 'value': f'{cash:,.2f}', 'link': f'/main-sidebar/report-options/r/gl-cash-position?from={t}&to={t}'},
+    # v1.106.13 (user request 3 Dec: "very user friendly") a card of a switched-off feature or of an app the company does not have is left out:
+    # post-dated cheques only with the PDC feature (or cheques held), journals from other apps only when another app posts into Accounting
+    try:
+        from zeo.appkit import features as _feat
+        pdc_on = _feat.on(app, 'pdc') or pdc.exists()
+    except Exception:   # noqa: BLE001
+        pdc_on = True
+    try:
+        from ZeoApps.services import active_keys as _ak
+        others = bool(set(_ak()) - {'accounting', 'documents'}) or bool(waiting)
+    except Exception:   # noqa: BLE001
+        others = True
+    out = {'cards': [{'label': tr('Cash and bank ({0})', cur), 'value': f'{cash:,.2f}', 'link': f'/main-sidebar/report-options/r/gl-cash-position?from={t}&to={t}'},
                       {'label': tr('Customers owe ({0})', cur), 'value': f'{ar:,.2f}', 'hint': tr('open invoices less open credit notes') + (tr(' – in credit: we owe customers') if ar < 0 else ''),
                        'link': f'r/doc?kind=invoice,credit&status=posted,part_paid&date_field=date&to={t}'},
                       {'label': tr('Overdue invoices'), 'value': overdue.count(), 'tone': 'bad' if overdue.exists() else 'ok',
@@ -1141,6 +1158,12 @@ def dashboard(request):
                                                                          for x in overdue.select_related('partner').order_by('due_date')[:10]]},
                       {'title': tr('Cheques to clear this week'), 'kind': 'payment', 'rows': [{'id': x.pk, 'title': f'{x.cheque_no} {x.partner}', 'sub': d(x.cheque_date), 'badge': f'{x.amount:,.2f}'}
                                                                                          for x in pdc.filter(cheque_date__lte=t + __import__('datetime').timedelta(days=7)).select_related('partner')[:10]]}]}
+    if not pdc_on:
+        out['cards'] = [c for c in out['cards'] if c['label'] != tr('Post-dated cheques held')]
+        out['lists'] = [x for x in out['lists'] if x['title'] != tr('Cheques to clear this week')]
+    if not others:
+        out['cards'] = [c for c in out['cards'] if c['label'] != tr('Journals from other apps waiting')]
+    return out
 
 
 def my_work(request):
@@ -1386,6 +1409,8 @@ def sched_check(o, request, old):
     if old is not None and old.posted and (o.amount != old.amount or o.start != old.start or o.months != old.months or o.method != old.method):
         raise AppError('Months are posted – the amount, start, months and method cannot change. Stop it and make a new schedule for the rest.')
     run(lambda: CL.schedule_check(o))
+    for f, lbl in (('pl_account', 'income / expense account'), ('bs_account', 'balance-sheet account')):   # v1.106.13 (B12-04)
+        run(lambda f=f, lbl=lbl: S.must_plain_account(getattr(o, f, None), f, lbl, getattr(old, f + '_id', None) if old is not None else None))
 
 
 def sched_extra(o, request):
@@ -1726,6 +1751,9 @@ R(Reg('opening', OpeningBatch, 'Opening balances', 'Opening balances', 'Setup', 
 
 def lease_check_(o, request, old):
     run(lambda: IF.lease_check(o))
+    for f, lbl in (('rou_account', 'right-of-use asset'), ('acc_account', 'accumulated depreciation'), ('liability_account', 'lease liability'),
+                   ('interest_account', 'interest'), ('depreciation_account', 'depreciation')):   # v1.106.13 (B12-04)
+        run(lambda f=f, lbl=lbl: S.must_plain_account(getattr(o, f), f, lbl, getattr(old, f + '_id', None) if old is not None else None))
     if old is not None and old.status != 'draft':
         raise AppError('The lease is started – it is not changed.')
 
@@ -1781,6 +1809,15 @@ def ecl_check(o, request, old):
         r = Decimal(str(x.get('rate') or 0))
         if r < 0 or r > 100:
             raise AppError('A loss rate is 0 to 100 %.', 'rates')
+    # v1.106.13 (QA 13) any account was taken: with Vehicles as the allowance, its balance was read as the allowance and "Adjust the
+    # loss allowance" credited the vehicles (the balance sheet showed assets below zero)
+    a = o.allowance_account if o.allowance_account_id else None
+    if a is not None and (a.type != 'asset' or a.group not in ('receivable', 'current_asset')):
+        raise AppError('Loss allowance: choose a receivables account (a current asset that holds the allowance, e.g. "Loss allowance on receivables") – '
+                       'not a fixed asset, cash, bank, stock or a liability.', 'allowance_account')
+    x = o.expense_account if o.expense_account_id else None
+    if x is not None and x.type != 'expense':
+        raise AppError('Impairment expense: choose an expense account.', 'expense_account')
 
 
 def ecl_defaults(o, request):
@@ -1835,6 +1872,8 @@ def dashboard_kpi(request):
             {'label': tr('Current ratio'), 'value': f'{ca / cl:,.2f}' if cl > 0 else '–', 'tone': 'bad' if cl > 0 and ca / cl < 1 else 'ok'},
             {'label': tr('Days sales outstanding'), 'value': f'{ar / pl["revenue"] * days:,.0f}' if pl['revenue'] > 0 and ar > 0 else '–',
              'hint': '' if ar > 0 else tr('customers owe nothing net (open credit notes)')}]
+        # v1.106.13 a ratio without figures yet (a new company: no revenue, no liabilities) is left out instead of showing "–"
+        out['cards'] = [c for c in out['cards'] if c.get('value') != '–']
     except Exception:   # noqa: BLE001 – the ratios never stop the dashboard
         pass
     return out
@@ -2098,6 +2137,30 @@ _j.children = tuple(_j.children) + (('Signatories', 'signatory', 'journal'), ('C
 _j_old_check = _j.check
 
 
+def _auto_posted_codes():
+    """v1.106.13 (B12-12) the accounts the other apps post to by themselves: the payroll / settlement / expense accounts of Accounting
+    settings (as ZEO's chart reads them), the salary components' accounts and the pension account – a journal reconciled on one of them
+    would refuse those postings"""
+    out = set()
+    try:
+        from ZeoAccounting import services as AS
+        from ZeoAccounting.models import AccountMap
+        bs = AS.book_settings()
+        for f in AS.settings()._meta.concrete_fields:
+            if f.name.endswith('_account'):
+                out.add(str(getattr(bs, f.name, '') or ''))
+        for k in AS.ZEO_BOOK_DEFAULTS:
+            v = getattr(bs, k, None)
+            if v:
+                out.add(str(v))
+        out.add(AS.ZEO_PENSION)
+        for d_, c_ in AccountMap.objects.values_list('debit_account', 'credit_account'):
+            out |= {d_, c_}
+    except Exception:   # noqa: BLE001 – no Accounting settings (HR-only company)
+        pass
+    return {x for x in out if x}
+
+
 def journal_check2(o, request, old):
     if _j_old_check:
         _j_old_check(o, request, old)
@@ -2106,6 +2169,15 @@ def journal_check2(o, request, old):
     if o.kind in ('bank', 'cash') and o.account_id and (old is None or old.account_id != o.account_id or old.kind != o.kind) \
             and S.GROUP_TYPE.get(o.account.group) != 'asset':
         raise AppError('The account of a bank or cash journal must be an asset account – a Bank or Cash account (Chart of accounts › Group).', 'account')
+    # v1.106.13 (QA 12, B12-12): the account of any journal (a card, an escrow, a general journal with an account) is a balance-sheet account
+    # outside the customer, supplier, VAT and stock ledgers. A demo journal had Cost of goods sold as its "bank account"; reconciling it locked
+    # COGS up to 24/11/2026, so 27 stock journals (4,970.14) stayed in the outbox and the GL fell short of the stock valuation
+    if o.account_id and (old is None or old.account_id != o.account_id):
+        if o.account.type not in ('asset', 'liability'):
+            raise AppError(tr("{0} is not a balance-sheet account – a journal's account is a bank, cash, card or escrow account.", str(o.account)), 'account')
+        run(lambda: S.must_plain_account(o.account, 'account', 'account'))
+        if o.account.code in _auto_posted_codes():   # v1.106.13 (B12-12) the payroll accounts (a demo card on Salaries payable, reconciled, stopped payroll)
+            raise AppError(tr('{0} is posted by the other apps (payroll, settlements, expenses) – choose another account.', str(o.account)), 'account')
     o.iban = BK.clean_iban(o.iban)
     if o.iban:
         pb = BK.iban_problem(o.iban)
@@ -2493,6 +2565,12 @@ def cc_defaults(o, request):
 def cc_check(o, request, old):
     if old is not None and old.status != 'draft':
         raise AppError('The count is done.')
+    # v1.106.13 (QA 13) a count of the bank journal (4,799.60 counted against 257,500.00 in the bank) wrote the bank off to cash short;
+    # closing, exchange and sales journals were counted too: only cash is counted – a bank is matched with its statement
+    j = o.journal if o.journal_id else None
+    if j is not None and not (j.kind == 'cash' or (j.kind == 'bank' and (j.account_kind or '') in ('cash', 'petty'))):
+        raise AppError(f'{j} is not a cash journal – count the cash of a till, safe or petty cash; a bank account is matched with its '
+                       f'statement (Bank reconciliation).', 'journal')
     BK.refresh_count(o)
 
 
@@ -2746,9 +2824,24 @@ def a_fd_mature(o, request, f):
     return {'message': f'Matured – principal and interest {tot:,.2f} back in {o.journal}.'}
 
 
+def fd_check(o, request, old):
+    """v1.106.13 (QA 13) the interest of a fixed deposit was accrued into Computers and IT equipment (any account was kept): the deposit and
+    the interest receivable are current or non-current assets (not fixed assets, stock, cash or a control account), the income an income
+    account, the money placed from a bank or cash journal."""
+    if o.journal_id and o.journal.kind not in ('bank', 'cash'):
+        raise AppError('Placed from: choose a bank or cash journal.', 'journal')
+    for f_, lab in (('deposit_account', 'Deposit account'), ('accrued_account', 'Interest receivable')):
+        a = getattr(o, f_, None) if getattr(o, f_ + '_id', None) else None
+        if a is not None and (a.type != 'asset' or a.group in ('fixed_asset', 'accum_depr', 'inventory', 'cash') or (a.control or '').strip()):
+            raise AppError(f'{lab}: {a} is not an account for a deposit – choose a current or non-current asset (e.g. "Fixed deposits", '
+                           f'"Interest receivable").', f_)
+    if o.income_account_id and o.income_account.type != 'income':
+        raise AppError(f'Interest income: {o.income_account} is not an income account.', 'income_account')
+
+
 R(Reg('deposit_fd', FixedDeposit, 'Fixed deposit', 'Fixed deposits', 'Treasury', cols=('number', 'journal', 'reference', 'principal', 'rate', 'start', 'maturity', 'status'),
       form=('journal', 'reference', 'principal', 'rate', 'start', 'maturity', 'day_count', 'deposit_account', 'accrued_account', 'income_account'), manage=ACC, view=ALL,
-      search=('number', 'reference'), filters=('status', 'journal'), title='number', defaults=fd_defaults, extra=fd_extra, edit_when=lambda o: o.status == 'draft',
+      search=('number', 'reference'), filters=('status', 'journal'), title='number', defaults=fd_defaults, extra=fd_extra, edit_when=lambda o: o.status == 'draft', check=fd_check,
       info=('accrued', 'accrued_to', 'entries'),
       actions=[Act('place', 'Place', a_fd_place, when(('draft',), *ACC), style='primary'),
                Act('accrue', 'Accrue the interest', a_fd_accrue, when(('placed',), *ACC), fields=(('date', 'To (month end)', 'date', True),)),
@@ -2778,9 +2871,23 @@ def a_lc_close(o, request, f):
     return {'message': f'{o.get_status_display()} – the margin is back in {o.journal}.'}
 
 
+def lclg_check(o, request, old):
+    """v1.106.13 (QA 13) the margin was blocked from a cash or sales journal into an expense account (the demo's LC took 3.7 million
+    out of Cash in hand into Other operating expenses): the bank account is a bank journal, the margin account a current asset, the
+    margin 0 – 100 %."""
+    if o.journal_id and o.journal.kind != 'bank':
+        raise AppError('Bank account: choose a bank journal – the margin and the commission are taken from the bank.', 'journal')
+    if o.margin_account_id and (o.margin_account.type != 'asset' or o.margin_account.group in ('fixed_asset', 'accum_depr', 'inventory', 'cash', 'bank')):
+        raise AppError('Margin deposit account: choose a current asset that holds the blocked margin (e.g. "Margin deposits (LC / LG)"), or leave it '
+                       'empty for the standard one.', 'margin_account')
+    if o.margin_pct is not None and not (0 <= o.margin_pct <= 100):
+        raise AppError('Cash margin % is 0 to 100.', 'margin_pct')
+
+
 R(Reg('lclg', LcLg, 'LC / LG', 'Letters of credit and guarantee', 'Treasury', cols=('number', 'kind', 'purpose', 'partner', 'amount', 'currency', 'issued', 'expiry', 'status'),
       form=('number', 'kind', 'purpose', 'facility', 'partner', 'journal', 'amount', 'currency', 'issued', 'expiry', 'margin_pct', 'margin_account', 'commission', 'notes'),
       manage=ACC, view=ALL, search=('number', 'partner__name'), filters=('kind', 'status', 'facility'), title='number', edit_when=lambda o: o.status == 'draft', info=('entries',),
+      check=lclg_check,
       actions=[Act('issue', 'Issued by the bank', a_lc_issue, when(('draft',), *ACC), style='primary'),
                Act('close', 'Close', a_lc_close, when(('open',), *ACC),
                    fields=(('date', 'Date', 'date', True), ('how', 'How', 'choice:used=Used / paid|released=Released|expired=Expired', True)))],
@@ -2894,6 +3001,19 @@ _fx = app.regs['fxrate']
 _fx.cols, _fx.form, _fx.filters = ('currency', 'date', 'rate_type', 'rate'), ('currency', 'date', 'rate_type', 'rate'), ('currency', 'rate_type')
 _fx.help = ('1 unit of the currency in the company currency, from a date. Daily rates are the UAE Central Bank\'s (VAT uses them, all decimals); month '
             'average, month end (the revaluation uses it), budget and customs rates are kept apart.')
+
+
+def fx_check(o, request, old):
+    """v1.106.13 (QA 4/16) a rate of 0 (every amount in that currency became 0 in the company currency) and a currency code that does not
+    exist ("XYZ") were saved"""
+    o.currency = (o.currency or '').strip().upper()
+    if not Currency.objects.filter(code=o.currency).exists():
+        raise AppError(f'{o.currency or "The currency"} is not in Accounting › Currencies – add it there first.', 'currency')
+    if o.rate is None or o.rate <= 0:
+        raise AppError('The rate must be more than 0.', 'rate')
+
+
+_fx.check = fx_check
 
 
 def pc_check(o, request, old):
@@ -3111,6 +3231,13 @@ def rec_check(o, request, old):
     if o.currency == S.base_currency():
         o.currency = ''
     _cur_known(o.currency)
+    # v1.106.12 fix (QA 15): the lines were kept as typed – a line with a debit and a credit, unequal totals or a wrong account
+    # were only found by the nightly job, which then failed every night
+    p = S.recurring_lines_problem(o.lines)
+    if p:
+        raise AppError(p, 'lines')
+    if o.end_date and o.next_date and o.end_date < o.next_date:
+        raise AppError('The end date is before the next date.', 'end_date')
 
 
 _rec_old_check = app.regs['recurring'].check

@@ -157,7 +157,7 @@ def valuation(save=True):
             value = sum((_fifo_cost(p, q) for p, q in stock[it.pk] if q > 0), ZERO)
         else:
             value = sum((q * (p.unit_cost or ZERO) for p, q in stock[it.pk]), ZERO)
-        value = value.quantize(Decimal('0.01'))
+        value = value.quantize(Decimal('0.01'), rounding='ROUND_HALF_UP')
         unit = (value / qty).quantize(Decimal('0.0001')) if qty else ZERO
         rows.append({'id': it.pk, 'number': it.number, 'code': it.code, 'name': it.name, 'kind': it.get_kind_display(),
                      'category': it.category.name if it.category_id else '', 'uom': it.uom.code if it.uom_id else '',

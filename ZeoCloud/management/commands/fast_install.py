@@ -55,8 +55,13 @@ def _drop_logs(since, keys):
 
 
 def _tables_in(schema):
+    """v1.106.13 tables only – not views and not what an extension made: a database prepared with an extension (pg_stat_statements,
+    pg_trgm …) was taken as "not empty" because of the extension's views"""
     with connection.cursor() as cur:
-        cur.execute("SELECT count(*) FROM information_schema.tables WHERE table_schema = %s", [schema])
+        cur.execute("""SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+                       WHERE n.nspname = %s AND c.relkind IN ('r', 'p')
+                         AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.classid = 'pg_class'::regclass AND d.objid = c.oid
+                                         AND d.deptype = 'e')""", [schema])
         return cur.fetchone()[0]
 
 
@@ -86,7 +91,7 @@ class Command(BaseCommand):
         t1 = time.time()
         self.stdout.write('Company template …')
         self.template(TEMPLATE)
-        self.stdout.write(f'  ready in {time.time() - t1:.0f} s')
+        self.stdout.write(f'  ready in {time.time() - t1:.0f} s')   # (template() marks it with this version – 1.106.10 hotfix)
         self.stdout.write(self.style.SUCCESS(f'Installed in {time.time() - t0:.0f} s. Next: python manage.py setup_zeo … (INSTALL.md)'))
         self.lock_advice(TEMPLATE)
 

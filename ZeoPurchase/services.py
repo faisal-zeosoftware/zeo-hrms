@@ -39,7 +39,9 @@ def n(x):
 
 
 def r2(x):
-    return Decimal(x or 0).quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)
+    """money rounded to the company currency's decimals (v1.106.13: 3 for KWD, OMR, BHD – it was always 2)"""
+    from zeo.money import rmoney
+    return rmoney(x)
 
 
 def settings():
@@ -111,7 +113,10 @@ def inventory_on():
 
 # ------------------------------------------------------------------ v1.89.0 (#192) where the supplier bills are entered
 def made_in():
-    return getattr(settings(), 'bills_in', 'ledger') or 'ledger'
+    m = getattr(settings(), 'bills_in', 'ledger') or 'ledger'
+    if m == 'ledger' and not ledger_on():   # v1.106.13 (H12) Purchase used alone: the bill is kept in Purchase until Accounting is on
+        return 'export'
+    return m
 
 
 def must_billing():
@@ -129,8 +134,8 @@ def local_lines(lines):
     for x in lines:
         q, pr, dc = Decimal(str(x.get('qty') or 0)), Decimal(str(x.get('price') or 0)), Decimal(str(x.get('discount') or 0))
         rate = vat_rate(x.get('tax_code'))
-        n_ = (q * pr * (1 - dc / 100)).quantize(Decimal('0.01'))
-        v_ = (n_ * rate / 100).quantize(Decimal('0.01'))
+        n_ = r2(q * pr * (1 - dc / 100))   # v1.106.13 half-up as the order (half-even before: 0.125 → 0.12 on the bill, 0.13 on the order)
+        v_ = r2(n_ * rate / 100)
         out.append({'product_id': x.get('product_id'), 'description': x.get('description') or '', 'qty': str(q), 'price': str(pr), 'discount': str(dc),
                     'tax_code': x.get('tax_code') or '', 'vat_rate': str(rate), 'net': str(n_), 'vat': str(v_), 'account_code': x.get('account_code') or ''})
         net += n_
@@ -255,6 +260,28 @@ def cheapest_supplier(product, qty, on=None):
         Q(date_to__isnull=True) | Q(date_to__gte=on)).order_by('price', 'lead_days').first()
 
 
+
+KNOWN_TAX = ('SR', 'ZR', 'EX', 'OS', 'SR-P', 'ZR-P', 'EX-P', 'RC', 'IM', 'BL', 'DZ')
+
+
+def tax_known(code):
+    """v1.106.13 (QA 4/16) a VAT code that does not exist ("XX9") was saved on a line with 0 VAT – it must be one of Accounting › Tax codes"""
+    if not code:
+        return True
+    try:
+        from ZeoLedger.models import Tax
+        if Tax.objects.exists():
+            if Tax.objects.filter(code=code).exists():
+                return True
+            try:
+                return tax_of(code) is not None
+            except NameError:
+                return False
+    except Exception:   # noqa: BLE001 – without Accounting: the standard codes
+        pass
+    return code in KNOWN_TAX
+
+
 def vat_rate(code):
     if not code:
         return D0
@@ -294,6 +321,10 @@ def default_tax_code():
 def price_line(ln):
     o = ln.order
     p = ln.product
+    if p is None and (getattr(ln, 'row_type', 'item') or 'item') == 'item' and ln.description:
+        # v1.106.13 (H8) a line typed without an item (a subcontract, a charge) is never in stock: it is billed as ordered – it
+        # said "Nothing to bill – receive first" and asked for a goods receipt of a service
+        ln.is_service = True
     if p is not None:
         if not ln.description:
             ln.description = p.name
@@ -491,19 +522,24 @@ def notify_approvers(o):
         from ZeoFlow.models import FlowNotification
         from . import app as PA
         n = 0
-        for p in UserTenantPermissions.objects.filter(profile__is_active=True).select_related('profile')[:500]:
+        from AccessControl.access import company_perms   # v1.106.13 the users of THIS company (the rights table is shared): every
+        # login of the server was tried (735 on the test server, 1 s each – Submit timed out) and another company's administrators were told
+        for p in company_perms().filter(profile__is_active=True).select_related('profile')[:500]:
             u = p.profile
             if u.pk in (getattr(o, 'created_by_id', None), getattr(o, 'buyer_id', None)) and not self_approval_allowed():
                 continue
-            req = drf_request(u)
             roles = set()
-            try:
-                if PA.app.any(req, *PA.MGR):
-                    roles.add('pur_manager')
-                if PA.finance(req):
-                    roles.add('finance')
-            except Exception:   # noqa: BLE001
-                pass
+            if p.is_superuser:   # v1.106.13 a system administrator has every right – their rights are not read (a login in many companies: 1 s each)
+                roles = {'pur_manager', 'finance'}
+            else:
+                req = drf_request(u)
+                try:
+                    if PA.app.any(req, *PA.MGR):
+                        roles.add('pur_manager')
+                    if PA.finance(req):
+                        roles.add('finance')
+                except Exception:   # noqa: BLE001
+                    pass
             if not may_approve(left[0], u, roles):
                 continue
             title = f'Approval needed: purchase order {o.number}'
@@ -613,6 +649,9 @@ def policy(o):
 def receive(o, qtys=None, on=None, user=None, delivery_note='', asn=None, serials=None, lots=None):
     must(o.status in ('approved', 'sent', 'part_received'), 'Only an approved order is received.')
     on = on or timezone.localdate()
+    # v1.106.13 (H3) goods cannot arrive before they were ordered – a receipt of 2 Dec was taken on the order of 3 Dec (stock and GRNI
+    # dated before the order), as the returns of 1.106.11
+    must(not o.date or on >= o.date, f'A receipt cannot be dated before its order ({o.date:%d/%m/%Y}).', 'date')
     st = settings()
     if asn is not None:   # v1.83.3.6 the quantities of the supplier's shipping notice
         must(asn.order_id == o.pk and asn.status == 'expected', 'This shipping notice is not expected on the order.')
@@ -1016,8 +1055,10 @@ def from_reorder(user=None):
 
 
 @transaction.atomic
-def order_from_request(req, user=None):
-    """an approved request → purchase orders grouped by the cheapest supplier of each item (its price list) or the item's preferred supplier"""
+def order_from_request(req, user=None, supplier=None):
+    """an approved request → purchase orders grouped by the cheapest supplier of each item (its price list) or the item's preferred supplier.
+    v1.106.13 (H2) the buyer may name the supplier: it takes the items that have no supplier price and no preferred supplier – before,
+    the order stopped and the buyer had to edit each item first"""
     must(req.status == 'approved', 'Approve the request first.')
     from ZeoMasters.models import Product
     by_sup = {}
@@ -1025,8 +1066,8 @@ def order_from_request(req, user=None):
         p = Product.objects.get(pk=int(x['product']))
         q = Decimal(str(x['qty']))
         sp = cheapest_supplier(p, q)
-        sup = sp.supplier if sp else p.preferred_supplier
-        must(sup is not None, f'{p}: no supplier – add its price in Purchase › Supplier prices or the preferred supplier on the item.')
+        sup = sp.supplier if sp else (p.preferred_supplier or supplier)
+        must(sup is not None, f'{p}: no supplier – choose the supplier here, add its price in Purchase › Supplier prices or the preferred supplier on the item.')
         by_sup.setdefault(sup.pk, (sup, []))[1].append((p, q))
     made = []
     for sup, items in by_sup.values():
@@ -1543,6 +1584,11 @@ def duplicate_bill(supplier_id, ref):
     ref = (ref or '').strip()
     if not ref:
         return ''
+    try:   # v1.106.13 (QA 5/16): one user at a time per supplier and number – two bills of the same number at the same instant
+        from zeo.appkit.engine import xact_lock
+        xact_lock('ledger-supplier-ref', 'bill', supplier_id, ref.upper())   # the same key as Accounting's own check
+    except Exception:
+        pass
     b = Bill.objects.filter(order__supplier_id=supplier_id, kind='bill', supplier_ref__iexact=ref).first()
     if b is not None:
         return f'{b.doc_number} on {b.order.number}'
@@ -1923,7 +1969,12 @@ def record_bill_paid(b, amount=None, on=None, user=None):
     amt = Decimal(str(amount)) if amount not in (None, '') else left
     must(amt > 0, 'Give the amount paid.', 'amount')
     must(amt <= left, f'Only {left:,.2f} is still due.', 'amount')
-    b.paid = (b.paid + amt).quantize(Decimal('0.01'))
+    b.paid = r2(b.paid + amt)   # v1.106.13 the company currency's decimals
     b.paid_on = (on or timezone.localdate()) if b.paid >= b.total else None
     b.save(update_fields=['paid', 'paid_on'])
+    try:   # v1.106.13 (H14) the payment's journal, next to the bill's
+        from ZeoAccounting.trade_billing import payment_journal
+        payment_journal('pur_payment', b, amt, on or timezone.localdate(), user)
+    except Exception:   # noqa: BLE001
+        log.exception('purchase payment journal %s', b.pk)
     return b

@@ -15,9 +15,12 @@ import logging
 import re
 import threading
 
+from datetime import timedelta
+
 import requests
 from django.conf import settings as dj
 from django.db import connection, transaction
+from django.utils import timezone
 
 log = logging.getLogger(__name__)
 EVENTS = (('approval', 'Approvals waiting for me'), ('decision', 'Decisions on my requests'), ('payslip', 'Payslip ready'),
@@ -77,6 +80,9 @@ def problems(s):
         return 'The WhatsApp Cloud API needs the phone number ID and the access token.'
     if s.provider == 'http' and not re.match(r'^https?://', s.url or ''):
         return 'Give the gateway URL (https://…).'
+    if s.provider == 'http':   # v1.106.13 (QA 7/16) not the server's metadata address (nor, on ZEO Cloud, its own network)
+        from zeo.outbound import check_url
+        return check_url(s.url)
     return ''
 
 
@@ -99,8 +105,36 @@ def employee_phone(emp, cc):
 
 
 # ------------------------------------------------------------------ providers
+BACKOFF = [60, 300, 1800, 7200, 21600]   # v1.106.13 (QA 7/16) seconds before the next try of a failed message
+QUEUED_STALE = 2                         # minutes after which a message still "queued" counts as interrupted
+
+
 def deliver(s, to, text):
     """(ok, result text)."""
+    ok, res, _again = deliver_once(s, to, text)
+    return ok, res
+
+
+def deliver_once(s, to, text):
+    """v1.106.13 (ok, result text, try again?) – the gateway could not be reached, was busy (429) or failed (5xx): try again;
+    it refused the message (4xx: wrong number, token, template): do not."""
+    from zeo.outbound import answer_text, check_url, why
+    if s.provider == 'http':
+        bad = check_url(s.url)
+        if bad:
+            return False, bad[:255], False
+    try:
+        ok, res = _deliver(s, to, text)
+    except requests.RequestException as e:
+        return False, f'not sent: {why(e, TIMEOUT)}'[:255], True
+    if ok:
+        return True, res, False
+    code = int(res.split(' ', 1)[0]) if res[:3].isdigit() else 0
+    return False, res, code in (0, 408, 425, 429) or code >= 500
+
+
+def _deliver(s, to, text):
+    from zeo.outbound import answer_text
     secret = get_secret(s.secret)
     if s.provider == 'twilio':
         frm, dst = s.sender, to
@@ -109,7 +143,7 @@ def deliver(s, to, text):
         r = requests.post(f'https://api.twilio.com/2010-04-01/Accounts/{s.account_id}/Messages.json', data={'From': frm, 'To': dst, 'Body': text},
                           auth=(s.account_id, secret), timeout=TIMEOUT)
         ok = r.status_code in (200, 201)
-        return ok, ('sent ' + (r.json().get('sid', '') if ok else '')) if ok else f'{r.status_code} {r.text[:150]}'
+        return ok, ('sent ' + (r.json().get('sid', '') if ok else '')) if ok else f'{r.status_code} {answer_text(r, 150)}'
     if s.provider == 'whatsapp_cloud':
         body = {'messaging_product': 'whatsapp', 'to': to.lstrip('+')}
         if s.template:
@@ -119,14 +153,17 @@ def deliver(s, to, text):
             body.update(type='text', text={'body': text[:4000]})
         r = requests.post(f'https://graph.facebook.com/v20.0/{s.account_id}/messages', json=body, headers={'Authorization': f'Bearer {secret}'}, timeout=TIMEOUT)
         ok = r.status_code in (200, 201)
-        return ok, 'sent' if ok else f'{r.status_code} {r.text[:150]}'
+        return ok, 'sent' if ok else f'{r.status_code} {answer_text(r, 150)}'
     # any HTTP gateway: POST JSON {to, text, channel, sender}
     headers = {'Content-Type': 'application/json'}
     if secret:
         headers['Authorization'] = f'Bearer {secret}'
-    r = requests.post(s.url, data=json.dumps({'to': to, 'text': text, 'channel': s.channel, 'sender': s.sender}), headers=headers, timeout=TIMEOUT)
+    from zeo.outbound import url_problem   # v1.106.12 fix (QA 15)
+    if url_problem(s.url, 'The gateway address'):
+        return False, url_problem(s.url, 'The gateway address')
+    r = requests.post(s.url, data=json.dumps({'to': to, 'text': text, 'channel': s.channel, 'sender': s.sender}), headers=headers, timeout=TIMEOUT, allow_redirects=False)
     ok = 200 <= r.status_code < 300
-    return ok, f'sent ({r.status_code})' if ok else f'{r.status_code} {r.text[:150]}'
+    return ok, f'sent ({r.status_code})' if ok else f'{r.status_code} {answer_text(r, 150)}'
 
 
 def _run(schema, log_id):
@@ -135,21 +172,52 @@ def _run(schema, log_id):
     try:
         from django_tenants.utils import schema_context
         with schema_context(schema or 'public'):
-            from .models import MessageLog
-            m = MessageLog.objects.filter(pk=log_id).first()
-            if m is None:
-                return
-            s = settings()
-            try:
-                ok, res = deliver(s, m.to, m.text)
-            except Exception as e:
-                ok, res = False, str(e)[:200]
-            m.status, m.result = ('sent' if ok else 'failed'), res[:255]
-            m.save(update_fields=['status', 'result'])
+            send_one(log_id)
     except Exception:
         log.exception('message deliver')
     finally:
         close_old_connections()
+
+
+def send_one(log_id):
+    """sends one logged message (in the current company) – the first try or a later one"""
+    from .models import MessageLog
+    m = MessageLog.objects.filter(pk=log_id).first()
+    if m is None or m.status == 'sent':
+        return m
+    s = settings()
+    try:
+        ok, res, again = deliver_once(s, m.to, m.text)
+    except Exception as e:   # noqa: BLE001
+        ok, res, again = False, str(e)[:200], False
+    m.tries = (m.tries or 0) + 1
+    m.status, m.result = ('sent' if ok else 'failed'), res[:255]
+    # v1.106.13 (QA 7/16) the next try of a gateway that was down or busy (the job "chatter-messages", every 5 minutes)
+    m.next_try = (timezone.now() + timedelta(seconds=BACKOFF[m.tries - 1])) if (not ok and again and m.tries <= len(BACKOFF)) else None
+    if m.next_try:
+        m.result = (res[:200] + f' – tried again at {timezone.localtime(m.next_try):%H:%M}')[:255]
+    m.save(update_fields=['status', 'result', 'tries', 'next_try'])
+    return m
+
+
+def retry_due():
+    """v1.106.13 (QA 7/16): every 5 minutes – the failed messages whose time came, and those still "queued" after 2 minutes (the
+    thread that sends right after the save did not run: the server was restarted). Returns how many were sent again."""
+    from django.db.models import Q
+    from .models import MessageLog
+    s = settings()
+    if not s.enabled:
+        return 0
+    now = timezone.now()
+    due = Q(status='failed', next_try__isnull=False, next_try__lte=now) | Q(status='queued', at__lte=now - timedelta(minutes=QUEUED_STALE))
+    n = 0
+    for pk in MessageLog.objects.filter(due).exclude(to='').order_by('id').values_list('pk', flat=True)[:200]:
+        try:
+            send_one(pk)
+        except Exception:   # noqa: BLE001
+            log.exception('message retry')
+        n += 1
+    return n
 
 
 def queue(to, text, kind='', user_id=None, employee_id=None, inline=False):

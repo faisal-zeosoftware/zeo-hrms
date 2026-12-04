@@ -167,7 +167,7 @@ def media(request, f):
 
 
 def money(v):
-    return float(Decimal(str(v or 0)).quantize(Decimal('0.01')))
+    return float(Decimal(str(v or 0)).quantize(Decimal('0.01'), rounding='ROUND_HALF_UP'))
 
 
 def years_months(start, end):

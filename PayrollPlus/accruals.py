@@ -46,7 +46,7 @@ class Refused(Exception):
 
 
 def q2(v):
-    return Decimal(str(v or 0)).quantize(Q2)
+    return Decimal(str(v or 0)).quantize(Q2, rounding='ROUND_HALF_UP')
 
 
 def month_of(run):

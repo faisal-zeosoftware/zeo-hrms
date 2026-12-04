@@ -163,6 +163,10 @@ def accept_bond(bond, user=None):
 def close_session(session, user=None):
     if session.status in ('completed', 'cancelled'):
         raise ValidationError("Session already closed.")
+    if session.end_date and session.end_date > _zt_today():   # v1.106.13 (QA 13) the certificates are dated the last day of the session
+        from Translations.i18n import tr
+        raise ValidationError(tr('The session ends on {0} – close it on or after that day (its certificates would be issued on a day still to come).',
+                                 f'{session.end_date:%d/%m/%Y}'))
     issued = failed = 0
     course = session.course
     try:  # date-wise attendance sheet (LearningPlus) -> attendance % on each result

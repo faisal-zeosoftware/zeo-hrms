@@ -26,7 +26,10 @@ STARTER = {
     'SRV': {'accounting': ('pdc',)},
     'HC': {'inventory': ('lots',)},               # lots and expiry dates of medicines
 }
-GCC_ONLY = {('accounting', 'pdc'), ('property', 'registrations')}   # UAE / GCC practice: post-dated cheques, Ejari / Tawtheeq
+GCC_ONLY = {('accounting', 'pdc'), ('property', 'registrations')}
+# v1.106.13 (user request 3 Dec: "by default features basic for all") what an app needs in ANY business: Accounting reconciles its bank
+# statements and (in the GCC) holds post-dated cheques – an Accounting-only company of another industry had neither
+APP_BASICS = {'accounting': ('bank_rec', 'pdc')}   # UAE / GCC practice: post-dated cheques, Ejari / Tawtheeq
 
 
 def _gcc():
@@ -134,6 +137,9 @@ def starter_for(main, sub=''):
         out[a] = list(ks)
     for a, ks in sub_plan(main, sub)[1].items():
         out[a] = sorted(set(out.get(a, [])) | set(ks))
+    gcc = _gcc()
+    for a, ks in APP_BASICS.items():   # v1.106.13 the basics of the app whatever the business
+        out[a] = sorted(set(out.get(a, [])) | {k for k in ks if gcc or (a, k) not in GCC_ONLY})
     return out
 
 

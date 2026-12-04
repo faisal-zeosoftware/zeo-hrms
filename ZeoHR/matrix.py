@@ -205,7 +205,7 @@ def blended(sheet):
     if ms is not None and rated:
         w = min(sum((r.weight for r in rated), Decimal('0')), Decimal('90')) / D100
         f = sum((Decimal(r.rating) * r.weight for r in rated), Decimal('0')) / sum((r.weight for r in rated), Decimal('0')) if w else Decimal('0')
-        out['blended_score'] = str(((Decimal(ms) * (1 - w)) + f * w).quantize(Decimal('0.01')))
+        out['blended_score'] = str(((Decimal(ms) * (1 - w)) + f * w).quantize(Decimal('0.01'), rounding='ROUND_HALF_UP'))
     return out
 
 
@@ -253,5 +253,5 @@ def fte_by_department(on=None, branches=None):
         r['seconded_in'] += 1
     out = sorted(rows.values(), key=lambda r: r['department'])
     for r in out:
-        r['fte'] = str(r['fte'].quantize(Decimal('0.01')))
+        r['fte'] = str(r['fte'].quantize(Decimal('0.01'), rounding='ROUND_HALF_UP'))
     return out

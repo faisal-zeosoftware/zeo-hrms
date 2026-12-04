@@ -429,7 +429,7 @@ def a_recalc(o, request, f):
 
 def a_quote(o, request, f):
     so = run(lambda: S.quotation_from_estimate(o, request.user))
-    return {'message': f'Sales quotation {so.number} made.', 'url': f'/main-sidebar/zeo-sales/r/order/{so.pk}'}
+    return {'message': f'Sales quotation {so.quote_number or so.number} made.', 'url': f'/main-sidebar/zeo-sales/r/order/{so.pk}'}
 
 
 def a_job(o, request, f):

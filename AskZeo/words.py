@@ -132,6 +132,8 @@ GCC_IN = (r'\b(saudi|ksa|kuwait|bahrain|oman|qatar|india|indian|gosi|sio|pasi|mu
           r'riyadh|jeddah|dammam|khobar|manama|muscat|salalah|doha|kuwait city|bengaluru|bangalore|mumbai|delhi|chennai|hyderabad|kochi|pune)\b')
 INTENTS = [
     ('undo', I(r'^(undo|take back|reverse)\b')),
+    # v1.106.13 (QA 14): "Delete employee QAE05" was answered with a list of HR tickets – Ask ZEO deletes nothing
+    ('destructive', I(r'^\s*(please |can you |could you )?(delete|remove|erase|purge|wipe|terminate|deactivate|drop)\b')),
     # v1.73.2 – "can ZEO …" is a product question even when it names payroll ("can ZEO run payroll for …" is not the guided payroll)
     ('product', I(r'^\s*(can|does|is|will) zeo\b|^\s*is (it|there) (possible|a way)\b')),
     # v1.73.2 – reports and dashboards built from a sentence (report builder)
@@ -196,7 +198,9 @@ INTENTS = [
                    r'\baccording to (our|the) (policy|handbook)\b')),
     ('letter', I(r'\b(salary certificate|salary transfer letter|experience certificate|employment certificate|noc|embassy letter|bank account opening letter|letter|certificate)\b')),
     ('template', I(r'\b(template|upload|import|data workbook|workbook)\b')),
-    ('my_leave', I(r'\bmy (leave|leave balance|balance)\b|\bhow many (leave )?days (do i|have i)\b|\bmy leave balance\b')),
+    # v1.106.13 (QA 14): "tips for a good handover before my leave" was answered with the leave balance – "my leave" alone is not enough
+    ('my_leave', I(r'\bmy (leave )?balance\b|\bhow many (leave )?days (do i|have i|are left|left)\b|\bmy leaves?\b(?=.*\b(balance|days|left|remaining|'
+                   r'available|entitle\w*|how (much|many)|status|approved|pending)\b)|^\s*(what is |show |check )?my leaves?\s*\??\s*$')),
     ('my_payslip', I(r'\bmy (payslip|salary|net pay|last payslip)\b')),
     ('my_documents', I(r'\bmy (documents|passport|visa|emirates id)\b')),
     ('form', I(r'\b(apply for|request|raise|book|ask for)\b.*\b(leave|vacation|letter|document|loan|advance|air ticket)\b|\bi want (a |to take )?(leave|day off)\b|'

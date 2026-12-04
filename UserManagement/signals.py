@@ -6,7 +6,7 @@ from .models import CustomUser
 
 # Signal handler function to update superuser tenants
 def add_company_to_superusers(sender, instance, created, **kwargs):
-    if created:  # Only process newly created companies
+    if created and getattr(instance, 'schema_name', '') != 'zeo_template':  # Only process newly created companies (v1.106.13 never the template)
         from django.conf import settings as _st
         if getattr(_st, 'ZEO_CLOUD', False):   # v1.23.0 ZEO Cloud: a company is opened only by its account's people
             return

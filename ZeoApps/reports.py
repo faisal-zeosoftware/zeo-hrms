@@ -74,8 +74,17 @@ def _num(v):
 
 def _branch_pick(run, qs, path):
     """Branches picked in the top bar (already limited to the user's branches by the report centre)."""
+    if not path:   # v1.106.13 (B12-06) a register without a branch: the run's branches are not read (the report says the branch does not apply)
+        return qs
+    try:   # v1.106.13 (B12-06) set-up records shared by every branch (signatories, cheque books, bank rules …) with branches picked by a user who
+        # sees every branch: every record, and the report says the branch does not apply (read without marking the run's branches as used)
+        from zeo.appkit.engine import is_shared_master
+        if is_shared_master(qs.model) and run.__dict__.get('branch_strict'):
+            return qs
+    except Exception:   # noqa: BLE001
+        pass
     b = getattr(run, 'branches', None)
-    if b is None or not path:
+    if b is None:
         return qs
     # v1.62.0 (pending item 11): a record with no branch of its own (People enrolments, claims, recognitions, 360°
     # reviews …) belongs to its employee's branch – a branch user saw those of every branch
@@ -119,6 +128,19 @@ def _coltype(t):
 def register_report(app_key, page_slug, reg, value_fn, ftype_fn, field_of, branch_path, extra_cols=None):
     """A list report of one register: its list columns plus Branch, rows the user may see, period on its main date."""
     def fn(run):
+        if not branch_path:
+            return fn_(run)
+        # v1.106.13 (QA 12, B12-17) the branches are applied by _branch_pick (with the employee's branch for a record without one); the
+        # report's own branch scope is off – it dropped those records first (a case of a Sharjah employee with no branch of its own was under
+        # no branch: 20 cases for the company, 19 for the branches). The user's own branch limits stay (reg.scope)
+        from zeo.appkit.engine import SCOPE_BRANCHES as _SB
+        tok = _SB.set(None)
+        try:
+            return fn_(run)
+        finally:
+            _SB.reset(tok)
+
+    def fn_(run):
         request = run.request
         qs = reg.scope(request)
         qs = _branch_pick(run, qs, branch_path)
@@ -461,6 +483,22 @@ def _property(a):
     def live_bills(run):
         return scope(run, 'bill', Bill).exclude(status__in=('draft', 'void')).filter(is_credit=False)
 
+    def unit_bills(units):
+        """v1.106.13 (QA 12, B12-14) the bills of these units, whatever branch a bill carries – the unit decides (the units were chosen by
+        the branches picked); read with the report's branch scope off"""
+        return Bill.objects.exclude(status__in=('draft', 'void')).filter(is_credit=False, unit__in=units)
+
+    def unit_wise(fn):
+        """v1.106.13 (B12-14) fn run without the branch scope of the run (its units / leases are chosen explicitly by the branches)"""
+        def run_(*a_, **k_):
+            from zeo.appkit.engine import SCOPE_BRANCHES as _SB
+            tok = _SB.set(None)
+            try:
+                return fn(*a_, **k_)
+            finally:
+                _SB.reset(tok)
+        return run_
+
     def sqft(l):
         area = float(l.unit.rentable_area or l.unit.area or 0) if l.unit_id else 0
         return round(float(l.annual_rent or 0) / area, 2) if area > 0 else None
@@ -559,7 +597,13 @@ def _property(a):
                  ('overdue', 'Overdue at month end', 'number')], rows, {'no_totals': ('overdue',)})
 
     def deposits(run):
-        qs = scope(run, 'lease', Lease).filter(status__in=('active', 'notice', 'ended', 'terminated')).select_related('unit__building', 'party')
+        qs = list(scope(run, 'lease', Lease).filter(status__in=('active', 'notice', 'ended', 'terminated')).select_related('unit__building', 'party'))
+        return _deposits_rest(run, qs)
+
+    @unit_wise
+    def _deposits_rest(run, qs):
+        # v1.106.13 (B12-14) the deposit bills, move-outs, refunds and receipts of the chosen leases whatever their branch (billed 49,500.00
+        # for the company, 44,100.00 for the branches)
         ids = [l.pk for l in qs]
         dep = defaultdict(lambda: [0.0, 0.0])
         for x in Bill.objects.filter(lease_id__in=ids, charge__kind='deposit', is_credit=False).exclude(status__in=('draft', 'void')).values('lease_id').annotate(b=Sum('total'), p=Sum('paid')):
@@ -611,11 +655,14 @@ def _property(a):
         return [('name', 'Agent / broker', 'text'), ('kind', 'Kind', 'text'), ('deals', 'Deals', 'number'), ('pending', 'Pending', 'number'), ('approved', 'Approved', 'number'),
                 ('paid', 'Paid', 'number'), ('reversed', 'Reversed', 'number'), ('rejected', 'Rejected', 'number'), ('total', 'Earned (pending + approved + paid)', 'number')], rows
 
+    @unit_wise
     def noi_rows(run, groups):
-        """groups: {name: (units, valuation, url)} → NOI rows for the period."""
+        """groups: {name: (units, valuation, url)} → NOI rows for the period. v1.106.13 (B12-14) the bills of the units, whatever their branch
+        (before: NOI by building lost the rent and expenses billed under another branch – rent 4,825.89 for the company, 2,989.60 for the
+        branches; expenses 10,587.00 against 0.00)"""
         f, t = run.date_from, run.date_to
         days = (t - f).days + 1
-        bills = live_bills(run)
+        bills = unit_bills([u for g in groups.values() for u in g[0]])
         rows = []
         for name, (units, valuation, url) in sorted(groups.items()):
             ub = bills.filter(unit__in=units)
@@ -651,8 +698,14 @@ def _property(a):
     def portfolio(run):
         units = list(scope(run, 'unit', Unit).select_related('building__project'))
         vac = vacancy(run, units)
-        leases = scope(run, 'lease', Lease).filter(status__in=LIVE).select_related('unit')
-        bills = live_bills(run)
+        return _portfolio_rest(run, units, vac, None)
+
+    @unit_wise
+    def _portfolio_rest(run, units, vac, leases):
+        # v1.106.13 (B12-14) the leases and bills of the chosen units whatever their branch (rent roll 25,548.00 for the company, 8,400.00 for
+        # the branches: a lease of another branch than its unit was in neither)
+        leases = Lease.objects.filter(status__in=LIVE, unit__in=units).select_related('unit')
+        bills = unit_bills(units)
         got = collected(run, bills)
         today = _zt_today()
         over = {x['unit_id']: float(x['v'] or 0) for x in bills.filter(status__in=('issued', 'part_paid'), due_date__lt=today).values('unit_id').annotate(v=Sum('total') - Sum('paid'))}
@@ -688,9 +741,13 @@ def _property(a):
                 rows, {'no_totals': ('sqft',)})
 
     def consumption(run):
-        meters = scope(run, 'meter', Meter).select_related('building', 'unit__building')
-        rd = {x['meter_id']: x for x in MeterReading.objects.filter(meter__in=meters, read_on__gte=run.date_from, read_on__lte=run.date_to).values('meter_id').annotate(
-            n=Count('id'), c=Sum('consumption'), v=Sum('amount', filter=Q(status='billed')), u=Count('id', filter=Q(unusual=True)), last=Max('read_on'))}
+        meters = list(scope(run, 'meter', Meter).select_related('building', 'unit__building'))
+        # v1.106.13 (QA 12, B12-08): the readings of the chosen meters, whatever branch a reading carries – the meter decides the branch.
+        # Before, under a branch the readings of another branch were dropped (20 readings for the company, 8 for the three branches)
+        from zeo.appkit.engine import unscoped as _uns
+        rd = _uns(lambda: {x['meter_id']: x for x in MeterReading.objects.filter(meter_id__in=[m.pk for m in meters], read_on__gte=run.date_from, read_on__lte=run.date_to)
+                           .values('meter_id').annotate(n=Count('id'), c=Sum('consumption'), v=Sum('amount', filter=Q(status='billed')),
+                                                        u=Count('id', filter=Q(unusual=True)), last=Max('read_on'))})()
         rows = []
         for m in meters:
             x = rd.get(m.pk)
@@ -929,6 +986,8 @@ def _inventory(a):
                                       f'the total is the stock value at that date.']}
 
     def ledger(run):
+        if run.branches is not None:
+            return ledger_by_warehouse(run)
         w = None
         led = S.stock_ledger(run.date_from, run.date_to)
         allowed = {x.code for x in whs(run)}
@@ -951,13 +1010,40 @@ def _inventory(a):
                  'notes': [f'Opening at {run.date_from:%d/%m/%Y}, every movement and every cost-only entry (landed cost, revaluation, cost adjustment) on its valuation date; '
                            f'the closing ({led["closing_value"]:,.2f} in all) is the stock value at {run.date_to:%d/%m/%Y}.']})
 
+    def ledger_by_warehouse(run):
+        """v1.106.13 (QA 12, B12-16) the stock ledger of the branches picked: each warehouse of them with its own opening, moves, cost amounts
+        booked on it (the service leaves the warehouse blank on those), running balance and closing. Before, a branch showed
+        the company's opening, closing and running balances and every cost-only entry (a 6,451,200.00 revaluation under each branch)"""
+        rows, closing = [], 0.0
+        for w in sorted(whs(run), key=lambda x: x.code):
+            led = S.stock_ledger(run.date_from, run.date_to, warehouse=w)
+            closing += float(led['closing_value'])
+            for it in led['items']:
+                if not (it['opening_qty'] or it['opening_value'] or it['rows'] or it['closing_qty'] or it['closing_value']):
+                    continue
+                rows.append({'date': run.date_from, 'document': '', 'kind': 'Opening', 'warehouse': w.code, 'item': it['item'], 'lot': '', 'qty': float(it['opening_qty']),
+                             'value': float(it['opening_value']), 'balance_qty': float(it['opening_qty']), 'balance_value': float(it['opening_value'])})
+                for r in it['rows']:
+                    rows.append({'date': r['date'], 'document': r['document'], 'kind': r['kind'], 'warehouse': r['warehouse'] or w.code, 'item': r['item'], 'lot': r['lot'],
+                                 'qty': float(r['qty']), 'value': float(r['value']), 'balance_qty': float(r['balance_qty']), 'balance_value': float(r['balance_value']),
+                                 '_url': f'{page}r/doc/{r["doc_id"]}' if r.get('doc_id') else (f'{page}r/landed/{r["landed_id"]}' if r.get('landed_id') else '')})
+                rows.append({'date': run.date_to, 'document': '', 'kind': 'Closing', 'warehouse': w.code, 'item': it['item'], 'lot': '', 'qty': float(it['closing_qty']),
+                             'value': float(it['closing_value']), 'balance_qty': float(it['closing_qty']), 'balance_value': float(it['closing_value'])})
+        return ([('date', 'Date', 'date'), ('document', 'Document', 'text'), ('kind', 'Movement', 'text'), ('warehouse', 'Warehouse', 'text'), ('item', 'Item', 'text'),
+                 ('lot', 'Lot / serial', 'text'), ('qty', 'Quantity', 'number'), ('value', 'Value', 'number'), ('balance_qty', 'Balance quantity', 'number'),
+                 ('balance_value', 'Balance value', 'number')], rows,
+                {'filters': ['kind', 'warehouse', 'item'], 'no_totals': ('qty', 'value', 'balance_qty', 'balance_value'),
+                 'notes': [f'Each warehouse of the branches chosen: opening at {run.date_from:%d/%m/%Y}, its movements and the cost amounts booked on it, and its '
+                           f'closing ({closing:,.2f} in all) at {run.date_to:%d/%m/%Y}.']})
+
     def reconciliation(run):
         on = run.date_to or _zt_today()
         if company_only(run):
             return company_only(run)
         rec = S.reconciliation(on)
-        rows = [{'account': r['account'], 'valuation': r['valuation'], 'gl': r['gl'], 'unposted': r['unposted'], 'difference': r['difference'], 'note': r['note']}
-                for r in rec['rows']]
+        # v1.106.13 (B12-11) GL balance = the ledger; the stock journals waiting in the outbox are "Not yet in the GL"
+        rows = [{'account': r['account'], 'valuation': r['valuation'], 'gl': r.get('ledger', r['gl']), 'unposted': round(r['unposted'] + r.get('waiting', 0), 2),
+                 'difference': r['difference'], 'note': r['note']} for r in rec['rows']]
         return ([('account', 'Inventory account', 'text'), ('valuation', 'Stock valuation', 'number'), ('gl', 'GL balance', 'number'),
                  ('unposted', 'Not yet in the GL', 'number'), ('difference', 'Difference', 'number'), ('note', 'Note', 'text')], rows,
                 {'notes': [f'At {on:%d/%m/%Y}; {"perpetual" if rec["mode"] == "perpetual" else "periodic"} accounting. GRNI {rec["grni"]["account"]}: {rec["grni"]["gl"]:,.2f}.']})

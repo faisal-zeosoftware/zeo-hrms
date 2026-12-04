@@ -49,14 +49,14 @@ def _liabilities(as_of):
     try:
         for r in _rows('r_gratuity', as_of):
             if r.get('_emp'):
-                out['gratuity'][r['_emp']] = (Decimal(str(r.get('amount') or 0)).quantize(Q2),
+                out['gratuity'][r['_emp']] = (Decimal(str(r.get('amount') or 0)).quantize(Q2, rounding='ROUND_HALF_UP'),
                                               f"{r.get('years', '')} years, {r.get('days', '')} days of basic")
     except Exception:
         pass
     try:
         for r in _rows('r_leave_liability', as_of):
             if r.get('_emp'):
-                out['leave'][r['_emp']] = (Decimal(str(r.get('liability') or 0)).quantize(Q2), f"{r.get('balance', '')} days")
+                out['leave'][r['_emp']] = (Decimal(str(r.get('liability') or 0)).quantize(Q2, rounding='ROUND_HALF_UP'), f"{r.get('balance', '')} days")
     except Exception:
         pass
     # v1.66.0 (items 118, 120, 121): the same open entitlements (partial use: what the family has not used) + the value accrued in the
@@ -81,7 +81,7 @@ def _liabilities(as_of):
             continue
         agg[a.employee_id] += Decimal(str(a.remaining_amount or 0))
     for k, v in agg.items():
-        out['air_ticket'][k] = (v.quantize(Q2), 'open entitlement')
+        out['air_ticket'][k] = (v.quantize(Q2, rounding='ROUND_HALF_UP'), 'open entitlement')
     return out
 
 
@@ -104,7 +104,7 @@ def make_run(as_of=None, user_id=None):
         for emp in keys:
             closing, basis = now[k].get(emp, (Decimal(0), 'no longer due'))
             opening = Decimal(str(prev.get((emp, k), 0)))
-            mv = (closing - opening).quantize(Q2)
+            mv = (closing - opening).quantize(Q2, rounding='ROUND_HALF_UP')
             if not closing and not opening:
                 continue
             lines.append(ProvisionLine(run=run, employee_id=emp, kind=k, opening=opening, closing=closing, movement=mv, basis=basis[:255]))
@@ -115,7 +115,7 @@ def make_run(as_of=None, user_id=None):
             emps.add(emp)
     ProvisionLine.objects.bulk_create(lines)
     run.employees = len(emps)
-    run.totals = {k: {x: str(v.quantize(Q2)) for x, v in t.items()} for k, t in totals.items()}
+    run.totals = {k: {x: str(v.quantize(Q2, rounding='ROUND_HALF_UP')) for x, v in t.items()} for k, t in totals.items()}
     run.made_by_id = user_id or run.made_by_id
     run.save()
     return run

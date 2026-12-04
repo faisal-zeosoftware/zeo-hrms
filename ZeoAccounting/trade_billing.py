@@ -27,14 +27,16 @@ TRADE_ACCOUNTS = [   # (key, label, side, default account, group)
     ('payable', 'Supplier payable (Purchase)', 'credit', '2100', 'Sales and Purchase – balances'),
     ('vat_input', 'VAT input (supplier bills)', 'debit', '1350', 'Sales and Purchase – balances'),
     ('purchases', 'Purchases (lines without an account)', 'debit', '5100', 'Sales and Purchase – income and costs'),
+    # v1.106.13 (H14) the payments recorded on a ZEO tax invoice / supplier bill (Record payment)
+    ('bank', 'Bank (payments recorded in Sales / Purchase)', 'debit', '1010', 'Sales and Purchase – balances'),
 ]
 DEFAULT = {k: a for k, _, _, a, _ in TRADE_ACCOUNTS}
-SOURCES = ('sal_invoice', 'pur_bill')
+SOURCES = ('sal_invoice', 'pur_bill', 'sal_payment', 'pur_payment')
 CENT = Decimal('0.01')
 
 
 def q2(v):
-    return Decimal(v or 0).quantize(CENT)
+    return Decimal(v or 0).quantize(CENT, rounding='ROUND_HALF_UP')
 
 
 class TradeBuilder(S.Builder):
@@ -106,6 +108,34 @@ def build_pur_bill(pk, user=None):
                                         'due': str(bl.date), 'party': sup.name, 'description': f'Supplier bill {ref}', 'amount': float(bl.net),
                                         'vat': float(bl.vat), 'total': float(abs(bl.total)), 'line_rates': rates}}
     return b.save(user)
+
+
+def payment_journal(kind, doc, amount, on, user=None):
+    """v1.106.13 (H14) Record payment on a ZEO tax invoice (sal_payment: Dr bank / Cr receivable) or a supplier bill kept in Purchase
+    (pur_payment: Dr payable / Cr bank). Before, only the invoice / bill had a journal: when ZEO Accounting was switched on later and the
+    waiting journals were posted, a paid invoice stayed owed in the books (Trade receivables 5,250 too high)."""
+    amt = q2(amount)
+    if not amt:
+        return None
+    if kind == 'sal_payment':
+        party, ref = doc.partner, doc.number or f'SAL-{doc.pk}'
+    else:
+        party, ref = doc.order.pay_to or doc.order.supplier, doc.supplier_ref or doc.doc_number or f'PB-{doc.pk}'
+    n = JournalBatch.objects.filter(source=kind, source_id__startswith=f'{doc.pk}-').count() + 1
+    b = TradeBuilder(kind, f'{doc.pk}-{n}', f'Payment {ref} – {party.name}'[:200], on, f'{ref}-P{n}')
+    if kind == 'sal_payment':
+        b.put('bank', f'{ref} paid', amt, 'debit')
+        b.put('receivable', f'{party.name} – {ref}', amt, 'credit', partner=party.pk)
+    else:
+        b.put('payable', f'{party.name} – {ref}', amt, 'debit', partner=party.pk)
+        b.put('bank', f'{ref} paid', amt, 'credit')
+    b.extra = {'doc': {**b.extra.get('doc', {}), 'kind': 'payment', 'number': f'{ref}-P{n}', 'date': str(on), 'party': party.name, 'amount': float(amt),
+                       'bills': [{'bill': ref, 'amount': float(amt)}]}}
+    try:
+        return b.save(user)
+    except S.Refused as ex:
+        log.info('%s %s not built: %s', kind, doc.pk, ex.message)
+        return None
 
 
 BUILD = {'sal_invoice': build_sal_invoice, 'pur_bill': build_pur_bill}

@@ -5,7 +5,7 @@ from decimal import Decimal
 
 from django.db.models import F, Q, Sum
 
-from zeo.appkit.engine import Act, App, AppError, Reg, d, in_branches, line_map, today
+from zeo.appkit.engine import Act, App, AppError, Reg, d, in_branches, line_map, store_staff, today
 
 from . import services as S
 from .models import ROLES, Commission, Delivery, DiscountRule, Invoice, Order, OrderLine, Return, SalesEvent, SalesFile, SalesSequence, SalesSettings, Team
@@ -153,6 +153,8 @@ def order_check(o, request, old):
         raise AppError('A confirmed order is not changed – cancel what is left, or return.')
     if o.partner_id and getattr(o.partner, 'status', 'active') == 'blocked':
         raise AppError(f'{o.partner} is blocked: {o.partner.blocked_reason or "see the partner"}.', 'partner')
+    if o.date and o.valid_until and o.valid_until < o.date:   # v1.106.13 (QA 4/16) a quotation that ended before it was made
+        raise AppError('Valid until is before the date of the quotation.', 'valid_until')
     if o.partner_id:   # v1.89.0 (#196) Bill to / Ship to and their copies
         if old is not None and old.partner_id != o.partner_id:   # another customer: its own addresses
             o.bill_to = o.bill_to_addr = o.ship_to_addr = None
@@ -445,6 +447,8 @@ def line_check(o, request, old):
             o.price = 0
         if old.discount == o.discount and o.rule_id:
             o.discount, o.rule = 0, None
+    if o.tax_code and not S.tax_known(o.tax_code):
+        raise AppError(f'VAT code "{o.tax_code}" does not exist – choose one of Accounting › Tax codes.', 'tax_code')
     S.price_line(o)
 
 
@@ -550,7 +554,7 @@ R(Reg('order', Order, 'Quotation / order', 'Quotations and orders', 'Sales',
                    confirm='The quotation becomes a sales order (credit checked; a big discount or amount goes to the sales manager).',
                    fields=(('credit_reason', 'Reason, if credit approval is needed', 'text', False),)),
                Act('release', 'Approve / release', a_release, lambda o, r: o.status in ('approval', 'hold') and app.any(r, *MGR), style='primary', fields=(('note', 'Note', 'text', False),)),
-               Act('deliver', 'Deliver', a_deliver, lambda o, r: o.status in ('confirmed', 'part_delivered') and app.any(r, *BILL), style='primary',
+               Act('deliver', 'Deliver', a_deliver, lambda o, r: o.status in ('confirmed', 'part_delivered') and (app.any(r, *BILL) or store_staff(r)), style='primary',
                    fields=(('date', 'Delivery date (empty: today)', 'date', False), ('qtys', 'Lines to deliver', 'qtylines', False),
                            ('serials', 'Serial numbers (serial-numbered items)', 'json', False)), rows=S.deliver_rows, tables={'serials': (SERIAL_COLS, serial_rows, True)}),
                Act('invoice', 'Invoice', a_invoice, lambda o, r: o.status in ('confirmed', 'part_delivered', 'delivered') and app.any(r, *BILL),
@@ -642,10 +646,47 @@ R(Reg('salesperson', Salesperson, 'Salesperson / agent', 'Salespeople and agents
 R(Reg('customer_sp', CustomerSalesperson, 'Customer salesperson', 'Customers\' salespeople', 'Setup', cols=('partner', 'salesperson', 'territory'),
       form=('partner', 'salesperson', 'territory'), manage=MGR, view=ALL, search=('partner__name',), filters=('salesperson',), title='partner', child_of='salesperson',
       deletable=True, files=False, help='The default salesperson of a customer – new quotations take it.'))
+def commission_plan_check(o, request, old):
+    """v1.106.13 (QA 4/16) saved before: a slab of text ("abc" – the commission of every invoice then failed), slabs out of order (the
+    calculation reads them from the lowest up), a last slab with an upper limit (sales above it earned nothing), a % above 100"""
+    for f_, lab in (('percent', 'Commission %'), ('leader_pct', 'Team leader share'), ('target_bonus_pct', 'Target bonus %'), ('min_margin_pct', 'Minimum margin %')):
+        v = getattr(o, f_, None)
+        if v is not None and not (Decimal(0) <= Decimal(v) <= 100):
+            raise AppError(f'{lab}: 0 to 100.', f_)
+    rows = o.slabs or []
+    if not isinstance(rows, list):
+        raise AppError('Slabs: a list of [up to, %], e.g. [[100000, 2], [null, 3]].', 'slabs')
+    last = None
+    for i, r in enumerate(rows):
+        if not isinstance(r, (list, tuple)) or len(r) != 2:
+            raise AppError(f'Slab {i + 1}: give [up to, %], e.g. [100000, 2].', 'slabs')
+        up, pct = r
+        try:
+            pct_ = Decimal(str(pct))
+            up_ = None if up in (None, '') else Decimal(str(up))
+        except Exception:   # noqa: BLE001
+            raise AppError(f'Slab {i + 1}: the amount and the % are numbers.', 'slabs')
+        if not (Decimal(0) <= pct_ <= 100):
+            raise AppError(f'Slab {i + 1}: the % is 0 to 100.', 'slabs')
+        if up_ is None and i != len(rows) - 1:
+            raise AppError(f'Slab {i + 1}: only the last slab has no upper limit.', 'slabs')
+        if up_ is not None and (up_ <= 0 or (last is not None and up_ <= last)):
+            raise AppError(f'Slab {i + 1}: the upper limits go up from slab to slab.', 'slabs')
+        last = up_ if up_ is not None else last
+    if rows and rows[-1][0] not in (None, ''):
+        raise AppError('Slabs: leave the upper limit of the last slab empty – sales above it would earn nothing.', 'slabs')
+    for i, t in enumerate(getattr(o, 'tiers', None) or []):
+        a, b = (t.get('from'), t.get('rate')) if isinstance(t, dict) else (tuple(t) + (None, None))[:2] if isinstance(t, (list, tuple)) else (None, None)
+        try:
+            Decimal(str(a)), Decimal(str(b))
+        except Exception:   # noqa: BLE001
+            raise AppError(f'Achievement tier {i + 1}: give [from %, rate %] as numbers.', 'tiers')
+
+
 R(Reg('commission_plan', CommissionPlan, 'Commission plan', 'Commission plans', 'Setup',
       cols=('name', 'salesperson', 'team', 'category', 'product', 'basis', 'percent', 'per_unit', 'leader_pct', 'target_bonus_pct', 'cap', 'is_active'),
       form=('name', 'salesperson', 'team', 'category', 'product', 'basis', 'percent', 'slabs', 'per_unit', 'leader_pct', 'target_bonus_pct', 'tiers', 'accelerator', 'cap',
-            'discount_above', 'discount_penalty', 'clawback_days', 'no_commission_after_days', 'min_margin_pct', 'below_min_price', 'is_active'), manage=MGR, view=ALL, search=('name',), filters=('basis', 'team', 'is_active'), title='name', deletable=True, files=False,
+            'discount_above', 'discount_penalty', 'clawback_days', 'no_commission_after_days', 'min_margin_pct', 'below_min_price', 'is_active'), check=commission_plan_check, manage=MGR, view=ALL, search=('name',), filters=('basis', 'team', 'is_active'), title='name', deletable=True, files=False,
       help='Per item, category, salesperson or team (the most specific wins): % of sales or of the margin, slabs on the month\'s sales, an amount per unit, a team leader share, '
            'a bonus when the target is reached; none when paid late or below the minimum price / margin. '
            'On the month (statement): the rate of the achievement tier reached on all the sales, an accelerator above the target, a cap a month; less commission for '

@@ -203,8 +203,8 @@ def fill_from_punches(sh):
         kind = 'night' if day.is_night_shift and OT_KIND.get((day.ot_type or '').upper(), 'normal') == 'normal' else OT_KIND.get((day.ot_type or '').upper(), 'normal')
         ln = SiteSheetLine.objects.filter(sheet=sh, employee_id=eid, source='punch').first() or SiteSheetLine(sheet=sh, employee=emp, source='punch')
         ln.package_id = pkg
-        ln.normal_hours, ln.ot_hours, ln.ot_type, ln.idle_hours = (normal.quantize(Decimal('0.01')), ot.quantize(Decimal('0.01')), kind, D0) if pkg else \
-            (D0, D0, kind, (normal + ot).quantize(Decimal('0.01')))
+        ln.normal_hours, ln.ot_hours, ln.ot_type, ln.idle_hours = (normal.quantize(Decimal('0.01'), rounding='ROUND_HALF_UP'), ot.quantize(Decimal('0.01'), rounding='ROUND_HALF_UP'), kind, D0) if pkg else \
+            (D0, D0, kind, (normal + ot).quantize(Decimal('0.01'), rounding='ROUND_HALF_UP'))
         line_cost(ln)
         ln.save()
         n += 1

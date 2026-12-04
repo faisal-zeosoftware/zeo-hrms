@@ -826,7 +826,7 @@ def _overtime(employee, rule, r, working_shift, worked, is_workday, half_leave, 
         if 0 < night_ot < extra and day_rate != out['ot_rate']:
             nr = out['ot_rate']
             r['flags'].update(night_ot_minutes=night_ot, night_ot_rate=str(nr), day_ot_rate=str(day_rate))
-            out['ot_rate'] = ((nr * night_ot + day_rate * (extra - night_ot)) / extra).quantize(Decimal('0.01'))
+            out['ot_rate'] = ((nr * night_ot + day_rate * (extra - night_ot)) / extra).quantize(Decimal('0.01'), rounding='ROUND_HALF_UP')
     # v1.67.0 (item 25d): a working day's shift running into a rest day / holiday – the hours on that calendar date are rest-day /
     # holiday overtime (a second overtime row of the day, flags rest_day_ot); the normal overtime of the day is what is left above them
     if split and ot_type == 'NORMAL' and split.get('off_minutes'):
@@ -983,7 +983,7 @@ def _write_overtime(employee, rec, rule):
 def _write_ot_row(employee, day, ot_type, total, rule):
     """One attendance overtime row (employee / day / type) – the body of _write_overtime before v1.67.0, unchanged."""
     from calendars.models import EmployeeOvertime
-    hours = (Decimal(total) / Decimal(60)).quantize(Decimal('0.01'))
+    hours = (Decimal(total) / Decimal(60)).quantize(Decimal('0.01'), rounding='ROUND_HALF_UP')
     row = EmployeeOvertime.objects.filter(employee=employee, date=day, ot_type=ot_type).first()
     if row and row.source == 'MANUAL':
         return

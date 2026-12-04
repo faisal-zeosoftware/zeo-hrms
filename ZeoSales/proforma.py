@@ -81,7 +81,7 @@ def plan(o, bill='full', percent=None, amount=None, with_vat=True):
         raise S.SalesError('Choose what to bill: the whole quotation, a percentage or an amount.')
     left_pct = (l_total / q_total * 100) if q_total else D0
     must(f * q_total <= l_total + Decimal('0.01'),
-         f'Only {l_total:,.2f} ({_n(left_pct.quantize(Decimal("0.01")))}% of the quotation) is left to invoice – {(f * q_total):,.2f} is more than that.',
+         f'Only {l_total:,.2f} ({_n(left_pct.quantize(Decimal("0.01"), rounding='ROUND_HALF_UP'))}% of the quotation) is left to invoice – {(f * q_total):,.2f} is more than that.',
          'percent' if bill == 'percent' else 'amount')
     picked = []
     for ln in ls:

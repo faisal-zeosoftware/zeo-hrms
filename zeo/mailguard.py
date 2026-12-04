@@ -146,4 +146,54 @@ class GuardedBackend(BaseEmailBackend):
         if msgs and not is_essential() and is_mail_off():   # v1.79.5 the company's e-mails are switched off
             log.info('company %s has e-mails switched off: %d e-mail(s) not sent', getattr(connection, 'schema_name', '?'), len(msgs))
             return len(msgs)
-        return self.real.send_messages(msgs)
+        try:
+            n = self.real.send_messages(msgs)
+        except Exception as e:
+            record_failure(msgs, e)
+            raise
+        if msgs and n == 0 and self.fail_silently:   # the backend swallowed the error (fail_silently=True)
+            record_failure(msgs, 'the mail server did not accept the e-mail')
+        return n
+
+
+FAIL_KEY = 'mail_failures'   # v1.106.13 (QA 8/16 "failed sends are handled")
+
+
+def record_failure(msgs, err):
+    """v1.106.13 (QA 8/16): a refused e-mail was only written to the server log – the company never knew. The last 50 failures are
+    kept (CompanyOption 'mail_failures', shown in Settings › E-mail configuration) and the administrators get one bell notice an hour
+    while e-mails keep failing. Never raises: the caller still gets the original error (or the silent 0)."""
+    schema = getattr(connection, 'schema_name', 'public')
+    if not schema or schema == 'public':
+        return
+    try:
+        from django.db import transaction
+        from django.utils import timezone
+        from datetime import datetime as _dt
+        from ZeoApps.models import CompanyOption
+        now = timezone.now()
+        with transaction.atomic():
+            o, _ = CompanyOption.objects.select_for_update().get_or_create(key=FAIL_KEY, defaults={'value': {}})
+            v = dict(o.value or {})
+            items = list(v.get('items') or [])
+            for m in msgs[:20]:
+                items.append({'at': now.isoformat(timespec='seconds'), 'subject': str(getattr(m, 'subject', '') or '')[:200],
+                              'to': [str(x) for x in (getattr(m, 'to', None) or [])][:10], 'error': str(err)[:300]})
+            v['items'] = items[-50:]
+            v['count'] = int(v.get('count') or 0) + len(msgs)
+            v['last'] = now.isoformat(timespec='seconds')
+            last_note = v.get('notified')
+            notify = not last_note or (now - _dt.fromisoformat(last_note)).total_seconds() >= 3600
+            if notify:
+                v['notified'] = now.isoformat(timespec='seconds')
+            o.value = v
+            o.save(update_fields=['value'])
+            if notify:
+                from ZeoFlow.approvals import _fallback_users
+                from ZeoFlow.models import FlowNotification
+                for u in _fallback_users():
+                    FlowNotification.objects.create(recipient=u, title='E-mails are not being sent',
+                                                    message=f'The mail server refused an e-mail ("{str(getattr(msgs[0], "subject", "") or "")[:80]}"): {str(err)[:200]}. '
+                                                            'Check Settings › E-mail configuration – the failed e-mails are listed there.')
+    except Exception:
+        log.exception('could not record a failed e-mail of %s', schema)

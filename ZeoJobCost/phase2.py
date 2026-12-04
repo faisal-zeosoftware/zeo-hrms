@@ -253,6 +253,12 @@ def invoice_claim(c, user=None, on=None):
     must(c.partner_id or c.job.partner_id, 'The job has no customer.')
     prepare_claim(c)
     must(c.this_claim > 0, 'Nothing to invoice – the value to date is not more than before.')
+    # v1.106.13 (QA 12, B12-01): retention, advance recovered and contra-charges more than the work of the period made an "invoice" with a
+    # negative total (INV-00029: −3,898.13), which the ageing and the statements could not show and the VAT return took as negative sales
+    less = dec(c.retention) + dec(c.advance_recovery) + dec(c.deductions)
+    from Translations.i18n import tr as _tr   # v1.106.13 the user's language
+    must(dec(c.this_claim) - less > 0, _tr('The retention, advance recovered and contra-charges ({0}) are more than the work of this claim ({1}) – reduce the '
+                                             'contra-charges, or raise a credit note for them.', f'{less:,.2f}', f'{dec(c.this_claim):,.2f}'))
     ensure_accounts('revenue_account', 'retention_account', 'advance_account')
     s = JobCostSettings.get()
     tax, os_ = S.tax_code('sale', 'SR', c.job)[0], S.tax_code('sale', 'OS')[0]   # v1.100.0 the company's own tax codes
@@ -712,7 +718,7 @@ def roll_up(job):
         by[wp.pk][1] += w
     for wp in job.packages.all():
         if wp.pk in by and by[wp.pk][1]:
-            p = (by[wp.pk][0] / by[wp.pk][1]).quantize(Decimal('0.01'))
+            p = (by[wp.pk][0] / by[wp.pk][1]).quantize(Decimal('0.01'), rounding='ROUND_HALF_UP')
             if p != wp.progress:
                 WorkPackage.objects.filter(pk=wp.pk).update(progress=p)
     return job_progress(job)
@@ -722,11 +728,11 @@ def job_progress(job):
     pk = list(job.packages.all())
     tw = sum((dec(p.weight) for p in pk), D0)
     if tw:
-        return (sum((dec(p.weight) * dec(p.progress) for p in pk), D0) / tw).quantize(Decimal('0.01'))
+        return (sum((dec(p.weight) * dec(p.progress) for p in pk), D0) / tw).quantize(Decimal('0.01'), rounding='ROUND_HALF_UP')
     rb = S.revised_budget(job)
     tb = sum(rb.values(), D0)
     if tb:
-        return (sum((sum((v for k, v in rb.items() if k[0] == p.pk), D0) * dec(p.progress) for p in pk), D0) / tb).quantize(Decimal('0.01'))
+        return (sum((sum((v for k, v in rb.items() if k[0] == p.pk), D0) * dec(p.progress) for p in pk), D0) / tb).quantize(Decimal('0.01'), rounding='ROUND_HALF_UP')
     return D0
 
 

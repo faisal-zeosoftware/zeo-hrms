@@ -227,7 +227,9 @@ def oidc_config(p):
     if conf is None:
         import requests
         try:
-            r = requests.get(url, timeout=10)
+            from zeo import netsafe   # v1.106.13 (security test)
+            netsafe.check(url)
+            r = requests.get(url, timeout=10, allow_redirects=False)
             r.raise_for_status()
             conf = r.json()
         except Exception as e:

@@ -609,7 +609,7 @@ def a_cheque_status(new, text):
         app.event('cheque', o.pk, text + (f' – {f.s("note")}' if f.s('note') else ''), request.user)
         if new == 'cleared':
             # v1.62.0 the receipt is dated on the clearing date entered (was always today – owner statements of past months missed it)
-            r = Receipt.objects.create(number=app.next_number('receipt', 'RCT'), party=o.party, received_on=f.dt('cleared_on') or today(), amount=o.amount, method='cheque',
+            r = Receipt.objects.create(number=app.next_number('receipt', 'PRC'), party=o.party, received_on=f.dt('cleared_on') or today(), amount=o.amount, method='cheque',
                                        reference=f'Cheque {o.cheque_no} {o.bank}', cheque=o)
             post_receipt(r, request.user, [o.bill_id] if o.bill_id else None)
             return {'message': f'Receipt {r.number} posted.'}
@@ -864,7 +864,7 @@ R(Reg('bill', Bill, 'Billing record', 'Billing records', 'Finance',
       help='What tenants, buyers and owners owe. Invoices are made in your accounting system – export this list to Excel and record the invoice number here.'))
 R(Reg('receipt', Receipt, 'Receipt', 'Receipts', 'Finance',
       cols=('number', 'party', 'owner', 'received_on', 'amount', 'allocated', 'method', 'reference', 'status', 'external_ref'),
-      form=('party', 'owner', 'received_on', 'amount', 'method', 'reference', 'external_ref', 'note'), number=('receipt', 'RCT'), manage=FIN,
+      form=('party', 'owner', 'received_on', 'amount', 'method', 'reference', 'external_ref', 'note'), number=('receipt', 'PRC'), manage=FIN,
       view=ALL_STAFF, search=('number', 'reference', 'party__name', 'owner__name'), filters=('status', 'method'), subtitle='party', check=receipt_check,
       edit_when=lambda o: o.status == 'draft', defaults=lambda o, r: setattr(o, 'received_on', o.received_on or today()),
       actions=[Act('post', 'Post (allocate to bills)', a_receipt_post, when(('draft',), *FIN), style='primary', fields=(('bills', 'Only these billing records', 'opt-multi:bills', False),)),

@@ -176,9 +176,10 @@ def leave_form(request, c, lang):
 def _doc_types(emp):
     """Leave types of the employee's leave policy that need a supporting document."""
     try:
-        from LeavePolicy.engine import policy_for
+        from LeavePolicy.engine import policy_for, emp_lines
         pol = policy_for(emp)
-        return {ln.leave_type_id for ln in pol.lines.all() if ln.requires_document} if pol else set()
+        # v1.106.13 (QA 14): the employee's branch copies of the policy's types (a second branch's Sick Leave)
+        return {ln.leave_type_id for ln in emp_lines(emp, pol) if ln.requires_document} if pol else set()
     except Exception:
         return set()
 

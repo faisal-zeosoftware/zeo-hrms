@@ -1139,7 +1139,9 @@ def req_row(q, r, shifts, n):
 
 def _visible_req(r, q):
     me = r.emp.pk if r.emp else None
-    if me in (q.employee_id, q.swap_employee_id) or q.created_by_id == r.user.pk:
+    # v1.106.13 (security test): a login without an employee record (me = None) matched every request with no swap employee
+    # ("None in (3, None)") – an HR user limited to one branch, or any login without an employee, saw every shift request
+    if (me is not None and me in (q.employee_id, q.swap_employee_id)) or q.created_by_id == r.user.pk:
         return True
     if q.kind == 'offer' and q.status == 'open' and r.emp is not None:   # v1.49.0: colleagues of the branch see open offers
         emp = S.emp_by_id(q.employee_id)
@@ -1792,7 +1794,7 @@ def _oncall_input(data, o=None):
     for f in ('hours', 'callout_hours'):
         raw = data.get(f, getattr(o, f, 0))
         try:
-            v[f] = Decimal(str(raw or 0)).quantize(Decimal('0.01'))
+            v[f] = Decimal(str(raw or 0)).quantize(Decimal('0.01'), rounding='ROUND_HALF_UP')
             if v[f] < 0 or v[f] > 24:
                 raise InvalidOperation
         except (InvalidOperation, ValueError):

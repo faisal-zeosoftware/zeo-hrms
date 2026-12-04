@@ -422,6 +422,17 @@ def gratuity_service_years(start, end, unpaid_days=0, branch_id=None, schema_nam
     return max(yrs - Decimal(str(unpaid_days or 0)) / Decimal('365'), Decimal('0'))
 
 
+def eos_daily_basis(schema_name=None):
+    """v1.106.13 (QA 4/16) the company's End of service › Gratuity daily wage: 'basic_30' (basic ÷ 30, the default) or 'basic_365'
+    (basic × 12 ÷ 365). The settlement followed it; the gratuity report always took × 12 ÷ 365 and the payroll accrual always ÷ 30 –
+    the same employee had three figures (report 1.4 % below the settlement)."""
+    try:
+        from PayrollPlus.eos_settings import settings as _eos
+        return 'basic_365' if _eos().get('gratuity_daily') == 'basic_365' else 'basic_30'
+    except Exception:   # noqa: BLE001
+        return 'basic_30'
+
+
 def gratuity_breakdown(years, basic_monthly, termination='termination', branch_id=None, schema_name=None, wage_monthly=None, daily=None):
     """{days, amount, per_year_days, daily, cap, rule_set, uae} – floats, amount and days rounded to 2 decimals.
 
@@ -448,7 +459,9 @@ def gratuity_breakdown(years, basic_monthly, termination='termination', branch_i
         g = rule['gratuity']
         out['rule_set'] = rule['code']
         basis = str(g.get('daily_basis') or '')
-        uae = basis == '365' or (not basis and rule['country_code'] == 'AE')
+        if not basis and rule['country_code'] == 'AE':   # v1.106.13 the company's EOS setting, as the settlement
+            basis = '365' if eos_daily_basis(schema_name) == 'basic_365' else '30'
+        uae = basis == '365'
     out['uae'] = uae
     slabs = g.get('slabs') or []
     daily = float(daily) if daily else (basic * 12 / 365 if uae else basic / 30)   # v1.59.0: a caller may keep its own daily wage
@@ -675,7 +688,7 @@ def _weekday_fields():
     return ['monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday', 'sunday']
 
 
-def apply_defaults(user=None, schema_name=None):
+def apply_defaults(user=None, schema_name=None, basic=False):
     """Loads the pack's defaults into the company: document types, the country rule set, leave types (only when the company
     has none) and the weekend of the rule set on the untouched default weekend calendar. Safe to run again."""
     schema = _schema(schema_name)
@@ -734,7 +747,7 @@ def apply_defaults(user=None, schema_name=None):
             LT = M('calendars', 'leave_type')
             if p['pack'] == 'AE':
                 from LeavePolicy import setup as leave_setup
-                res = leave_setup.load(user)
+                res = leave_setup.load(user, basic=basic)   # v1.106.13 a new company: the law's leave types and the office basics only
                 for n in res.get('created_leave_types', []):
                     added.append({'kind': 'Leave type', 'name': n, 'detail': 'UAE Labour Law'})
                 if not res.get('created_leave_types'):
@@ -759,7 +772,7 @@ def apply_defaults(user=None, schema_name=None):
                                           include_weekend=True, include_holiday=True, leave_category=cat, use_common_workflow=False,
                                           include_dashboard=cat in ('annual', 'sick'), created_by=user)
                     if not WF.objects.filter(request_type=t).exists():
-                        wf = WF.objects.create(request_type=t, approval_type=__import__('ZeoAdmin.approval_defaults', fromlist=['x']).new_kind(), created_by=user)   # v1.88.0 (#203) "No approval" in a company with no approval by default
+                        wf = WF.objects.create(request_type=t, approval_type=__import__('ZeoAdmin.approval_defaults', fromlist=['x']).new_kind('Leave'), created_by=user)   # v1.88.0 (#203) "No approval" in a company with no approval by default
                         wf.branch.set(branches)
                     added.append({'kind': 'Leave type', 'name': name, 'detail': desc})
             # 4. v1.18.0 – UAE: the GPSSA pension deduction of Emirati employees (0 for everybody else)

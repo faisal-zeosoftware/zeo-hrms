@@ -104,7 +104,7 @@ def apply_takeover(o, user=None):
     if not take:
         return None
     amt = money(sum((b.total for b in take), ZERO))
-    r = Receipt.objects.create(number=app.next_number('receipt', 'RCT'), party=o.party, received_on=today(), amount=amt, method='opening',
+    r = Receipt.objects.create(number=app.next_number('receipt', 'PRC'), party=o.party, received_on=today(), amount=amt, method='opening',
                                reference=f'Paid before go-live – lease {o.number}', note=f'Taken over: rent paid up to {d(o.paid_up_to)}'
                                + (f', deposit {cur()} {o.deposit_held} held' if o.deposit_held else ''), status='draft')
     for b in take:
@@ -449,15 +449,21 @@ _term.fields = (('move_out_on', 'Ends on', 'date', True), ('reason', 'Reason', '
 
 # ================================================================== F8 a credit note carries the VAT of the bill
 def a_bill_credit5(o, request, f):
-    amt = money(f.n('amount') or o.balance or o.total)
-    if amt <= 0 or amt > o.total:
-        raise AppError(f'Up to {cur()} {o.total} can be credited.', 'amount')
+    # v1.106.13 (QA 13) each credit note was checked against the bill's total alone: one bill of 565.62 got 14 credit notes (7,918.68)
+    from django.db.models import Sum as _Sum
+    done = money(Bill.objects.filter(credit_of=o, is_credit=True).aggregate(t=_Sum('total'))['t'] or ZERO)
+    left = money(o.total - done)
+    if left <= 0:
+        raise AppError(f'{o.number} is credited in full already ({cur()} {done}).', 'amount')
+    amt = money(f.n('amount') or min(o.balance or left, left) or left)
+    if amt <= 0 or amt > left:
+        raise AppError(f'Up to {cur()} {left} can still be credited' + (f' ({cur()} {done} credited already).' if done else '.'), 'amount')
     vat = money(amt * o.vat / o.total) if o.total and o.vat else ZERO
-    cn = Bill.objects.create(number=app.next_number('credit', 'CN'), party=o.party, owner=o.owner, unit=o.unit, lease=o.lease, sale=o.sale, charge=o.charge,
+    cn = Bill.objects.create(number=app.next_number('credit', 'PCN'), party=o.party, owner=o.owner, unit=o.unit, lease=o.lease, sale=o.sale, charge=o.charge,
                              description=f'Credit note for {o.number}: {f.s("reason")}'[:200], due_date=today(), invoice_date=today(), amount=amt - vat, vat=vat, total=amt,
                              paid=amt, status='paid', source='credit', is_credit=True, credit_of=o, vat_treatment=o.vat_treatment, emirate=o.emirate,
                              period_from=o.period_from, period_to=o.period_to)
-    rc = Receipt.objects.create(number=app.next_number('receipt', 'RCT'), party=o.party, owner=o.owner, received_on=today(), amount=amt, method='credit',
+    rc = Receipt.objects.create(number=app.next_number('receipt', 'PRC'), party=o.party, owner=o.owner, received_on=today(), amount=amt, method='credit',
                                 reference=f'Credit note {cn.number}', note=f.s('reason')[:200])
     A.post_receipt(rc, request.user if request else None, [o.pk])
     user = request.user if request else None
@@ -795,6 +801,20 @@ _settings_check = getattr(app, 'settings_check', None)
 
 
 def settings_check5(s, request):
+    # v1.106.13 (QA 13) any number was kept as the bank / trust account (-5, 999): receipts were then posted with no bank account
+    for f_, what in (('ledger_bank_journal', 'Bank account for receipts and refunds'), ('ledger_trust_journal', "Bank account for the owners' money")):
+        v = getattr(s, f_, None)
+        if v in (None, '', 0):
+            continue
+        try:
+            from ZeoLedger.models import Journal
+            ok = Journal.objects.filter(pk=int(v), kind__in=('bank', 'cash')).exists()
+        except (ValueError, TypeError):
+            ok = False
+        except Exception:   # noqa: BLE001 – Accounting not installed
+            ok = True
+        if not ok:
+            raise AppError(f'{what}: choose a bank journal of Accounting.', f_)
     if s.payment_key:
         from .messaging import _fernet
         s.payment_secret = _fernet().encrypt(s.payment_key.encode()).decode()
@@ -829,7 +849,7 @@ def online_payment(bill, amount, ref, user=None):
         A.post_receipt(old, user, [bill.pk])
         app.event('receipt', old.pk, 'Confirmed by the payment provider', user)
         return old, True
-    r = Receipt.objects.create(number=app.next_number('receipt', 'RCT'), party=bill.party, owner=bill.owner if not bill.party_id else None, received_on=today(), amount=amount,
+    r = Receipt.objects.create(number=app.next_number('receipt', 'PRC'), party=bill.party, owner=bill.owner if not bill.party_id else None, received_on=today(), amount=amount,
                                method='online', reference=ref[:60], note=f'Paid online for {bill.number} (confirmed by the payment provider)')
     A.post_receipt(r, user, [bill.pk])
     app.event('receipt', r.pk, f'Online payment for {bill.number} confirmed by the payment provider', user)
@@ -901,7 +921,7 @@ def a_mandate_collect(o, request, f):
         raise AppError(f'The mandate allows {cur()} {o.max_amount} per collection.', 'amount')
     if o.end and on > o.end:
         raise AppError(f'The mandate ended on {d(o.end)}.', 'collected_on')
-    r = Receipt.objects.create(number=app.next_number('receipt', 'RCT'), party=o.party, received_on=on, amount=amt, method='direct_debit',
+    r = Receipt.objects.create(number=app.next_number('receipt', 'PRC'), party=o.party, received_on=on, amount=amt, method='direct_debit',
                                reference=(f.s('reference') or f'Direct debit {o.mandate_ref or o.number}')[:60], note=f'Mandate {o.number}')
     A.post_receipt(r, request.user, [b.pk for b in qs])
     app.event('mandate', o.pk, f'Collected {cur()} {amt} – {r.number}', request.user)
@@ -989,12 +1009,16 @@ def import_calendar(u, text=None):
         if not u.ical_import:
             raise AppError('Enter the address of the channel calendar (iCal) on the unit.', 'ical_import')
         import requests
+        from zeo.outbound import url_problem   # v1.106.12 fix (QA 15): the calendar address is checked; the answer is not shown back
+        p = url_problem(u.ical_import, 'The channel calendar address')
+        if p:
+            raise AppError(p, 'ical_import')
         try:
-            res = requests.get(u.ical_import, timeout=20)
+            res = requests.get(u.ical_import, timeout=20, allow_redirects=False)
             res.raise_for_status()
             text = res.text
         except Exception as e:   # noqa: BLE001
-            raise AppError(f'The channel calendar could not be read: {e}')
+            raise AppError(f'The channel calendar could not be read ({type(e).__name__}).')
     evs = parse_ical(text)
     seen = set()
     for e in evs:

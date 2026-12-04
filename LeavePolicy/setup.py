@@ -174,8 +174,15 @@ def preview():
             'law': LAW}
 
 
+# v1.106.13 (user request 3 Dec: "by default features basic for all … then user can activate") – practice leaves that neither official
+# list names (u.ae "Types of leaves and entitlements in the private sector"; MoHRE "Awareness package for new employers", 3 Dec 2026):
+# a NEW company does not get them; Settings › Setup guide › Leave (Load the UAE leave setup) adds them with one click.
+OPTIONAL = ('Marriage Leave', 'Emergency Leave', 'Umrah Leave', 'Medical Appointment', 'Short Leave (hours)', 'Sabbatical / Extended Unpaid Leave',
+            'Academic Break', 'Quarantine / Isolation Leave')
+
+
 @transaction.atomic
-def load(user=None):
+def load(user=None, basic=False):
     LT, by_name = _types()
     Policy, Line = M('LeavePolicy', 'LeavePolicy'), M('LeavePolicy', 'LeavePolicyLine')
     WF = M('calendars', 'LVApprovalWorkflow')
@@ -183,6 +190,8 @@ def load(user=None):
     Cat = M('OrganisationManager', 'ctgry_master')
     created_types, created_policies, workflows = [], [], 0
     for name, code, cat, typ, half, desc in TYPES:
+        if basic and name in OPTIONAL:
+            continue
         t = by_name.get(name.lower())
         if t is None and cat == 'compensatory':        # an existing compensatory type under another name
             t = LT.objects.filter(is_compensatory=True).first()
@@ -217,7 +226,7 @@ def load(user=None):
             except Exception:   # noqa: BLE001
                 pass
         if not WF.objects.filter(request_type=t).exists():     # requests need an approval workflow
-            wf = WF.objects.create(request_type=t, approval_type=__import__('ZeoAdmin.approval_defaults', fromlist=['x']).new_kind(), created_by=user)   # v1.88.0 (#203) "No approval" in a company with no approval by default
+            wf = WF.objects.create(request_type=t, approval_type=__import__('ZeoAdmin.approval_defaults', fromlist=['x']).new_kind('Leave'), created_by=user)   # v1.88.0 (#203) "No approval" in a company with no approval by default
             wf.branch.set(Branch.objects.all())
             workflows += 1
     # the standard employee categories (v1.7.2 list) the policies use

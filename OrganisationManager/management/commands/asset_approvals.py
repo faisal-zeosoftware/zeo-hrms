@@ -43,7 +43,7 @@ class Command(BaseCommand):
         B = apps.get_model('OrganisationManager', 'brnch_mstr')
         try:
             from ZeoAdmin.approval_defaults import new_kind
-            kind = new_kind()
+            kind = new_kind('Asset requests')
         except Exception:   # noqa: BLE001
             kind = 'reporting_manager'
         rows = W.objects.filter(approval_type='no_approval').select_related('asset_type')

@@ -27,7 +27,7 @@ def _tr(t, *a):
 
 
 def r2(x):
-    return Decimal(x or 0).quantize(Decimal('0.01'))
+    return Decimal(x or 0).quantize(Decimal('0.01'), rounding='ROUND_HALF_UP')
 
 
 def _num(v):

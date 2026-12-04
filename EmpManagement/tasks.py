@@ -279,7 +279,8 @@ def send_template_email(template_name, recipient_email, context):
         company = ''
     if template_obj is not None:
         subject = template_obj.subject
-        html_message = Template(template_obj.body).render(Context(context))
+        from zeo import mailtemplate as _mt   # v1.106.13 (security test) the restricted engine
+        html_message = _mt.render(template_obj.body, context)
     elif template_name in ('User Notification', 'ESS User Notification'):
         subject = "Document expiry – {0} document(s)".format(context.get('count', ''))
         html_message = (

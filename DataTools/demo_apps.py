@@ -284,6 +284,15 @@ def add(B, spec, level, today, ctx, rows, months, br, br_of):
                         'serial_number': f'SN{_n(code + nm, 8)}', 'purchase_date': D(today.year - 1, 1 + k, 10).isoformat(), 'purchase_cost': money(cost),
                         'manufacturer': nm.split('–')[-1].strip().split()[0] if '–' in nm else 'Demo'}})
         B.nsheet('Assets', 'action', '', 'setup', A, asx, 'Assets › Categories, locations and the asset register', 'Assets', 'Assets')
+        # v1.106.13 (QA 13) the register's cost was never in the books, so the demo's revaluations and depreciation took Property, plant and
+        # equipment below zero: on the first day of the demo the asset cards go into the books against the opening balances (3900)
+        if not getattr(B, 'only', None) or 'accounting' in B.only:
+            mo0 = f'{months[0][0]}-{months[0][1]:02d}'
+            d0 = f'{mo0}-01'
+            B.nsheet('Assets – in the books', 'action', '', 'monthly', MA,
+                     [{'@month': mo0, '@date': d0, '@endpoint': '/zeo-assets/api/r/asset/{ref:AST' + str(k) + '}/do/post_books/',
+                       '@body': {'date': d0, 'account': '3900'}, '@note': f'{nm}: the cost in the books (opening balance)'} for k, (nm, _c, _v) in enumerate(items)],
+                     'Assets › Post to the books: the cost of the asset register against the opening balances', 'Assets', 'Assets')
 
     # ------------------------------------------------------------------ Maintenance: locations, assets, plans, work orders
     if 'maintenance' in apps:

@@ -131,7 +131,7 @@ def recalc_profile(p, settings=None):
     p.open_complaints = Complaint.objects.filter(account=acc).exclude(status__in=('closed', 'cancelled')).count()
     p.active_contracts = Contract.objects.filter(account=acc, status='active').count()
     ratings = Complaint.objects.filter(account=acc, rating__isnull=False).values_list('rating', flat=True)
-    p.satisfaction = (Decimal(sum(ratings)) / len(ratings)).quantize(Decimal('0.01')) if ratings else None
+    p.satisfaction = (Decimal(sum(ratings)) / len(ratings)).quantize(Decimal('0.01'), rounding='ROUND_HALF_UP') if ratings else None
     last = max([x for x in (p.last_won_at, p.last_activity_at) if x] or [None]) if (p.last_won_at or p.last_activity_at) else None
     days = (t - last).days if last else 9999
     rec = 40 if days <= 30 else 30 if days <= 90 else 15 if days <= 180 else 5 if days <= 365 else 0
@@ -463,7 +463,7 @@ def calculate(plan, frm, to, user=None):
             continue
         rate = _d(plan.rate) + (_d(plan.target_bonus_pct) if agent.pk in bonus_agents else 0)
         Commission.objects.create(number=app.next_number('commission', 'COM'), plan=plan, agent=agent, source=kind, source_id=src.pk, source_ref=ref, date=dt,
-                                  basis_amount=_d(amount), rate=rate, amount=(_d(amount) * rate / 100).quantize(Decimal('0.01')), branch_id=getattr(src, 'branch_id', None))
+                                  basis_amount=_d(amount), rate=rate, amount=(_d(amount) * rate / 100).quantize(Decimal('0.01'), rounding='ROUND_HALF_UP'), branch_id=getattr(src, 'branch_id', None))
         made += 1
     app.event('commission_plan', plan.pk, f'{made} commission(s) calculated for {frm:%d/%m/%Y} – {to:%d/%m/%Y}', user)
     return made

@@ -200,9 +200,9 @@ class OvertimeView(APIView):
         try:
             if ':' in raw:
                 hh, mm = raw.split(':', 1)
-                hours = (Decimal(int(hh)) + Decimal(int(mm)) / 60).quantize(Decimal('0.01'))
+                hours = (Decimal(int(hh)) + Decimal(int(mm)) / 60).quantize(Decimal('0.01'), rounding='ROUND_HALF_UP')
             elif raw:
-                hours = Decimal(raw).quantize(Decimal('0.01'))
+                hours = Decimal(raw).quantize(Decimal('0.01'), rounding='ROUND_HALF_UP')
         except Exception:   # noqa: BLE001
             hours = None
         if hours is None or hours <= 0 or hours > 12:

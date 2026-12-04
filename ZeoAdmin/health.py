@@ -298,7 +298,7 @@ def check_jobs():
         return _c('jobs', 'Scheduled jobs', 'warn', 'Not checked', str(e)[:200])
     if not rows:
         return _c('jobs', 'Scheduled jobs', 'warn', 'No scheduled jobs')
-    bad = [r for r in rows if r['state'] in ('failed', 'missing')]
+    bad = [r for r in rows if r['state'] in ('failed', 'missing', 'errors')]   # v1.106.12 fix: + ran with errors for a company
     late = [r for r in rows if r['state'] == 'late']
     never = [r for r in rows if r['state'] == 'never']
     names = lambda xs: ', '.join(r['job'] for r in xs[:6]) + (' …' if len(xs) > 6 else '')   # noqa: E731

@@ -17,6 +17,13 @@ from .models import BlackoutPeriod, ConflictSettings
 M = apps.get_model
 
 
+
+def _settings():
+    """v1.106.13 the conflict settings once per request (read twice for every row of the leave requests list); read-only here –
+    the settings screen reads its own copy"""
+    from zeo import reqcache
+    return reqcache.get('leave-conflicts', 'settings', ConflictSettings.get, models=('LeavePolicy.ConflictSettings',))
+
 def _name(e):
     return ' '.join(x for x in (e.emp_first_name, e.emp_last_name) if x)
 
@@ -53,7 +60,7 @@ def blackout_errors(req):
 
 def team_conflicts(emp, a, b, exclude_id=None):
     """(same-role colleagues away [{name, from, to, status, type}], department presence [{date, present, total, pct}])."""
-    st = ConflictSettings.get()
+    st = _settings()
     statuses = ('approved', 'pending') if st.count_pending else ('approved',)
     LR = M('calendars', 'employee_leave_request')
     Emp = M('EmpManagement', 'emp_master')
@@ -127,7 +134,7 @@ def check(emp, lt, start, end, half=False, exclude_id=None, created_by_id=None, 
                                  'text': tr('Balance on {0:%d/%m/%Y}: {1:g} days ({2:g} now + {3:g} earned before the leave starts).', start, round(bal + ex, 2), bal, ex)})
     except Exception:
         pass
-    st = ConflictSettings.get()
+    st = _settings()
     same, presence = team_conflicts(emp, start, end, exclude_id)
     if same and len({x['employee_id'] for x in same}) >= max(st.same_role_max, 1):
         warnings.append({'code': 'same_role', 'level': 'warn', 'people': same,
@@ -175,7 +182,7 @@ def for_approver(req):
         same, presence = team_conflicts(req.employee, req.start_date, req.end_date, req.pk)
     except Exception:
         return None
-    st = ConflictSettings.get()
+    st = _settings()
     parts = []
     if same and len({x['employee_id'] for x in same}) >= max(st.same_role_max, 1):
         parts.append(tr('Same role away: {0}.', ', '.join(f"{x['name']} {x['from']:%d/%m}–{x['to']:%d/%m}" for x in same[:4])))

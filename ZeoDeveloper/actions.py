@@ -99,7 +99,7 @@ def _money(v, what):
         d = Decimal(str(v).replace(',', ''))
     except (InvalidOperation, ValueError):
         raise ActionRefused(_tr('{0}: "{1}" is not a number.', what, v))
-    return d.quantize(Decimal('0.01'))
+    return d.quantize(Decimal('0.01'), rounding='ROUND_HALF_UP')
 
 
 def _may(c, *codes):
@@ -378,6 +378,22 @@ def _single_admin():
         return True
 
 
+def _after_commit(sa, fn):
+    """v1.106.13 (QA 14): run `fn` (an e-mail, a notification) only when the script's run is saved; a failure afterwards is written on the
+    action (Developer › History) instead of being lost."""
+    pk = getattr(sa, 'pk', None)
+
+    def go():
+        try:
+            fn()
+        except Exception as e:   # noqa: BLE001
+            import logging
+            logging.getLogger(__name__).exception('developer action after commit')
+            if pk:
+                SafeAction.objects.filter(pk=pk).update(status='failed', error=(str(e) or type(e).__name__)[:1000])
+    transaction.on_commit(go)
+
+
 def execute(sa, user, approved=False):
     """Runs a recorded action. Money actions only after approval – refused otherwise (also when called directly)."""
     if (sa.needs_approval or sa.action in MONEY_ACTIONS) and not (approved and sa.decided_by_id):
@@ -389,12 +405,15 @@ def execute(sa, user, approved=False):
         msg = EmailMessage(p['subject'], p['body'], to=p['to'])
         if '<' in p['body'] and '>' in p['body']:
             msg.content_subtype = 'html'
-        msg.send(fail_silently=False)
+        # v1.106.13 (QA 14): sent when the run is saved – a script that failed on a later line kept nothing (its history was rolled
+        # back) while its e-mail had already gone out
+        _after_commit(sa, lambda: msg.send(fail_silently=False))
         return {'sent_to': p['to']}
     if a == 'notify':
         from UserManagement.models import CustomUser
         from zeo.module_helpers import notify
-        notify(user=CustomUser.objects.filter(pk=p['user_id']).first(), title=p['title'], message=p['message'], notification_type='general')
+        _u = CustomUser.objects.filter(pk=p['user_id']).first()
+        _after_commit(sa, lambda: notify(user=_u, title=p['title'], message=p['message'], notification_type='general'))   # v1.106.13 as above
         return {'user_id': p['user_id']}
     if a == 'create_task':
         from Chatter.models import Activity

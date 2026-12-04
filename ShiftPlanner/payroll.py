@@ -72,4 +72,4 @@ def variables(employee, start, end):
     out['on_call_days'] = Decimal(oc.count())
     out['on_call_hours'] = sum((x.hours or ZERO) for x in oc) or ZERO
     out['on_call_callout_hours'] = sum((x.callout_hours or ZERO) for x in oc) or ZERO
-    return {k: Decimal(v).quantize(Decimal('0.01')) for k, v in out.items()}
+    return {k: Decimal(v).quantize(Decimal('0.01'), rounding='ROUND_HALF_UP') for k, v in out.items()}

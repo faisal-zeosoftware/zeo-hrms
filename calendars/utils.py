@@ -471,7 +471,7 @@ def calculate_employee_overtime(attendance):
     if total <= timedelta(0):
         rows.filter(ot_type=ot_type).delete()
         return
-    hours = (Decimal(total.total_seconds()) / Decimal(3600)).quantize(Decimal("0.01"))
+    hours = (Decimal(total.total_seconds()) / Decimal(3600)).quantize(Decimal("0.01"), rounding='ROUND_HALF_UP')
     row = rows.filter(ot_type=ot_type).first()
     if row is None:
         if EmployeeOvertime.objects.filter(employee=employee, date=attendance.date, ot_type=ot_type).exists():

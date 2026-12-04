@@ -1159,8 +1159,8 @@ class JobPart(models.Model):
 
     @property
     def cost(self):
-        return (Decimal(self.qty or 0) * Decimal(self.unit_cost or 0)).quantize(Decimal('0.01'))
+        return (Decimal(self.qty or 0) * Decimal(self.unit_cost or 0)).quantize(Decimal('0.01'), rounding='ROUND_HALF_UP')
 
     @property
     def price(self):
-        return (Decimal(self.qty or 0) * Decimal(self.unit_price or 0)).quantize(Decimal('0.01'))
+        return (Decimal(self.qty or 0) * Decimal(self.unit_price or 0)).quantize(Decimal('0.01'), rounding='ROUND_HALF_UP')

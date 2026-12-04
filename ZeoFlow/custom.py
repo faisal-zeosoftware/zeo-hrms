@@ -248,7 +248,7 @@ def _value(f, v):
         except (InvalidOperation, ValueError):
             raise CustomError(_tr('{0}: enter a number.', label), f['key'])
         # v1.74.0 fix: str(Decimal('60').normalize()) gave "6E+1" – numbers are stored as plain digits
-        return str(n.quantize(Decimal('0.01'))) if t == 'money' else (format(n.normalize(), 'f') if n == n.to_integral() else str(n))
+        return str(n.quantize(Decimal('0.01'), rounding='ROUND_HALF_UP')) if t == 'money' else (format(n.normalize(), 'f') if n == n.to_integral() else str(n))
     if t == 'date':
         try:
             return date.fromisoformat(s[:10]).isoformat()

@@ -161,7 +161,7 @@ def lines(run, branches=None):
         prim = next((b for b in acc if getattr(bx.get(b.pk), 'is_primary', False)), acc[0] if acc else None)
         x = bx.get(prim.pk) if prim else None
         method = assign.get(e.pk) or (getattr(x, 'payment_mode', '') or 'wps')
-        net = max(Decimal(str(ps.net_salary or 0)), ZERO).quantize(Decimal('0.01'))
+        net = max(Decimal(str(ps.net_salary or 0)), ZERO).quantize(Decimal('0.01'), rounding='ROUND_HALF_UP')
         h = min(held.get(ps.pk, ZERO), net)
         payable = net - h
         state = 'ready'
@@ -351,7 +351,7 @@ def denominations(amount):
         n = int(a // d)
         out.append(n)
         a -= d * n
-    return out, a.quantize(Decimal('0.01'))
+    return out, a.quantize(Decimal('0.01'), rounding='ROUND_HALF_UP')
 
 
 DKEYS = ['d_1000', 'd_500', 'd_200', 'd_100', 'd_50', 'd_20', 'd_10', 'd_5', 'd_1', 'd_050', 'd_025']

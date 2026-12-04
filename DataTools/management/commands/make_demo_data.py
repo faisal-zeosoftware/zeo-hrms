@@ -69,7 +69,13 @@ class Command(BaseCommand):
             have = J.demo_companies()
             if not have:
                 raise CommandError('There are no demo companies to refresh.')
-            job = J.start(o['level'] or have[0].get('level') or 'simple', user, specs=[tuple(d['spec']) for d in have if d.get('spec')], run_now=True)
+            # v1.106.13 (QA 1, B12-13): --all-apps / --apps on a refresh, else the apps of the last demo (as Refresh on the screen does). Before,
+            # the command dropped both: a refreshed demo company had no Manufacturing, POS or Garage (their dashboards: "not activated yet")
+            last = J.status() or {}
+            own = None if o['level'] else {d['key']: d.get('level') for d in have if d.get('key')}   # v1.106.13 (QA 13) each keeps its own level
+            only = [a.strip().lower() for a in (o.get('apps') or '').split(',') if a.strip()] or last.get('only') or None
+            job = J.start(o['level'] or have[0].get('level') or 'simple', user, specs=[tuple(d['spec']) for d in have if d.get('spec')], run_now=True,
+                          only=only, all_apps=bool(o.get('all_apps')) or (not o.get('apps') and bool(last.get('all_apps'))), levels=own)
         else:
             if not o['level']:
                 raise CommandError('Give --level simple or --level heavy.')

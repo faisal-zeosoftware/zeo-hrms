@@ -31,7 +31,7 @@ v1.67.1 (companies) – the backup made before a company or an own database is d
     --no-status         do not write last-backup.json (System health keeps showing the nightly backup)
 
 Restore (by hand, on purpose): stop gunicorn and Celery; createdb a new empty database; pg_restore --no-owner -d <newdb> db-default.dump;
-point .env to it; tar xzf media.tar.gz -C <project>; start again. See README-UPDATE section 82.
+point .env to it; tar xzf media.tar.gz -C <project>; start again. See INSTALL.md section 9 (the steps, tested in QA 10/16).
 """
 import hashlib
 import json
@@ -208,6 +208,15 @@ class Command(BaseCommand):
         p.add_argument('--no-status', action='store_true', help='do not write last-backup.json')
 
     def handle(self, *a, **o):
+        # v1.106.13 (QA 10/16) backups and decrypted files only for the user who runs ZEO: they were made with the server's umask
+        # (rw-r--r--) – a plain backup or a --decrypt output was a copy of every company that any account on the server could read
+        old_mask = os.umask(0o077)
+        try:
+            return self._handle(*a, **o)
+        finally:
+            os.umask(old_mask)
+
+    def _handle(self, *a, **o):
         key = os.environ.get('ZEO_BACKUP_KEY') or getattr(settings, 'ZEO_BACKUP_KEY', '')
         if o['new_key']:
             from ZeoAdmin.backupcrypt import new_key
@@ -302,6 +311,12 @@ class Command(BaseCommand):
             return
         target = os.environ.get('ZEO_BACKUP_STATUS_FILE') or getattr(settings, 'ZEO_BACKUP_STATUS_FILE', '') or os.path.join(root, 'last-backup.json')
         json.dump(status, open(target, 'w'), indent=1)
+        try:   # v1.106.13 the status (time, size, folder – no data) stays readable for System health; the backups themselves do not
+            os.chmod(target, 0o644)
+            if os.stat(root).st_mode & 0o777 == 0o700:
+                os.chmod(root, 0o711)
+        except OSError:
+            pass
         removed = 0
         if o['keep'] > 0:
             limit = datetime.now() - timedelta(days=o['keep'])

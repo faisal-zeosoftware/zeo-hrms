@@ -793,7 +793,7 @@ class permissionviewset(viewsets.ModelViewSet):
         except ImportError:
             return False
 
-    def create(self, request, *args, **kwargs):
+    def _create_checked(self, request, *args, **kwargs):
         # v1.62.0 rights only for a login of this company: a row for a login of another company was saved, could not be opened
         # or removed here, and would have given that login rights in this company the day it was added to it
         from django.db import connection
@@ -864,7 +864,33 @@ class permissionviewset(viewsets.ModelViewSet):
         groupscope.forget()
         return Response(self.get_serializer(UTP.objects.get(pk=instance.pk)).data)
 
+    def _beyond_own(self, request):
+        """v1.106.13 (security test): someone who may manage user rights but is not a company administrator can hand out only
+        groups whose rights they hold themselves – not "Company administrators" or any group with more rights than their own"""
+        if 'groups' not in request.data:
+            return None
+        from AccessControl.access import ctx
+        c = ctx(request)
+        if c.admin:
+            return None
+        from django.contrib.auth.models import Group, Permission
+        raw = request.data.getlist('groups') if hasattr(request.data, 'getlist') else request.data.get('groups')
+        ids = [int(i) for i in [g.get('id') if isinstance(g, dict) else g for g in (raw or [])] if str(i).isdigit()]
+        need = set(f'{a}.{cn}' for a, cn in Permission.objects.filter(group__id__in=ids).values_list('content_type__app_label', 'codename'))
+        if need - set(c.qcodes):
+            from Translations.i18n import tr
+            return Response({'groups': [tr('You can only give groups whose rights you have yourself. Ask a company administrator.')]},
+                            status=status.HTTP_403_FORBIDDEN)
+        return None
+
+    def create(self, request, *args, **kwargs):   # noqa: F811 (v1.106.13 the rights check comes first)
+        r = self._beyond_own(request)
+        return r if r is not None else self._create_checked(request, *args, **kwargs)
+
     def update(self, request, *args, **kwargs):
+        r = self._beyond_own(request)   # v1.106.13
+        if r is not None:
+            return r
         instance = self.get_object()
         if not self._invited(instance):
             from django.db import connection
@@ -996,10 +1022,17 @@ class permissionviewset(viewsets.ModelViewSet):
             # one query per permission per group per user – 4,500 queries and ~50 s for the Assign permissions page)
             from django.db.models import Prefetch
             _perms = Permission.objects.select_related('content_type')
+            try:   # v1.106.13 only this company's groups (the serializer leaves the others out): a system administrator's groups of every
+                from ZeoApps import groupscope as _gs   # company with all their rights were read into memory – the worker was killed
+                _own = Group.objects.exclude(pk__in=_gs.foreign_ids())
+            except Exception:   # noqa: BLE001
+                _own = Group.objects.all()
             fast = UserTenantPermissions.objects.select_related('profile').prefetch_related(
-                Prefetch('groups', queryset=Group.objects.prefetch_related(Prefetch('permissions', queryset=_perms))),
-                Prefetch('user_permissions', queryset=_perms))
+                Prefetch('groups', queryset=_own.prefetch_related(Prefetch('permissions', queryset=_perms))))   # v1.106.13 the direct rights
+            # are read per row by the serializer, and not for a system administrator (every right – 5,600 rows each: 126 users = 660,000)
             mine = self.request.query_params.get('me') in ('1', 'true')
+            if self.request.query_params.get('own') in ('1', 'true'):   # v1.106.14 the caller's own row (full shape) – about 160 screens read only the
+                return fast.filter(profile_id=user.id)                       # first row; a company administrator was sent every user's rights (37 MB)
             sch0 = getattr(connection, 'schema_name', 'public')
             company_admin = False
             if not user.is_superuser and not mine and sch0 != 'public' and user.tenants.filter(schema_name=sch0).exists():
@@ -2450,8 +2483,11 @@ class AssetTransactionReportViewset(BranchReportMixin, viewsets.ModelViewSet):  
         end_date = request.data.get('end_date')
 
         # Replace slashes with hyphens
-        start_date = start_date.replace('/', '-')
-        end_date = end_date.replace('/', '-')
+        # v1.106.13 (QA 2/16) without a date the report answered 500 (None.replace)
+        if not start_date or not end_date:
+            return JsonResponse({'status': 'error', 'message': 'Choose the start and end dates.'}, status=400)
+        start_date = str(start_date).replace('/', '-')
+        end_date = str(end_date).replace('/', '-')
 
         # Parse and validate the date range
         try:

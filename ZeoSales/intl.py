@@ -26,7 +26,9 @@ def must(c, msg, field=None):
 
 
 def r2(x):
-    return Decimal(x).quantize(Decimal('0.01'))
+    """v1.106.13 half-up and the company currency's decimals, as the rest of Sales (half-even before)"""
+    from zeo.money import rmoney
+    return rmoney(x)
 
 
 def _line(order, **kw):

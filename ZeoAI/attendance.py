@@ -24,7 +24,8 @@ def _emps(branch_id=None, dept_id=None):
         qs = qs.filter(emp_branch_id=branch_id)
     if dept_id:
         qs = qs.filter(emp_dept_id=dept_id)
-    return qs
+    from .scope import limit   # v1.106.13 the user's employees only
+    return limit(qs)
 
 
 def _hourly(emp):

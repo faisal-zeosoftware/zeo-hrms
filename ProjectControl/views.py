@@ -573,6 +573,10 @@ class CostRateView(APIView):
         if not S.has(request, 'view_projectfinance', 'view_employeesalarystructure'):
             return bad(tr('Only finance users can see cost rates.'), status.HTTP_403_FORBIDDEN)
         emp = get_object_or_404(_emp_model(), pk=pk)
+        from AccessControl.access import ctx as _ctx   # v1.106.13 (security test): the pay of an employee of another branch was shown
+        _c = _ctx(request)
+        if not _c.admin and _c.branches is not None and emp.emp_branch_id_id not in _c.branches:
+            return bad(tr('Not found.'), status.HTTP_404_NOT_FOUND)
         setting = CostRateSetting.get()
         monthly = S.monthly_fixed_pay(emp.pk, None, setting)
         days = S.working_days_per_month(emp)

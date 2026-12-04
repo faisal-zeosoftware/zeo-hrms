@@ -1,5 +1,6 @@
 """v1.61.0 – public API v1 (see ZeoAdmin.api_v1)."""
-from django.urls import path
+from django.http import JsonResponse
+from django.urls import path, re_path
 
 from . import api_v1 as A
 from . import api_ai as AI   # v1.73.17
@@ -24,4 +25,7 @@ urlpatterns = [
     path('ai/changes/', AI.AIChangesView.as_view()),                          # v1.73.17 API for AI tools
     path('ai/changes/<int:pk>/', AI.AIChangeView.as_view()),
     path('ai/changes/<int:pk>/<str:action>/', AI.AIChangeView.as_view()),
+    # v1.106.13 (QA 7/16) any other address of API v1 – e.g. /employees/abc/ – answered Django's HTML "Not Found" page
+    re_path(r'^.*$', lambda request, *a, **k: JsonResponse({'detail': 'No such API v1 address – see GET /api/v1/ for the list.', 'code': 'not_found'},
+                                                          status=404)),
 ]

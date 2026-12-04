@@ -121,8 +121,10 @@ def _count(label, flt=None, exclude=None):
 
 OPEN = {   # app → [(what, model, filter)] – said when it is switched off
     'pos': [('open shifts', 'ZeoPOS.Shift', {'status': 'open'}), ('parked bills', 'ZeoPOS.Sale', {'status': 'parked'})],
-    'sales': [('confirmed orders not delivered', 'ZeoSales.Order', {'status__in': ('confirmed', 'part_delivered')})],
+    'sales': [('confirmed orders not delivered', 'ZeoSales.Order', {'status__in': ('confirmed', 'part_delivered')}),
+              ('orders waiting for the sales manager or on hold', 'ZeoSales.Order', {'status__in': ('approval', 'hold', 'credit')})],   # v1.106.13
     'purchase': [('orders waiting for goods', 'ZeoPurchase.Order', {'status__in': ('approved', 'sent', 'part_received')}),
+                 ('orders waiting for approval', 'ZeoPurchase.Order', {'status': 'approval'}),   # v1.106.13 (QA 13) not said before
                  ('requests not ordered', 'ZeoPurchase.Request', {'status__in': ('submitted', 'approved')})],
     'inventory': [('draft stock documents', 'ZeoInventory.StockDoc', {'status': 'draft'})],
     'accounting': [('draft journal entries', 'ZeoLedger.Entry', {'status': 'draft'}), ('draft invoices and bills', 'ZeoLedger.Document', {'status': 'draft'})],
@@ -162,7 +164,13 @@ def impact(key):
 
 def features_all(key, user=None):
     """'Everything on' at activation: every feature of the app switched on (the standard ones are on already – "Basics only")"""
-    from .services import kit
+    from .services import kit, BY_KEY
+    import importlib.util
+    try:   # v1.106.13 (QA 13) Projects, HSE and Documents have no feature list: "Everything on" logged an error (no ZeoProjects.app)
+        if key not in BY_KEY or importlib.util.find_spec(f'{BY_KEY[key][1]}.app') is None:
+            return 0
+    except (ImportError, ValueError):
+        return 0
     try:
         a = kit(key)
         fs = getattr(a, 'features', None)

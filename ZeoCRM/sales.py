@@ -439,7 +439,7 @@ def setup(app, MANAGE, VIEW, can_work, PAGE, auto_assign, first_contact, norm_ph
     def opp_extra2(o, r):
         out = _opp_extra(o, r) if _opp_extra else {}
         prob = o.stage.probability if o.stage_id else 0
-        out['forecast'] = {'probability': prob, 'weighted': float((_d(o.value) * prob / 100).quantize(Q2)), 'currency': app.settings().currency}
+        out['forecast'] = {'probability': prob, 'weighted': float((_d(o.value) * prob / 100).quantize(Q2, rounding='ROUND_HALF_UP')), 'currency': app.settings().currency}
         return out
     oreg.extra = opp_extra2
 
@@ -986,7 +986,7 @@ def setup(app, MANAGE, VIEW, can_work, PAGE, auto_assign, first_contact, norm_ph
 
     def target_extra(o, r):
         a = attainment(o)
-        return {'attainment': {'actual': float(a), 'target': float(o.target), 'pct': float((a / o.target * 100).quantize(Q2)) if o.target else 0}}
+        return {'attainment': {'actual': float(a), 'target': float(o.target), 'pct': float((a / o.target * 100).quantize(Q2, rounding='ROUND_HALF_UP')) if o.target else 0}}
 
     app.reg(Reg('target', SalesTarget, 'Sales target', 'Sales targets', 'Sales', cols=('name', 'owner', 'territory', 'period_start', 'period_end', 'measure', 'target', 'is_active'),
                 form=('name', 'owner', 'territory', 'period_start', 'period_end', 'measure', 'target', 'is_active'), manage=MANAGE, view=VIEW,

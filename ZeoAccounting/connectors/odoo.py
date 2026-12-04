@@ -34,6 +34,10 @@ class Odoo:
 
     # -- transport
     def call(self, model, method, ids=None, **kw):
+        from zeo.outbound import check_url   # v1.106.13 (QA 7/16) never the server's metadata address (nor, on ZEO Cloud, its own network)
+        bad = check_url(self.url)
+        if bad:
+            raise ConnectorError(f'Odoo: {bad}')
         if self.mode == 'json2':
             body = dict(kw)
             if ids is not None:
@@ -43,17 +47,23 @@ class Odoo:
             headers = {'Authorization': f'bearer {self.key}', 'Content-Type': 'application/json'}
             if self.db:
                 headers['X-Odoo-Database'] = self.db
+            from zeo import netsafe   # v1.106.13 (security test)
+            _p = netsafe.problem(self.url)
+            if _p:
+                raise ConnectorError(f'Odoo: {_p}')
             try:
-                r = requests.post(f'{self.url}/json/2/{model}/{method}', json=body, headers=headers, timeout=60)
+                r = requests.post(f'{self.url}/json/2/{model}/{method}', json=body, headers=headers, timeout=60, allow_redirects=False)
             except requests.RequestException as ex:
-                raise ConnectorError(f'Odoo cannot be reached: {ex}')
+                from zeo.outbound import why   # v1.106.13 (QA 7/16) the reason in plain words (was the whole urllib3 text)
+                raise ConnectorError(f'Odoo cannot be reached: {why(ex, 60)}')
             if r.status_code >= 400:
-                try:
-                    msg = r.json().get('message') or r.text
-                except ValueError:
-                    msg = r.text
-                raise ConnectorError(f'Odoo {r.status_code}: {str(msg)[:500]}')
-            return r.json()
+                from zeo.outbound import answer_text
+                raise ConnectorError(f'Odoo {r.status_code}: {answer_text(r, 500)}')
+            try:
+                return r.json()
+            except ValueError:
+                from zeo.outbound import answer_text
+                raise ConnectorError(f'Odoo answered {answer_text(r, 200)} – check the address of Odoo (…/json/2/ must be reachable).')
         # XML-RPC
         try:
             if self._uid is None:
@@ -71,7 +81,8 @@ class Odoo:
         except xmlrpc.client.Fault as ex:
             raise ConnectorError(f'Odoo: {ex.faultString[:500]}')
         except (OSError, xmlrpc.client.ProtocolError) as ex:
-            raise ConnectorError(f'Odoo cannot be reached: {ex}')
+            from zeo.outbound import why
+            raise ConnectorError(f'Odoo cannot be reached: {why(ex)}')
 
     # -- reading
     def test(self):

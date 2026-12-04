@@ -138,7 +138,7 @@ def bonus_month(scheme, employee, basic_da, on):
     ceiling = max(_d(scheme.max_base or BONUS_CEILING), mw or Decimal('0'))
     base = min(basic_da, ceiling)
     rate = _d(scheme.employer_rate) or Decimal('8.33')
-    return base.quantize(Q2), Decimal('0.00'), (base * rate / 100).quantize(Q2, ROUND_HALF_UP)
+    return base.quantize(Q2, rounding='ROUND_HALF_UP'), Decimal('0.00'), (base * rate / 100).quantize(Q2, ROUND_HALF_UP)
 
 
 def clean_rows(rows):
@@ -237,7 +237,7 @@ def report_bonus(run):
             bw += min(amt, max(ceiling0, mw or Decimal('0')))
             elig_months += 1
         ok = days[eid] >= 30 and elig_months > 0
-        rows.append({**emp_cols(e), 'state': STATES.get(st, ''), 'months': elig_months, 'days': days[eid], 'bonus_wage': float(bw.quantize(Q2)),
+        rows.append({**emp_cols(e), 'state': STATES.get(st, ''), 'months': elig_months, 'days': days[eid], 'bonus_wage': float(bw.quantize(Q2, rounding='ROUND_HALF_UP')),
                      'rate': float(rate), 'bonus': float((bw * rate / 100).quantize(Q2, ROUND_HALF_UP)) if ok else 0.0,
                      'minimum': float(max(bw * Decimal('8.33') / 100, Decimal('100')).quantize(Q2, ROUND_HALF_UP)) if ok else 0.0,
                      'eligible': 'Yes' if ok else ('No – under 30 days' if elig_months else 'No – above ₹ 21,000'), 'pay_by': due})

@@ -271,7 +271,7 @@ class Interview(models.Model):
         scores = list(self.scores.all())
         total_w = sum((s.weight for s in scores), Decimal('0'))
         if total_w:
-            self.overall_score = (sum((s.weight * s.score for s in scores), Decimal('0')) / total_w).quantize(Decimal('0.01'))
+            self.overall_score = (sum((s.weight * s.score for s in scores), Decimal('0')) / total_w).quantize(Decimal('0.01'), rounding='ROUND_HALF_UP')
         else:
             self.overall_score = None
 

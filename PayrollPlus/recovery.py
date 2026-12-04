@@ -56,7 +56,7 @@ def leave_overpayment(payslip):
             if pm == 'days':
                 unpaid += max(Decimal('0'), work - min(window - Decimal(off), work))
             else:
-                unpaid += (Decimal(off) * work / window).quantize(Q2)
+                unpaid += (Decimal(off) * work / window).quantize(Q2, rounding='ROUND_HALF_UP')
     except Exception:
         pass
     due_days = max(work - unpaid, Decimal('0'))
@@ -66,7 +66,7 @@ def leave_overpayment(payslip):
     if not work or not diff:
         return out
     out['lines'], tot = component_lines(payslip, diff)   # v1.62.5 (item 19): shared with the paid-period leave (days_difference)
-    out['total'] = str(tot.quantize(Q2))
+    out['total'] = str(tot.quantize(Q2, rounding='ROUND_HALF_UP'))
     return out
 
 
@@ -90,7 +90,7 @@ def component_lines(payslip, diff):
         over = (full * diff / work).quantize(Q2, ROUND_HALF_UP)
         if not over:
             continue
-        lines.append({'component_id': c.pk, 'code': c.code, 'paid': str(amt), 'due': str((amt - over).quantize(Q2)), 'diff': str(over)})
+        lines.append({'component_id': c.pk, 'code': c.code, 'paid': str(amt), 'due': str((amt - over).quantize(Q2, rounding='ROUND_HALF_UP')), 'diff': str(over)})
         tot += over
     return lines, tot
 
@@ -138,7 +138,7 @@ def days_difference(payslip, diff, note='', effective_from=None, user_id=None):
                                           note=(f'{TAG_LEAVE} {mon:%m/%Y}: {Decimal(str(diff)):g} day(s)' + (f' – part {i + 1} of {n}' if n > 1 else '')
                                                 + (f' – {note}' if note else ''))[:200])
             made.append({'id': a.pk, 'code': ln['code'], 'amount': str(a.amount), 'from': mo.isoformat()})
-    return {'lines': made, 'total': str(-tot.quantize(Q2)), 'months': n}
+    return {'lines': made, 'total': str(-tot.quantize(Q2, rounding='ROUND_HALF_UP')), 'months': n}
 
 
 def _month_starts(after, n):

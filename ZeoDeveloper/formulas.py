@@ -190,7 +190,7 @@ def _text(v):
     if v is None:
         return ''
     if isinstance(v, Decimal):
-        q = v.quantize(Decimal('0.01')) if v != v.to_integral_value() else v.to_integral_value()
+        q = v.quantize(Decimal('0.01'), rounding='ROUND_HALF_UP') if v != v.to_integral_value() else v.to_integral_value()
         return format(q, 'f')
     if isinstance(v, (_dt.date, _dt.datetime)):
         return v.strftime('%d/%m/%Y')

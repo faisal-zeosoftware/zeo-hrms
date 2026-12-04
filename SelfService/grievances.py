@@ -42,11 +42,19 @@ def settings_for(category):
     return s or GrievanceSetting(category=category)
 
 
+def _emp_ids(emp_id):
+    """(reporting manager, login) of an employee, read once per request – v1.106.13: the home dashboard read the same employee two
+    or three times for every pending case (60 queries)"""
+    from zeo import reqcache
+    return reqcache.get('grievance-emp', emp_id, lambda: S.M('EmpManagement', 'emp_master').objects.filter(pk=emp_id)
+                        .values_list('emp_reporting_manager_id', 'users_id').first(), models=('EmpManagement.emp_master',))
+
+
 def manager_user_id(case):
     if not case.employee_id:
         return None
-    e = S.employee(case.employee_id)
-    return e.emp_reporting_manager_id if e else None
+    e = _emp_ids(case.employee_id)
+    return e[0] if e else None
 
 
 def is_handler(request, case):
@@ -60,7 +68,7 @@ def is_handler(request, case):
         return False
     if uid == manager_user_id(case):
         return False  # never the employee's own manager unless assigned
-    if case.employee_id and S.employee(case.employee_id) and S.employee(case.employee_id).users_id == uid:
+    if case.employee_id and _emp_ids(case.employee_id) and _emp_ids(case.employee_id)[1] == uid:
         return False
     return c.branches is None or (case.branch_id in c.branches)
 

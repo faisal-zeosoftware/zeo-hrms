@@ -21,7 +21,7 @@ def _approved(employee_id, end_date=None):
 def crm_commission_amount(employee, start_date=None, end_date=None):
     emp_id = getattr(employee, 'pk', employee)
     try:
-        return Decimal(_approved(emp_id, end_date).aggregate(s=Sum('amount'))['s'] or 0).quantize(Decimal('0.01'))
+        return Decimal(_approved(emp_id, end_date).aggregate(s=Sum('amount'))['s'] or 0).quantize(Decimal('0.01'), rounding='ROUND_HALF_UP')
     except Exception:   # noqa: BLE001 – CRM not in this company
         return Decimal('0.00')
 

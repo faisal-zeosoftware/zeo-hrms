@@ -53,9 +53,9 @@ class CustomUserManager(BaseUserManager):
 
         try:   # v1.67.1 (companies) a deleted company is not given to a new system administrator
             from ZeoCloud.lifecycle import not_deleted
-            _all = not_deleted(company.objects.exclude(schema_name="public"))
+            _all = not_deleted(company.objects.exclude(schema_name__in=("public", "zeo_template")))   # v1.106.13 not the template
         except Exception:
-            _all = company.objects.exclude(schema_name="public")
+            _all = company.objects.exclude(schema_name__in=("public", "zeo_template"))
         for tenant in _all:
             user.tenants.add(tenant)
             grant_admin_access(user, tenant)

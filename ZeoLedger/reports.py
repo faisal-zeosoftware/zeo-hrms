@@ -768,7 +768,9 @@ def ledger_reports(a, page):
         if field == 'cost_centre_id':
             return {'branch': br(run)}, None
         b = getattr(run, 'branches', None)
-        return {}, (set(b) if b is not None else None)   # v1.105.3 an empty list: no branch (not every branch)
+        # v1.105.3 an empty list: no branch (not every branch); v1.106.13 (QA 12, B12-10) "No branch" (0) is the lines without a branch (None) –
+        # before, P&L against last year by branch was empty under "No branch" and the branches did not add up to the company
+        return {}, ({None if x == 0 else x for x in b} if b is not None else None)
 
     def pl_variance_table(run, field=None):
         """this year against last year: a column for each month, quarter and half year of the financial year and the year;
@@ -1858,7 +1860,8 @@ def ledger_reports(a, page):
             t[3] = (lambda fn: lambda run: _unscoped(fn)(run))(_inner)
             _reps[_k] = tuple(t)
     for _k in ('gl-cash-forecast', 'gl-cash-forecast-items', 'gl-tb-book', 'gl-vat-sa', 'gl-vat-bh', 'gl-vat-om', 'gl-gstr1', 'gl-gstr3b',
-               'gl-corporate-tax', 'gl-integrity'):
+               'gl-corporate-tax', 'gl-integrity',
+               'gl-loan-tie'):   # v1.106.13 (QA 12, B12-15) loans against their whole accounts: under a branch it showed differences of 1,904.22 that are not there
         if _k in _reps:
             t = list(_reps[_k])
             t[3] = whole_company(t[3])

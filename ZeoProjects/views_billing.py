@@ -311,8 +311,9 @@ class BillingUsersView(Base):
         try:
             from tenant_users.tenants.models import UserTenantPermissions
             from django.db.models import Q
-            for utp in UserTenantPermissions.objects.filter(Q(groups__permissions__codename='change_amcbilling') |
-                                                            Q(permissions__codename='change_amcbilling')).select_related('profile').distinct():
+            from AccessControl.access import company_perms   # v1.106.13 this company's users only (the rights table is shared)
+            for utp in company_perms().filter(Q(groups__permissions__codename='change_amcbilling') |
+                                              Q(permissions__codename='change_amcbilling')).select_related('profile').distinct():
                 if utp.profile and utp.profile.is_active:
                     users[utp.profile.pk] = utp.profile
         except Exception:   # noqa: BLE001

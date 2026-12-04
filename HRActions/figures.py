@@ -50,7 +50,7 @@ LOCKED_FIELDS = {'emp_branch_id': 'branch', 'emp_dept_id': 'department', 'emp_de
 
 
 def q2(x):
-    return Decimal(str(x or 0)).quantize(Decimal('0.01'))
+    return Decimal(str(x or 0)).quantize(Decimal('0.01'), rounding='ROUND_HALF_UP')
 
 
 # ------------------------------------------------------------------ salary
@@ -292,6 +292,10 @@ def lock_problem(instance, data):
         new_id = getattr(new, 'pk', new)
         if str(new_id or '') != str(getattr(instance, f + '_id') or ''):
             moved.append(f)
+    # v1.106.13 (H4) a category, department … given for the first time to an employee never paid is no change to recalculate:
+    # setup's go-live asks for the category of employees who already have a salary, and the employee form refused it
+    if moved and not M('PayrollManagement', 'Payslip').objects.filter(employee=instance).exists():
+        moved = [f for f in moved if getattr(instance, f + '_id', None)]
     if not moved or not has_calculations(instance):
         return None
     what = ', '.join(LOCKED_FIELDS[f] for f in moved)

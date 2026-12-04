@@ -200,7 +200,7 @@ def bill_tax_info(b):
     elif b.owner_id:
         trn = b.owner.tax_id or (b.owner.partner.tax_id if b.owner.partner_id else '')
     em = b.emirate or (emirate_of(b.unit) if b.unit_id else '')
-    return {'taxable': bool(b.vat) or tr in ('SR', 'ZR'), 'treatment': tr, 'treatment_label': TREATMENT_LABEL.get(tr, tr), 'rate': rate.quantize(Decimal('0.01')).normalize() if rate else 0,
+    return {'taxable': bool(b.vat) or tr in ('SR', 'ZR'), 'treatment': tr, 'treatment_label': TREATMENT_LABEL.get(tr, tr), 'rate': rate.quantize(Decimal('0.01'), rounding='ROUND_HALF_UP').normalize() if rate else 0,
             'recipient_trn': trn, 'supply_date': b.period_from or b.invoice_date or b.due_date, 'emirate_name': EMIRATE_NAMES.get(em, em), 'currency': cur(),
             'who': who.name if who else ''}
 
@@ -419,8 +419,11 @@ def post_pending(user=None, kinds=None):
     kinds = kinds or ('bills', 'receipts', 'refunds', 'payouts', 'commissions', 'vendor_bills', 'recognitions')
     plan = {'bills': ('prop_bill', lambda: Bill.objects.filter(status__in=('issued', 'part_paid', 'paid'), invoice_date__gte=since, invoice_date__lte=today())
                       .exclude(external_status='posted').values_list('pk', flat=True)),
-            'receipts': ('prop_receipt', lambda: Receipt.objects.filter(status='posted', received_on__gte=since, received_on__lte=today()).exclude(method='credit')
-                         .values_list('pk', flat=True)),
+            # v1.106.13 (QA 5/16 – balances): also a receipt dated before posting to the Ledger started when it pays a billing record
+            # that IS in the Ledger. Those receipts were never tried – the bills were posted (whatever their date) but the money received
+            # on them was not: 10 receipts (27,090) of the demo company were missing, the tenant receivable too high, the bank too low
+            'receipts': ('prop_receipt', lambda: Receipt.objects.filter(status='posted', received_on__lte=today()).exclude(method='credit')
+                         .filter(Q(received_on__gte=since) | Q(allocations__bill__external_status='posted')).distinct().values_list('pk', flat=True)),
             'refunds': ('prop_receipt', lambda: [f'R{x}' for x in Refund.objects.filter(status='paid', paid_on__gte=since).values_list('pk', flat=True)]),
             'payouts': ('prop_payout', lambda: OwnerStatement.objects.filter(status='paid', paid_on__gte=since).values_list('pk', flat=True)),
             'commissions': ('prop_commission', lambda: Commission.objects.filter(status__in=('approved', 'paid'), created_at__date__gte=since).values_list('pk', flat=True)),
@@ -603,7 +606,7 @@ def a_mo_settle3(o, request, f):
     unpaid = money(owed - (o.deductions or ZERO)) if o.deductions else owed
     apply = min(held, owed)
     if apply > 0:
-        r = Receipt.objects.create(number=app.next_number('receipt', 'RCT'), party=lease.party, received_on=today(), amount=apply, method='deposit',
+        r = Receipt.objects.create(number=app.next_number('receipt', 'PRC'), party=lease.party, received_on=today(), amount=apply, method='deposit',
                                    reference=f'Security deposit applied – move-out {o.number}')
         A.post_receipt(r, request.user, [b.pk for b in due])
     o.unpaid = max(ZERO, unpaid)

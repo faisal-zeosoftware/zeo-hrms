@@ -302,7 +302,7 @@ def apply(t, user=None):
     SRH = M('PayrollManagement', 'SalaryRevisionHistory')
     changed_from = {}   # v1.62.2 (item 55): component id → amount before the transfer
     for code, amt in (t.salary_changes or {}).items():
-        amt = Decimal(str(amt)).quantize(Decimal('0.01'))
+        amt = Decimal(str(amt)).quantize(Decimal('0.01'), rounding='ROUND_HALF_UP')
         comp = M('PayrollManagement', 'SalaryComponent').objects.filter(code=code, branch_id=emp.emp_branch_id_id).first() \
             or M('PayrollManagement', 'SalaryComponent').objects.filter(code=code).first()
         s = ESS.objects.filter(employee=emp, component__code=code).first()
@@ -392,7 +392,7 @@ def _salary_from_date(emp, t, old_amounts, user=None):
         new = Decimal(str(ESS.objects.filter(employee=emp, component_id=cid).values_list('amount', flat=True).first() or 0))
         if c is None or not (c.component_value_type == 'fixed' or C.scalable(c)):
             continue
-        diff = ((old - new) * before / Decimal(dim)).quantize(Decimal('0.01'))
+        diff = ((old - new) * before / Decimal(dim)).quantize(Decimal('0.01'), rounding='ROUND_HALF_UP')
         if not diff:
             continue
         ArrearLine.objects.filter(employee_id=emp.pk, component_id=cid, month=m0, source_payslip_id__isnull=True, effective_from=eff,

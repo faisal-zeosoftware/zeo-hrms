@@ -40,7 +40,8 @@ DEFAULT_URLS = {
     'gemini': 'https://generativelanguage.googleapis.com/v1beta/openai/chat/completions',   # v1.72.0: Google's OpenAI-compatible address
     'azure': '',   # https://<resource>.openai.azure.com/openai/deployments/<deployment>/chat/completions?api-version=2024-10-21
 }
-DEFAULT_MODELS = {'anthropic': 'claude-sonnet-5-5', 'openai': 'gpt-4o-mini', 'gemini': 'gemini-3.8-flash', 'azure': ''}
+# v1.106.13 (QA 14): no product names in ZEO – the Anthropic model is entered in Settings › AI settings (as for Azure)
+DEFAULT_MODELS = {'anthropic': '', 'openai': 'gpt-4o-mini', 'gemini': 'gemini-3.8-flash', 'azure': ''}
 FEATURE_FIELDS = {'ask': 'use_ask', 'documents': 'use_documents', 'tickets': 'use_tickets', 'crm': 'use_crm'}   # v1.61.0 tickets; v1.67.30 CRM
 TIMEOUT = 90
 
@@ -326,6 +327,8 @@ def chat(request, feature, system, messages, tools=None, max_tokens=2000, model=
     cfg = config_for(row)
     if model:
         cfg['model'] = str(model)[:120]
+    if not cfg['model'] and row.provider != 'azure':   # v1.106.13: an Anthropic connection saved before 1.106.13 used a built-in model name
+        raise ExternalUnavailable(tr('Enter the model name of the external AI in Settings › AI settings.'))
     if month_usage() >= row.monthly_limit:
         _log(request, feature, cfg, False, False, 'limit reached')
         raise ExternalUnavailable(tr('The monthly limit of {0} external AI calls is reached.', row.monthly_limit))

@@ -593,10 +593,10 @@ def accrued(emp, policy, day, stop=None):
         d = me + timedelta(days=1)
     amt = q2(monthly * months)
     unpaid_all = D(_unpaid_between(emp, start, end_day))
-    lines = [tr('Cycle {0:%d/%m/%Y} – {1:%d/%m/%Y}: {2} months accrued of {3}', start, cend, months.quantize(Decimal('0.01')), 12 * freq),
+    lines = [tr('Cycle {0:%d/%m/%Y} – {1:%d/%m/%Y}: {2} months accrued of {3}', start, cend, months.quantize(Decimal('0.01'), rounding='ROUND_HALF_UP'), 12 * freq),
              tr('Monthly accrual {0:,.2f} (value {1:,.2f} ÷ {2} months)', q2(monthly), val, 12 * freq)] + vlines
     if unpaid_all:
-        lines.append(tr('Unpaid days left out: {0}', unpaid_all.quantize(Decimal('0.01'))))
+        lines.append(tr('Unpaid days left out: {0}', unpaid_all.quantize(Decimal('0.01'), rounding='ROUND_HALF_UP')))
     return amt, lines
 
 
@@ -1009,7 +1009,7 @@ def liabilities(as_of):
                 if amt:
                     agg[e.pk] += amt
                     basis[e.pk].append(f'accrued {amt:,.2f}')
-    return {k: (v.quantize(Q2), ', '.join(dict.fromkeys(basis[k]))[:255]) for k, v in agg.items() if v}
+    return {k: (v.quantize(Q2, rounding='ROUND_HALF_UP'), ', '.join(dict.fromkeys(basis[k]))[:255]) for k, v in agg.items() if v}
 
 
 def _lwd_before(e, as_of):

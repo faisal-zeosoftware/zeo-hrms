@@ -447,6 +447,10 @@ def post_revaluation(rv, user=None):
     card = Card.objects.filter(pk=rv.card_id).select_related('category').first()
     must(card is not None, 'Choose the asset.')
     must(card.status != 'disposed', f'{card} is disposed.')
+    # v1.106.13 (QA 13) as a disposal: the cost must be in the books first – a revaluation of a card whose cost never reached the ledger
+    # took Property, plant and equipment below zero
+    must(card.in_books or not getattr(card.category, 'capitalise', True),
+         f'{card.code or card} is not in the books yet – use "Post to the books" (or "Already in the books") on the asset first.', 'card_id')
     nbv = r2(Decimal(card.purchase_cost) + Decimal(card.value_adjust or 0) - Decimal(card.accumulated))
     diff = r2(Decimal(rv.new_value) - nbv)
     must(diff, f'The {"recoverable amount" if rv.kind == "impairment" else "fair value"} equals the book value ({nbv:,.2f}).', 'new_value')

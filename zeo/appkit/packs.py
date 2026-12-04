@@ -73,6 +73,8 @@ def install(app, code, user=None, primary=False):
                 for k, v in row.items():
                     if isinstance(v, list) and k in fields and model._meta.get_field(k).many_to_many:
                         m2m[k] = [_resolve(app, x) for x in v]
+                    elif isinstance(v, list) and all(isinstance(x, dict) for x in v):   # v1.106.11 a table's rows: their references as ids
+                        data[k] = [{a: (getattr(_resolve(app, b), 'pk', None) if isinstance(b, str) and b.startswith('@') else b) for a, b in x.items()} for x in v]
                     else:
                         data[k] = _resolve(app, v)
                 if 'pack' in fields:

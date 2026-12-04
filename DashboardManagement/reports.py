@@ -1653,7 +1653,11 @@ def employer_cost(p, struct_basic=0.0):
     pr = p.payroll_run
     m1 = month_end(date(pr.year, pr.month, 1))
     yrs = years_between(p.employee.emp_joined_date, m1) or 0
-    daily = basic * 12 / 365
+    try:   # v1.106.13 (QA 4/16) the company's End of service › Gratuity daily wage, as the settlement (was always × 12 ÷ 365 here)
+        from CountryPack.services import eos_daily_basis as _edb
+        daily = basic * 12 / 365 if _ec_memo('eos_daily', _edb) == 'basic_365' else basic / 30
+    except Exception:   # noqa: BLE001
+        daily = basic / 30
     gratuity = daily * (21 if yrs < 5 else 30) / 12
     uae_pension = True
     try:  # v1.14.0: another country's rule set (branch / company) → its accrual; GPSSA only for UAE companies

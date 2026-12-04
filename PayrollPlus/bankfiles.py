@@ -537,7 +537,7 @@ def pay_changed(run, d):
                 .filter(Q(payroll_run__year__lt=run.year) | Q(payroll_run__year=run.year, payroll_run__month__lt=run.month))
                 .order_by('-payroll_run__year', '-payroll_run__month', '-pk').first())
         now_pay = Decimal(r['Fixed Income']) + Decimal(r['Variable Income'])
-        if prev is not None and Decimal(str(prev.net_salary or 0)).quantize(Decimal('0.01')) != now_pay:
+        if prev is not None and Decimal(str(prev.net_salary or 0)).quantize(Decimal('0.01'), rounding='ROUND_HALF_UP') != now_pay:
             out.append({'emp_code': e.emp_code, 'name': _ename(e), 'before': f'{Decimal(str(prev.net_salary or 0)):.2f}', 'now': f'{now_pay:.2f}'})
     return out
 
@@ -593,7 +593,7 @@ def render_cbd(rows):
 
 # ------------------------------------------------------------------ KSA (Mudad / HRSD wages file)
 def _sar(x):
-    return f'{Decimal(str(x)).quantize(Decimal("0.01")):.2f}'.replace('.', ',')
+    return f'{Decimal(str(x)).quantize(Decimal("0.01"), rounding='ROUND_HALF_UP'):.2f}'.replace('.', ',')
 
 
 def ksa_data(run, branch_ids, prof, now=None):
@@ -630,7 +630,7 @@ def ksa_data(run, branch_ids, prof, now=None):
                 bas += a
             elif c.component_type == 'addition' and c.payroll_category in ('housing_allowance', 'hra'):
                 hal += a
-        full = max(Decimal(str(ps.net_salary or 0)), Decimal('0')).quantize(Decimal('0.01'))
+        full = max(Decimal(str(ps.net_salary or 0)), Decimal('0')).quantize(Decimal('0.01'), rounding='ROUND_HALF_UP')
         oea = full - bas - hal + ded   # HRSD: 32B-AMT = MOL-BAS + MOL-HAL + MOL-OEA − MOL-DED
         # v1.62.11 (item 227 / 228): pay net − held (payctl.payable_amount); the held part shows as a deduction so 32B-AMT still adds up
         # v1.67.15 (C3): a salary split (Payroll › Salary split – a second account / cash) – the file pays only the main (WPS) portion,
@@ -638,7 +638,7 @@ def ksa_data(run, branch_ids, prof, now=None):
         from .payctl import held_amount
         from .paysplit import wps_amount
         net, _split = wps_amount(ps, full, held_amount(ps))
-        net = Decimal(str(net)).quantize(Decimal('0.01'))
+        net = Decimal(str(net)).quantize(Decimal('0.01'), rounding='ROUND_HALF_UP')
         if net <= 0 and full > 0:
             skipped.append({'emp_code': e.emp_code, 'reason': 'Salary held (Payroll › Hold / release salary)' if _split is None
                             else 'Whole salary paid outside the wage protection file (Payroll › Salary split)'}); continue
@@ -777,7 +777,7 @@ def file_context(run, prof, now, count, total, extra=None):
     t = _tenant()
     opts = (prof or {}).get('options') or {}
     a = AGENT.get((prof or {}).get('agent') or '') or {}
-    total = Decimal(str(total)).quantize(Decimal('0.01'))
+    total = Decimal(str(total)).quantize(Decimal('0.01'), rounding='ROUND_HALF_UP')
     x = {'company': getattr(t, 'name', '') or '', 'company_code': (connection.schema_name or '').upper(), 'now': now, 'today': now.date(),
          'salary_month': datetime.date(run.year, run.month, 1), 'payment_date': run.payment_date or now.date(), 'count': count, 'total': total,
          'total_words_en': amount_words(total, 'en'), 'total_words_ar': amount_words(total, 'ar'), 'currency': 'AED', 'run_name': run.name or '',

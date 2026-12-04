@@ -138,6 +138,9 @@ def usage_counts(obj, skip=()):
             counts[k] = counts.get(k, 0) + n
     if type(obj)._meta.label in OWN_RULES:   # v1.67.10 (regression)
         return {}
+    from django.db import connection as _cn
+    if getattr(_cn, 'schema_name', '') == 'public':   # v1.106.13 (QA 2/16) a shared record (country, state, user) deleted in the public
+        return {}   # schema: the companies' tables are not there – the collect failed with "relation … does not exist" in the log
     c = Collector(using=router.db_for_write(type(obj), instance=obj))
     try:
         c.collect([obj])

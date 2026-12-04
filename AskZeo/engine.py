@@ -50,13 +50,24 @@ def examples(c, lang):
     return out
 
 
+_PERIOD = (r'(?:me|myself|my|this|that|last|next|the (?:month|year|week|period)|today|now|january|february|march|april|may|june|july|'
+           r'august|september|october|november|december|jan|feb|mar|apr|jun|jul|aug|sep|sept|oct|nov|dec|\d{4})\b')
+
+
+def _names_other(cq):
+    """v1.106.13: the question names somebody else – "… of Bilal", "for QAE03", an employee code – not a month or a period."""
+    return bool(re.search(r'\b(of|for|about)\s+(?!' + _PERIOD + r')\S+', cq) or re.search(r'\b[a-z]{1,5}-?\d{2,6}\b', cq)
+                or re.search(r"\w's\b", cq))
+
+
 def _who(c, question, cq):
     """The employee the question is about: 'my' → the user; a name / code → that employee (HR); else the user."""
-    if re.search(r'\b(my|me|i|mine)\b', cq):
+    # v1.106.13 (QA 14): "show me the payslip of QAE03" – the "me" of "show me" made it the user's own payslip
+    if re.search(r'\b(my|i|mine|myself)\b', cq) or (re.search(r'\bme\b', cq) and not _names_other(cq)):
         return c.emp, None
     if not S.is_hr(c):
         # v1.73.2: a colleague's payslip / leave / settlement was answered with the user's own, silently
-        if re.search(r'\b(of|for|about)\s+(?!me\b|myself\b)\S+', cq) or re.search(r'\b[a-z]{1,5}-?\d{2,6}\b', cq):
+        if _names_other(cq):
             return None, tr('I can explain your own payslip, leave balance and settlement. For a colleague\'s, ask HR.')
         return c.emp, None
     e = S.find_employee(c, question)
@@ -83,8 +94,10 @@ def _src(d, source, intent):
 def answer(request, conv, question, uploads=(), suite='', branch='', lang='en', context=None):
     c = S.ctx(request)
     fixes = []
+    for_ai = question   # v1.106.13 (QA 14): what the user typed (+ the company's own words) goes to the company's AI – not the spelling guesses
     try:   # v1.80.3 (#214) the company's words and the spelling, offline
         from .vocabulary import understand
+        for_ai = understand(question, spelling=False)[0]
         question, fixes = understand(question)
     except Exception:   # noqa: BLE001
         log.exception('Ask ZEO vocabulary')
@@ -94,7 +107,7 @@ def answer(request, conv, question, uploads=(), suite='', branch='', lang='en', 
         if AG._apps_on() and AG.wants(question, cq, uploads):
             why = AG.unavailable(request, c, lang)
             if not why:
-                return AG.handle(request, c, conv, question, uploads, lang, context)
+                return AG.handle(request, c, conv, for_ai, uploads, lang, context)
             # v1.106.9 (Ask ZEO check): without the agent (no AI key, or not switched on for the user) the prompt is not refused – the
             # screens to do it on are shown, with the reason the agent did not do it
             AG.note(request, 'refused', text=why, conversation=conv, data={'prompt': question[:500]})
@@ -107,9 +120,18 @@ def answer(request, conv, question, uploads=(), suite='', branch='', lang='en', 
     except changes.Refused as e:
         return {'text': str(e), 'source': 'check', 'intent': 'agent'}
     intent = intent_of(cq)
+    if intent == 'destructive':   # v1.106.13 (QA 14) – Ask ZEO never deletes or removes; the record's own screen does, with its checks
+        return {'text': tr('Ask ZEO does not delete or remove records. Open the record in its screen – deleting there checks your rights and '
+                           'what depends on the record (an employee with payslips is ended with an exit, not deleted).', lang=lang),
+                'source': 'check', 'intent': intent}
     if intent in ('explain_payslip', 'my_payslip', 'explain_settlement', 'explain_gratuity') and AGG_RX.search(cq) \
             and not re.search(r'\b(my|me|i|mine)\b', cq) and not (S.is_hr(c) and S.find_employee(c, question) is not None):
         intent = 'data'   # v1.106.9 "What is the total salary cost this month?" is a report question, not the user's own payslip
+    # v1.106.13 (QA 14): "show me the payslip of QAE03" – an employee code with payslip / salary is that employee's payslip (HR), not a
+    # search for records that mention the code (it listed HR tickets)
+    if intent == 'data' and not uploads and re.search(r'\b(payslip|salary|net pay)\b', cq) and not AGG_RX.search(cq) \
+            and S.is_hr(c) and S.find_employee(c, question) is not None:
+        intent = 'explain_payslip'
     if uploads:
         intent = upload_intent(cq, intent, uploads)
     elif intent in ('data', 'howto', 'general', 'guide'):   # 1.73.0: a record number of any app ("explain WO-00012") – read from ZEO itself
@@ -121,7 +143,7 @@ def answer(request, conv, question, uploads=(), suite='', branch='', lang='en', 
     note = ''
     if ai.ready(request) and intent in ai.AI_INTENTS:
         try:
-            got = ai.answer(request, c, conv, question, uploads, suite, branch, lang, intent)
+            got = ai.answer(request, c, conv, for_ai, uploads, suite, branch, lang, intent)
             if got is not None:
                 return got
         except ai.Unavailable as e:

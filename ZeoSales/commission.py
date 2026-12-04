@@ -30,7 +30,9 @@ CENT = Decimal('0.01')
 
 
 def r2(x):
-    return Decimal(x or 0).quantize(CENT, ROUND_HALF_UP)
+    """money rounded to the company currency's decimals (v1.106.13: 3 for KWD, OMR, BHD – it was always 2)"""
+    from zeo.money import rmoney
+    return rmoney(x)
 
 
 class CommissionError(Exception):

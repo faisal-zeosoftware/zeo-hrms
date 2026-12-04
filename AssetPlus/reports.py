@@ -184,6 +184,18 @@ def r_asset_verification(run):
 
 # ------------------------------------------------------------------ v1.105.6 fixed-asset schedule and depreciation forecast (Asset Management)
 def _cards():
+    """v1.106.13 (QA 12, B12-07): every card – the assets are chosen by _assets (the asset's branch, else the holder's); the card, its
+    additions, depreciation and disposals then follow the asset. Before, they were filtered again by the card's own branch, so under a
+    branch the schedule's opening cost was 51,400.00 for the three branches against 145,600.00 for the company"""
+    from zeo.appkit.engine import SCOPE_BRANCHES as _SB
+    tok = _SB.set(None)
+    try:
+        return _cards_()
+    finally:
+        _SB.reset(tok)
+
+
+def _cards_():
     try:
         from django.apps import apps
         Card = apps.get_model('ZeoAssets', 'AssetCard')
@@ -193,6 +205,15 @@ def _cards():
 
 
 def _events(card, disposals):
+    from zeo.appkit.engine import SCOPE_BRANCHES as _SB
+    tok = _SB.set(None)   # v1.106.13 (B12-07) the asset's movements follow the asset (see _cards)
+    try:
+        return _events_(card, disposals)
+    finally:
+        _SB.reset(tok)
+
+
+def _events_(card, disposals):
     """(date, kind, cost, adjust, accumulated) of one asset: purchase, additions, opening depreciation, runs, revaluations / impairments,
     part disposals and the disposal – the movements of the schedule"""
     from django.apps import apps

@@ -48,7 +48,7 @@ def _tables():
 
 
 def d2(v):
-    return Decimal(str(v or 0)).quantize(Decimal('0.01'))
+    return Decimal(str(v or 0)).quantize(Decimal('0.01'), rounding='ROUND_HALF_UP')
 
 
 def group_ids(partner):
@@ -132,7 +132,71 @@ def projects_rows(ids):
     return out
 
 
-SOURCES = [property_rows, projects_rows]
+def accounting_rows(ids):
+    """v1.106.13 (H1) the Accounting app's invoices, credit notes, bills, debit notes, receipts and payments – the partner card, the
+    Receivable column and the credit available showed 0 after a posted invoice of the Accounting app (only Property and Projects
+    were read). Amounts in the company currency; a cheque returned or a receipt reversed counts no more."""
+    out = []
+    Doc, Pay = M('ZeoLedger', 'Document'), M('ZeoLedger', 'Payment')
+    if Doc is None:
+        return out
+    P = '/main-sidebar/zeo-ledger/r/'
+    for d in Doc.objects.filter(partner_id__in=ids, status__in=('posted', 'part_paid', 'paid'), kind__in=('invoice', 'credit', 'bill', 'debit')):
+        rate = d.rate or 1
+        amt, opn = d2(d.total * rate), d2(d.balance * rate)
+        if d.kind == 'invoice':
+            out.append(_row(d.date, 'Accounting', d.number, 'Invoice', debit=amt, due=d.due_date or d.date, open_amt=opn, url=P + f'doc/{d.pk}',
+                            partner_id=d.partner_id, kind='invoice'))
+        elif d.kind == 'credit':
+            out.append(_row(d.date, 'Accounting', d.number, 'Credit note', credit=amt, open_amt=-opn, url=P + f'doc/{d.pk}',
+                            partner_id=d.partner_id, kind='credit'))
+        elif d.kind == 'bill':
+            out.append(_row(d.date, 'Accounting', d.number, 'Supplier bill', credit=amt, side='payable', due=d.due_date or d.date, open_amt=opn,
+                            url=P + f'doc/{d.pk}', partner_id=d.partner_id, kind='bill'))
+        else:
+            out.append(_row(d.date, 'Accounting', d.number, 'Debit note', debit=amt, side='payable', open_amt=-opn, url=P + f'doc/{d.pk}',
+                            partner_id=d.partner_id, kind='debit'))
+    if Pay is not None:
+        for p in Pay.objects.filter(partner_id__in=ids, status__in=('posted', 'pdc', 'cleared'), kind__in=('receipt', 'payment')):
+            amt = d2(p.amount * (p.rate or 1))
+            text = ('Receipt' if p.kind == 'receipt' else 'Payment') + (' (post-dated cheque)' if p.status == 'pdc' else '')
+            if p.kind == 'receipt':
+                out.append(_row(p.date, 'Accounting', p.number, text, credit=amt, url=P + f'payment/{p.pk}', partner_id=p.partner_id, kind='payment'))
+            else:
+                out.append(_row(p.date, 'Accounting', p.number, text, debit=amt, side='payable', url=P + f'payment/{p.pk}', partner_id=p.partner_id,
+                                kind='payment'))
+    return out
+
+
+def trade_rows(ids):
+    """v1.106.13 (H12) the tax invoices of ZEO Sales and the supplier bills of ZEO Purchase made without the Accounting app (Sales or
+    Purchase used alone): what the customer owes and what is owed to the supplier, less the payments recorded on them."""
+    out = []
+    TI, PB = M('ZeoSales', 'TaxInvoice'), M('ZeoPurchase', 'Bill')
+    if TI is not None:
+        for t in TI.objects.filter(partner_id__in=ids, status='issued').exclude(made_in='ledger'):
+            sign = -1 if t.kind == 'credit' else 1
+            amt = d2(t.total)
+            left = d2(max(t.total - (t.paid or 0), 0)) * sign
+            out.append(_row(t.date, 'Sales', t.number, 'Tax invoice' if sign > 0 else 'Tax credit note', debit=amt if sign > 0 else ZERO,
+                            credit=amt if sign < 0 else ZERO, due=t.due_date or t.date, open_amt=left, partner_id=t.partner_id,
+                            kind='invoice' if sign > 0 else 'credit', url=f'/main-sidebar/zeo-sales/r/tax_invoice/{t.pk}'))
+            if t.paid and sign > 0:
+                out.append(_row(t.paid_on or t.date, 'Sales', t.number, 'Paid', credit=t.paid, partner_id=t.partner_id, kind='payment'))
+    if PB is not None:
+        for b in PB.objects.filter(order__supplier_id__in=ids).exclude(made_in='ledger').select_related('order'):
+            sign = -1 if b.kind == 'debit' else 1
+            amt = d2(b.total)
+            out.append(_row(b.date, 'Purchase', b.doc_number or b.supplier_ref, 'Supplier bill' if sign > 0 else 'Debit note', side='payable',
+                            credit=amt if sign > 0 else ZERO, debit=amt if sign < 0 else ZERO, due=b.date,
+                            open_amt=d2(max(b.total - (b.paid or 0), 0)) * sign, partner_id=b.order.supplier_id, kind='bill' if sign > 0 else 'debit'))
+            if b.paid and sign > 0:
+                out.append(_row(b.paid_on or b.date, 'Purchase', b.doc_number or b.supplier_ref, 'Paid', debit=b.paid, side='payable',
+                                partner_id=b.order.supplier_id, kind='payment'))
+    return out
+
+
+SOURCES = [property_rows, projects_rows, accounting_rows, trade_rows]
 
 
 def rows_of(ids):

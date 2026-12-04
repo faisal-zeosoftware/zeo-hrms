@@ -345,16 +345,17 @@ def quotation_from_estimate(est, user=None):
                               notes=f'From estimate {est.number} – {est.title}'[:2000])
         try:
             from ZeoSales import app as SA
-            o.number = SA.app.next_number('quote', 'SQ')
-            o.quote_number = o.number
-            o.save(update_fields=['number', 'quote_number'])
+            # v1.106.13 (H7) the quotation number only, as a quotation made in Sales: the order number (SO-…) comes at Confirm –
+            # the order kept SQ-… as its order number for ever
+            o.quote_number = SA.app.next_number('quote', 'SQ')
+            o.save(update_fields=['quote_number'])
         except Exception:   # noqa: BLE001
             pass
         tax = _vat_code(est)
         for i, ln in enumerate(est.lines.all(), 1):
             q = dec(ln.qty)
             row = SL(order=o, product_id=ln.product_id, description=ln.description[:255], qty=q, price=ln.unit_price, unit_cost=ln.unit_cost,
-                     tax_code=tax, sequence=i * 10, optional=ln.line_kind in ('provisional', 'optional'), is_service=ln.supply_mode == 'install')
+                     tax_code=tax, sequence=i * 10, optional=ln.line_kind in ('provisional', 'optional'), is_service=ln.supply_mode == 'install' or not ln.product_id)   # v1.106.13 (H8) a line without an item is a service
             row.net = r2(q * dec(ln.unit_price))
             row.vat = r2(row.net * dec(est.vat_pct) / 100)
             row.save()
@@ -366,7 +367,7 @@ def quotation_from_estimate(est, user=None):
         est.sales_order_id = o.pk
         est.status = 'quoted'
         est.save(update_fields=['sales_order_id', 'status'])
-    app().event('estimate', est.pk, f'Quotation {o.number} made', user)
+    app().event('estimate', est.pk, f'Quotation {o.quote_number or o.number} made', user)
     return o
 
 
@@ -1260,11 +1261,17 @@ def reopen_job(job, user=None):
 def daily():
     n = rebuild_all() if active() else 0
     out = {'jobs_rebuilt': n}
-    for fn in DAILY_EXTRA:
+    for i, fn in enumerate(DAILY_EXTRA):
         try:
-            out.update(fn() or {})
+            r = fn()
+            # v1.106.12 fix (QA 15): some daily steps give a number (charges posted, retentions released …); out.update(number)
+            # failed after the work was done and wrote an error to the log every day
+            if isinstance(r, dict):
+                out.update(r)
+            elif r:
+                out[f'step_{i + 1}'] = r if isinstance(r, (int, float, str)) else len(r) if hasattr(r, '__len__') else str(r)
         except Exception:   # noqa: BLE001
-            log.exception('job costing daily %s', fn.__name__)
+            log.exception('job costing daily step %s', i + 1)
     return out
 
 

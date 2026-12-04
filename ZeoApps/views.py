@@ -150,6 +150,33 @@ class NumberingView(Base):
         return Response({'added': made, 'detail': S.tr_('{0} numbering series added.', len(made))})
 
 
+class YearlyNumberingView(Base):
+    """v1.106.13 – Settings › Document numbering › "Restart numbering every financial year" (ZeoApps.yearly).
+    GET {on, since, example}; POST {on: true|false} – administrator or the change right of Document numbering."""
+
+    def _can(self, request, verb):
+        c = _ctx(request)
+        return bool(c is not None and (c.admin or f'{verb}_documentnumbering' in c.codes))
+
+    def get(self, request):
+        from . import yearly
+        if not self._can(request, 'view'):
+            return Response({'detail': S.tr_('You may not see the document numbering.')}, status=status.HTTP_403_FORBIDDEN)
+        return Response(yearly.state())
+
+    def post(self, request):
+        from . import yearly
+        if not self._can(request, 'change'):
+            return Response({'detail': S.tr_('You may not change the document numbering.')}, status=status.HTTP_403_FORBIDDEN)
+        on = request.data.get('on')
+        if not isinstance(on, bool):
+            return Response({'detail': S.tr_('Send on: true or false.')}, status=status.HTTP_400_BAD_REQUEST)
+        st = yearly.set_on(on, request.user)
+        st['detail'] = S.tr_('Numbers now restart every financial year, e.g. {0}.', st['example']) if on else \
+            S.tr_('Numbers now run on without restarting each year.')
+        return Response(st)
+
+
 class AppSetupView(Base):
     """v1.67.6 (setup) item 5 – GET the setup wizard of an app; POST {step, status: done|skipped|open} or {allow: true|false}."""
 

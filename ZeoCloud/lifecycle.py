@@ -113,8 +113,16 @@ def is_live(schema):
 
 
 def off_schemas():
-    """'public' and every company that is not active – the scheduled jobs leave them out (`.exclude(schema_name__in=…)`)."""
-    return ['public', *state_map().keys()]
+    """'public' and every company that is not active – the scheduled jobs leave them out (`.exclude(schema_name__in=…)`).
+    v1.106.12 fix (QA 15): + the company template(s) of fast_install – the daily jobs wrote settings rows and logs into the
+    template, and every new company copied from it got them."""
+    tpl = []
+    try:
+        from django_tenants.utils import get_tenant_model
+        tpl = list(get_tenant_model().objects.filter(schema_name__startswith='zeo_template').values_list('schema_name', flat=True))
+    except Exception:   # noqa: BLE001
+        tpl = ['zeo_template']
+    return ['public', *tpl, *state_map().keys()]
 
 
 def deleted_ids():

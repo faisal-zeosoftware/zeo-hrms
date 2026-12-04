@@ -500,7 +500,7 @@ def _booking_rows(job):
         if dec(b.hourly_cost):
             rows.append(dict(kind='actual', date=b.start.date(), category=b.category or S.default_category('equipment'), package_id=None, source_app='jobcosting',
                              source_model='booking', source_id=b.pk, source_line=None, document=f'BK {b.pk}', partner=b.resource[:150],
-                             description=f'{b.resource} {hrs:.2f} h'[:255], qty=hrs.quantize(Decimal('0.01')), amount=r2(hrs * dec(b.hourly_cost))))
+                             description=f'{b.resource} {hrs:.2f} h'[:255], qty=hrs.quantize(Decimal('0.01'), rounding='ROUND_HALF_UP'), amount=r2(hrs * dec(b.hourly_cost))))
     return rows
 
 

@@ -214,6 +214,11 @@ def present(key, columns, rows, totals, request=None, has_employee=None):
                     and k not in ('items', 'days', 'periods', 'months', 'n', 'count', 'rows', 'seq', 'qty', 'quantity', 'rate', 'units', 'lines',
                                   'branches', 'number', 'year', 'week', 'month', 'to_sort', 'ratio'):
                 c['fmt'] = 'money'
+            # v1.106.13 (QA 13) the age buckets of a customer / supplier ageing are amounts – their label says "days" ("1-30 days"),
+            # so they were shown as whole numbers or plain decimals beside the money columns (3,402.00 | -2719.5 | 0)
+            if re.search(r'ageing|aged|ageing-fx', str(key)) and not str(key).startswith(('inv-', 'crm-', 'hr-', 'doc-')) \
+                    and re.fullmatch(r'\d+\s*-\s*\d+|over \d+|\d+\+|current|not due|on account', str(k).strip().lower()):
+                c['fmt'] = 'money'
         else:
             if any(isinstance(v, dtime) for v in vals):   # times without seconds
                 for r in rows:

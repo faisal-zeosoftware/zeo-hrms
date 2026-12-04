@@ -49,6 +49,14 @@ SKIP = {
 NEVER = re.compile(r'(^|_)(email|whatsapp|sms|send_email|send_whatsapp|send_sms|ai|ai_[a-z]+|secret|keys?|new_key|test|fetch|outbox|import|'
                    r'iban|unlock|rfid|iot_key|h2h_send|bank_status|file|pdf|print_as|preview|portal|zatca_keys|zatca_onboard|excel|'
                    r'merge|duplicate|copy|archive|rescan|check|read|order_file|orders|stock|cart|start_punch|insert_field|ask_ai|ai_undo)$')
+# v1.106.13 (QA 13) actions that bill a whole year or a period ahead at once: the demo had invoices dated 2027 – 2030 (service charge
+# estimates of a budget of 2030, "Bill the next period now" of a recurring charge); the daily job bills those when they are due
+NO_DEMO_ACTS = {'ZeoProperty.budget': ('bill',), 'ZeoProperty.recurring': ('bill_now',),
+                # v1.106.13 "Already in the books" with no cost in the ledger: its impairment took Computers and IT equipment below zero
+                'ZeoAssets.asset': ('mark_books',)}
+# v1.106.13 (QA 13) an asset put in the books against any account (Contract assets, Stock in transit … went below zero): the opening
+# balances, as the demo's asset register
+ACT_BODY = {'ZeoAssets.asset': {'post_books': {'account': '3900'}}}
 NEGATIVE = re.compile(r'^(reject|refuse|cancel|void|lost|disqualify|bounce|terminate|block|blacklist|dismiss|ignore|short|broken)$')
 SKIP_FIELDS = {'status', 'state', 'stage_status', 'review_status', 'number', 'created_by', 'updated_by', 'approved_by', 'posted_by'}
 
@@ -62,6 +70,85 @@ WORDS = ['Standard', 'Premium', 'Quarterly', 'Annual', 'North', 'South', 'Main',
 # what a screen needs that its field types do not say (a formula, a pattern, accounts of one kind, numbers that must add up …)
 def _acc(*kinds):
     return lambda c, i: gl_pk(c, kinds, i)
+
+
+def _code(*codes, kinds=(), groups=()):
+    """v1.106.13 (QA 13) the account of that purpose (the first of the codes the chart has), else one of the kinds – a random asset made
+    a lease depreciate into Vehicles and the loss allowance sit in Deposits paid"""
+    def f(c, i):
+        try:
+            from django.apps import apps as _apps
+            A = _apps.get_model('ZeoLedger', 'GLAccount')
+            for code in codes:
+                x = A.objects.filter(code=code, is_heading=False).first()
+                if x is not None:
+                    return x.pk
+        except Exception:   # noqa: BLE001
+            return None
+        if groups:   # v1.106.13 not in the chart: an account of the group (a random asset accrued deposit interest into Computers)
+            try:
+                x = A.objects.filter(group__in=groups, is_heading=False, is_active=True).exclude(control__gt='').order_by('code').first()
+                if x is not None:
+                    return x.pk
+            except Exception:   # noqa: BLE001
+                pass
+        return gl_pk(c, kinds, i) if kinds else None
+    return f
+
+
+PER_USD = {'USD': 1, 'AED': 3.6725, 'SAR': 3.75, 'QAR': 3.64, 'OMR': 0.3845, 'BHD': 0.376, 'KWD': 0.307, 'INR': 84.0, 'EUR': 0.92, 'GBP': 0.79}
+
+
+def _base_ccy():
+    try:
+        from ZeoLedger.services import base_currency
+        return str(base_currency() or 'AED').upper()
+    except Exception:   # noqa: BLE001
+        return 'AED'
+
+
+def _foreign(c, i):
+    """a foreign currency of the demo (never the company's own)"""
+    base = _base_ccy()
+    opts = [x for x in ('USD', 'EUR', 'GBP', 'SAR', 'AED', 'INR') if x != base]
+    return opts[i % len(opts)]
+
+
+def _fx_rate(c, i):
+    """v1.106.13 (QA 13) 1 unit of the demo's foreign currency in the company currency, close to the market (was a random 250 – 12,000:
+    1 USD = 9,000 SAR, an LC margin of 3.7 million)"""
+    base = _base_ccy()
+    f = _foreign(c, i)
+    if f in PER_USD and base in PER_USD:
+        return round(PER_USD[base] / PER_USD[f] * (1 + ((i % 5) - 2) * 0.002), 6)
+    return 1
+
+
+def _journal(kind):
+    def f(c, i):
+        try:
+            from django.apps import apps as _apps
+            J = _apps.get_model('ZeoLedger', 'Journal')
+            x = J.objects.filter(kind=kind, is_active=True).order_by('id').first()
+            return x.pk if x else None
+        except Exception:   # noqa: BLE001
+            return None
+    return f
+
+
+def _ecl_allowance(c, i):
+    """the loss allowance account of the receivables (made once in the demo chart when it has none)"""
+    try:
+        from django.apps import apps as _apps
+        A = _apps.get_model('ZeoLedger', 'GLAccount')
+        x = A.objects.filter(code='1295').first()
+        if x is None:
+            near = A.objects.filter(code='1200').first()
+            x = A.objects.create(code='1295', name='Loss allowance on receivables (ECL)', name_ar='مخصص الخسائر الائتمانية المتوقعة للذمم المدينة',
+                                 type='asset', group='current_asset', parent=near.parent if near is not None else None)
+        return x.pk
+    except Exception:   # noqa: BLE001
+        return None
 
 
 def _open(label, *statuses):
@@ -100,28 +187,67 @@ def _seq(base):
     return lambda c, i: base + i
 
 
+# v1.106.13 company currency (AED) per 1 unit – the demo exchange rates
+_FX = (('USD', 3.6725), ('EUR', 3.98), ('GBP', 4.65), ('SAR', 0.979), ('INR', 0.0441), ('QAR', 1.0089), ('OMR', 9.54), ('KWD', 11.95),
+       ('AED', 1.0))
+
+
+def _fx(i):
+    """(currency, rate in the company currency) of the i-th demo exchange rate – never the company's own currency"""
+    try:
+        from ZeoLedger.services import settings as _ls
+        home = (_ls().currency or 'AED').upper()
+    except Exception:
+        home = 'AED'
+    per_aed = dict(_FX)
+    base = per_aed.get(home, 1.0)
+    others = [x for x in _FX if x[0] != home]
+    cur, aed = others[i % len(others)]
+    return cur, round(aed / base * (1 + ((i * 7) % 11 - 5) / 1000), 6)
+
+
 HINTS = {
     'ZeoInventory.putaway': {'bin_kind': lambda c, i: c.rnd.choice(['storage', 'picking', 'receiving'])},
     'ZeoInventory.reorder': {'min_qty': 5, 'max_qty': 60, 'reorder_qty': 25, 'safety_qty': 2},
     'ZeoInventory.template': {'code_pattern': '{code}-{values}', 'name_pattern': '{name} {values}'},
     'ZeoLedger.dimtype': {'slot': lambda c, i: (i % 6) + 1},
+    # v1.106.13 (QA 5/16): real-world rates per currency (company currency per 1 unit, AED). The generic number made USD 2,035 and
+    # GBP 825 – a USD 6,048 invoice was booked AED 12.3 million and every report of the demo company was off
+    'ZeoLedger.fxrate': {'currency': lambda c, i: _fx(i)[0], 'rate': lambda c, i: _fx(i)[1]},
+    # v1.106.13 (QA 5/16): a unit's rounding step is 1, 0.5, 0.01 or 0.001 – the generic number made PCS "counted in steps of
+    # 351.39" and no line of 1, 2 or 10 pieces could be entered in the demo company
+    'ZeoInventory.unit': {'rounding': lambda c, i: ('1', '0.5', '0.01', '0.001')[i % 4]},
     # v1.106.9: a demo rule never makes a dimension required or blocked – a random "required" on gift cards or cash over / short
     # stopped every POS shift of the demo company from closing ("… Dimension 6 is required on this account")
     'ZeoLedger.accdim': {'rule': 'optional'},
     'ZeoLedger.chequebook': {'first_no': lambda c, i: 100000 + i * 1000, 'last_no': lambda c, i: 100000 + i * 1000 + 49,
                              'next_no': lambda c, i: 100000 + i * 1000, 'digits': 6, '@parents': {'kind': 'bank'}},
     'ZeoLedger.signatory': {'@parents': {'kind': 'bank'}},
-    'ZeoLedger.schedule': {'pl_account': _acc('expense', 'income'), 'bs_account': _acc('asset', 'liability'), 'months': 12},
-    'ZeoLedger.lease': {'rou_account': _acc('asset'), 'acc_account': _acc('asset'), 'liability_account': _acc('liability'),
-                        'interest_account': _acc('expense'), 'depreciation_account': _acc('expense'), 'clearing_account': _acc('liability'),
+    # v1.106.13 (B12-12) a demo journal is a plain journal; the first is the company card, on its own account – before, any account (Cost of
+    # goods sold, Share capital, then Salaries payable …) became its "bank account" and its reconciliation locked that account for everyone
+    'ZeoLedger.journal': {'kind': 'general', 'account_kind': lambda c, i: 'card' if i == 0 else '',
+                          'account': lambda c, i: _card_account() if i == 0 else None},
+    # v1.106.13 (QA 13) each account of its purpose (a random asset or liability made prepayments, vehicles and deposits go below zero)
+    'ZeoLedger.schedule': {'kind': 'accrual', 'pl_account': _code('6200', '7000', kinds=('expense',)), 'bs_account': _code('2200', kinds=('liability',)),
+                           'months': 12},
+    'ZeoLedger.lease': {'rou_account': _code('1700', kinds=('asset',)), 'acc_account': _code('1590', kinds=('asset',)),
+                        'liability_account': _code('2750', kinds=('liability',)), 'interest_account': _code('6900', kinds=('expense',)),
+                        'depreciation_account': _code('6600', kinds=('expense',)), 'clearing_account': _code('2200', kinds=('liability',)),
                         'months': 36, 'rate': 6},
     'ZeoLedger.ecl': {'rates': [{'band': 'current', 'rate': 0.5}, {'band': '1-30', 'rate': 1}, {'band': '31-60', 'rate': 3},
                                 {'band': '61-90', 'rate': 8}, {'band': '91-120', 'rate': 20}, {'band': '120+', 'rate': 50}],
-                      'allowance_account': _acc('asset'), 'expense_account': _acc('expense')},
+                      'allowance_account': _ecl_allowance, 'expense_account': _code('7000', kinds=('expense',))},
     'ZeoLedger.finreport': {'lines': lambda c, i: [{'ref': 'REV', 'label': 'Revenue', 'type': 'accounts', 'accounts': '4', 'sign': 'credit'},
                                                    {'ref': 'COS', 'label': 'Cost of sales', 'type': 'accounts', 'accounts': '5', 'sign': 'debit'},
                                                    {'ref': 'GP', 'label': 'Gross profit', 'type': 'formula', 'formula': 'REV-COS'}],
                             'columns': None},
+    # v1.106.12 fix (QA 15): the recurring entries got lines with a debit and a credit each, unequal totals and an end date before the
+    # next date – the nightly job then failed for every demo company (now refused on the screen as well)
+    'ZeoLedger.recurring': {'lines': lambda c, i: [{'account': gl(c, ('expense',), i), 'debit': 1000 + 250 * (i % 4), 'credit': 0,
+                                                    'description': 'Monthly charge'},
+                                                   {'account': gl(c, ('liability',), i), 'debit': 0, 'credit': 1000 + 250 * (i % 4),
+                                                    'description': 'Accrued'}],
+                            'currency': '', 'end_date': None, 'every': 'month', 'auto_post': False},
     'ZeoLedger.jtemplate': {'lines': lambda c, i: [{'account': gl(c, ('expense',), i), 'side': 'debit', 'percent': 100},
                                                    {'account': gl(c, ('liability',), i), 'side': 'credit', 'percent': 100}]},
     'ZeoLedger.allocrule': {'accounts': lambda c, i: gl(c, ('expense',), i), 'to_account': lambda c, i: gl(c, ('expense',), i + 3),
@@ -135,17 +261,35 @@ HINTS = {
     'ZeoSales.proforma': {'percent': 50, 'amount': None, 'lines': None, 'order': _open('ZeoSales.Order', 'quote', 'sent', 'confirmed')},
     'ZeoSales.order': {'bill_to': None, 'bill_to_addr': None, 'ship_to_addr': None, 'blanket': None, 'blanket_until': None, 'split_seller': None,
                        'split_pct': None, 'shares': None, 'price_book': None, 'currency': None},
+    # v1.106.13 (B12-03) a demo job is in the company currency (rate 1); a claim's contra-charges stay small
+    'ZeoJobCost.job': {'currency': None, 'fx_rate': 1},
+    'ZeoJobCost.claim': {'deductions': lambda c, i: [0, 0, 250][i % 3]},
     'ZeoJobCost.sheetline': {'package': None, 'employee': None, 'agency_partner': None, 'normal_hours': 8, 'ot_hours': 2, 'idle_hours': 0},
     'ZeoJobCost.subcert': {'subcontract': _open('ZeoJobCost.Subcontract', 'active', 'approved', 'open')},
     'ZeoCRM.customer_profile': {'category': None},
     'ZeoAssets.depreciation': {'period_from': lambda c, i: c.start.replace(day=1).isoformat(),
                                'period_to': lambda c, i: (c.start.replace(day=28)).isoformat()},
     'ZeoProperty.lease': {'schedule': None, 'rent_steps': None, 'allocations': None, 'charges': None, 'parties': None, 'occupants': None},
-    'ZeoProperty.budget': {'basis': None, 'year': lambda c, i: c.end.year + 1 + i // 3},
+    'ZeoProperty.budget': {'basis': None, 'year': lambda c, i: c.end.year},   # v1.106.13 (QA 13) this year (was up to 2030: its estimates billed now)
+    # v1.106.13 (QA 13) a random next billing date months ahead: "Bill the next period now" made invoices dated next year
+    'ZeoProperty.recurring': {'next_due': lambda c, i: c.day().isoformat(), 'until': None},
     'ZeoJobCost.formula': {'expression': lambda c, i: ['2*(L+W)*H', 'L*W', 'L*W*H', '(L+W)*2'][i % 4], 'variables': None},
     'ZeoJobCost.layout': {'parts': None},
+    'ZeoJobCost.claim': {'deductions': lambda c, i: 0 if i % 3 else 150},   # v1.106.13 contra-charges smaller than the work claimed
     'ZeoJobCost.guarantee': {'number': lambda c, i: f'BG{77100 + i}', 'bank': lambda c, i: c.rnd.choice(['Emirates NBD', 'ADCB', 'Mashreq'])},
-    'ZeoLedger.lclg': {'number': lambda c, i: f'LC{55100 + i}'},
+    'ZeoLedger.lclg': {'number': lambda c, i: f'LC{55100 + i}', 'journal': _journal('bank'), 'margin_account': None, 'margin_pct': 10,
+                       'amount': lambda c, i: 15000 + 2500 * (i % 4), 'commission': 150},   # v1.106.13 a bank journal, the standard margin account
+    'ZeoLedger.fxrate': {'currency': _foreign, 'rate': _fx_rate},
+    'ZeoLedger.deposit_fd': {'journal': _journal('bank'), 'principal': lambda c, i: 5000 * (1 + i % 3), 'rate': 4,
+                             'deposit_account': _code('1315', '1310', kinds=('asset',), groups=('current_asset', 'non_current_asset')),
+                             'accrued_account': _code('1360', '1210', kinds=('asset',), groups=('current_asset',)),
+                             'income_account': _code('4940', '4900', kinds=('income',))},
+    'ZeoLedger.loan': {'direction': 'taken', 'journal': _journal('bank'), 'principal': lambda c, i: 50000 + 10000 * (i % 3),
+                       'loan_account': _code('2700', kinds=('liability',)), 'interest_account': _code('6900', kinds=('expense',)),
+                       'accrued_account': _code('2205', '2200', kinds=('liability',)), 'fee_account': _code('2705', '6700', kinds=('liability', 'expense'))},
+    'ZeoLedger.cashcount': {'journal': _journal('cash')},   # v1.106.13 the cash is counted, not the bank
+    'ZeoLedger.topup': {'from_journal': _journal('bank'), 'amount': lambda c, i: 500 + 100 * (i % 5)},
+    'ZeoLedger.payment': {'amount': lambda c, i: 400 + 150 * (i % 7), 'to_amount': None, 'charges': None},
     # v1.105.0 a period close in the past only (a close up to a later day stopped every stock posting of the demo after it)
     'ZeoInventory.close': {'period_end': lambda c, i: _month_end_before(c.start, i).isoformat()},
     # periods stay open and posting rights never stop the demo's own postings
@@ -179,6 +323,10 @@ def _num_for(name, label, t, rnd, i):
     s = f'{name} {label}'.lower()
     if re.search(r'percent|pct|%|rate_pct|discount|vat_rate|margin|share|retention|markup', s):
         return rnd.choice([5, 10, 12.5, 15])
+    # v1.106.13 (QA 12, B12-03): an exchange rate is not an amount – "fx_rate" (contract rate) got 250 … 12,000, so a USD job posted
+    # its invoices at 12,000 AED per dollar (the demo company's receivables were 47 M instead of thousands)
+    if re.search(r'fx_rate|exchange|contract rate|currency rate|rate to the company currency', s):
+        return 1
     if re.search(r'qty|quantity|count|units|pieces|seats|capacity', s):
         return rnd.randint(1, 25)
     if re.search(r'days|terms|lead_time|month|period|hours|minutes|interval|frequency|level|priority|sequence|seq|order|position|weight|age', s):
@@ -230,6 +378,10 @@ def _text_for(name, label, mx, rnd, i, plural):
         v = rnd.choice(['#1f4e9a', '#1f7a4d', '#b38b2d'])
     elif re.search(r'note|remark|comment|description|reason|detail|instruction|purpose|summary|narration|memo|condition', s):
         v = f'{label} for demo record {i} – {rnd.choice(["as agreed", "monthly routine", "client request", "per policy", "standard terms"])}.'
+    elif name in ('name', 'title', 'display_name', 'legal_name') and re.search(r'vendor|supplier|customer|contractor|tenant|partner|client|carrier|'
+                                                                              r'broker|insurer|lessor|lender|bank|agenc|provider', str(plural).lower()):
+        # v1.106.13 (QA 13) a business partner made on such a screen was "South Vendor 6" – and sales and the customer ageing showed it
+        v = f'{COMP[i % len(COMP)]} {["LLC", "FZE", "Trading LLC", "Co. LLC"][(i // len(COMP)) % 4]}'
     else:
         v = f'{rnd.choice(WORDS)} {_singular(str(plural))[:40]} {i}'
     return v[:mx]
@@ -269,10 +421,30 @@ def gl(c, kinds=None, i=0):
             qs = qs.exclude(code__in=[x for x in stock if x])
         except Exception:   # noqa: BLE001 – no Inventory in the company
             pass
+        # v1.106.13 (QA 12, B12-04): never a tax account (VAT output / input, VAT payable, corporate tax) – a demo recurring journal posted
+        # 2,902.14 to VAT output without a VAT box, so the VAT 201 and the VAT account disagreed
+        qs = qs.exclude(group__in=('tax', 'inventory')).exclude(control__in=('receivable', 'payable'))
+        try:
+            from ZeoLedger.services import ROLE_CODES as _rc, settings as _ls
+            ctl = {(_ls().accounts or {}).get(r) or _rc.get(r) for r in ('receivable', 'payable', 'vat_out', 'vat_in')}
+            qs = qs.exclude(code__in=[x for x in ctl if x])
+        except Exception:   # noqa: BLE001
+            pass
         if kinds:
             qs = qs.filter(type__in=kinds)
         codes = list(qs.order_by('code').values_list('code', flat=True)[:200])
         return codes[(i * 7) % len(codes)] if codes else None
+    except Exception:   # noqa: BLE001
+        return None
+
+
+def _card_account():
+    """v1.106.13 the demo's company card account (2260 Company credit card), made once"""
+    try:
+        from django.apps import apps as _apps
+        A = _apps.get_model('ZeoLedger', 'GLAccount')
+        a = A.objects.filter(code='2260').first() or A.objects.create(code='2260', name='Company credit card', group='current_liability')
+        return a.pk
     except Exception:   # noqa: BLE001
         return None
 
@@ -330,7 +502,13 @@ def _value(r, fm, i, c, dates):
     if t in ('text', 'textarea') and re.search(r'(^|_)account(s)?(_from|_to)?$|^to_account$', name):
         return gl(c, None, i)
     if t == 'text' and name == 'currency':
-        return c.rnd.choice(['USD', 'EUR', 'GBP', 'SAR'])
+        # v1.106.13 (QA 13) a receipt, a loan or a letter of credit in a random currency (with the demo's random exchange rates) put millions
+        # into the books – Cash in hand -3,709,068; only the currency screens themselves get a foreign currency, consistent with its rate
+        if f'{r.app.label}.{r.kind}' not in ('ZeoLedger.fxrate', 'ZeoLedger.partnercur', 'ZeoLedger.currency', 'ZeoLedger.fximport'):
+            return None
+        return _foreign(c, i)
+    if name == 'rate' and f'{r.app.label}.{r.kind}' != 'ZeoLedger.fxrate' and 'currency' in (r.form or ()):
+        return None   # the rate of the document's currency (the company currency: none)
     if t in ('fk', 'm2m'):
         if str(fm.get('options') or '').startswith('link:'):
             return None
@@ -340,7 +518,16 @@ def _value(r, fm, i, c, dates):
             return None
         if f.related_model is r.model:
             return None
-        pk = _pick(f.related_model, rnd)
+        pk = None
+        o = r.app.options.get(fm.get('options')) if isinstance(fm.get('options'), str) else None
+        if o:   # v1.106.11 the list the form offers (a register's own list for the field), not any record of the model
+            try:
+                ids = list(o[0]().order_by('-pk').values_list('pk', flat=True)[:60])
+                pk = rnd.choice(ids) if ids else None
+            except Exception:   # noqa: BLE001
+                pk = None
+        if pk is None:
+            pk = _pick(f.related_model, rnd)
         if pk is None:
             return None
         return [pk] if t == 'm2m' else pk
@@ -564,7 +751,8 @@ def _create(app, r, c, i, parent=None):
 
 def _flow(app, r, c, pk, k):
     """run the screen's workflow actions in their order on one record: most go all the way, some stop, a few go the other way"""
-    acts = [a for a in r.actions if not getattr(a, 'many', False) and not NEVER.search(a.name)]
+    acts = [a for a in r.actions if not getattr(a, 'many', False) and not NEVER.search(a.name)
+            and a.name not in NO_DEMO_ACTS.get(f'{r.app.label}.{r.kind}', ())]
     if not acts:
         return 0
     stop = len(acts) if k % 10 < 6 else (k % 10 - 5)   # 6 of 10 the whole way, the others stop after 1-4 steps
@@ -581,9 +769,13 @@ def _flow(app, r, c, pk, k):
         for (n, l, t, q) in a.fields:
             if t == 'qtylines':
                 continue
-            v = _value(r, {'name': n, 'label': l, 'type': {'number': 'decimal', 'money': 'decimal', 'select': 'text'}.get(t, t)}, k, c, {}) if q else None
+            # v1.106.13 (QA 13) an optional date of the action (the month a benefit claim is paid in …) took the server's default – often
+            # next month, so the demo had records dated after today; a day of the demo months is given instead (not to dates ahead)
+            fill = q or (t == 'date' and not re.search(r'until|due|expir|next|review|end|_to$|follow|remind|valid', n))
+            v = _value(r, {'name': n, 'label': l, 'type': {'number': 'decimal', 'money': 'decimal', 'select': 'text'}.get(t, t)}, k, c, {}) if fill else None
             if v is not None:
                 body[n] = v
+        body.update(ACT_BODY.get(f'{r.app.label}.{r.kind}', {}).get(a.name, {}))
         st, res = _call(c, 'post', f'/{app.slug}/api/r/{r.kind}/{pk}/do/{a.name}/', body, r.model, f'{app.title} › {r.plural}')
         if st < 300:
             done += 1

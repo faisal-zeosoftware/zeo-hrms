@@ -218,8 +218,8 @@ def _v16211_encashment_before(sender, instance, **kwargs):
     from decimal import Decimal
     days_changed = Decimal(str(old['encashment_days'] or 0)) != Decimal(str(instance.encashment_days or 0)) or \
         old['leave_type_id'] != instance.leave_type_id or old['employee_id'] != instance.employee_id
-    amount_changed = Decimal(str(old['encashment_amount'] or 0)).quantize(Decimal('0.01')) != \
-        Decimal(str(instance.encashment_amount or 0)).quantize(Decimal('0.01'))
+    amount_changed = Decimal(str(old['encashment_amount'] or 0)).quantize(Decimal('0.01'), rounding='ROUND_HALF_UP') != \
+        Decimal(str(instance.encashment_amount or 0)).quantize(Decimal('0.01'), rounding='ROUND_HALF_UP')
     if not (days_changed or amount_changed):
         return
     from django.core.exceptions import ValidationError

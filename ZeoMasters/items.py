@@ -165,6 +165,15 @@ def _ext_saved(ext, o, created):
                 if not _empty(v) and _empty(getattr(it, _att(I, f[1]))):
                     setattr(it, _att(I, f[1]), v)
         changed = True
+    elif created:
+        # v1.106.13 (QA 13) a new record made with an item chosen (a Property charge type, a spare part …): the item was rewritten with the
+        # record's code, name, unit and supplier – the demo's "Laptop 14"" bought and sold in Purchase and Sales became "Site Charge type
+        # 20". The item chosen keeps its values, as an item found by code or name does; its empty ones are filled
+        for f in ext.fields:
+            v = _to_item(o, f)
+            if not _empty(v) and _empty(getattr(it, _att(I, f[1]))):
+                setattr(it, _att(I, f[1]), _fit(I, f[1], v))
+                changed = True
     else:
         for f in ext.fields:
             att = _att(o.__class__, f[0])

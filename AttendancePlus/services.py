@@ -13,6 +13,7 @@ from datetime import datetime, timedelta
 from django.conf import settings
 from django.contrib.auth.hashers import check_password, make_password
 from django.db import connection, transaction
+from django.db.models import F
 from django.utils import timezone
 
 from . import engine as E
@@ -211,33 +212,65 @@ def device_seen(device, ip=''):
     M.Device.objects.filter(pk=device.pk).update(last_seen=timezone.now(), last_ip=ip or device.last_ip)
 
 
+def _kind_of(device, status):
+    s = str(status).strip() if status is not None else ''
+    if s in ('in', 'out', 'break_out', 'break_in', 'lunch_out', 'lunch_in'):
+        return s
+    if device is not None and device.use_status_keys and s in ZK_STATUS:
+        return ZK_STATUS[s]
+    return 'auto'
+
+
+def _keep(device, pin, when, status, reason, detail='', ts=None):
+    """v1.106.13 (QA 7/16) a punch that cannot be saved yet is kept (UnmatchedPunch) instead of being dropped"""
+    from django.db import IntegrityError, transaction as _tx
+    txt = (when.strftime('%Y-%m-%d %H:%M:%S') if isinstance(when, datetime) else str(when or '').strip())[:40]
+    try:
+        with _tx.atomic():
+            row, made = M.UnmatchedPunch.objects.get_or_create(device=device, pin=str(pin or '').strip()[:64], time_text=txt,
+                                                               defaults={'ts': ts, 'status_key': str(status or '')[:20], 'reason': reason,
+                                                                         'detail': str(detail or '')[:255]})
+            if not made:
+                M.UnmatchedPunch.objects.filter(pk=row.pk).update(seen=row.seen + 1, reason=reason, detail=str(detail or '')[:255])
+        return True
+    except IntegrityError:
+        return True
+    except Exception:   # noqa: BLE001 – the table is not migrated yet: the old behaviour (counted)
+        log.exception('unmatched punch not kept')
+        return False
+
+
 def device_punches(device, rows, ip=''):
-    """rows: [(pin, local datetime text / datetime, status_key or kind)] → result counts. Idempotent."""
-    out = {'received': 0, 'saved': 0, 'duplicates': 0, 'unknown_employee': 0, 'errors': []}
+    """rows: [(pin, local datetime text / datetime, status_key or kind)] → result counts. Idempotent.
+    v1.106.13 (QA 7/16): a punch of a PIN no employee has, with a time that cannot be read, or that fails is kept (UnmatchedPunch) and
+    saved later – before it was counted and dropped while the device was told "OK", so it was lost. The punches kept for this device
+    are tried again first (their employee or PIN mapping may exist now)."""
+    out = {'received': 0, 'saved': 0, 'duplicates': 0, 'unknown_employee': 0, 'kept': 0, 'errors': []}
+    try:
+        out['saved_earlier'] = replay_unmatched(device=device)
+    except Exception:   # noqa: BLE001
+        log.exception('replay of unmatched punches')
     touched = set()
     for pin, when, status in rows:
         out['received'] += 1
         e = employee_for_pin(pin)
-        if not e:
-            out['unknown_employee'] += 1
-            continue
         try:
             ts = when if isinstance(when, datetime) else datetime.strptime(str(when).strip()[:19], '%Y-%m-%d %H:%M:%S')
         except ValueError:
             out['errors'].append(f'bad time "{when}" for {pin}')
+            out['kept'] += int(_keep(device, pin, when, status, 'bad_time', f'bad time "{when}"'))
             continue
         ts = E.as_aware(ts)
-        kind = 'auto'
-        s = str(status).strip() if status is not None else ''
-        if s in ('in', 'out', 'break_out', 'break_in', 'lunch_out', 'lunch_in'):
-            kind = s
-        elif device.use_status_keys and s in ZK_STATUS:
-            kind = ZK_STATUS[s]
+        if not e:
+            out['unknown_employee'] += 1
+            out['kept'] += int(_keep(device, pin, when, status, 'no_employee', ts=ts))
+            continue
         try:
-            p, created = E.add_punch(e, ts, kind, 'device', device=device, device_ref=device.serial_number, ip=ip,
+            p, created = E.add_punch(e, ts, _kind_of(device, status), 'device', device=device, device_ref=device.serial_number, ip=ip,
                                      verified_by='device', check=False, recompute=False)
         except Exception as exc:
             out['errors'].append(f'{pin}: {exc}')
+            out['kept'] += int(_keep(device, pin, when, status, 'error', str(exc), ts=ts))
             continue
         if created:
             out['saved'] += 1
@@ -247,9 +280,66 @@ def device_punches(device, rows, ip=''):
     for emp_id, day in touched:
         E.recompute_day(emp_id, day)
     if out['saved']:
-        M.Device.objects.filter(pk=device.pk).update(punches_received=device.punches_received + out['saved'])
+        M.Device.objects.filter(pk=device.pk).update(punches_received=F('punches_received') + out['saved'])
     device_seen(device, ip)
     return out
+
+
+def replay_unmatched(device=None, pins=None, limit=2000):
+    """v1.106.13 the kept punches whose employee can be found now are saved (their work days recomputed). Returns how many.
+    One look-up per PIN (not per punch), so a device push stays quick when many punches of unknown PINs wait."""
+    try:
+        qs = M.UnmatchedPunch.objects.filter(saved_at__isnull=True, ts__isnull=False)
+        if device is not None:
+            qs = qs.filter(device=device)
+        if pins is not None:
+            qs = qs.filter(pin__in=[str(x).strip() for x in pins if str(x or '').strip()])
+        waiting = list(qs.values_list('pin', flat=True).distinct()[:500])
+    except Exception:   # noqa: BLE001 – not migrated yet
+        return 0
+    n, touched = 0, set()
+    for pin in waiting:
+        e = employee_for_pin(pin)
+        if not e:
+            continue
+        for u in qs.filter(pin=pin).select_related('device').order_by('ts')[:limit]:
+            try:
+                p, created = E.add_punch(e, u.ts, _kind_of(u.device, u.status_key), 'device', device=u.device,
+                                         device_ref=u.device.serial_number if u.device_id else '', verified_by='device', check=False,
+                                         recompute=False, note='Kept until the employee was found (v1.106.13)')
+            except Exception as exc:   # noqa: BLE001
+                M.UnmatchedPunch.objects.filter(pk=u.pk).update(reason='error', detail=str(exc)[:255])
+                continue
+            M.UnmatchedPunch.objects.filter(pk=u.pk).update(saved_at=timezone.now(), punch_id=p.pk, detail=f'saved for {e.emp_code}')
+            if created:
+                n += 1
+                touched.add((e.id, p.work_date))
+                if u.device_id:
+                    M.Device.objects.filter(pk=u.device_id).update(punches_received=F('punches_received') + 1)
+    for emp_id, day in touched:
+        E.recompute_day(emp_id, day)
+    return n
+
+
+def serial_elsewhere(sn, here=None):
+    """v1.106.13 (QA 7/16) the company that has this device serial number already (other than this one) – a device sends no company,
+    so two companies with one serial number meant the punches of one went to the other"""
+    from django_tenants.utils import get_tenant_model, schema_context
+    from django.db import connection
+    here = here or getattr(connection, 'schema_name', '')
+    sn = str(sn or '').strip()
+    if not sn:
+        return None
+    for schema in get_tenant_model().objects.exclude(schema_name__in=('public', here)).values_list('schema_name', flat=True):
+        if 'template' in schema:
+            continue
+        try:
+            with schema_context(schema):
+                if M.Device.objects.filter(serial_number__iexact=sn).exists():
+                    return schema
+        except Exception:   # noqa: BLE001
+            continue
+    return None
 
 
 def parse_attlog(text):
@@ -269,18 +359,28 @@ def parse_attlog(text):
 
 
 def find_schema_for_serial(sn):
-    """ADMS devices cannot send ?schema= – find the company that registered this serial number."""
+    """ADMS devices cannot send ?schema= – find the company that registered this serial number.
+    v1.106.13 (QA 7/16): works without the cache (Redis down: the device was told "Device not registered"); the company template is
+    never a device's company."""
     from django_tenants.utils import get_tenant_model, schema_context
     from django.core.cache import cache
     key = f'attplus-sn-{sn}'
-    hit = cache.get(key)
+    try:
+        hit = cache.get(key)
+    except Exception:   # noqa: BLE001 – the cache is down: look in the companies
+        hit = None
     if hit:
         return hit
-    for schema in get_tenant_model().objects.exclude(schema_name='public').values_list('schema_name', flat=True):
+    for schema in get_tenant_model().objects.exclude(schema_name='public').order_by('pk').values_list('schema_name', flat=True):
+        if 'template' in schema:
+            continue
         try:
             with schema_context(schema):
                 if M.Device.objects.filter(serial_number=sn).exists():
-                    cache.set(key, schema, 3600)
+                    try:
+                        cache.set(key, schema, 3600)
+                    except Exception:   # noqa: BLE001
+                        pass
                     return schema
         except Exception:
             continue

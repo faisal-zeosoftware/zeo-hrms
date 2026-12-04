@@ -193,7 +193,7 @@
      "label": "My team",
      "link": "/main-sidebar/my-team",
      "perms": [],
-     "country": "",
+     "country": "app:hrms",
      "sections": []
     },
     {
@@ -201,7 +201,7 @@
      "label": "Company wall",
      "link": "/main-sidebar/wall",
      "perms": [],
-     "country": "",
+     "country": "app:hrms",
      "sections": []
     }
    ]
@@ -18543,6 +18543,16 @@
          "label": "Apps",
          "link": "/main-sidebar/settings/apps",
          "hint": "Activate HR, Payroll, Projects, CRM, Property, Maintenance, Asset Management and HSE, with the industry of each and what each needs",
+         "perms": [
+          "*admin",
+          "manage_apps"
+         ],
+         "country": ""
+        },
+        {
+         "label": "Features",
+         "link": "/main-sidebar/settings/features",
+         "hint": "Every app starts with its basics; switch on more features of any app here",
          "perms": [
           "*admin",
           "manage_apps"

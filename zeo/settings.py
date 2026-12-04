@@ -207,6 +207,20 @@ LOGGING = {
         },
     },
 }
+# v1.106.12 fix (QA 15 – live server): the root logger wrote DEBUG of every library to the journal on a live server (font
+# subsetting, HTTP pools, the source of tasks …) – a log that grows fast and can hold data. Now INFO unless ZEO_LOG_LEVEL says
+# otherwise (DEBUG with ZEO_DEBUG), the noisiest libraries at WARNING, an optional rotating file (ZEO_LOG_FILE) and errors
+# e-mailed to ZEO_ALERT_EMAILS (each error at most once in 30 minutes – zeo/alerts.py).
+ZEO_ALERT_EMAILS = env('ZEO_ALERT_EMAILS', '')
+LOGGING['loggers']['']['level'] = env('ZEO_LOG_LEVEL', 'DEBUG' if DEBUG else 'INFO').upper()
+for _quiet in ('fontTools', 'weasyprint', 'urllib3', 'PIL', 'asyncio', 'kombu', 'amqp', 'botocore', 'boto3', 'paramiko', 'pdfminer', 'openpyxl'):
+    LOGGING['loggers'][_quiet] = {'level': 'WARNING'}
+if env('ZEO_LOG_FILE'):
+    LOGGING['handlers']['file'] = {'level': 'DEBUG', 'class': 'logging.handlers.RotatingFileHandler', 'formatter': 'verbose',
+                                   'filename': env('ZEO_LOG_FILE'), 'maxBytes': 20 * 1024 * 1024, 'backupCount': 10}
+    LOGGING['loggers']['']['handlers'].append('file')
+LOGGING['handlers']['alert_mail'] = {'level': 'ERROR', '()': 'zeo.alerts.ThrottledMailHandler'}
+LOGGING['loggers']['']['handlers'].append('alert_mail')
 
 CORS_ALLOWED_ORIGINS = env_list('ZEO_CORS_ORIGINS', ['http://localhost:4200'])  # the address(es) the Angular app is opened from
 # v1.25.0 the ZEO mobile app (Android: https://localhost, iPhone: capacitor://localhost) – always allowed
@@ -240,6 +254,7 @@ CORS_ALLOW_METHODS = [
     'PUT',
 ]
 MIDDLEWARE = [
+    'zeo.dbguard.DatabaseDownMiddleware',   # v1.106.13 (QA 7/16) the database cannot be reached: 503 "try again", not 400 / 500
     'corsheaders.middleware.CorsMiddleware',
     'django.middleware.common.CommonMiddleware',  # Optional for trailing slash handling
     'django.middleware.security.SecurityMiddleware',
@@ -264,6 +279,7 @@ MIDDLEWARE = [
 
 # v1.23.0 ZEO Cloud – accounts, plans and licences (off for an own installation: no limits, nothing changes)
 ZEO_CLOUD = env_bool('ZEO_CLOUD', True)
+ZEO_ALLOW_PRIVATE_URLS = env('ZEO_ALLOW_PRIVATE_URLS', '')   # v1.106.12 (QA 15): company-typed addresses to the private network – empty: allowed on a company's own server, refused on ZEO Cloud (zeo/outbound.py)
 ZEO_CLOUD_ADMIN_EMAIL = env('ZEO_CLOUD_ADMIN_EMAIL', '')   # upgrade and Enterprise requests are e-mailed here
 ZEO_CLOUD_SUPPORT_PHONE = env('ZEO_CLOUD_SUPPORT_PHONE', '')   # v1.67.2 (signup) shown on the sign-up when a company cannot be created
 # v1.28.0 Enterprise licence (README-UPDATE section 40)
@@ -301,9 +317,17 @@ CACHES = {
         'LOCATION': env('ZEO_REDIS_CACHE_URL', 'redis://127.0.0.1:6379/1'),
         'OPTIONS': {
             'CLIENT_CLASS': 'django_redis.client.DefaultClient',
+            # v1.106.13 (QA 7/16) Redis down: every screen answered 500 (sign-in checks, network rules, languages read the cache) –
+            # now a cache that cannot be reached counts as empty and ZEO works on from the database; no long wait for it either
+            'IGNORE_EXCEPTIONS': True,
+            'SOCKET_CONNECT_TIMEOUT': 2,
+            'SOCKET_TIMEOUT': 2,
         }
     }
 }
+DJANGO_REDIS_IGNORE_EXCEPTIONS = True
+DJANGO_REDIS_LOG_IGNORED_EXCEPTIONS = True
+DJANGO_REDIS_LOGGER = 'zeo.cache'
 if env('ZEO_REDIS_CACHE_URL') == 'locmem':   # v1.13.1: no Redis (small / test servers) – cache in memory
     CACHES = {'default': {'BACKEND': 'django.core.cache.backends.locmem.LocMemCache'}}
 
@@ -465,13 +489,14 @@ CELERY_BEAT_SCHEDULE = {
     'zeoadmin-schedules': {'task': 'ZeoAdmin.tasks.run_schedules', 'schedule': crontab(minute='*/15')},   # v1.52.0 scheduled reports
     'zeoadmin-webhooks': {'task': 'ZeoAdmin.tasks.retry_webhooks', 'schedule': crontab(minute='*/5')},    # v1.52.0 webhook retries
     'zeoconnect-outbox': {'task': 'ZeoConnect.tasks.outbox', 'schedule': crontab(minute='*/5')},    # v1.102.0 integrations: retries and status back
+    'chatter-messages': {'task': 'Chatter.tasks.retry_messages', 'schedule': crontab(minute='*/5')},    # v1.106.13 WhatsApp / SMS retries
     'zeoadmin-heartbeat': {'task': 'ZeoAdmin.tasks.heartbeat', 'schedule': crontab(minute='*/5')},        # v1.52.0 health: scheduler heartbeat
     'zeoadmin-daily': {'task': 'ZeoAdmin.tasks.daily', 'schedule': crontab(hour=0, minute=20)},           # v1.52.0 out of office
     'zeoprojects-sla-check': {'task': 'ZeoProjects.tasks.sla_check', 'schedule': crontab(minute='*/15')},   # v1.20.0
     'zeoprojects-mailbox': {'task': 'ZeoProjects.tasks.check_mailboxes', 'schedule': crontab(minute='*/5')},
     'chatter-replies': {'task': 'Chatter.tasks.check_reply_mailboxes', 'schedule': crontab(minute='*/5')},   # v1.45.0 e-mail replies onto records
     'chatter-reminders': {'task': 'Chatter.tasks.send_reminders', 'schedule': crontab(minute=5)},   # v1.46.0 record reminders
-    'payrollplus-provisions': {'task': 'PayrollPlus.tasks.month_end_provisions', 'schedule': crontab(day_of_month=1, hour=2, minute=20)},   # v1.49.0
+    'payrollplus-provisions': {'task': 'PayrollPlus.tasks.month_end_provisions', 'schedule': crontab(hour=3, minute=5)},   # v1.49.0; v1.106.12 fix: daily (21:35 UTC), each company on its own 1st
     'payrollplus-loans': {'task': 'PayrollPlus.tasks.resume_loans', 'schedule': crontab(hour=1, minute=25)},   # v1.49.0 paused loans resume
     'zeoprojects-daily': {'task': 'ZeoProjects.tasks.daily', 'schedule': crontab(hour=7, minute=35)},
     'zeohse-sweep': {'task': 'ZeoHSE.tasks.sweep', 'schedule': crontab(minute='*/15')},          # v1.21.0 HSE permits
@@ -589,4 +614,9 @@ STORAGES = {
     'staticfiles': {'BACKEND': 'django.contrib.staticfiles.storage.StaticFilesStorage'},
 }
 CELERY_BEAT_SCHEDULE['zeoadmin-history-nightly'] = {'task': 'ZeoAdmin.tasks.history_nightly', 'schedule': crontab(hour=3, minute=35)}   # v1.62.0 02:05 Gulf time
+CELERY_BEAT_SCHEDULE['zeoadmin-health-alert'] = {'task': 'ZeoAdmin.tasks.health_alert', 'schedule': crontab(minute='3,33')}   # v1.106.12 fix (QA 15): red health checks e-mailed (ZEO_ALERT_EMAILS)
 CELERY_BEAT_SCHEDULE['askzeo-monthly-summary'] = {'task': 'AskZeo.tasks.monthly_summary', 'schedule': crontab(day_of_month=1, hour=7, minute=10)}   # v1.72.0 Ask ZEO monthly summary e-mail
+
+# v1.106.12 fix (QA 15): every run sent by beat carries its entry name – zeo.jobwatch.SlotTask then runs it once in its slot
+for _n, _e in CELERY_BEAT_SCHEDULE.items():
+    _e.setdefault('options', {}).setdefault('headers', {})['zeo_beat'] = _n

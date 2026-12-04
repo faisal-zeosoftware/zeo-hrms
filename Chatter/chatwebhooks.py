@@ -127,7 +127,9 @@ def _send(schema, targets, title, text, event):
     out = {}
     for kind, url in targets:
         try:
-            r = requests.post(url, data=json.dumps(_payload(kind, title, text)), headers={'Content-Type': 'application/json'}, timeout=15)
+            from zeo.outbound import check   # v1.106.12 fix (QA 15)
+            check(url, 'The chat webhook address')
+            r = requests.post(url, data=json.dumps(_payload(kind, title, text)), headers={'Content-Type': 'application/json'}, timeout=15, allow_redirects=False)
             out[kind] = {'ok': 200 <= r.status_code < 300, 'status': r.status_code, 'at': timezone.now().isoformat(), 'event': event}
         except Exception as e:   # noqa: BLE001
             out[kind] = {'ok': False, 'status': str(e)[:120], 'at': timezone.now().isoformat(), 'event': event}

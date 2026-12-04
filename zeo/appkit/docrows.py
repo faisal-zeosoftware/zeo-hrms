@@ -93,7 +93,7 @@ def layout(rows, cost_field=None, min_margin=None):
             elif sec is not None:
                 sec['subtotal'] += net
             if cost_field:
-                cost = (num(r.qty) * num(getattr(r, cost_field, 0))).quantize(Decimal('0.01'))
+                cost = (num(r.qty) * num(getattr(r, cost_field, 0))).quantize(Decimal('0.01'), rounding='ROUND_HALF_UP')
                 mg = net - cost
                 pct = (mg / net * 100).quantize(Decimal('0.1')) if net else None
                 x.update(cost=cost, margin=mg, margin_pct=pct, low_margin=bool(min_margin is not None and pct is not None and pct < Decimal(str(min_margin))))

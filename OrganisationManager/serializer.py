@@ -273,7 +273,14 @@ class PermissionSerializer(serializers.ModelSerializer):
         # v1.62.0 speed: a group is turned into JSON once per list (every user of a group repeated its ~1,600 permissions)
         memo = self.__dict__.setdefault('_zgroup_memo', {})
         groups = []
+        try:   # v1.106.13 another company's groups of a login (a system administrator is in every company's "Company administrators")
+            from ZeoApps import groupscope as _gs   # are not this company's – each one with its ~5,600 rights made the Users list run out of memory
+            _foreign = _gs.foreign_ids()
+        except Exception:   # noqa: BLE001
+            _foreign = set()
         for g in instance.groups.all():
+            if g.pk in _foreign:
+                continue
             if g.pk not in memo:
                 # v1.67.8 (fixes): the group with its permissions and their content types in 3 queries – the 1.67.6 "Company
                 # administrators" group holds every right, and one query per right made this list take 25 s per company
@@ -282,7 +289,9 @@ class PermissionSerializer(serializers.ModelSerializer):
                 memo[g.pk] = GroupSerializer(g2).data
             groups.append(memo[g.pk])
         representation['groups'] = groups
-        representation['user_permissions'] = permserializer(instance.user_permissions.select_related('content_type'), many=True).data   # v1.67.8 (fixes)
+        # v1.106.13 a system administrator has every right: their ~5,600 direct rights are not listed (the Users list of a company whose
+        # 126 logins were system administrators read 660,000 rights and the server ran out of memory)
+        representation['user_permissions'] = [] if instance.is_superuser else permserializer(instance.user_permissions.select_related('content_type'), many=True).data   # v1.67.8 (fixes)
         return representation
 
     class Meta:

@@ -27,7 +27,9 @@ def must(cond, message, field=None):
 
 
 def r2(x):
-    return Decimal(x or 0).quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)
+    """money rounded to the company currency's decimals (v1.106.13: 3 for KWD, OMR, BHD – it was always 2)"""
+    from zeo.money import rmoney
+    return rmoney(x)
 
 
 def settings():
@@ -145,7 +147,12 @@ def doc_party(o):
 
 # ------------------------------------------------------------------ v1.89.0 (#192) where the invoices are made
 def made_in():
-    return getattr(settings(), 'invoices_in', 'ledger') or 'ledger'
+    m = getattr(settings(), 'invoices_in', 'ledger') or 'ledger'
+    # v1.106.13 (H12) Sales used alone (no Accounting app): the default "ZEO Accounting" stopped every invoice with "Switch on the
+    # Accounting app". ZEO Sales makes the tax invoice itself (as the "ZEO Sales & Purchase" choice) until Accounting is switched on.
+    if m == 'ledger' and not ledger_on():
+        return 'export'
+    return m
 
 
 def must_invoicing():
@@ -206,7 +213,7 @@ def make_doc(**kw):
     ti.due_date = rows[0]['due'] if rows else on + timedelta(days=0)
     if m == 'export':   # ZEO's own tax invoice numbering – the only series of the company
         from ZeoMasters.docnumbers import free   # v1.106.5 a number no other app (Accounting, Projects billing) issued already
-        ti.number = free(lambda: app().next_number('tax_credit' if kind == 'credit' else 'tax_invoice', 'CN' if kind == 'credit' else 'INV'))
+        ti.number = free(lambda: app().next_number('tax_credit' if kind == 'credit' else 'tax_invoice', 'CN' if kind == 'credit' else 'INV', on=ti.date))
     else:   # the connected accounting gives the number when the invoice reaches it
         ti.number, ti.sync_status = f'ZEO-{ti.pk}', 'sending'
     ti.save()
@@ -263,6 +270,10 @@ def price_line(ln):
     → a promotion (price rule) → the customer's price book → the general price book → the item's list price; where it came from is on the line"""
     o = ln.order
     p = ln.product
+    if p is None and not ln.customer_code and (getattr(ln, 'row_type', 'item') or 'item') == 'item' and ln.description:
+        # v1.106.13 (H8) a line typed without an item (labour, testing, a fee) is never delivered from stock: it is invoiced as
+        # ordered – the job's order (from a Job Costing estimate) said "Nothing to invoice – deliver first" for its labour
+        ln.is_service = True
     if p is None and ln.customer_code:   # v1.83.3.1 entered by the customer's own item code
         ci = customer_item(o.partner_id, code=ln.customer_code)
         if ci is not None:
@@ -343,6 +354,28 @@ def default_tax(product):
         rate = Decimal(product.tax.rate or 0)
         return 'SR' if rate > 0 else ('ZR' if getattr(product, 'tax_category', '') == 'Z' else ('EX' if getattr(product, 'tax_category', '') == 'E' else 'SR'))
     return 'SR'
+
+
+
+KNOWN_TAX = ('SR', 'ZR', 'EX', 'OS', 'SR-P', 'ZR-P', 'EX-P', 'RC', 'IM', 'BL', 'DZ')
+
+
+def tax_known(code):
+    """v1.106.13 (QA 4/16) a VAT code that does not exist ("XX9") was saved on a line with 0 VAT – it must be one of Accounting › Tax codes"""
+    if not code:
+        return True
+    try:
+        from ZeoLedger.models import Tax
+        if Tax.objects.exists():
+            if Tax.objects.filter(code=code).exists():
+                return True
+            try:
+                return tax_of(code) is not None
+            except NameError:
+                return False
+    except Exception:   # noqa: BLE001 – without Accounting: the standard codes
+        pass
+    return code in KNOWN_TAX
 
 
 def vat_rate(code):
@@ -1603,6 +1636,7 @@ def pick(o, qtys=None, on=None, user=None, carrier=None):
     from . import credit as CR
     CR.gate(o, 'deliver', user)   # v1.89.0 (#197) checked again at the delivery
     on = on or timezone.localdate()
+    must(not o.date or on >= o.date, f'A delivery cannot be dated before its order ({o.date:%d/%m/%Y}).', 'date')   # v1.106.13 (H3)
     picked = []
     for ln in o.lines.filter(optional=False):
         left = Decimal(ln.qty) - ln.delivered - pending(ln)
@@ -2338,7 +2372,7 @@ def _avg_discount(o):
     if not gross:
         return D0
     disc = sum((Decimal(ln.qty) * Decimal(ln.price) * Decimal(ln.discount or 0) / 100 for ln in lns), D0)
-    return (disc / gross * 100).quantize(Decimal('0.01'))
+    return (disc / gross * 100).quantize(Decimal('0.01'), rounding='ROUND_HALF_UP')
 
 
 # ------------------------------------------------------------------ v1.83.3.4 KPIs
@@ -2374,6 +2408,11 @@ def record_paid(ti, amount=None, on=None, user=None):
     ti.paid = r2(ti.paid + amt)
     ti.paid_on = (on or timezone.localdate()) if ti.paid >= ti.total else None
     ti.save(update_fields=['paid', 'paid_on'])
+    try:   # v1.106.13 (H14) the payment's journal, next to the invoice's
+        from ZeoAccounting.trade_billing import payment_journal
+        payment_journal('sal_payment', ti, amt, on or timezone.localdate(), user)
+    except Exception:   # noqa: BLE001
+        log.exception('sales payment journal %s', ti.pk)
     return ti
 
 

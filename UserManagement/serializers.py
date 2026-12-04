@@ -172,6 +172,41 @@ from datetime import timedelta
 
 
 
+SIGNIN_WRONG = 'The e-mail, employee code or password is not correct.'
+EMAIL_SALT = 'zeo-email-login'   # v1.106.13 the password step's ticket for the e-mail code (send-otp / verify-otp)
+
+
+def _no_user_delay(password):
+    """v1.106.13: hash the typed password anyway, so an unknown e-mail takes as long as a wrong password"""
+    try:
+        from django.contrib.auth.hashers import make_password
+        make_password(password or '')
+    except Exception:
+        pass
+
+
+def email_code_needed(user, request):
+    """v1.106.13: the reasons the e-mail code is needed for this sign-in ([] = none): a new device, network or country, for logins
+    that are not system administrators or self-service employees (as the sign-in screen decided before)"""
+    if request is None or user.is_superuser or getattr(user, 'is_ess', False):
+        return []
+    try:
+        from ZeoCloud import security as _sec
+        return list(_sec.signin_risk(user, request) or [])
+    except Exception:
+        return ['device']
+
+
+def email_ticket_ok(user_id, challenge, max_age=900):
+    """v1.106.13: the ticket of the password step for this login (15 minutes)"""
+    from django.core import signing
+    try:
+        d = signing.loads(str(challenge or ''), salt=EMAIL_SALT, max_age=max_age)
+    except signing.BadSignature:
+        return False
+    return str(d.get('u')) == str(user_id)
+
+
 class CustomTokenObtainPairSerializer(TokenObtainPairSerializer):
     def validate(self, attrs):
         # Determine if the user is attempting to authenticate with username or email
@@ -187,6 +222,8 @@ class CustomTokenObtainPairSerializer(TokenObtainPairSerializer):
         if user:
             # Check if the user is active, if not, prevent login
             if not user.is_active:
+                if not user.check_password(password):   # v1.106.13 said only to someone who knows the password
+                    raise serializers.ValidationError(SIGNIN_WRONG)
                 raise serializers.ValidationError("Your account is deactivated. Please contact support.")
             from ZeoCloud import sso as _sso   # v1.54.0 the company signs in with its identity provider only
             _p = _sso.password_blocked(user)
@@ -242,6 +279,14 @@ class CustomTokenObtainPairSerializer(TokenObtainPairSerializer):
                         from django.core import signing
                         return {"two_factor": "totp", "user_id": user.id, "username": user.username,
                                 "challenge": signing.dumps({"u": user.id}, salt="zeo-2fa-login")}
+                    # v1.106.13 (security test): the e-mail code for a sign-in from a new device, network or country was asked by the
+                    # screen only – the tokens were already given with the password, so calling this address directly skipped it.
+                    # The server asks for it now (as the screen did: not for system administrators and self-service logins)
+                    _why = email_code_needed(user, _rq)
+                    if _why:
+                        from django.core import signing
+                        return {"two_factor": "email", "user_id": user.id, "username": user.username, "otp_why": _why,
+                                "challenge": signing.dumps({"u": user.id}, salt=EMAIL_SALT)}
                     data = {}   # v1.62.0 the tokens come from the session below (simplejwt's own check could not take an employee's e-mail)
                     _req = self.context.get("request")
                     _t = _sec.tokens(user, _req, _how)
@@ -266,14 +311,13 @@ class CustomTokenObtainPairSerializer(TokenObtainPairSerializer):
                     return data
                 else:
                     _sec.fail(user, _s)
-                    raise serializers.ValidationError("Invalid password")
+                    raise serializers.ValidationError(SIGNIN_WRONG)   # v1.106.13 one answer: no hint whether the account exists
             else:
-                if user.is_ess:
-                    raise serializers.ValidationError("ESS users must authenticate with their username")
-                else:
-                    raise serializers.ValidationError("Non-ESS users must authenticate with their email")
+                _sec.fail(user, _s)   # v1.106.13 (security test) the same answer as a wrong password, and it counts as one
+                raise serializers.ValidationError(SIGNIN_WRONG)
         else:
-            raise serializers.ValidationError("User not found")
+            _no_user_delay(password)   # v1.106.13 (security test) "User not found" told which e-mail addresses have an account
+            raise serializers.ValidationError(SIGNIN_WRONG)
 
         return super().validate(attrs)
     
@@ -605,9 +649,12 @@ class ValidateCredentialsSerializer(serializers.Serializer):
             if user is not None:
                 return {"user_id": user.id}
         if user is None:
-            raise serializers.ValidationError("User not found")
+            _no_user_delay(password)   # v1.106.13 (security test) no hint whether the account exists
+            raise serializers.ValidationError(SIGNIN_WRONG)
 
         if not user.is_active:
+            if not user.check_password(password):
+                raise serializers.ValidationError(SIGNIN_WRONG)
             raise serializers.ValidationError("User is deactivated")
 
         from ZeoCloud import sso as _sso   # v1.54.0 the company signs in with its identity provider only
@@ -623,7 +670,7 @@ class ValidateCredentialsSerializer(serializers.Serializer):
         from ZeoCloud import directory as _dir
         if not _dir.password_ok(user, password)[0]:
             _sec.fail(user, _s)
-            raise serializers.ValidationError("Invalid password")
+            raise serializers.ValidationError(SIGNIN_WRONG)
         from ZeoCloud import netguard as _ng, geo as _geo   # v1.62.0 the company's networks and countries (e-mail code sign-in too)
         _rq = self.context.get("request")
         if _rq is not None:

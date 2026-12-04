@@ -186,6 +186,13 @@ def lease_check(lease):
     must(lease.liability_account.type == 'liability', f'{lease.liability_account} is not a liability account.', 'liability_account')
     must(lease.interest_account.type == 'expense' and lease.depreciation_account.type == 'expense', 'Interest and depreciation go to expense accounts.',
          'interest_account')
+    # v1.106.13 (QA 13) Vehicles as the accumulated depreciation, Trade payables (a supplier account, posted without the supplier) as the
+    # clearing account: the right-of-use accounts are not fixed assets of another kind, and no account is a customer / supplier control
+    must(lease.rou_account.group not in ('cash', 'bank', 'receivable', 'inventory') and lease.acc_account.group not in ('cash', 'bank', 'receivable', 'inventory'),
+         'The right-of-use asset and its accumulated depreciation are non-current asset accounts (not cash, bank, receivables or stock).', 'rou_account')
+    for f_ in ('rou_account', 'acc_account', 'interest_account', 'depreciation_account', 'clearing_account'):
+        a = getattr(lease, f_, None)
+        must(a is None or not (a.control or '').strip(), f'{a} is a customer, supplier or bank control account – choose another account.', f_)
 
 
 @transaction.atomic

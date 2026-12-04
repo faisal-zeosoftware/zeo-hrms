@@ -139,7 +139,7 @@ def amount_in_period(row, start, end, changes=None):
         return segs[0][2]
     days = Decimal((_day(end) - _day(start)).days + 1)
     tot = sum((amt * Decimal((t - f).days + 1) for f, t, amt in segs), Decimal('0'))
-    return (tot / days).quantize(Decimal('0.01'))
+    return (tot / days).quantize(Decimal('0.01'), rounding='ROUND_HALF_UP')
 
 
 def valid_share(row, start, end, changes=None):

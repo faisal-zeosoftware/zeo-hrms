@@ -381,7 +381,9 @@ SPECS = [
     Spec('sales.quotation', 'sales', 'Sales quotation', 'ZeoSales.Order', 'sales_quotation', number_fn=lambda o: o.quote_number or o.number, partner='partner',
          lines=rel_lines('lines'), warehouse='warehouse', default='sent', where={'status': ('quote', 'sent', 'approval')},
          fields={'valid_until': 'valid_until', 'reference': 'reference', 'salesperson': 'seller', 'payment_term': 'payment_term.name', 'notes': 'notes'}),
+    # v1.106.13 (QA 7/16) not the quotations: API v1 /erp/sales-order/ listed them as sales orders (number "1", status "quote")
     Spec('sales.order', 'sales', 'Sales order', 'ZeoSales.Order', 'sales_order', partner='partner', lines=rel_lines('lines'), warehouse='warehouse', default='confirmed',
+         where={'status': ('confirmed', 'hold', 'credit', 'part_delivered', 'delivered', 'invoiced', 'closed', 'cancelled')},
          downstream=(('ZeoSales.Delivery', 'order'), ('ZeoSales.Invoice', 'order'), ('ZeoSales.TaxInvoice', 'order'), ('ZeoSales.Return', 'order')),
          lock_states=('part_delivered', 'delivered', 'invoiced', 'closed', 'cancelled'), apply={'delivered': 'delivered', 'invoiced': 'invoiced', 'paid': 'closed', 'cancelled': 'cancelled'},
          fields={'delivery_date': 'delivery_date', 'reference': 'reference', 'quote_number': 'quote_number', 'salesperson': 'seller',

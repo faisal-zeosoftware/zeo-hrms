@@ -477,21 +477,52 @@ def override_number(doc_type, branch_id=None):
         if req is not None:
             try:
                 data = req.data if isinstance(getattr(req, 'data', None), dict) else None
+                if data is None and getattr(req, '_zeo_drf', None) is not None:
+                    # v1.106.13 (QA 5/16): the request kept here is Django's – the body is read from its API request (before: the
+                    # zeo_location sent with a leave request was never seen and every location took the branch series)
+                    d_ = req._zeo_drf.data
+                    data = d_ if isinstance(d_, dict) else None
             except Exception:
                 data = None
-        loc = current_location(req, data)
+        # v1.106.13 the location of the record: the one sent with it (body / header), else the location of the employee the record
+        # is for (HR entering a request for a Sharjah employee numbers it in Sharjah's series, not in HR's own), else the user's own
+        loc = None
+        if req is not None and enabled():
+            body = _body_locs(data)
+            if body:
+                loc = body[-1]
+            else:
+                v = str(req.META.get(HEADER_CURRENT, '') or '').strip()
+                loc = int(v) if v.isdigit() else None
+            if loc is None and isinstance(data, dict) and str(data.get('employee') or '').strip().isdigit():
+                from .models import EmployeeOrg
+                loc = EmployeeOrg.objects.filter(employee_id=int(data['employee'])).values_list('location_id', flat=True).first()
+            allowed = allowed_locations(req)
+            if loc is not None and allowed is not None and loc not in allowed:
+                loc = None
+        if not loc:
+            loc = current_location(req, data)
         if not loc:
             return None
         from .models import LocationNumbering
         row = LocationNumbering.objects.filter(location_id=loc, type=doc_type, automatic_numbering=True).select_related('location').first()
         if row is None:
             return None
-        if branch_id and row.location.branch_id and int(row.location.branch_id) != int(branch_id):
-            return None
+        if branch_id and row.location.branch_id and int(row.location.branch_id) != int(branch_id) and not _company_wide(doc_type):
+            return None   # v1.106.13 a company-wide series (Inventory, CRM, Sales …) lives on the head office: a location of another branch is fine
         return row.get_next_number()
     except Exception:
         logger.exception('location numbering %s', doc_type)
         return None
+
+
+def _company_wide(doc_type):
+    """v1.106.13 (QA 13) the series of an app kept once for the company (on the head office) – Settings › Document numbering."""
+    try:
+        from ZeoApps.numbering import COMPANY_WIDE
+        return doc_type in COMPANY_WIDE
+    except Exception:   # noqa: BLE001
+        return False
 
 
 def payload(request):

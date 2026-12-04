@@ -29,7 +29,7 @@ FOLDERS = {
     'Licences and certificates': [('Trade licence', 'licence'), ('VAT registration certificate', 'certificate'), ('Civil defence certificate', 'certificate'),
                                   ('ISO 9001 certificate', 'certificate'), ('Chamber of commerce membership', 'certificate')],
     'Quality and HSE': [('HSE manual', 'manual'), ('Emergency response plan', 'plan'), ('Risk assessment – main site', 'assessment')],
-    'Finance': [('Audited financial statements 2025', 'report'), ('Bank facility letter', 'letter'), ('Corporate tax registration', 'certificate')],
+    'Finance': [(f'Audited financial statements {datetime.date.today().year - 1}', 'report'), ('Bank facility letter', 'letter'), ('Corporate tax registration', 'certificate')],
 }
 CAT_WORDS = {'policy': ('policy', 'policies', 'handbook'), 'procedure': ('procedure', 'sop'), 'contract': ('contract', 'agreement'),
              'insurance': ('insurance',), 'licence': ('licence', 'license', 'trade'), 'certificate': ('certificate', 'registration'),
@@ -81,7 +81,7 @@ def _backdate(model, pk, when):
         pass
 
 
-def fill(industry='', months=2, seed=11):
+def fill(industry='', months=2, seed=11, first=None):
     from django.contrib.auth import get_user_model
     from django.db import connection
     from django.utils import timezone
@@ -95,6 +95,8 @@ def fill(industry='', months=2, seed=11):
              'employee_docs': 0, 'errors': []}
     today = timezone.localdate()
     start = today - datetime.timedelta(days=30 * months)
+    if first and first <= today:   # v1.106.13 (QA 13) from the demo period's first day: 30 days a month reached back into the month before it
+        start = first
 
     def when(k):
         d = start + datetime.timedelta(days=(k * 5) % max(1, (today - start).days))
@@ -133,7 +135,7 @@ def fill(industry='', months=2, seed=11):
             if Mo.Document.objects.filter(title=title, folder=f, deleted_at__isnull=True).exists():
                 continue
             cat = _cat(kind, cats)
-            eff = start + datetime.timedelta(days=k * 3 % 40)
+            eff = min(today, start + datetime.timedelta(days=k * 3 % 40))   # v1.106.13 (QA 13) never after today
             exp = None
             if kind in ('licence', 'certificate', 'insurance', 'contract'):
                 exp = [today + datetime.timedelta(days=12), today + datetime.timedelta(days=25), today - datetime.timedelta(days=6),
@@ -252,7 +254,12 @@ def fill(industry='', months=2, seed=11):
 
 
 def from_row(row):
-    st = fill(str(row.get('industry') or ''), int(row.get('months') or 2), int(row.get('seed') or 11))
+    first = None
+    try:
+        first = datetime.date.fromisoformat(str(row.get('start'))[:10]) if row.get('start') else None
+    except ValueError:
+        first = None
+    st = fill(str(row.get('industry') or ''), int(row.get('months') or 2), int(row.get('seed') or 11), first=first)
     if st['errors']:
         log.info('demo documents: %s', st['errors'][:10])
     return {'preventive_jobs': 1, **{k: v for k, v in st.items() if k != 'errors'}}

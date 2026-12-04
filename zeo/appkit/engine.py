@@ -53,6 +53,13 @@ def ctx(request):
         return None
 
 
+def store_staff(request):
+    """v1.106.13 (QA 13) an Inventory storekeeper or manager: the warehouse receives a purchase order and delivers a sales order
+    (before, only the purchase manager / accounts payable could receive and the sales manager / billing could deliver)."""
+    c = ctx(request)
+    return bool(c and ({'inv_storekeeper', 'inv_manager'} & set(getattr(c, 'codes', None) or ())))
+
+
 class CompanyMember(BasePermission):
     message = 'You do not have access to this company.'
 
@@ -145,6 +152,9 @@ SCOPE_BRANCHES = _cv.ContextVar('zeo_scope_branches', default=None)
 # v1.106.9 (test 11, F4): True while a report / dashboard runs for branches PICKED by a user who sees every branch – then a record
 # without a branch belongs to no branch (before, it was counted in every branch and the branches added up to more than the company)
 SCOPE_STRICT = _cv.ContextVar('zeo_scope_strict', default=False)
+# v1.106.13 (QA 12, B12-06): the models a report read under its branch scope – none means the branches did not change the report
+SCOPE_USED = _cv.ContextVar('zeo_scope_used', default=None)
+NOT_BY_BRANCH = 'The branch filter does not apply to this report – it shows the whole company.'
 _SCOPED_LABELS = set()
 # v1.106.9 set-up records (accounts, journals, warehouses, stores …) stay shared by every branch even in a strict run – a branch's
 # figures still need the company's chart of accounts and its warehouses / stores without a branch to be looked up
@@ -190,6 +200,9 @@ def install_branch_scope(label):
                 b = SCOPE_BRANCHES.get()
                 if b is not None:
                     qs = qs.filter(branch_q(_model, b, _path))
+                    used = SCOPE_USED.get()
+                    if used is not None and not is_shared_master(_model):
+                        used.add(_model.__name__)
                 return qs
             mgr.get_queryset = types.MethodType(get_queryset, mgr)
 
@@ -209,6 +222,32 @@ def unscoped(fn):
     return run_
 
 
+_RUN_BRANCHY = frozenset(('branches', 'branch_strict', 'no_branch', 'employees', 'all_employees', 'loc_q', 'locations'))
+_TRACK = {}
+
+
+def _tracking(cls):
+    """v1.106.13 the run's class that notes a read of its branch attributes in SCOPE_USED"""
+    t = _TRACK.get(cls)
+    if t is None:
+        def __getattribute__(self, n):
+            if n in _RUN_BRANCHY:
+                u = SCOPE_USED.get()
+                if u is not None:
+                    u.add('run.' + n)
+            return object.__getattribute__(self, n)
+        t = _TRACK[cls] = type(cls.__name__, (cls,), {'__getattribute__': __getattribute__, '__module__': cls.__module__})
+    return t
+
+
+def tr_(text):
+    try:
+        from Translations.i18n import tr as _t
+        return _t(text)
+    except Exception:   # noqa: BLE001
+        return text
+
+
 def scoped(fn, branches_of, strict_of=None):
     """fn(x) run with SCOPE_BRANCHES = branches_of(x) (None: every branch – nothing changes); v1.106.9 strict_of(x): the branches were
     picked by a user who sees every branch – records without a branch are left out (see SCOPE_STRICT)"""
@@ -218,11 +257,29 @@ def scoped(fn, branches_of, strict_of=None):
             return fn(x, *a, **k)
         tok = SCOPE_BRANCHES.set(list(b))
         tok2 = SCOPE_STRICT.set(bool(strict_of(x)) if strict_of else False)
+        used = set()
+        tok3 = SCOPE_USED.set(used)
+        cls = x.__class__
+        try:   # a report that applies the branches itself (run.branches, run.employees …) is by branch too
+            x.__class__ = _tracking(cls)
+        except TypeError:
+            cls = None
         try:
-            return fn(x, *a, **k)
+            res = fn(x, *a, **k)
         finally:
+            if cls is not None:
+                x.__class__ = cls
+            SCOPE_USED.reset(tok3)
             SCOPE_STRICT.reset(tok2)
             SCOPE_BRANCHES.reset(tok)
+        # v1.106.13 (QA 12, B12-06): a report that read no record of a branch (price lists, units, set-up, company-wide figures) shows the
+        # same rows whatever branch is picked – it now says so, instead of looking like the branch's figures
+        if not used and isinstance(res, tuple) and len(res) >= 2:
+            extra = dict(res[2]) if len(res) > 2 and isinstance(res[2], dict) else {}
+            extra['notes'] = [tr_(NOT_BY_BRANCH)] + list(extra.get('notes') or [])
+            extra['by_branch'] = False
+            res = (res[0], res[1], extra) + tuple(res[3:])
+        return res
     run_.__name__ = getattr(fn, '__name__', 'report')
     run_.__wrapped__ = fn
     return run_
@@ -609,6 +666,29 @@ def _db_column(text, pattern):
     return name[:1].upper() + name[1:] if name else ''
 
 
+def _dup_values(app, kind, cols, vals):
+    """v1.106.13 (QA 2/16) "Employee “7” exists already": a link in a unique key said the record's database number – now its name"""
+    try:
+        r = app.regs.get(kind) if app is not None and kind else None
+        parts = [v.strip() for v in vals.split(',')]
+        if r is None or len(parts) != len(cols):
+            return vals
+        by_col = {f.column: f for f in r.model._meta.concrete_fields}
+        out = []
+        for c, v in zip(cols, parts):
+            f = by_col.get(c)
+            if f is not None and f.is_relation and v.isdigit():
+                o = f.related_model._default_manager.filter(pk=int(v)).first()
+                if o is not None and f.related_model.__name__ == 'emp_master':
+                    v = f'{emp_name(o)} ({o.emp_code})'
+                else:
+                    v = str(o) if o is not None else v
+            out.append(v)
+        return ', '.join(out)
+    except Exception:   # noqa: BLE001
+        return vals
+
+
 def _db_field(col):
     return col.lower().replace(' ', '_') if col else None
 
@@ -635,8 +715,9 @@ def guard(fn):
                 return bad(f'A required value is missing: {col}.' if col else 'A required value is missing.', field=_db_field(col))
             dup = re.search(r'Key \(([^)]+)\)=\(([^)]*)\) already exists', str(e))   # v1.106.9 which value is taken
             if dup:
-                cols = [_db_column(c.strip(), None) for c in dup.group(1).split(',')]
-                vals = dup.group(2)
+                raw = [c.strip() for c in dup.group(1).split(',')]
+                cols = [_db_column(c, None) for c in raw]
+                vals = _dup_values(getattr(self, 'app', None), k.get('kind'), raw, dup.group(2))
                 return bad(f'{" + ".join(cols)} “{vals[:80]}” exists already – use another value, or change the record that has it.')
             return bad('A record with the same code / number already exists, or the record is still in use.')
     wrapper.__name__, wrapper.__doc__ = fn.__name__, fn.__doc__
@@ -793,8 +874,12 @@ class App:
         return self.settings_model.get()
 
     def activated(self):
+        # v1.106.13 once per request (asked 13 times in an ordinary request); a save of the settings asks again
+        from zeo import reqcache
+        m = self.settings_model
         try:
-            return self.settings_model.objects.filter(activated_at__isnull=False).exists()
+            return reqcache.get('app-active', 'kit:' + m._meta.label, lambda: m.objects.filter(activated_at__isnull=False).exists(),
+                                models=(m._meta.label,))
         except Exception:
             return False
 
@@ -855,7 +940,16 @@ class App:
         return out
 
     # numbering, history, files
-    def next_number(self, kind, default_prefix):
+    def next_number(self, kind, default_prefix, on=None):
+        """v1.106.13 `on` = the document's date: with "Restart numbering every financial year" (ZeoApps.yearly) the counter is the
+        financial year's own and the year is in the number (INV-2026-00001)."""
+        try:
+            from ZeoApps import yearly
+            if yearly.applies(self.label, kind) and yearly.is_on():
+                return self._yearly_number(kind, default_prefix, on)
+        except Exception:
+            import logging
+            logging.getLogger(__name__).exception('yearly numbering %s %s', self.label, kind)
         try:   # v1.67.6 (setup) item 4: the series of Settings › Document numbering, when the company has one
             from ZeoApps.numbering import LABEL_KEY, take
             if self.label in LABEL_KEY:
@@ -870,6 +964,25 @@ class App:
             seq.save()
         prefix = self.prefixes.get(kind, default_prefix)
         return f'{prefix}-{seq.last:05d}'
+
+    def _yearly_number(self, kind, default_prefix, on):
+        from ZeoApps import yearly
+        prefix = self.prefixes.get(kind, default_prefix)
+        try:   # the prefix of the company's series in Settings › Document numbering, when it has one
+            from ZeoApps.numbering import LABEL_KEY, SERIES, code, main_branch
+            from django.apps import apps as _apps
+            key = LABEL_KEY.get(self.label)
+            if key in SERIES and kind in {k for k, _, _ in SERIES[key]}:
+                row = _apps.get_model('OrganisationManager.DocumentNumbering').objects.filter(branch_id=main_branch(), type=code(key, kind)).first()
+                if row is not None and row.automatic_numbering and (row.prefix or '').strip():
+                    prefix = row.prefix.strip().rstrip('-/')
+        except Exception:
+            pass
+        with transaction.atomic():
+            seq, _ = self.sequence_model.objects.select_for_update().get_or_create(kind=yearly.seq_kind(kind, on))
+            seq.last += 1
+            seq.save()
+        return yearly.number(prefix, seq.last, on)
 
     def event(self, model, obj_id, text, user=None):
         self.event_model.objects.create(model=model, object_id=obj_id, text=text[:4000], user=user if (user and user.is_authenticated) else None)
@@ -1526,6 +1639,37 @@ def must_fill(r, name):
         return False
 
 
+def form_defaults(r, metas):
+    """v1.106.13 (user request 3 Dec) the NEW form of a company with ONE branch / ONE warehouse: that one is filled in (the form only –
+    not the list filters, where it would hide the records without a branch)"""
+    for m in metas:
+        if m.get('type') != 'fk' or 'default' in m or m.get('readonly'):
+            continue
+        try:
+            f = field_of(r.model, m['name'])
+            one = _only_one(f.related_model) if getattr(f, 'related_model', None) else None
+        except Exception:   # noqa: BLE001 – never stop a form
+            one = None
+        if one is not None:
+            m['default'] = one
+    return metas
+
+
+def _only_one(model):
+    """v1.106.13 the id of the only active branch or warehouse of the company (None when there are none or several) – a new form
+    asked for Branch and Warehouse although the company had one of each"""
+    if model.__name__ not in ('brnch_mstr', 'Warehouse'):
+        return None
+    qs = model.objects.all()
+    names = {x.name for x in model._meta.get_fields()}
+    for flag in ('is_active', 'active'):
+        if flag in names:
+            qs = qs.filter(**{flag: True})
+            break
+    ids = list(qs.values_list('pk', flat=True)[:2])
+    return ids[0] if len(ids) == 1 else None
+
+
 def fmeta(r, name):
     f = field_of(r.model, name)
     if name in r.links:
@@ -1803,6 +1947,10 @@ def _num_ok(fld, n, v, kind=''):
         # v1.73.19 (item 289): a cost, rate, charge, price, fee, deposit, budget, hours or quantity below 0 (e.g. Work order › Estimated cost
         # -5, Handover › Charge for damage -5) was saved; adjustments, variances, balances and differences may still be negative
         raise AppError(f'{label_of(fld)}: enter 0 or more.', n)
+    lab_ = str(label_of(fld))
+    if v > 100 and 'discount' in f'{n} {lab_}'.lower() and ('%' in lab_ or n.endswith(('_pct', '_percent'))):
+        # v1.106.13 (QA 4/16): a discount of 101 % was saved – the line went below 0 (net -0.10, VAT -0.01)
+        raise AppError(f'{lab_}: enter 0 to 100.', n)
     from django.core.exceptions import ValidationError as _VE
     for val in fld.validators:
         try:
@@ -1881,7 +2029,12 @@ def assign(r, obj, f, request, creating):
                         for row in v:
                             x = row.get(c[0]) if isinstance(row, dict) else None
                             if x not in (None, '') and not str(x).strip().isdigit():
-                                raise AppError(f'{c[1]}: choose one from the list ("{str(x)[:40]}" is not one of them).', n)
+                                # v1.106.11 (field check): a row that names its record (a package of an industry pack: "Major service") is
+                                # matched to it by its name or code – those packages could not be saved unchanged
+                                hit = _opt_by_text(r, c[3] if len(c) > 3 else '', x)
+                                if hit is None:
+                                    raise AppError(f'{c[1]}: choose one from the list ("{str(x)[:40]}" is not one of them).', n)
+                                row[c[0]] = hit
                     elif len(c) > 2 and c[2] in ('int', 'number', 'decimal', 'money', 'percent'):
                         for row in v:
                             x = row.get(c[0]) if isinstance(row, dict) else None
@@ -1985,6 +2138,15 @@ def validate(r, obj):
 def save(r, obj, f, request, creating):
     old = r.model.objects.get(pk=obj.pk) if obj.pk else None
     with transaction.atomic():
+        if not creating and obj.pk and r.edit_when:
+            # v1.106.13 (QA 5/16 – two users at once): the record locked and read again; a change saved while someone else
+            # posts / confirms it waits for them and is then refused (before: the edit of a draft could land on a posted document)
+            fresh = r.model.objects.select_for_update().filter(pk=obj.pk).first()
+            if fresh is None:
+                raise AppError('This record was deleted meanwhile.', status=409)
+            if not r.edit_when(fresh):
+                raise AppError('Someone else has just moved this record on – it can no longer be changed here. Refresh it.', status=409)
+            old = fresh
         m2m = assign(r, obj, f, request, creating)
         if creating:
             if r.number and not (getattr(obj, 'number', '') and 'number' in r.form):   # v1.73.2: a code the user typed is kept
@@ -2111,6 +2273,34 @@ def action_ok(r, a, obj, request):
     return bool(a.allowed(obj, request)) if a.allowed is not None else r.manages(request)
 
 
+def xact_lock(*parts):
+    """v1.106.13 (QA 5/16): a PostgreSQL transaction lock on a key (released at commit / rollback) – a "does it exist already?"
+    check that has no unique index behind it (a supplier's bill number, the stock of an item in a warehouse) is made by one user
+    at a time; the second waits, then sees what the first saved. Nothing outside a transaction (autocommit) – no effect there."""
+    import hashlib
+    if not connection.in_atomic_block or connection.vendor != 'postgresql':
+        return
+    h = hashlib.blake2b('|'.join(str(p) for p in parts).encode('utf-8'), digest_size=8).digest()
+    a_, b_ = int.from_bytes(h[:4], 'big', signed=True), int.from_bytes(h[4:], 'big', signed=True)
+    with connection.cursor() as c:
+        c.execute('SELECT pg_advisory_xact_lock(%s, %s)', [a_, b_])
+
+
+def locked_again(r, obj, a, request):
+    """v1.106.13 (QA 5/16 – two users at once): inside the action's transaction, the record locked and read again, and the action
+    checked again on what is saved now – a second user who pressed the same button at the same moment waits for the first and is
+    refused instead of posting / approving / delivering a second time."""
+    fresh = r.model.objects.select_for_update().filter(pk=obj.pk).first()
+    if fresh is None:
+        raise AppError('This record was deleted meanwhile.', status=409)
+    if not action_ok(r, a, fresh, request):
+        st = getattr(fresh, 'status', None)
+        disp = getattr(fresh, 'get_status_display', None)
+        now = f' – it is {disp().lower()} now' if (st and callable(disp)) else ''
+        raise AppError(f'"{a.label}" is not possible any more{now}: someone else has just changed this record. Refresh it.', status=409)
+    return fresh
+
+
 def run_action(r, obj, request, name, data):
     """Run a workflow action from code (used by links and portals); same checks as the API."""
     a = next((x for x in r.actions if x.name == name), None)
@@ -2118,10 +2308,30 @@ def run_action(r, obj, request, name, data):
         raise AppError('Unknown action.')
     if not action_ok(r, a, obj, request):
         raise AppError(f'"{a.label}" is not possible now.')
-    return a.run(obj, request, data)
+    with transaction.atomic():   # v1.106.13 locked and checked again (links / portals: two people at once)
+        obj = locked_again(r, obj, a, request)
+        return a.run(obj, request, data)
 
 
 
 def _company_perms():   # v1.22.0: only the users of the open company (see AccessControl.access.company_perms)
     from AccessControl.access import company_perms
     return company_perms()
+
+
+def _opt_by_text(r, opt, text):
+    """v1.106.11 the record of a register's list whose name / code / number is the text (exactly, case ignored) – one only, else None"""
+    o = r.app.options.get(opt) if opt else None
+    if not o:
+        return None
+    try:
+        qs = o[0]()
+        flds = [f for f in (o[2] or ()) if '__' not in f]
+        from django.db.models import Q
+        q = Q()
+        for f in flds:
+            q |= Q(**{f'{f}__iexact': str(text).strip()})
+        ids = list(qs.filter(q).values_list('pk', flat=True)[:2]) if flds else []
+        return ids[0] if len(ids) == 1 else None
+    except Exception:   # noqa: BLE001
+        return None

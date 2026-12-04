@@ -626,5 +626,14 @@ def send_weekly(force=False):
     to = sorted(set(to))
     if not to:
         return 0
+    if not force:   # v1.106.12 fix (QA 15): a second run of the daily job on a Monday (a retry, a redelivery, a restart) sent it again
+        try:
+            from django.core.cache import cache
+            from django.db import connection
+            wk = S.local_today().isocalendar()
+            if not cache.add(f'zeo:projects:weekly:{connection.schema_name}:{wk[0]}-{wk[1]}', 1, 8 * 86400):
+                return 0
+        except Exception:   # noqa: BLE001 – without the cache it is sent as before
+            pass
     S.send_mail(to, 'Projects – weekly summary', weekly_summary())
     return len(to)

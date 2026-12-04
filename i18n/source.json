@@ -125214,5 +125214,239 @@
   "where": [
    "1.106.10 merge"
   ]
+ },
+ {
+  "text": "{0}: enter 0 to 100.",
+  "where": [
+   "1.106.13 QA 4/16"
+  ]
+ },
+ {
+  "text": "VAT code \"{0}\" does not exist – choose one of Accounting › Tax codes.",
+  "where": [
+   "1.106.13 QA 4/16"
+  ]
+ },
+ {
+  "text": "Valid until is before the date of the quotation.",
+  "where": [
+   "1.106.13 QA 4/16"
+  ]
+ },
+ {
+  "text": "{0} is not in Accounting › Currencies – add it there first.",
+  "where": [
+   "1.106.13 QA 4/16"
+  ]
+ },
+ {
+  "text": "The rate must be more than 0.",
+  "where": [
+   "1.106.13 QA 4/16"
+  ]
+ },
+ {
+  "text": "Enter the useful life in months – the asset is not depreciated without it.",
+  "where": [
+   "1.106.13 QA 4/16"
+  ]
+ },
+ {
+  "text": "The declining rate is a % a year: 0 to 100.",
+  "where": [
+   "1.106.13 QA 4/16"
+  ]
+ },
+ {
+  "text": "Depreciation cannot start before the purchase date.",
+  "where": [
+   "1.106.13 QA 4/16"
+  ]
+ },
+ {
+  "text": "The accumulated depreciation is more than the cost.",
+  "where": [
+   "1.106.13 QA 4/16"
+  ]
+ },
+ {
+  "text": "{0}: a payment of a sale cannot be below 0 – a refund is a return.",
+  "where": [
+   "1.106.13 QA 4/16"
+  ]
+ },
+ {
+  "text": "{0}: 0 to 100.",
+  "where": [
+   "1.106.13 QA 4/16"
+  ]
+ },
+ {
+  "text": "Slabs: a list of [up to, %], e.g. [[100000, 2], [null, 3]].",
+  "where": [
+   "1.106.13 QA 4/16"
+  ]
+ },
+ {
+  "text": "Slab {0}: give [up to, %], e.g. [100000, 2].",
+  "where": [
+   "1.106.13 QA 4/16"
+  ]
+ },
+ {
+  "text": "Slab {0}: the amount and the % are numbers.",
+  "where": [
+   "1.106.13 QA 4/16"
+  ]
+ },
+ {
+  "text": "Slab {0}: the % is 0 to 100.",
+  "where": [
+   "1.106.13 QA 4/16"
+  ]
+ },
+ {
+  "text": "Slab {0}: only the last slab has no upper limit.",
+  "where": [
+   "1.106.13 QA 4/16"
+  ]
+ },
+ {
+  "text": "Slab {0}: the upper limits go up from slab to slab.",
+  "where": [
+   "1.106.13 QA 4/16"
+  ]
+ },
+ {
+  "text": "Slabs: leave the upper limit of the last slab empty – sales above it would earn nothing.",
+  "where": [
+   "1.106.13 QA 4/16"
+  ]
+ },
+ {
+  "text": "Achievement tier {0}: give [from %, rate %] as numbers.",
+  "where": [
+   "1.106.13 QA 4/16"
+  ]
+ },
+ {
+  "text": "Overtime hours: 0 to 24 in a day.",
+  "where": [
+   "1.106.13 QA 4/16"
+  ]
+ },
+ {
+  "text": "The last working day {0} is before the joining date {1} – correct the resignation or the joining date.",
+  "where": [
+   "1.106.13 QA 4/16"
+  ]
+ },
+ {
+  "text": "Calculations and rules checked in every app: rounding, VAT codes, currencies, assets, POS, commission, rent, gratuity, overtime, loans, leave salary and settlement",
+  "where": [
+   "1.106.13 What's new"
+  ]
+ },
+ {
+  "text": "Half-up rounding everywhere",
+  "where": [
+   "1.106.13 What's new"
+  ]
+ },
+ {
+  "text": "Amounts are rounded half up (0.125 → 0.13) in every app, and in the currency decimals of the company (3 for KWD, OMR and BHD).",
+  "where": [
+   "1.106.13 What's new"
+  ]
+ },
+ {
+  "text": "Unknown VAT codes and discounts over 100 % refused",
+  "where": [
+   "1.106.13 What's new"
+  ]
+ },
+ {
+  "text": "A sales or purchase line with a VAT code that does not exist, or a discount % above 100, is refused; a quotation cannot be valid until a day before its date.",
+  "where": [
+   "1.106.13 What's new"
+  ]
+ },
+ {
+  "text": "Exchange rates",
+  "where": [
+   "1.106.13 What's new"
+  ]
+ },
+ {
+  "text": "An exchange rate must be more than 0 and for a currency in Accounting › Currencies.",
+  "where": [
+   "1.106.13 What's new"
+  ]
+ },
+ {
+  "text": "Asset depreciation rules",
+  "where": [
+   "1.106.13 What's new"
+  ]
+ },
+ {
+  "text": "A depreciating asset needs a useful life, a declining rate of 0 to 100 %, a start not before the purchase date and accumulated depreciation not above the cost.",
+  "where": [
+   "1.106.13 What's new"
+  ]
+ },
+ {
+  "text": "POS quantity 0 and negative payments",
+  "where": [
+   "1.106.13 What's new"
+  ]
+ },
+ {
+  "text": "A POS line with quantity 0 no longer sells 1; a sale cannot be paid with a negative amount (a refund is a return).",
+  "where": [
+   "1.106.13 What's new"
+  ]
+ },
+ {
+  "text": "Plan percentages are 0 to 100, slabs go up and only the last slab is open.",
+  "where": [
+   "1.106.13 What's new"
+  ]
+ },
+ {
+  "text": "Rent of part months",
+  "where": [
+   "1.106.13 What's new"
+  ]
+ },
+ {
+  "text": "Rent for a part month is whole months at the yearly rate ÷ 12 plus the remaining days ÷ 365.",
+  "where": [
+   "1.106.13 What's new"
+  ]
+ },
+ {
+  "text": "One gratuity figure",
+  "where": [
+   "1.106.13 What's new"
+  ]
+ },
+ {
+  "text": "The gratuity report, the payroll accrual and the end of service now use the same daily wage (End of service settings › Gratuity daily wage).",
+  "where": [
+   "1.106.13 What's new"
+  ]
+ },
+ {
+  "text": "Overtime, loans, leave salary and settlement",
+  "where": [
+   "1.106.13 What's new"
+  ]
+ },
+ {
+  "text": "Overtime hours are 0 to 24 a day; loan instalments round half up; the leave salary preview refuses negative days and days above the balance; a last working day before the joining date gets a clear message.",
+  "where": [
+   "1.106.13 What's new"
+  ]
  }
 ]

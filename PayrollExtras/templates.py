@@ -32,7 +32,7 @@ def default_amount(structure_id, comp, rows, sc=None):
     if d.percent is not None:
         return (_base(rows, sc, d.of_category or 'basic') * d.percent / Decimal('100')).quantize(Q2, ROUND_HALF_UP)
     if d.amount is not None:
-        return Decimal(str(d.amount)).quantize(Q2)
+        return Decimal(str(d.amount)).quantize(Q2, rounding='ROUND_HALF_UP')
     return None
 
 
@@ -166,14 +166,14 @@ def split(structure, total, entered=None):
     % of Basic / another category (on the amounts found so far), then the balance item takes what is left.
     Returns ({component id: amount}, [problems]) – a problem when the items do not add up to the total."""
     from .models import TemplateDefault
-    total = Decimal(str(total)).quantize(Q2)
-    entered = {int(k): Decimal(str(v)).quantize(Q2) for k, v in (entered or {}).items() if v not in (None, '')}
+    total = Decimal(str(total)).quantize(Q2, rounding='ROUND_HALF_UP')
+    entered = {int(k): Decimal(str(v)).quantize(Q2, rounding='ROUND_HALF_UP') for k, v in (entered or {}).items() if v not in (None, '')}
     comps = {c.pk: c for c in structure.components.all()}
     ds = {d.component_id: d for d in TemplateDefault.objects.filter(structure_id=structure.pk)}
     out, probs = dict(entered), []
     for cid, d in ds.items():   # fixed amounts
         if cid not in out and cid in comps and d.amount is not None and d.of_category not in ('balance',) and d.percent is None:
-            out[cid] = Decimal(str(d.amount)).quantize(Q2)
+            out[cid] = Decimal(str(d.amount)).quantize(Q2, rounding='ROUND_HALF_UP')
     for cid, d in ds.items():   # % of the total
         if cid not in out and cid in comps and d.of_category == 'total' and d.percent is not None:
             out[cid] = (total * d.percent / Decimal('100')).quantize(Q2, ROUND_HALF_UP)

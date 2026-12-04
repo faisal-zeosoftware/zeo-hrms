@@ -10,7 +10,7 @@ How it works
 * A draft tool checks the user's rights (the screen's own roles AND the agent permissions of Settings › Ask ZEO › Agent), then
   stores a preview (changes.preview). Nothing is created in the books until Confirm. Confirm runs the screen's own API steps as the
   user (numbering, VAT, periods, balance check, posting) in one transaction: if one step is refused, nothing stays.
-* Money (payments, receipts, journal entries) above the user's limit goes to approval: a company administrator, or a user whose
+* Money (payments, receipts, journal entries, expenses paid from the bank or cash) above the user's limit goes to approval: a company administrator, or a user whose
   own limit covers the amount, approves it in Settings › Ask ZEO › Agent.
 * Every prompt, tool call, draft, confirmation, approval, rejection and undo is in the agent log (AgentLog) with the user, time,
   screen and record.
@@ -534,7 +534,9 @@ class AgentTools(AppsTools, SalesTools):
                      fmt(total), str(acc), str(j.account), lang=self.lang)
         if not posts:
             summary += ' ' + tr('Saved as a draft entry for an accountant to post (you do not have the agent permission to post).', lang=self.lang)
-        return self._make('expense', title, summary, steps, amount=total, money_action=False, posts=posts)
+        # v1.106.13 (QA 14): an expense paid at once from the bank or cash is a payment – money: above the user's limit it goes to approval
+        # (a 7,500 AED expense was booked on Confirm with the agent limit at 5,000)
+        return self._make('expense', title, summary, steps, amount=total, money_action=True, posts=posts)
 
     def t_draft_journal_entry(self, narration, lines, date=None, reference=''):
         from ZeoLedger.models import GLAccount, Journal

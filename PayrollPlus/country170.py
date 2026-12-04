@@ -233,10 +233,10 @@ def gratuity(emp, end, termination='termination', unpaid_days=0):
         share = next((s for lo, hi, s in shares if total_years >= lo and (hi is None or total_years < hi)), Decimal(1))
         out['share'] = share
         if share <= 0:
-            out['steps'].append(tr('Resignation after {0} years – no award under the law', total_years.quantize(Q2)))
+            out['steps'].append(tr('Resignation after {0} years – no award under the law', total_years.quantize(Q2, rounding='ROUND_HALF_UP')))
             return out
     elif total_years < min_years and not (cc in ('SA', 'KW') and not resign):
-        out['steps'].append(tr('{0} years of service – the gratuity starts after {1} year(s)', total_years.quantize(Q2), min_years.normalize()))
+        out['steps'].append(tr('{0} years of service – the gratuity starts after {1} year(s)', total_years.quantize(Q2, rounding='ROUND_HALF_UP'), min_years.normalize()))
         return out
     out['eligible'] = True
     # the part of the service the employer still owes (Bahrain: SIO from 01/03/2024; Oman: savings scheme from 19/07/2027 – non-nationals)
@@ -259,21 +259,21 @@ def gratuity(emp, end, termination='termination', unpaid_days=0):
         y_new = max(yrs - y_old, Decimal(0))
         d_old = min(y_old, Decimal(3)) * 15 + max(y_old - 3, Decimal(0)) * 30
         days = d_old + y_new * 30
-        out['steps'].append(tr('Service before 31/07/2023: {0} years – 15 days a year for 3 years, 30 after = {1} days', y_old.quantize(Q2), d_old.quantize(Q2)))
-        out['steps'].append(tr('Service from 31/07/2023: {0} years × 30 days = {1} days', y_new.quantize(Q2), (y_new * 30).quantize(Q2)))
+        out['steps'].append(tr('Service before 31/07/2023: {0} years – 15 days a year for 3 years, 30 after = {1} days', y_old.quantize(Q2, rounding='ROUND_HALF_UP'), d_old.quantize(Q2, rounding='ROUND_HALF_UP')))
+        out['steps'].append(tr('Service from 31/07/2023: {0} years × 30 days = {1} days', y_new.quantize(Q2, rounding='ROUND_HALF_UP'), (y_new * 30).quantize(Q2, rounding='ROUND_HALF_UP')))
     else:
         slabs = rule.get('slabs') or [{'from_year': 1, 'to_year': None, 'days': 21}]
         days = _slab_days(yrs, slabs)
         for sl in slabs:
             out['steps'].append(tr('{0} days a year from year {1} of service', sl.get('days'), sl.get('from_year') or 1))
-        out['steps'].append(tr('{0} years of service: {1} days', yrs.quantize(Q2), days.quantize(Q2)))
+        out['steps'].append(tr('{0} years of service: {1} days', yrs.quantize(Q2, rounding='ROUND_HALF_UP'), days.quantize(Q2, rounding='ROUND_HALF_UP')))
     amount = days * daily
-    out['steps'].append(tr('{0} days × {1:,.2f} a day ({2}: {3:,.2f} ÷ {4}) = {5:,.2f}', days.quantize(Q2), daily.quantize(Q2), label, wage,
-                           rule.get('divisor') or 30, amount.quantize(Q2)))
+    out['steps'].append(tr('{0} days × {1:,.2f} a day ({2}: {3:,.2f} ÷ {4}) = {5:,.2f}', days.quantize(Q2, rounding='ROUND_HALF_UP'), daily.quantize(Q2, rounding='ROUND_HALF_UP'), label, wage,
+                           rule.get('divisor') or 30, amount.quantize(Q2, rounding='ROUND_HALF_UP')))
     if out['share'] < 1:
         amount = amount * out['share']
         out['steps'].append(tr('Resignation: {0} of the award = {1:,.2f}', {Decimal(1) / 3: '1/3', Decimal(2) / 3: '2/3', Decimal('0.5'): '1/2'}
-                               .get(out['share'], str(out['share'])), amount.quantize(Q2)))
+                               .get(out['share'], str(out['share'])), amount.quantize(Q2, rounding='ROUND_HALF_UP')))
     cap = rule.get('cap_years_of_pay')
     if cc == 'KW':
         cap = cap or 1.5
@@ -281,14 +281,14 @@ def gratuity(emp, end, termination='termination', unpaid_days=0):
         cmax = wage * 12 * Decimal(str(cap))
         if amount > cmax:
             amount = cmax
-            out['steps'].append(tr('Capped at {0} years of the wage: {1:,.2f}', cap, cmax.quantize(Q2)))
+            out['steps'].append(tr('Capped at {0} years of the wage: {1:,.2f}', cap, cmax.quantize(Q2, rounding='ROUND_HALF_UP')))
     if rule.get('cap_amount') and amount > Decimal(str(rule['cap_amount'])):
         amount = Decimal(str(rule['cap_amount']))
         out['steps'].append(tr('Ceiling {0:,.2f}', amount))
     if out['covered_from']:
         out['steps'].append(tr('Service from {0:%d/%m/%Y} is paid through the monthly contributions ({1})', out['covered_from'],
                                tr('SIO end-of-service fund') if cc == 'BH' else tr('Social Protection Fund savings scheme')))
-    out.update(amount=q2(amount), days=days.quantize(Q2))
+    out.update(amount=q2(amount), days=days.quantize(Q2, rounding='ROUND_HALF_UP'))
     return out
 
 

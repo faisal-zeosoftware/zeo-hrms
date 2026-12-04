@@ -553,6 +553,12 @@ class ActionsAPI(SafeObject):
         return self._do('notify', who=who, title=title, message=message)
 
 
+def _public_host(host, port):
+    """v1.106.13: the name does not point inside the server network (zeo/netsafe.py)"""
+    from zeo import netsafe
+    return not netsafe.problem(f'http://{host}:{port}/')
+
+
 class HttpAPI(SafeObject):
     zeo_label = 'http'
     zeo_public = frozenset({'get', 'post'})
@@ -570,6 +576,10 @@ class HttpAPI(SafeObject):
         if host not in allowed:
             raise _err(self._ctx, f'http: the site "{host}" is not allowed – an administrator adds it in Developer › Settings › Allowed sites.')
         if re.fullmatch(r'[0-9.]+|\[?[0-9a-f:]+\]?', host) or host in ('localhost',) or host.endswith('.local') or host.endswith('.internal'):
+            raise _err(self._ctx, 'http: addresses inside the server network are never allowed.')
+        if not _public_host(host, u.port or (443 if u.scheme == 'https' else 80)):
+            # v1.106.13 (security test): an allowed site NAME that points inside the server network (127.0.0.1, 10.x, 169.254.169.254 –
+            # the cloud's metadata with its keys) was called: a company administrator could reach the server's own services
             raise _err(self._ctx, 'http: addresses inside the server network are never allowed.')
         return u.geturl()
 

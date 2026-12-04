@@ -126,7 +126,8 @@ def only_apps(keys):
     return out
 
 
-def start(level, user, scope='all', industry=None, country=None, run_now=False, specs=None, period=None, only=None, all_apps=False, sub=''):
+def start(level, user, scope='all', industry=None, country=None, run_now=False, specs=None, period=None, only=None, all_apps=False, sub='',
+          levels=None):
     """Make the demo companies: scope 'all' (the 14 companies of the 7 countries) or 'one' (one industry, v1.105.4 or one type of
     business – `sub` or "IND:type" – in `country`); v1.105.0 `only` the chosen apps, `all_apps` every app.
     Returns the job id; a job already running is returned instead of a second one."""
@@ -136,7 +137,7 @@ def start(level, user, scope='all', industry=None, country=None, run_now=False, 
     r = running()
     if r:
         return r['job']
-    specs = [tuple(x) for x in (specs or plan_for(scope, industry, country, sub))]
+    specs = [tuple(x) for x in specs] if specs else [for_level(x, level) for x in plan_for(scope, industry, country, sub)]
     from . import demo_subs as DS
     job = uuid.uuid4().hex[:16]
     _job(job, state='running', level=level, scope=scope, total=len(specs), done=0, started=time.time(), by=getattr(user, 'pk', None), error='',
@@ -146,12 +147,28 @@ def start(level, user, scope='all', industry=None, country=None, run_now=False, 
          companies=[{'key': p[0], 'name': p[3], 'country': COUNTRIES[p[1]]['country'], 'industry': INDUSTRIES[p[2]]['title'] + (f' – {DS.label(p[2], p[6])}' if len(p) > 6 and p[6] else ''),
                      'state': 'waiting', 'schema': '', 'rows': 0, 'failed': 0, 'seconds': 0, 'step': ''} for p in specs])
     cache.set(LAST, job, 60 * 60 * 24 * 30)
+    if levels:   # v1.106.13 a refresh: each demo company at its own level (Simple and Heavy side by side)
+        _job(job, levels={k: v for k, v in levels.items() if v in LEVELS})
     args = (job, level, specs, getattr(user, 'pk', None))
     if run_now:
         _run(*args)
     else:
         threading.Thread(target=_run, args=args, daemon=True).start()
     return job
+
+
+def for_level(spec, level):
+    """v1.106.13 (QA 13) a Simple and a Heavy demo company of the same industry side by side: the Simple one has its own key and
+    "(Simple demo)" in its name – making one level no longer removes the other. Heavy keeps the key and name of before."""
+    sp = list(spec)
+    if level == 'simple' and not str(sp[0]).endswith('-simple'):
+        sp[0] = f'{sp[0]}-simple'
+        sp[3] = str(sp[3]).replace('(Demo)', '(Simple demo)') if '(Demo)' in str(sp[3]) else f'{sp[3]} (Simple demo)'
+        # its own code too: the logins, employee codes and e-mails of the Simple company were those of the Heavy one ("already used" –
+        # 25 rows of each Simple demo refused, its people without logins)
+        if len(sp) > 4 and sp[4]:
+            sp[4] = f'{sp[4]}S'
+    return tuple(sp)
 
 
 def refresh(user, level=None):
@@ -164,8 +181,14 @@ def refresh(user, level=None):
             specs.append(tuple(sp))
     if not specs:
         raise ValueError('There are no demo companies to refresh.')
+    own = None if level else {d['key']: d.get('level') for d in have if d.get('key')}   # v1.106.13 no level chosen: each keeps its own
     return start(level or (have[0].get('level') if have else last.get('level')) or 'simple', user, specs=specs,
-                 only=last.get('only') or None, all_apps=bool(last.get('all_apps')))   # v1.105.0 the same apps as the last demo
+                 only=last.get('only') or None, all_apps=bool(last.get('all_apps')), levels=own)   # v1.105.0 the same apps as the last demo
+
+
+def _level_of(job, sp, level):
+    """v1.106.13 the level of one demo company of the job (a refresh keeps each company's own level)."""
+    return ((cache.get(JOB.format(job)) or {}).get('levels') or {}).get(sp[0]) or level
 
 
 def make_one_safe(job, sp, level, user_id):
@@ -218,7 +241,7 @@ def _run(job, level, specs, user_id):
                 while queue and len(procs) < n:
                     sp = queue.pop(0)
                     cmd = [sys.executable, manage, 'make_demo_data', '--one-company', json.dumps(list(sp)), '--job', job,
-                           '--level', level, '--user-id', str(user_id or '')]
+                           '--level', _level_of(job, sp, level), '--user-id', str(user_id or '')]
                     procs.append((sp, subprocess.Popen(cmd, cwd=str(settings.BASE_DIR), stdout=subprocess.DEVNULL,
                                                        stderr=subprocess.DEVNULL, env=dict(os.environ))))
                     time.sleep(2)   # the template copies start one after the other
@@ -240,7 +263,7 @@ def _run(job, level, specs, user_id):
                         if not queue:
                             break
                         sp = queue.pop(0)
-                    make_one_safe(job, sp, level, user_id)
+                    make_one_safe(job, sp, _level_of(job, sp, level), user_id)
             threads = [threading.Thread(target=worker, daemon=True) for _ in range(n)]
             for t in threads:
                 t.start()

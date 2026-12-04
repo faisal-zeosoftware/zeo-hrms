@@ -155,15 +155,34 @@ class IPSerializer(EmpMixin, serializers.ModelSerializer):
 
 
 class DeviceSerializer(EmpMixin, serializers.ModelSerializer):
+    # v1.106.13 (QA 7/16) punches of this device kept because no employee has their PIN yet (saved when the employee or mapping exists)
+    waiting = serializers.SerializerMethodField()
+
     class Meta:
         model = M.Device
         fields = '__all__'
         read_only_fields = ('api_key', 'last_seen', 'last_ip', 'last_stamp', 'punches_received')
 
+    def get_waiting(self, obj):
+        try:
+            return M.UnmatchedPunch.objects.filter(device=obj, saved_at__isnull=True).exclude(reason='bad_time').count()
+        except Exception:   # noqa: BLE001 – not migrated yet
+            return 0
+
     def validate_serial_number(self, v):
         v = (v or '').strip()
         if not v.replace('-', '').isalnum():
             raise serializers.ValidationError(tr('Use the serial number printed on the device (letters and digits).'))
+        # v1.106.13 (QA 7/16) a device sends no company: one serial number in two companies sent the punches of one to the other
+        from .services import serial_elsewhere
+        mine = M.Device.objects.filter(serial_number__iexact=v)
+        if self.instance is not None:
+            mine = mine.exclude(pk=self.instance.pk)
+        if mine.exists():
+            raise serializers.ValidationError(tr('Another device of this company has this serial number.'))
+        if serial_elsewhere(v):
+            raise serializers.ValidationError(tr('This serial number is registered by another company on this server. Check the number on '
+                                                 'the device; if the device was moved to this company, remove it from the other company first.'))
         return v
 
 

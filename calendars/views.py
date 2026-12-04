@@ -375,7 +375,8 @@ class LeaveRequestviewset(viewsets.ModelViewSet):
             if not self.queryset.model.employee.field.related_model.objects.filter(users=user).exists():
                 mine |= Q(employee__emp_code=user.username, employee__users__isnull=True)
             return self.queryset.filter(mine | Q(employee__emp_reporting_manager=user)).distinct()
-        return super().get_queryset()  # Non-ESS users can access as per their permissions
+        # v1.106.13 the employee of each row in the same query (one query per row before – 26 of 242 for 21 requests)
+        return super().get_queryset().select_related('employee', 'leave_type')  # Non-ESS users can access as per their permissions
     @action(detail=False, methods=['get'], url_path='approved-leaves')
     def approved_leaves(self, request):
         # v1.13.0: scoped like the list (own / team for employees, own branches for HR) – was company-wide
@@ -2048,8 +2049,11 @@ class Leave_ReportViewset(BranchReportMixin, viewsets.ModelViewSet):  # v1.22.0 
         end_date = request.data.get('end_date')
 
         # Replace slashes with hyphens
-        start_date = start_date.replace('/', '-')
-        end_date = end_date.replace('/', '-')
+        # v1.106.13 (QA 2/16) without a date the report answered 500 (None.replace)
+        if not start_date or not end_date:
+            return JsonResponse({'status': 'error', 'message': 'Choose the start and end dates.'}, status=400)
+        start_date = str(start_date).replace('/', '-')
+        end_date = str(end_date).replace('/', '-')
 
         # Parse and validate the date range
         try:
@@ -2683,8 +2687,11 @@ class Lv_Approval_ReportViewset(BranchReportMixin, viewsets.ModelViewSet):  # v1
         end_date = request.data.get('end_date')
 
         # Replace slashes with hyphens
-        start_date = start_date.replace('/', '-')
-        end_date = end_date.replace('/', '-')
+        # v1.106.13 (QA 2/16) without a date the report answered 500 (None.replace)
+        if not start_date or not end_date:
+            return JsonResponse({'status': 'error', 'message': 'Choose the start and end dates.'}, status=400)
+        start_date = str(start_date).replace('/', '-')
+        end_date = str(end_date).replace('/', '-')
 
         # Parse and validate the date range
         try:
@@ -2953,8 +2960,11 @@ class AttendanceReportViewset(BranchReportMixin, viewsets.ModelViewSet):  # v1.2
         end_date = request.data.get('end_date')
 
         # Replace slashes with hyphens
-        start_date = start_date.replace('/', '-')
-        end_date = end_date.replace('/', '-')
+        # v1.106.13 (QA 2/16) without a date the report answered 500 (None.replace)
+        if not start_date or not end_date:
+            return JsonResponse({'status': 'error', 'message': 'Choose the start and end dates.'}, status=400)
+        start_date = str(start_date).replace('/', '-')
+        end_date = str(end_date).replace('/', '-')
 
         # Parse and validate the date range
         try:

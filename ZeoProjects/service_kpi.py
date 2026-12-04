@@ -128,7 +128,7 @@ def amc_profit(f, t):
         months = max(1, round(((c.end_date - c.start_date).days + 1) / 30.44))
         per_month = Decimal(c.value or 0) / months
         span = max(1, round(((min(t, c.end_date) - max(f, c.start_date)).days + 1) / 30.44))
-        revenue = (per_month * span).quantize(Decimal('0.01'))
+        revenue = (per_month * span).quantize(Decimal('0.01'), rounding='ROUND_HALF_UP')
         labour = WorkLog.objects.filter(ticket__contract=c, date__gte=f, date__lte=t).aggregate(s=Sum('cost_amount'))['s'] or ZERO
         parts = sum((p.cost for p in JobPart.objects.filter(ticket__contract=c, covered=True, created_at__date__gte=f, created_at__date__lte=t)), ZERO)
         tickets = Ticket.objects.filter(contract=c, created_at__date__gte=f, created_at__date__lte=t).count()

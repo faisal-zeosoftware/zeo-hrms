@@ -96,6 +96,17 @@ def card_check(o, request, old):
         raise AppError('An asset cannot be a part of itself.', 'parent')
     if o.method == 'units' and not (o.total_units and o.total_units > 0):   # v1.105.6
         raise AppError('Enter the units over its life (hours, km …) for depreciation by units of use.', 'total_units')
+    # v1.106.13 (QA 4/16) saved before: no life (the asset was never depreciated, without a word), a declining rate above 100 %,
+    # depreciation from before the asset was bought, an opening accumulated depreciation above the cost (a negative book value)
+    capitalised = bool(o.category_id) and getattr(o.category, 'capitalise', True)
+    if capitalised and o.method in ('straight_line', 'declining') and not (o.life_months and o.life_months > 0):
+        raise AppError('Enter the useful life in months – the asset is not depreciated without it.', 'life_months')
+    if o.declining_rate is not None and Decimal(o.declining_rate) > 100:
+        raise AppError('The declining rate is a % a year: 0 to 100.', 'declining_rate')
+    if o.depreciation_start and o.purchase_date and o.depreciation_start < o.purchase_date:
+        raise AppError('Depreciation cannot start before the purchase date.', 'depreciation_start')
+    if Decimal(o.accumulated or 0) > Decimal(o.purchase_cost or 0) + Decimal(getattr(o, 'value_adjust', 0) or 0):
+        raise AppError('The accumulated depreciation is more than the cost.', 'accumulated')
     if o.ownership == 'leased' and not o.lessor:
         raise AppError('Enter the lessor of a leased asset.', 'lessor')
     if old is not None and (old.accumulated != o.accumulated or old.depreciated_to != o.depreciated_to) \

@@ -172,6 +172,8 @@ def run():
     check('PDF prints the marked fields', any(k.startswith('Rack quantity') and v == '14' for k, v in rows), rows)
     from ZeoMasters.models import Product
     p = Product.objects.filter(is_active=True).first()
+    if p is None:   # a new company has no products yet: the quotation needs a line before it can be accepted
+        p = Product.objects.create(code='RACKT1', name='Rack (test)', sale_price=3500)
     if p is not None:
         call(V.RegisterDetailView, 'patch', '/', {'items': [{'product': p.pk, 'description': 'Rack', 'qty': 14, 'unit_price': 3500}]}, kind='quotation', pk=Q.pk)
     r = call(V.RegisterActionView, 'post', '/', {}, kind='quotation', pk=Q.pk, action='revise')

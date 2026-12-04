@@ -337,9 +337,26 @@ class BankFilePreviewView(_FileBase):
         return Response(_public(res))
 
 
+def _ready_to_pay(run, res):
+    """v1.106.13 (QA 7/16 – bank SIF / WPS files): the file to upload to the bank is made only for an approved (or paid) run and only
+    when the bank can take it – before, a SIF of a run still waiting for approval downloaded, and so did one with no employee in it or
+    with the employer ID / routing code 0000…, which the bank rejects as a whole (the preview still shows all of it)."""
+    if str(run.status or '').lower() not in ('approved', 'paid'):
+        raise S.Refused(tr('Approve the payroll run first – the bank file is made from an approved run (the preview shows it already).'))
+    sm = res.get('summary') or {}
+    if not int(sm.get('employees') or 0):
+        raise S.Refused(tr('No employee can be paid by this file – see the employees left out in the preview and add their bank / WPS details.'))
+    if str(sm.get('employer_id') or '').strip('0') == '' and 'employer_id' in sm:
+        raise S.Refused(tr('The WPS employer ID (MoHRE establishment number, 13 digits) is missing – the bank would reject the file. Enter it in '
+                           'Settings → Company (edit) or per branch in Payroll → Setup → Payroll controls.'))
+    if str(sm.get('routing_code') or '').strip('0') == '' and 'routing_code' in sm:
+        raise S.Refused(tr("The employer's bank routing code (9 digits) is missing – the bank would reject the file. Settings → Company (edit)."))
+
+
 class BankFileDownloadView(_FileBase):
     def post(self, request):
         run, prof, res = self.made(request)
+        _ready_to_pay(run, res)
         content = res['content'] if isinstance(res['content'], bytes) else res['content'].encode('utf-8')
         u = request.user
         B.log_file({'profile': prof.get('id'), 'agent': res['agent'], 'layout': res['layout'], 'run': run.pk, 'file_name': res['file_name'],

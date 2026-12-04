@@ -78,6 +78,11 @@ def save_script(data, user, s=None):
         if mm is None:
             raise DevError(_tr('Choose the record type of an active app (e.g. ZeoCRM.lead).'), field='model_key')
         model_key = registry().model_key(mm)
+        from .appdata import PROTECTED_APPS
+        if trigger in ('app_create', 'app_update') and mm._meta.app_label in PROTECTED_APPS:
+            # v1.106.13 (QA 14): the script was saved but never ran – ZEO's protected records (payroll, users, settings …) start no scripts
+            raise DevError(_tr('{0} is protected: its changes do not start scripts. Use a button, or a daily / monthly script that reads it.',
+                               model_key), field='model_key')
     else:
         model_key = ''
     move_key = str(data.get('move_key', getattr(s, 'move_key', '')) or '')

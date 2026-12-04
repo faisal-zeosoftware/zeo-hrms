@@ -225,20 +225,32 @@ def core_state(key):
     return AppState.objects.filter(app=key).first()
 
 
+def _core_active(key):
+    """v1.106.13 (True / False / None when never set) once per request: every request asked 15–20 times whether an app is on
+    (29,000 queries in a load test of 2,700 requests)"""
+    from zeo import reqcache
+
+    def read():
+        s = core_state(key)
+        return None if s is None else bool(s.active)
+    return reqcache.get('app-active', key, read, models=('ZeoApps.AppState',))
+
+
 # ------------------------------------------------------------------ state
 def is_active(key):
     """Is the app active in the current company? (HRMS / Projects: yes unless switched off.)"""
     try:
         if key in CORE:
-            s = core_state(key)
+            s = _core_active(key)
             if s is None and key == 'payroll':   # v1.23.0: companies from before the split – Payroll as HR
                 return is_active('hrms')
-            return True if s is None else s.active
+            return True if s is None else s
         if not installed(key):
             return False
         if key == 'hse':
             from ZeoHSE.models import HSESettings
-            return HSESettings.activated()
+            from zeo import reqcache
+            return reqcache.get('app-active', 'hse', HSESettings.activated, models=('ZeoHSE.HSESettings',))
         return kit(key).activated()
     except Exception:
         log.exception('app state %s', key)
@@ -548,6 +560,7 @@ def activate(key, industry=None, user=None):
     for d in need:
         activate(d, None, user)
     first_time = _never_set_up(key)   # v1.67.6 (setup) item 5
+    first_time_inv = _never_set_up('inventory') and (key == 'inventory' or 'inventory' in need)   # v1.106.13 (H13)
     inds, sug = industries_of(key)
     ind = industry or previous_industry(key) or sug
     if key == 'projects' and ind not in dict(inds):   # v1.67.13 (service): an industry of before (company codes) → its pack
@@ -653,6 +666,16 @@ def activate(key, industry=None, user=None):
         _print_seed()
     except Exception:
         log.exception('print templates for %s', key)
+    if 'inventory' in [key] + need and first_time_inv:
+        try:   # v1.106.13 (H13) the goods items made while Inventory was off kept "not stock": deliveries and receipts of Sales and
+            # Purchase then moved nothing. At the first switch-on of Inventory they track their stock (services and kits stay as they are).
+            from ZeoMasters.app import STOCK_KINDS
+            from ZeoMasters.models import Product
+            n = Product.objects.filter(kind__in=STOCK_KINDS, track_stock=False).update(track_stock=True)
+            if n:
+                added = dict(added or {}, stock_items=n)
+        except Exception:
+            log.exception('stock items at the first Inventory activation')
     if need:
         added = dict(added or {}, **{'with': [BY_KEY[d][2] for d in need]})
     return added

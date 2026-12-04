@@ -876,7 +876,9 @@ class  LoanApplication(models.Model):
         if old is not None:
             self._v1623_terms_changed(old, kwargs)   # v1.62.3 (item 107)
         if self.amount_requested and self.repayment_period and not self.emi_amount:
-            self.emi_amount = round(self.amount_requested / self.repayment_period, 2)
+            # v1.106.13 (QA 4/16) half up, as the reschedule (round() is half-even: 1,000.05 over 2 months gave 500.02)
+            from decimal import Decimal as _D
+            self.emi_amount = (_D(str(self.amount_requested)) / self.repayment_period).quantize(_D('0.01'), rounding='ROUND_HALF_UP')
         if self.remaining_balance is None:
             self.remaining_balance = self.amount_requested
         super().save(*args, **kwargs)
@@ -985,7 +987,7 @@ class  LoanApplication(models.Model):
             ).first()
 
         if not workflow:
-            workflow = LoanApprovalWorkflow(loan_type=self.loan_type, approval_type=__import__('ZeoAdmin.approval_defaults', fromlist=['x']).fallback_kind())   # v1.88.0 (#203) no chain: approved as made in a company with no approval by default (else the reporting manager); v1.73.19 (item 5): no set-up – the step made at the start (reporting manager) decides; a 'No approval' set-up was saved here, so every later request of the type was approved by itself
+            workflow = LoanApprovalWorkflow(loan_type=self.loan_type, approval_type=__import__('ZeoAdmin.approval_defaults', fromlist=['x']).fallback_kind('Loans'))   # v1.88.0 (#203) no chain: approved as made in a company with no approval by default (else the reporting manager); v1.73.19 (item 5): no set-up – the step made at the start (reporting manager) decides; a 'No approval' set-up was saved here, so every later request of the type was approved by itself
         approval_type = workflow.approval_type
         if self.loan_type.use_common_workflow:   # v1.7.0: the common workflow's levels decide
             approval_type = "multi_approval"

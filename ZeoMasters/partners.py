@@ -308,6 +308,8 @@ def _ext_saved(ext, o, created):
             if att not in old and not created:
                 continue
             v = _to_partner_value(new, tmap)
+            if pf == 'kind' and v != 'company' and p.pk and P.objects.filter(parent_id=p.pk).exists():
+                continue   # v1.106.13 (QA 2/16) a partner with contacts stays a company (its contacts were left under an individual)
             if pf in ('payment_term', 'price_book', 'portal_user'):
                 setattr(p, pf + '_id', v)
             else:

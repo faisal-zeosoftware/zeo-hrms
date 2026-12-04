@@ -689,11 +689,13 @@ class EmpViewSet(viewsets.ModelViewSet):
             logger.exception('leave balance filter')
         try:   # v1.67.24 (L-BUG-14): a zero balance of a leave type that is not in the employee's leave policy is no tile in
             # self service (the zero rows every new employee gets for every type); a type with days left or used stays
-            from LeavePolicy.engine import policy_for as _pf
+            from LeavePolicy.engine import policy_for as _pf, emp_lines as _el
             _pol = _pf(user)
             if _pol is not None:
                 _g = (user.emp_gender or '').upper()[:1]
-                _in = {ln.leave_type_id for ln in _pol.lines.all() if getattr(ln, 'gender', 'B') in ('B', '', None) or ln.gender == _g}
+                # v1.106.13 (QA 14 ESS): the lines as they apply to the employee's branch – a branch added after the policy has
+                # its own copies of Annual, Sick … and they were "outside the policy": hidden, never offered in My leave
+                _in = {ln.leave_type_id for ln in _el(user, _pol) if getattr(ln, 'gender', 'B') in ('B', '', None) or ln.gender == _g}
                 leave_balance = leave_balance.exclude(~_Q(leave_type_id__in=_in) & (_Q(balance=0) | _Q(balance__isnull=True)))
         except Exception:   # noqa: BLE001
             logger.exception('leave balance – types outside the policy')
@@ -706,11 +708,11 @@ class EmpViewSet(viewsets.ModelViewSet):
         # every type that has a balance. The screens offered only types with a balance, so those could never be requested.
         applicable = set(b.leave_type_id for b in leave_balance)
         try:
-            from LeavePolicy.engine import policy_for
+            from LeavePolicy.engine import policy_for, emp_lines
             pol = policy_for(user)
             if pol is not None:
                 g = (user.emp_gender or '').upper()[:1]
-                for line in pol.lines.all():
+                for line in emp_lines(user, pol):   # v1.106.13 (QA 14 ESS): the employee's branch copies (see above)
                     if getattr(line, 'gender', 'B') in ('B', '', None) or line.gender == g:
                         applicable.add(line.leave_type_id)
             else:
@@ -1225,7 +1227,8 @@ class ReportViewset(BranchReportMixin, viewsets.ModelViewSet):  # v1.22.0 branch
             if not fields_to_include:
                 fields_to_include = list(self.get_available_fields().keys())
 
-            employees = limit_by_branch(request, self.filter_queryset(self.get_queryset()), branch_path='emp_branch_id')  # v1.22.0 branch rights; v1.56.1 + the row rules (a self-service login exported every employee of its branch)
+            # v1.106.13 (QA 2/16) the employees (this viewset's own queryset is the saved reports: "Use a QuerySet for emp_master", 500)
+            employees = limit_by_branch(request, emp_master.objects.all(), branch_path='emp_branch_id')  # v1.22.0 branch rights; v1.56.1 + the row rules (a self-service login exported every employee of its branch)
 
             report_data = self.generate_report_data(fields_to_include, employees)
             file_path = report_file(file_name, 'Report')  # Use 'file_name' provided by the user
@@ -2488,8 +2491,11 @@ class Doc_ReportViewset(BranchReportMixin, viewsets.ModelViewSet):  # v1.22.0 br
         end_date = request.data.get('end_date')
 
         # Replace slashes with hyphens
-        start_date = start_date.replace('/', '-')
-        end_date = end_date.replace('/', '-')
+        # v1.106.13 (QA 2/16) without a date the report answered 500 (None.replace)
+        if not start_date or not end_date:
+            return JsonResponse({'status': 'error', 'message': 'Choose the start and end dates.'}, status=400)
+        start_date = str(start_date).replace('/', '-')
+        end_date = str(end_date).replace('/', '-')
 
         # Parse and validate the date range
         try:
@@ -2966,7 +2972,7 @@ class RequestTypeViewset(viewsets.ModelViewSet):
         # sent – by nobody. It starts with the reporting manager; HR chooses "No approval" on the workflow when that is wanted.
         workflow = ApprovalWorkflow.objects.create(
             request_type=request_type,
-            approval_type=__import__('ZeoAdmin.approval_defaults', fromlist=['x']).new_kind()   # v1.88.0 (#203) "No approval" in a company with no approval by default
+            approval_type=__import__('ZeoAdmin.approval_defaults', fromlist=['x']).new_kind('General requests')   # v1.88.0 (#203) "No approval" in a company with no approval by default
         )
 
         workflow.branch.set(request_type.branch.all())
@@ -3544,8 +3550,11 @@ class GeneralReportViewset(BranchReportMixin, viewsets.ModelViewSet):  # v1.22.0
         end_date = request.data.get('end_date')
 
         # Replace slashes with hyphens
-        start_date = start_date.replace('/', '-')
-        end_date = end_date.replace('/', '-')
+        # v1.106.13 (QA 2/16) without a date the report answered 500 (None.replace)
+        if not start_date or not end_date:
+            return JsonResponse({'status': 'error', 'message': 'Choose the start and end dates.'}, status=400)
+        start_date = str(start_date).replace('/', '-')
+        end_date = str(end_date).replace('/', '-')
 
         # Parse and validate the date range
         try:
@@ -3966,7 +3975,7 @@ class DocRequestTypeViewset(viewsets.ModelViewSet):
         # v1.73.1 (ESS test B9) as for general request types: the reporting manager approves until HR sets up the workflow
         workflow =  DocumentApprovalWorkflow.objects.create(
             request_type=request_type,
-            approval_type=__import__('ZeoAdmin.approval_defaults', fromlist=['x']).new_kind()   # v1.88.0 (#203) "No approval" in a company with no approval by default
+            approval_type=__import__('ZeoAdmin.approval_defaults', fromlist=['x']).new_kind('Document requests')   # v1.88.0 (#203) "No approval" in a company with no approval by default
         )
 
         workflow.branch.set(request_type.branch.all())

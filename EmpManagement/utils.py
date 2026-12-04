@@ -279,9 +279,9 @@ def send_notification_email(
             logger.warning(f"E-mail template language skipped: {e}")
 
     _fill_context(context, employee, message)   # v1.73.19 (item 7): the placeholders the template screens offer
-    template = Template(body_text)
+    from zeo import mailtemplate as _mt   # v1.106.13 (security test) the restricted engine: no password hash / debug in e-mails
     try:   # v1.73.19 (item 7): placeholders in the subject were sent as typed ("{{ doc_number }}")
-        subject = Template(subject).render(Context({**context, 'recipient_name': _person_name(user, employee)})).replace('\n', ' ').strip()
+        subject = _mt.render(subject, {**context, 'recipient_name': _person_name(user, employee)}).replace('\n', ' ').strip()
     except Exception:   # noqa: BLE001
         pass
 
@@ -291,7 +291,7 @@ def send_notification_email(
         'recipient_name': recipient_name
     })
 
-    html_message = template.render(Context(context))
+    html_message = _mt.render(body_text, context)
     plain_message = strip_tags(html_message)
 
     try:
@@ -447,7 +447,7 @@ def calculate_progressive_gratuity(years_of_service, daily_wage, termination_typ
                 kind = 'termination' if termination_type in ['termination', 'retirement', 'death_or_disablement'] else 'resignation'
                 g = _cp.gratuity_breakdown(remaining_years, Decimal(daily_wage or 0) * Decimal('30'), kind, branch_id,
                                            daily=(daily_wage if _cp.uae_version_daily(branch_id) else None))
-                return Decimal(str(g['days'])).quantize(Decimal('0.01')), Decimal(str(g['amount'])).quantize(Decimal('0.01'))
+                return Decimal(str(g['days'])).quantize(Decimal('0.01'), rounding='ROUND_HALF_UP'), Decimal(str(g['amount'])).quantize(Decimal('0.01'), rounding='ROUND_HALF_UP')
         except ImportError:
             pass
         # No gratuity table set up for the company: fall back to UAE Labour Law (Federal Decree-Law
@@ -488,8 +488,8 @@ def calculate_progressive_gratuity(years_of_service, daily_wage, termination_typ
     gratuity_amount = total_gratuity_days * daily_wage
 
     return (
-        total_gratuity_days.quantize(Decimal('0.01')),
-        gratuity_amount.quantize(Decimal('0.01'))
+        total_gratuity_days.quantize(Decimal('0.01'), rounding='ROUND_HALF_UP'),
+        gratuity_amount.quantize(Decimal('0.01'), rounding='ROUND_HALF_UP')
     )
 def get_final_salary(employee, last_working_date):
     from PayrollManagement.models import Payslip
@@ -535,6 +535,11 @@ def _calculate_settlement(eos, opts=None):
         # -------------------------------
         # SERVICE CALCULATION
         # -------------------------------
+        # v1.106.13 (QA 4/16) a joining date moved after the last working day (the resignation was checked when it was made) gave -27
+        # service days and a database error instead of a message
+        if start_date and end_date and end_date < start_date:
+            from django.core.exceptions import ValidationError as _VE
+            raise _VE(f'The last working day {end_date:%d/%m/%Y} is before the joining date {start_date:%d/%m/%Y} – correct the resignation or the joining date.')
         # v1.15.1: service counts the joining and the last day; days of unpaid leave are not service
         # (UAE Decree-Law 33/2021 Art. 51) – they were never taken off before
         total_days = (end_date - start_date).days + 1
@@ -666,7 +671,7 @@ def _calculate_settlement(eos, opts=None):
         served = (end_date - resignation.resigned_on).days + 1 if resignation.resigned_on else 0   # v1.106.9 the notice day counts
         unserved = max(int(eos.notice_period_days or 0) - max(served, 0), 0)
         if unserved:
-            eos.notice_pay = (notice_daily * Decimal(unserved)).quantize(Decimal('0.01'))
+            eos.notice_pay = (notice_daily * Decimal(unserved)).quantize(Decimal('0.01'), rounding='ROUND_HALF_UP')
         else:
             eos.notice_pay = Decimal('0.00')
 

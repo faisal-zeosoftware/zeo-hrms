@@ -5,6 +5,9 @@
 * an app whose licence ended (or is not in the plan) is read-only in the company;
 * v1.26.0: a company in an extra own database whose trial / subscription ended is read-only.
 Companies that are not linked to a cloud account are not touched.
+v1.106.13 (QA 16/16 licensing): every app is checked (Inventory, Accounting, Sales, Purchase, Manufacturing, POS, Garage, Job Costing and
+Documents were missing – one list with the Enterprise check); an app that is not in the plan cannot be opened (reading refused too),
+an app whose licence ended stays readable (view, export, print); the checks fail closed – if they cannot run, the request is refused.
 """
 import json
 import logging
@@ -18,8 +21,7 @@ OPEN = ('/users/', '/core/', '/cloud/', '/language/', '/admin', '/static', '/med
         '/recruitment/api/careers/')   # v1.57.0 public careers page: a visitor signed in to another company is not refused
 SAFE = ('GET', 'HEAD', 'OPTIONS')
 READONLY_OK = re.compile(r'notif|/language/api/me|assistant|/export|/report|/views/api', re.I)
-APP_PREFIX = [('/payroll-plus/', 'payroll'), ('/accounting/', 'payroll'), ('/payroll/', 'payroll'), ('/zeo-projects/', 'projects'), ('/zeo-crm/', 'crm'),
-              ('/zeo-property/', 'property'), ('/zeo-maintenance/', 'maintenance'), ('/zeo-assets/', 'assets'), ('/zeo-hse/', 'hse')]
+from ZeoLicence.middleware import app_of   # noqa: E402  v1.106.13 one list of app URLs (APP_PREFIX)
 
 
 def _json(data, status):
@@ -41,7 +43,13 @@ class CloudMiddleware:
 
     def __call__(self, request):
         from .services import cloud_on
-        if not cloud_on() or request.method == 'OPTIONS' or request.path.startswith(OPEN):
+        try:
+            on = cloud_on()
+        except Exception:
+            log.exception('cloud check: cloud_on')
+            return _json({'detail': 'The subscription could not be checked. Please try again in a minute.', 'cloud': 'error'}, 503)
+        dms = request.path.startswith('/zeo-apps/dms/')   # v1.106.13 Documents is a licensed app under the open /zeo-apps/
+        if not on or request.method == 'OPTIONS' or (request.path.startswith(OPEN) and not dms):
             return self.get_response(request)
         schema = getattr(connection, 'schema_name', 'public')
         if not schema or schema == 'public':
@@ -50,7 +58,8 @@ class CloudMiddleware:
             blocked = self.check(request, schema)
         except Exception:
             log.exception('cloud check')
-            blocked = None
+            # v1.106.13 fail closed: who may use the company and the subscription could not be checked
+            blocked = _json({'detail': 'The subscription could not be checked. Please try again in a minute.', 'cloud': 'error'}, 503)
         return blocked or self.get_response(request)
 
     def check(self, request, schema):
@@ -81,13 +90,12 @@ class CloudMiddleware:
             dst = db_status_of_key(link.db_alias)
             if dst and dst.get('read_only'):
                 return _json({'detail': tr('Read-only: the trial or subscription of the database {0} ended. You can view, export and print; adding or changing records is off until it is paid.', dst.get('label', '')), 'cloud': 'readonly'}, 423)
-        if unsafe:
-            app = next((a for p, a in APP_PREFIX if request.path.startswith(p)), None)
-            if app:
-                s = app_licence_state(acc, app)
-                if s in ('none', 'expired'):
-                    from .services import APP_TITLES
-                    msg = tr('{0} is read-only: its licence ended.', APP_TITLES.get(app, app)) if s == 'expired' else \
-                        tr('{0} is not in your plan.', APP_TITLES.get(app, app))
-                    return _json({'detail': msg, 'cloud': 'app'}, 423)
+        app = app_of(request.path)
+        if app:
+            s = app_licence_state(acc, app)
+            from .services import APP_TITLES
+            if s == 'none':   # v1.106.13 not in the plan: cannot be opened (reading refused too)
+                return _json({'detail': tr('{0} is not in your plan.', APP_TITLES.get(app, app)), 'cloud': 'app'}, 423)
+            if s == 'expired' and unsafe:   # licence ended: read-only, the company keeps access to its data
+                return _json({'detail': tr('{0} is read-only: its licence ended.', APP_TITLES.get(app, app)), 'cloud': 'app'}, 423)
         return None

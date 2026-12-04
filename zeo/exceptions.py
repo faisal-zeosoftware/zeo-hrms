@@ -6,6 +6,11 @@ from rest_framework.exceptions import ValidationError as DRFValidationError
 from rest_framework.response import Response
 from rest_framework import status
 
+def _re_view_method(msg):
+    import re
+    return bool(re.match(r"^\w+\.(get|post|put|patch|delete)\(\) got an unexpected keyword argument", msg))
+
+
 def custom_exception_handler(exc, context):
     """
     Converts Django ValidationError to DRF ValidationError (JSON instead of HTML).
@@ -18,6 +23,27 @@ def custom_exception_handler(exc, context):
         set_rollback()
         req = (context or {}).get('request')
         return Response(answer(exc.info, getattr(req, 'user', None)), status=status.HTTP_409_CONFLICT)
+
+    # v1.106.13 (security test): a filter of the address with a value of the wrong type (?employee=abc, ?branch=') answered
+    # 500 "Server error" on some 80 lists – a 400 that says so (the ORM never put the value into SQL: no injection, a crash)
+    if isinstance(exc, TypeError) and 'got an unexpected keyword argument' in str(exc) and _re_view_method(str(exc)):
+        # v1.106.13: GET on the address of one record whose page only takes POST (…/<id>/ with a list-only get) – 405, not 500
+        return Response({'detail': 'This address does not answer this kind of request.', 'code': 'method_not_allowed'},
+                        status=status.HTTP_405_METHOD_NOT_ALLOWED)
+    if isinstance(exc, (ValueError, TypeError)) and not isinstance(exc, DjangoValidationError):
+        import re as _re
+        _m = str(exc)
+        if _re.search(r"invalid literal for int\(\)|could not convert string to float|expected a number but got|is not a valid UUID|"
+                      r"invalid isoformat|does not match format|Invalid isoformat|must be a real number|Field '\w+' expected", _m):
+            from rest_framework.views import set_rollback
+            set_rollback()
+            try:
+                from Translations.i18n import tr as _t
+            except Exception:   # noqa: BLE001
+                def _t(x, *a):
+                    return x
+            return Response({'detail': _t('A value in the address or the form is not valid. Check the filters and try again.'), 'code': 'bad_value'},
+                            status=status.HTTP_400_BAD_REQUEST)
 
     # If it's a Django ValidationError, convert it
     if isinstance(exc, DjangoValidationError):

@@ -227,7 +227,7 @@ def ensure(user=None):
     try:
         from CountryPack import services as CP
         CP.clear_cache(connection.schema_name)
-        res = CP.apply_defaults(user, schema_name=connection.schema_name)
+        res = CP.apply_defaults(user, schema_name=connection.schema_name, basic=True)   # v1.106.13 the basic leave types
         added += [f"{a['kind']}: {a['name']}" for a in res.get('added', [])]
     except Exception:   # noqa: BLE001 – the administrator can load them in Settings › Country settings
         log.exception('country defaults when HR is activated')

@@ -37,6 +37,9 @@ class Command(BaseCommand):
         p.add_argument('--admin-username', required=True)
         p.add_argument('--admin-email', required=True)
         p.add_argument('--admin-password', help='Better: leave out and type it, or set ZEO_ADMIN_PASSWORD')
+        # v1.106.13 (security test): a NEW administrator of a second company is that company's administrator only
+        p.add_argument('--system-admin', action='store_true', dest='system_admin',
+                       help='Make a new administrator a system administrator (every company on the server). Only the first one is by default.')
         p.add_argument('--branch', help='First branch name (e.g. "Head office")')
         p.add_argument('--branch-code', default='HO')
         p.add_argument('--probation-days', type=int, default=180)
@@ -58,6 +61,16 @@ class Command(BaseCommand):
     def handle(self, *args, **o):
         from Core.models import cntry_mstr, crncy_mstr
         from UserManagement.models import CustomUser, Domain, company
+
+        # v1.106.13 (H5) an industry code that is not one of the list ("general") was saved: Payroll then stopped with "Choose the
+        # industry for Payroll" and the company had no payroll. The code is checked first ("general" / "other" mean OTH).
+        if o.get('industry'):
+            codes = {c for c, _l in company.INDUSTRY_CHOICES}
+            ind = str(o['industry']).strip().upper()
+            ind = {'GENERAL': 'OTH', 'OTHER': 'OTH'}.get(ind, ind)
+            if ind not in codes:
+                raise CommandError(f'Unknown industry "{o["industry"]}" – use one of: {", ".join(sorted(codes))}.')
+            o['industry'] = ind
 
         # 1. master data
         call_command('load_master_data', stdout=self.stdout)
@@ -91,8 +104,18 @@ class Command(BaseCommand):
                     raise CommandError('The passwords do not match.')
             if len(pw) < 10:
                 raise CommandError('Use a password of at least 10 characters.')
-            user = CustomUser.objects.create_superuser(o['admin_username'], o['admin_email'], pw)
-            self.stdout.write(self.style.SUCCESS(f'Administrator {user.username} created.'))
+            # v1.106.13 (security test): every new administrator was made a SYSTEM administrator – added to every company on the server
+            # with all rights (create_superuser), so the administrator of a second client company could open the first client's data.
+            # Only the first administrator of the installation is a system administrator now; a later new one administers only the
+            # company made here (as on Settings › Companies). --system-admin keeps the old way.
+            if o.get('system_admin') or not CustomUser.objects.filter(is_superuser=True, is_active=True).exists():
+                user = CustomUser.objects.create_superuser(o['admin_username'], o['admin_email'], pw)
+                self.stdout.write(self.style.SUCCESS(f'Administrator {user.username} created (system administrator: every company).'))
+            else:
+                user = CustomUser.objects.create_user(o['admin_username'], pw, email=o['admin_email'])
+                self._company_admin = user
+                self.stdout.write(self.style.SUCCESS(f'Administrator {user.username} created – administrator of this company only '
+                                                     f'(--system-admin for every company).'))
         else:
             self.stdout.write(f'Administrator {user.username} exists.')
 
@@ -138,6 +161,11 @@ class Command(BaseCommand):
             self.stdout.write(f'Company "{t.name}" exists – schema "{t.schema_name}".')
         if not user.tenants.filter(pk=t.pk).exists():
             user.tenants.add(t)
+        if getattr(self, '_company_admin', None) is user:   # v1.106.13 administrator of this company only
+            from ZeoCloud.models import CompanyAdmin
+            from ZeoCloud import companyadmin as _ca
+            CompanyAdmin.objects.update_or_create(user=user, company=t, defaults={'admin': True})
+            _ca.forget()
         # company-admin rights row (the menus and every screen read it; without it the administrator sees no pages)
         from tenant_users.permissions.models import UserTenantPermissions
         with schema_context(t.schema_name):
@@ -170,9 +198,12 @@ class Command(BaseCommand):
             if not o.get('no_country_defaults'):
                 try:
                     from CountryPack.services import apply_defaults
-                    r = apply_defaults(user, schema_name=t.schema_name)
-                    self.stdout.write(self.style.SUCCESS(
-                        f'Country defaults ({r["pack"]}): ' + (', '.join(f'{a["kind"]} {a["name"]}' for a in r['added']) or 'nothing to add') + '.'))
+                    r = apply_defaults(user, schema_name=t.schema_name, basic=True)   # v1.106.13 the basic leave types
+                    if self._hr(o) or not is_new:
+                        self.stdout.write(self.style.SUCCESS(
+                            f'Country defaults ({r["pack"]}): ' + (', '.join(f'{a["kind"]} {a["name"]}' for a in r['added']) or 'nothing to add') + '.'))
+                    else:   # v1.106.13 the HR defaults are taken out again below (HR is not one of the apps) – do not list them
+                        self.stdout.write(self.style.SUCCESS(f'Country defaults ({r["pack"]}): the HR ones are loaded when HR is activated.'))
                 except ImportError:
                     pass
             if o.get('uae_leave'):
@@ -185,7 +216,8 @@ class Command(BaseCommand):
             try:   # v1.56.1: the standard approval chains (reporting manager) – without them every request of a new company was refused
                 from ZeoAdmin.approval_defaults import ensure as _chains
                 added = _chains(user=user)
-                self.stdout.write(self.style.SUCCESS('Approval chains (reporting manager): ' + ('; '.join(added) or 'already there') + '.'))
+                if self._hr(o) or not is_new:
+                    self.stdout.write(self.style.SUCCESS('Approval chains (reporting manager): ' + ('; '.join(added) or 'already there') + '.'))
             except Exception as e:   # noqa: BLE001
                 self.stdout.write(f'Approval chains not set up: {e}')
         if o.get('expense_defaults'):
@@ -252,9 +284,15 @@ class Command(BaseCommand):
                       user=user.username, stdout=self.stdout)
             except Exception as e:   # noqa: BLE001
                 self.stdout.write(self.style.WARNING(f'Demo data not made ({e}); run: python manage.py make_demo_data --level {o["demo"]}'))
-        self.stdout.write(self.style.SUCCESS(
-            f'Done. Log in with the e-mail "{user.email}" and choose "{t.name}". Next: Settings → Branch permissions, '
-            f'Organisation → Settings, Employees → Setup.'))
+        nxt = ('Settings → Branch permissions, Organisation → Settings, Employees → Setup.' if self._hr(o) else
+               'Get started on the home page – a few set-up steps for each app; Settings → Features to switch on more.')   # v1.106.13
+        self.stdout.write(self.style.SUCCESS(f'Done. Log in with the e-mail "{user.email}" and choose "{t.name}". Next: {nxt}'))
+
+    @staticmethod
+    def _hr(o):
+        """v1.106.13 HR is one of the company's apps (named, needed by Payroll / People, or no apps named = HR and Projects)"""
+        chosen = [k.strip().lower() for k in (o.get('apps') or '').split(',') if k.strip()]
+        return not chosen or any(k in chosen for k in ('hrms', 'payroll', 'people'))
 
     def copy_template(self, t):
         """v1.106.9 the new company as a copy of the ready template; False (the migrations make it) when there is none"""

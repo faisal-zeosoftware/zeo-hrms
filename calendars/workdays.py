@@ -208,8 +208,13 @@ class Plan:
     def __init__(self, a, b, emp_ids=None, book=None, rules=None, holidays=None):
         self.a, self.b = _d(a), _d(b)
         self.book = book if book is not None else _book(self.a, self.b, emp_ids)
-        self.rules = rules or WeekendRules()
-        self.hol = holidays or HolidayRules()
+        # v1.106.13 the weekend and holiday assignments read once per request (a Plan is made for every row of the leave requests
+        # list: 473 of its 1,116 queries for 63 requests)
+        from zeo import reqcache
+        self.rules = rules or reqcache.get('workdays', 'weekend', WeekendRules,
+                                           models=('calendars.assign_weekend', 'calendars.weekend_calendar', 'ZeoApps.CompanyOption'))
+        self.hol = holidays or reqcache.get('workdays', 'holiday', HolidayRules,
+                                            models=('calendars.assign_holiday', 'calendars.holiday_calendar', 'calendars.holiday'))
         self._wk = {}
 
     def weekend(self, emp, d):

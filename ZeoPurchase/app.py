@@ -5,7 +5,7 @@ from decimal import Decimal
 
 from django.db.models import F, Q
 
-from zeo.appkit.engine import Act, App, AppError, Reg, d, in_branches, line_map, today
+from zeo.appkit.engine import Act, App, AppError, Reg, d, in_branches, line_map, store_staff, today
 
 from . import services as S
 from .models import ROLES, Bill, Order, OrderLine, PurchaseEvent, PurchaseFile, PurchaseSequence, PurchaseSettings, Quote, Receipt, Request, Return, Rfq, SupplierPrice
@@ -170,7 +170,13 @@ def a_req_reject(o, request, f):
 
 
 def a_req_order(o, request, f):
-    made = run(lambda: S.order_from_request(o, request.user))
+    sup = None
+    if f.has('supplier') and f.s('supplier'):   # v1.106.13 (H2) the supplier of the items without a supplier price or a preferred supplier
+        from ZeoMasters.models import Partner
+        sup = Partner.objects.filter(pk=f.i('supplier')).first()
+        if sup is None:
+            raise AppError('Choose the supplier.', 'supplier')
+    made = run(lambda: S.order_from_request(o, request.user, supplier=sup))
     return {'message': 'Purchase order(s) made: ' + ', '.join(f'{x.supplier} ({x.total:,.2f})' for x in made) + ' – submit them for approval.',
             'open': f'r/order/{made[0].pk}' if len(made) == 1 else None}
 
@@ -487,6 +493,8 @@ def line_check(o, request, old):
         raise AppError('Enter the quantity.', 'qty')
     if old is not None and (old.qty != o.qty or old.product_id != o.product_id) and old.price == o.price:
         o.price = 0
+    if o.tax_code and not S.tax_known(o.tax_code):
+        raise AppError(f'VAT code "{o.tax_code}" does not exist – choose one of Accounting › Tax codes.', 'tax_code')
     S.price_line(o)
 
 
@@ -537,7 +545,8 @@ R(Reg('request', Request, 'Purchase request', 'Purchase requests', 'Purchase', c
                Act('approve', 'Approve', a_req_approve, lambda o, r: o.status in ('draft', 'submitted') and app.any(r, *BUY), style='primary'),
                Act('reject', 'Reject', a_req_reject, lambda o, r: o.status == 'submitted' and app.any(r, *BUY), style='danger', fields=(('note', 'Why', 'text', True),)),
                Act('order', 'Make purchase orders', a_req_order, lambda o, r: o.status == 'approved' and app.any(r, *BUY), style='primary',
-                   confirm='One purchase order per supplier: the cheapest supplier price of each item, or the preferred supplier of the item.'),
+                   confirm='One purchase order per supplier: the cheapest supplier price of each item, or the preferred supplier of the item.',
+                   fields=(('supplier', 'Supplier of the items without a supplier price or preferred supplier', 'opt:doc-parties', False),)),
                Act('rfq', 'Ask suppliers for quotes', a_req_rfq, lambda o, r: o.status == 'approved' and app.any(r, *BUY)),
                Act('reorder', 'New request from the reorder list', a_reorder, lambda o, r: app.any(r, *BUY) and S.inventory_on())],
       help='What a department needs: approved by the buyer, then ordered from the best supplier or sent for quotes. The reorder list of Inventory makes one too.'))
@@ -569,7 +578,7 @@ R(Reg('order', Order, 'Purchase order', 'Purchase orders', 'Purchase',
                Act('reject', 'Send back', a_reject, lambda o, r: o.status in ('approval', 'approved') and not o.receipts.exists() and app.any(r, *MGR), style='danger',
                    fields=(('note', 'Why', 'text', True),)),
                Act('send', 'Mark as sent', a_send, lambda o, r: o.status == 'approved' and app.any(r, *BUY)),
-               Act('receive', 'Receive', a_receive, lambda o, r: o.status in ('approved', 'sent', 'part_received') and app.any(r, *AP), style='primary',
+               Act('receive', 'Receive', a_receive, lambda o, r: o.status in ('approved', 'sent', 'part_received') and (app.any(r, *AP) or store_staff(r)), style='primary',
                    fields=(('date', 'Receipt date (empty: today)', 'date', False), ('delivery_note', "Supplier's delivery note", 'text', False),
                            ('qtys', 'Lines to receive', 'json', False)), tables={'qtys': (RECEIVE_COLS, receive_rows)}),
                Act('bill', 'Enter the bill', a_bill, lambda o, r: o.status in OPEN_PO and app.any(r, *AP),

@@ -68,6 +68,7 @@ urlpatterns = [
     path('zeo-hr/', include('ZeoHR.urls')),                       # v1.48.0 HR operations
     path('insights/', include('ZeoInsights.urls')),               # v1.53.0 report builder and dashboard builder
     path('zeo-connect/', include('ZeoConnect.urls')),   # v1.102.0 Settings › Integrations
+    path('health/', __import__('zeo.alerts', fromlist=['health_view']).health_view),   # v1.106.12 fix (QA 15): for uptime monitors / load balancers (no login, no details)
     path('zeo-admin/', include('ZeoAdmin.urls')),                 # v1.52.0 administration: scheduled reports, API keys, webhooks, imports, out of office, health
     path('zeo-ai/', include('ZeoAI.urls')),                       # v1.37.0 AI assistants
     path('accounting/', include('ZeoAccounting.urls')),          # v1.35.0 accounting integration

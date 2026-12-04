@@ -267,7 +267,13 @@ def _chain_made(sender, instance, **kw):
         return
     try:
         if saved() is not None and not on('approvals'):
-            instance.approval_type = 'no_approval'
+            # v1.106.13 (QA 14 ESS): not when the user chose "Reporting manager" for this request kind (setup guide › Approvals) – a
+            # document or asset type added later got "No approval" and its requests were approved by nobody
+            from ZeoAdmin.approval_defaults import CHOICES, chosen_kind
+            lbl = instance._meta.label
+            kind = next((chosen_kind(l) for l, w, _ in CHOICES if w == lbl), None)
+            if kind != 'reporting_manager':
+                instance.approval_type = 'no_approval'
     except Exception:   # noqa: BLE001
         pass
 

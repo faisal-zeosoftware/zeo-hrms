@@ -402,22 +402,24 @@ def a_rq_send(o, request, f):
     st = o.store
     if not st.warehouse_id:
         raise AppError(f'{st} has no warehouse.')
-    if not o.lines:
-        raise AppError('Add the items to request first.', 'lines')
+    if not [x for x in (o.lines or []) if x.get('product') and x.get('qty')]:
+        raise AppError('Add the items and quantities first.', 'lines')
     try:
-        from django.db import transaction as _tx
-        from django.utils import timezone as _tz
+        from django.db import transaction
+        from django.utils import timezone
         from ZeoInventory.models import Requisition, RequisitionLine
-        # v1.106.10 fix (field check): every "Send to Inventory" failed – the requisition's date and "for" were left empty
-        # ("null value in column date"); a failing line also left a half-made requisition behind (now one transaction)
-        with _tx.atomic():
-            rq = Requisition.objects.create(number=f'{o.number}'[:20], date=_tz.localdate(), warehouse_id=st.warehouse_id,
-                                            charge_to=f'POS replenishment {st}'[:120], requested_by=request.user,
+        from ZeoInventory.app import app as inv_app
+        with transaction.atomic():   # v1.106.11 (field check): the requisition was made without its date and "for" – it always failed
+            rq = Requisition.objects.create(number=inv_app.next_number('requisition', 'MR'), date=timezone.localdate(), warehouse_id=st.warehouse_id,
+                                            charge_to=f'POS replenishment {o.number} – {st}'[:120], requested_by=request.user if request.user.is_authenticated else None,
                                             branch_id=getattr(st, 'branch_id', None) or getattr(st.warehouse, 'branch_id', None),
-                                            note=f'POS replenishment {st}')
+                                            note=f'POS replenishment {o.number} ({st})')
             for x in o.lines:
-                RequisitionLine.objects.create(requisition=rq, product_id=x['product'], qty=Decimal(str(x['qty'])), note=f'{st.code}')
+                if x.get('product') and x.get('qty'):
+                    RequisitionLine.objects.create(requisition=rq, product_id=x['product'], qty=Decimal(str(x['qty'])), note=f'{st.code}')
         o.inventory_ref = rq.number or str(rq.pk)
+    except AppError:
+        raise
     except Exception as e:   # noqa: BLE001
         raise AppError(f'Inventory did not take the request: {e}')
     o.status = 'sent'
@@ -656,7 +658,7 @@ R(Reg('group', StoreGroup, 'Store group', 'Store groups and franchises', 'Growth
       filters=('franchise',), title='name', files=False, children=(('Royalties', 'royalty', 'group'),),
       actions=[Act('royalty', 'Royalty invoice of a month', a_royalty, lambda o, r: o.franchise and app.any(r, *MGR), fields=(('month', 'A day of the month', 'date', False),)),
                Act('push', 'Push prices to the stores', a_push, lambda o, r: app.any(r, *MGR),
-                   fields=(('items', 'Items', 'opt-multi:items', True), ('price', 'New price', 'text', False), ('pct', 'or % change', 'text', False),
+                   fields=(('items', 'Items', 'opt-multi:items', True), ('price', 'New price', 'decimal', False), ('pct', 'or % change', 'decimal', False),
                            ('until', 'Until', 'date', False)))]))
 R(Reg('royalty', Royalty, 'Royalty', 'Royalties', 'Growth', cols=('number', 'group', 'month', 'net_sales', 'royalty', 'marketing', 'status', 'invoice_ref'), form=(),
       manage=MGR, view=MGR, create='none', child_of='group', search=('number',), filters=('status',), title='number', files=False))

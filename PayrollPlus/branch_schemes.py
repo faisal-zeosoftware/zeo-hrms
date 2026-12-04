@@ -242,13 +242,13 @@ def pre_dews_gratuity(employee, basic, end):
     first, after = rate('ae_dews_gratuity_days_first'), rate('ae_dews_gratuity_days_after')
     days = min(yrs, Decimal('5')) * first + max(yrs - Decimal('5'), Decimal('0')) * after
     daily = Decimal(str(basic or 0)) / rate('ae_dews_day_divisor')
-    amt = (days * daily).quantize(Decimal('0.01'))
-    out.update({'eligible': True, 'years_before': yrs.quantize(Decimal('0.0001')), 'days': days.quantize(Decimal('0.01')), 'amount': amt, 'daily': daily})
-    out['steps'] = [tr('Service before DEWS {0:%d/%m/%Y} – {1:%d/%m/%Y}: {2} years', joined, pre_end, yrs.quantize(Decimal('0.01'))),
-                    tr('{0} years × {1} days + {2} years × {3} days = {4} days', min(yrs, Decimal('5')).quantize(Decimal('0.01')), f'{first:g}',
-                       max(yrs - Decimal('5'), Decimal('0')).quantize(Decimal('0.01')), f'{after:g}', days.quantize(Decimal('0.01'))),
-                    tr('basic {0:,.2f} ÷ {1} = {2:,.2f} a day', Decimal(str(basic or 0)), f"{rate('ae_dews_day_divisor'):g}", daily.quantize(Decimal('0.01'))),
-                    tr('{0} days × {1:,.2f} = {2:,.2f}', days.quantize(Decimal('0.01')), daily.quantize(Decimal('0.01')), amt)]
+    amt = (days * daily).quantize(Decimal('0.01'), rounding='ROUND_HALF_UP')
+    out.update({'eligible': True, 'years_before': yrs.quantize(Decimal('0.0001')), 'days': days.quantize(Decimal('0.01'), rounding='ROUND_HALF_UP'), 'amount': amt, 'daily': daily})
+    out['steps'] = [tr('Service before DEWS {0:%d/%m/%Y} – {1:%d/%m/%Y}: {2} years', joined, pre_end, yrs.quantize(Decimal('0.01'), rounding='ROUND_HALF_UP')),
+                    tr('{0} years × {1} days + {2} years × {3} days = {4} days', min(yrs, Decimal('5')).quantize(Decimal('0.01'), rounding='ROUND_HALF_UP'), f'{first:g}',
+                       max(yrs - Decimal('5'), Decimal('0')).quantize(Decimal('0.01'), rounding='ROUND_HALF_UP'), f'{after:g}', days.quantize(Decimal('0.01'), rounding='ROUND_HALF_UP')),
+                    tr('basic {0:,.2f} ÷ {1} = {2:,.2f} a day', Decimal(str(basic or 0)), f"{rate('ae_dews_day_divisor'):g}", daily.quantize(Decimal('0.01'), rounding='ROUND_HALF_UP')),
+                    tr('{0} days × {1:,.2f} = {2:,.2f}', days.quantize(Decimal('0.01'), rounding='ROUND_HALF_UP'), daily.quantize(Decimal('0.01'), rounding='ROUND_HALF_UP'), amt)]
     return out
 
 
@@ -280,11 +280,11 @@ def exit_gratuity(emp, lwd, basic, salary_from, add, info, lines):
         a = max(salary_from, dews_start(emp))
         t = dews_terms(emp, base_amount(rows, 'basic'), base_amount(rows, 'gross'), lwd)
         part, days = S._salary_for(t['base'], a, lwd)
-        amt = (part * t['rate']).quantize(Decimal('0.01'))
+        amt = (part * t['rate']).quantize(Decimal('0.01'), rounding='ROUND_HALF_UP')
         if amt > 0:
             add('dews_last', tr('DEWS contribution {0:%d/%m/%Y} – {1:%d/%m/%Y} paid to the employee', a, lwd), 'earning', amt,
                 tr('{0} % of the basic wage {1:,.2f} for {2} days on the 30-day basis (setting to be confirmed: Payroll › Legal rates)',
-                   (t['rate'] * 100).quantize(Decimal('0.01')), t['base'], days), 'gratuity')
+                   (t['rate'] * 100).quantize(Decimal('0.01'), rounding='ROUND_HALF_UP'), t['base'], days), 'gratuity')
     return True
 
 

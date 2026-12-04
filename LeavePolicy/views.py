@@ -35,6 +35,16 @@ def can(request, codes):
     return c.admin or bool(c.codes & codes)
 
 
+def lt_names(qs):
+    """v1.106.13 (QA 2/16) leave types are kept per branch with the same name: "Annual Leave" was offered three times – the branch is
+    added when a name is used more than once. {id: label}"""
+    rows = list(qs.values_list('id', 'name', 'branch__branch_name'))
+    seen = {}
+    for _, n, _b in rows:
+        seen[n] = seen.get(n, 0) + 1
+    return {i: (f'{n} · {b}' if seen.get(n, 0) > 1 and b else n) for i, n, b in rows}
+
+
 from .models import LeaveCategory as _ZdLeaveCategory, BlackoutPeriod as _ZdBlackoutPeriod   # noqa: E402  v1.106.9 ZEO Developer
 
 class LeaveHR(BasePermission):
@@ -998,7 +1008,7 @@ class ConflictSettingsView(APIView):
                          'blackouts': [self._row(p) for p in BlackoutPeriod.objects.all()], 'can_edit': bool(c.admin or c.codes & WRITE),
                          'options': {'departments': [{'id': x.pk, 'name': x.dept_name} for x in D.objects.order_by('dept_name')],
                                      'branches': [{'id': x.pk, 'name': x.branch_name} for x in B.objects.order_by('branch_name')],
-                                     'leave_types': [{'id': x.pk, 'name': x.name} for x in LT.objects.order_by('name')]}})
+                                     'leave_types': [{'id': i, 'name': n} for i, n in lt_names(LT.objects.order_by('name', 'branch__branch_name')).items()]}})
 
     def put(self, request, pk=None):
         from .models import ConflictSettings

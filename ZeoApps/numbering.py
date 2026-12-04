@@ -43,12 +43,14 @@ SERIES = {
                  ('srv', 'Service report', 'SR')],   # v1.67.14 (field service)
     'crm': [('lead', 'Lead', 'LD'), ('opportunity', 'Opportunity', 'OPP'), ('quotation', 'Quotation', 'QT'),
             ('sales_order', 'Sales order', 'SO'), ('activity', 'CRM activity', 'ACT'), ('viewing', 'Viewing', 'VW'), ('offer', 'Offer', 'OFR')],
-    'property': [('lease', 'Lease', 'LSE'), ('receipt', 'Receipt', 'RCT'), ('cheque', 'Cheque', 'CHQ'), ('bill', 'Property bill', 'BIL'),
-                 ('credit', 'Credit note', 'CN'), ('refund', 'Refund', 'RFD'), ('reservation', 'Unit reservation', 'RSV'),
+    # v1.106.13 (H10) receipts PRC, credit notes PCN, purchase orders PPO: RCT, CN and PO are Accounting's and Purchase's – two documents had the
+    # same number in the books (Property RCT-00001 and Accounting RCT-00001)
+    'property': [('lease', 'Lease', 'LSE'), ('receipt', 'Receipt', 'PRC'), ('cheque', 'Cheque', 'CHQ'), ('bill', 'Property bill', 'BIL'),
+                 ('credit', 'Credit note', 'PCN'), ('refund', 'Refund', 'RFD'), ('reservation', 'Unit reservation', 'RSV'),
                  ('sale', 'Sale (SPA)', 'SPA'), ('commission', 'Commission', 'COM'), ('moveout', 'Move-out', 'MO'),
                  ('inspection', 'Unit inspection', 'INS'), ('portal_request', 'Portal request', 'REQ'), ('agreement', 'Management agreement', 'MA'),
                  ('statement', 'Owner statement', 'OS'), ('slip', 'Bank deposit slip', 'DEP'), ('settlement', 'Settlement plan', 'STL'),
-                 ('recurring', 'Recurring charge', 'RC'), ('purchase_order', 'Property purchase order', 'PO'), ('waiting', 'Waiting list', 'WL'),
+                 ('recurring', 'Recurring charge', 'RC'), ('purchase_order', 'Property purchase order', 'PPO'), ('waiting', 'Waiting list', 'WL'),
                  ('budget', 'Service charge budget', 'SCB')],
     'maintenance': [('work_order', 'Work order', 'WO'), ('inspection', 'Maintenance inspection', 'INS'), ('quote', 'Maintenance quote', 'QT'),
                     ('plan', 'Preventive plan', 'PM')],
@@ -69,10 +71,26 @@ SERIES = {
             ('audit', 'HSE audit', 'AUD'), ('nc', 'Non-conformity', 'NC'), ('review', 'Management review', 'MR'),
             ('ergo', 'Ergonomics assessment', 'ERG'), ('waste', 'Waste record', 'WST'), ('chemical', 'Chemical record', 'CHM'),
             ('claim', 'Claim', 'CLM'), ('hygiene', 'Industrial hygiene', 'IH')],
+    # v1.106.13 (QA 13) Sales, Purchase, Manufacturing, Garage, POS and Job Costing had no series in Settings › Document numbering –
+    # their numbers could not be changed there and Location numbering never reached them; their counters are kept as the series start
+    'sales': [('quote', 'Sales quotation', 'SQ'), ('order', 'Sales order', 'SO'), ('delivery', 'Sales delivery', 'DN'),
+              ('return', 'Sales return', 'SRT'), ('proforma', 'Pro-forma invoice', 'PI'), ('tax_invoice', 'Sales tax invoice', 'INV'),
+              ('tax_credit', 'Sales credit note', 'CN'), ('credit', 'Credit limit request', 'CR'), ('dunning', 'Dunning letter', 'DL'),
+              ('agreement', 'Customer price agreement', 'PA')],
+    'purchase': [('request', 'Purchase request', 'PR'), ('rfq', 'Request for quotation', 'RFQ'), ('order', 'Purchase order', 'PO'),
+                 ('return', 'Purchase return', 'PRT'), ('advance', 'Supplier advance', 'SADV'), ('agreement', 'Supplier agreement', 'SA')],
+    'manufacturing': [('order', 'Production order', 'MO'), ('bom', 'Bill of materials', 'BOM'), ('inspection', 'Quality inspection', 'QI'),
+                      ('ncr', 'Non-conformance report', 'NCR'), ('scrap', 'Production scrap', 'SCR')],
+    'garage': [('job', 'Job card', 'JC'), ('appointment', 'Garage appointment', 'AP'), ('vehicle', 'Customer vehicle', 'VH'),
+               ('advance', 'Job card advance', 'ADV')],
+    'pos': [('shift', 'POS shift', 'SH')],
+    'jobcosting': [('claim', 'Progress claim', 'PC'), ('subcontract', 'Subcontract', 'SC'), ('subcert', 'Subcontractor certificate', 'SCC'),
+                   ('sitesheet', 'Site sheet', 'SS'), ('retainer', 'Retainer', 'RET')],
 }
 KIT_LABEL = {'crm': 'ZeoCRM', 'property': 'ZeoProperty', 'maintenance': 'ZeoMaintenance', 'assets': 'ZeoAssets', 'people': 'ZeoPeople', 'inventory': 'ZeoInventory', 'accounting': 'ZeoLedger', 'sales': 'ZeoSales', 'purchase': 'ZeoPurchase', 'manufacturing': 'ZeoMfg', 'garage': 'ZeoGarage', 'pos': 'ZeoPOS', 'jobcosting': 'ZeoJobCost'}
 LABEL_KEY = {v: k for k, v in KIT_LABEL.items()}
-APP_PREFIX = {'projects': 'prj', 'crm': 'crm', 'property': 'prop', 'maintenance': 'mnt', 'assets': 'am', 'people': 'ppl', 'hse': 'hse', 'inventory': 'inv'}
+APP_PREFIX = {'projects': 'prj', 'crm': 'crm', 'property': 'prop', 'maintenance': 'mnt', 'assets': 'am', 'people': 'ppl', 'hse': 'hse', 'inventory': 'inv',
+              'sales': 'sal', 'purchase': 'pur', 'manufacturing': 'mfg', 'garage': 'gar', 'pos': 'pos', 'jobcosting': 'jc'}   # v1.106.13
 
 
 def code(app_key, kind):

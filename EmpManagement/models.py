@@ -6,6 +6,13 @@ from datetime import timedelta,timezone
 from django.core.exceptions import ValidationError
 from django.db.models.signals import post_save
 from django.dispatch import receiver
+
+
+def _emp_name(e):
+    """v1.106.13 (QA 8/16): the employee's name in an approver's notice ("… of Ali Hassan (Document No: …)")."""
+    if e is None:
+        return ''
+    return f"{getattr(e, 'emp_first_name', '') or ''} {getattr(e, 'emp_last_name', '') or ''}".strip()
 from django.db.models.signals import pre_save
 from datetime import datetime,date
 import re
@@ -1164,7 +1171,7 @@ class GeneralRequest(models.Model):
         ).first() or ApprovalWorkflow.objects.filter(request_type=self.request_type).first()
 
         if not workflow:
-            workflow = ApprovalWorkflow(request_type=self.request_type, approval_type=__import__('ZeoAdmin.approval_defaults', fromlist=['x']).fallback_kind())   # v1.88.0 (#203) no chain: approved as made in a company with no approval by default (else the reporting manager); v1.73.19 (item 5): no set-up – the step made at the start (reporting manager) decides; a 'No approval' set-up was saved here, so every later request of the type was approved by itself
+            workflow = ApprovalWorkflow(request_type=self.request_type, approval_type=__import__('ZeoAdmin.approval_defaults', fromlist=['x']).fallback_kind('General requests'))   # v1.88.0 (#203) no chain: approved as made in a company with no approval by default (else the reporting manager); v1.73.19 (item 5): no set-up – the step made at the start (reporting manager) decides; a 'No approval' set-up was saved here, so every later request of the type was approved by itself
 
         approval_type = workflow.approval_type
         if self.request_type.use_common_workflow:   # v1.7.0: later levels come from the common workflow too
@@ -1368,8 +1375,8 @@ class GeneralRequest(models.Model):
 
                 notification_type="general",
 
-                message=(f"A GeneralRequest {self.request_type} "
-                         f"(Document No: {self.document_number}) is waiting your approval."
+                message=(f"A general request {self.request_type} of {_emp_name(self.employee)} "   # v1.106.13 (QA 8/16): names the employee
+                         f"(Document No: {self.document_number}) is waiting for your approval."
                 ),
 
                 template_type="request_created",
@@ -1411,8 +1418,8 @@ class GeneralRequest(models.Model):
 
                 notification_type="general",
 
-                message=(f"A Generalrequest {self.request_type}"
-                        f"(Document No: {self.document_number}) has been fully Approved."
+                message=(f"Your general request {self.request_type} "   # v1.106.13 (QA 8/16)
+                        f"(Document No: {self.document_number}) has been fully approved."
                         ),
 
                 template_type="request_approved",
@@ -1592,7 +1599,7 @@ def create_initial_general_approval(sender, instance, created, **kwargs):   # v1
             # v1.73.1 (ESS test B9) a request type HR never gave an approval workflow went straight to "Approved" – nobody approved
             # it. It now goes to the reporting manager; only a workflow set to "No approval" approves automatically.
             if approval_type == 'no_approval' and getattr(instance.employee, 'emp_reporting_manager_id', None) \
-                    and __import__('ZeoAdmin.approval_defaults', fromlist=['x']).fallback_kind() == 'reporting_manager':   # v1.88.0 (#203)
+                    and __import__('ZeoAdmin.approval_defaults', fromlist=['x']).fallback_kind('General requests') == 'reporting_manager':   # v1.88.0 (#203)
                 approval_type = 'reporting_manager'
 
         # ---------------- NO APPROVAL ----------------
@@ -1745,8 +1752,8 @@ def create_initial_general_approval(sender, instance, created, **kwargs):   # v1
 
                     notification_type="general",
 
-                    message=(f"A  GeneralRequest {instance.request_type}"
-                             f"(Document No: {instance.document_number}) requires your Approval."
+                    message=(f"A general request {instance.request_type} of {_emp_name(instance.employee)} "   # v1.106.13 (QA 8/16): names the employee
+                             f"(Document No: {instance.document_number}) is waiting for your approval."
                         ),
                     template_type="request_created",
 
@@ -2218,7 +2225,7 @@ def create_initial_document_approval(sender, instance, created, **kwargs):   # v
         # v1.73.1 (ESS test B9) no workflow for this document type: the reporting manager approves (it was approved at once,
         # by nobody); only a workflow set to "No approval" approves automatically
         if not workflow and getattr(instance.employee, 'emp_reporting_manager_id', None) \
-                and __import__('ZeoAdmin.approval_defaults', fromlist=['x']).fallback_kind() == 'reporting_manager':   # v1.88.0 (#203)
+                and __import__('ZeoAdmin.approval_defaults', fromlist=['x']).fallback_kind('Document requests') == 'reporting_manager':   # v1.88.0 (#203)
             approval_type = 'reporting_manager'
 
         # -------------------------------------------------
@@ -2448,7 +2455,7 @@ class EmployeeResignation(models.Model):
 
         # ✅ ADD fallback (same as GeneralRequest)
         if not workflow:
-            workflow = ResignationApprovalWorkflow(approval_type=__import__('ZeoAdmin.approval_defaults', fromlist=['x']).fallback_kind())   # v1.88.0 (#203) no chain: approved as made in a company with no approval by default (else the reporting manager); v1.73.19 (item 5): no set-up – the step made at the start (reporting manager) decides; a 'No approval' set-up was saved here, so every later request of the type was approved by itself
+            workflow = ResignationApprovalWorkflow(approval_type=__import__('ZeoAdmin.approval_defaults', fromlist=['x']).fallback_kind('Resignation'))   # v1.88.0 (#203) no chain: approved as made in a company with no approval by default (else the reporting manager); v1.73.19 (item 5): no set-up – the step made at the start (reporting manager) decides; a 'No approval' set-up was saved here, so every later request of the type was approved by itself
 
         approval_type = workflow.approval_type
 

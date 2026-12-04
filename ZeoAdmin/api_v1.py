@@ -201,6 +201,8 @@ def _range(request, max_days=None):
         f = f or (t - timedelta(days=30))
         if (t - f).days > max_days or t < f:
             return None, None, f'from–to is at most {max_days} days.'
+    if f and t and t < f:   # v1.106.13 (QA 7/16) leave requests answered an empty list
+        return None, None, 'to is on or after from.'
     return f, t, None
 
 
@@ -284,6 +286,8 @@ class PunchesView(V1):
 
     def post(self, request):
         from AttendancePlus import engine as AE
+        if not isinstance(request.data, dict):   # v1.106.13 (QA 7/16) a JSON list answered 500
+            return self.bad('Send one punch as a JSON object: {"employee_code": …, "time": …, "kind": …}.')
         d = request.data or {}
         E = M('EmpManagement', 'emp_master')
         qs = E.objects.all()
@@ -305,6 +309,9 @@ class PunchesView(V1):
             ts = timezone.make_aware(ts)
         if ts > timezone.now() + timedelta(minutes=5):
             return self.bad('time is in the future.')
+        # v1.106.13 (QA 7/16) a punch of 1990 was saved and made an attendance day 36 years before the employee joined
+        if e.emp_joined_date and timezone.localtime(ts).date() < e.emp_joined_date:
+            return self.bad(f'time is before the employee joined ({e.emp_joined_date:%Y-%m-%d}).')
         kind = str(d.get('kind') or 'auto')
         if kind not in ('in', 'out', 'auto'):
             return self.bad('kind is in, out or auto.')
@@ -323,7 +330,7 @@ class PayslipsView(V1):
 
     def get(self, request):
         q = request.query_params
-        qs = M('PayrollManagement', 'Payslip').objects.select_related('payroll_run', 'employee').order_by('id')
+        qs = M('PayrollManagement', 'Payslip').objects.select_related('payroll_run', 'employee', 'currency').order_by('id')
         br = self.branches()
         if br is not None:
             qs = qs.filter(employee__emp_branch_id__in=br)
@@ -340,4 +347,6 @@ class PayslipsView(V1):
             'id': s.pk, 'employee_id': s.employee_id, 'employee_code': s.employee.emp_code if s.employee_id else '',
             'year': s.payroll_run.year if s.payroll_run_id else None, 'month': s.payroll_run.month if s.payroll_run_id else None,
             'gross': float(s.gross_salary or 0), 'additions': float(s.total_additions or 0), 'deductions': float(s.total_deductions or 0),
-            'net': float(s.net_salary or 0), 'currency': str(s.currency or ''), 'status': s.status, 'confirmed': bool(s.confirm_status)})
+            # v1.106.13 (QA 7/16) the ISO code ("AED") as every other API answer – it was the name "UAE Dirham"; the name is currency_name
+            'net': float(s.net_salary or 0), 'currency': (getattr(s.currency, 'currency_code', '') or str(s.currency or '')) if s.currency_id else '',
+            'currency_name': str(s.currency or ''), 'status': s.status, 'confirmed': bool(s.confirm_status)})

@@ -53,6 +53,14 @@ BACKOFFICE_VIEWS = {
     'SIFDataView', 'BenefitLiabilityAPIView', 'NoEssUerListView', 'TenantUserListView',
     'GroupPermTenantUserListView', 'ImmediateRejectAPIView',
 }
+# v1.106.13 (security test) the HR app(s) whose rights a back-office page needs (any right of one of them)
+BACKOFFICE_APPS = {
+    'ESSUserListView': ('EmpManagement',), 'UpdateESSUserView': ('EmpManagement',),
+    'ApplyOpeningsAPIView': ('calendars', 'LeavePolicy'), 'MonthwiseAccrualSimulationView': ('calendars', 'LeavePolicy'),
+    'LeaveResetPreviewAPIView': ('calendars', 'LeavePolicy'), 'ImmediateRejectAPIView': ('calendars', 'LeavePolicy'),
+    'EmployeeAttendanceSummaryAPIView': ('calendars', 'AttendancePlus'),
+    'SIFDataView': ('PayrollManagement', 'PayrollPlus', 'PayrollExtras'), 'BenefitLiabilityAPIView': ('PayrollManagement', 'PayrollPlus', 'PayrollExtras'),
+}
 # company-wide confidential tables with no employee / user link
 CONFIDENTIAL = {'payrollrun', 'group', 'permission', 'usertenantpermissions', 'userbranchaccess'}
 # v1.56.1 set-up and HR-only tables a login without the add right never creates itself (model-name words)
@@ -368,6 +376,28 @@ class CompanyGate(permissions.BasePermission):
         return True
 
 
+# v1.106.13 (security test): tables that hold rights – changed only with their own right, never one's own row (ZeoAccess)
+RIGHTS_MODELS = {'permissions.usertenantpermissions', 'auth.group', 'auth.permission', 'zeocloud.platformadmin', 'zeocloud.companyaccess',
+                 'zeocloud.companyadmin', 'zeogroup.grouprole', 'organisationmanager.userbranchaccess', 'orgstructure.userlocationaccess',
+                 'zeoledger.postingright', 'zeoadmin.accessgrant', 'zeoadmin.securityright', 'askzeo.agentpermission', 'zeodocs.docgrant'}
+
+
+def is_rights_model(model):
+    try:
+        return f'{model._meta.app_label.lower()}.{model._meta.model_name}' in RIGHTS_MODELS   # label_lower keeps the app's capitals
+    except Exception:
+        return False
+
+
+def _names_self(request, model, user):
+    """the request gives rights to the signed-in login itself (a user / profile field of the posted data is the login)"""
+    data = _data(request)
+    for f in set(user_fields(model)) | {'profile', 'user'}:
+        if any(str(v) == str(user.pk) for v in _values(data.get(f))):
+            return True
+    return False
+
+
 class ZeoAccess(permissions.BasePermission):
     message = 'You do not have permission to do this.'
 
@@ -414,10 +444,28 @@ class ZeoAccess(permissions.BasePermission):
         c = ctx(request)
         if c.admin:
             return True
+        if model is not None and is_rights_model(model) and request.method not in permissions.SAFE_METHODS:
+            # v1.106.13 (security test): a login without rights could PATCH its OWN rights row (it names the login, so the "own
+            # record" rule let it through) and put itself in "Company administrators" – or widen its own branches / locations /
+            # posting rights. Rights are changed only with the right to manage them, and never one's own.
+            _v = verb_for(request, view)
+            if not c.model_right(_v, model):
+                self.message = tr('Only a company administrator, or a user with the right to manage user rights, can change rights.')
+                return False
+            if _names_self(request, model, user):
+                self.message = tr('You cannot change your own rights. Ask a company administrator.')
+                return False
         if model is User and verb_for(request, view) in ('view', 'change'):
             return True  # rows / object check: own login only
         if model is None:
             if type(view).__name__ in BACKOFFICE_VIEWS and not c.backoffice:
+                self.message = tr('This page is for HR users only.')
+                return False
+            _need = BACKOFFICE_APPS.get(type(view).__name__)
+            if _need and not any(q.startswith(a + '.') for q in c.qcodes for a in _need):
+                # v1.106.13 (security test): "back office" was any login with any right – a salesperson read the self-service
+                # employees' full records (bank IBAN, date of birth, mobile), the attendance summary, and could switch logins
+                # on or off and post leave openings. These pages now need a right of their own HR app.
                 self.message = tr('This page is for HR users only.')
                 return False
             return True
@@ -485,6 +533,13 @@ class ZeoAccess(permissions.BasePermission):
     def has_object_permission(self, request, view, obj):
         if request.path.startswith(PUBLIC_PATHS):
             return True
+        if request.method not in permissions.SAFE_METHODS and is_rights_model(type(obj)) and request_schema(request):
+            # v1.106.13 (security test) one's own rights row / branch access / posting right is never changed by oneself
+            _c = ctx(request)
+            if not _c.admin and any(getattr(obj, f'{f}_id', None) == request.user.id for f in user_fields(type(obj)) + ['profile']
+                                    if hasattr(obj, f'{f}_id')):
+                self.message = tr('You cannot change your own rights. Ask a company administrator.')
+                return False
         Emp, Branch, User, Company = _models()
         user = request.user
         if isinstance(obj, Company):
@@ -777,7 +832,20 @@ def install():
             except Exception:
                 return qs.none()
 
+    orig_ir = APIView.initialize_request
+
+    def initialize_request(self, request, *args, **kwargs):
+        # v1.106.13 (QA 5/16): the Django request keeps a link to its API request, so code that only sees the Django request
+        # (the request kept for the location numbering, record tracking) can read the body the API already parsed (zeo_location)
+        drf = orig_ir(self, request, *args, **kwargs)
+        try:
+            request._zeo_drf = drf
+        except Exception:   # noqa: BLE001
+            pass
+        return drf
+
     APIView.get_permissions = get_permissions
+    APIView.initialize_request = initialize_request
     GenericAPIView.filter_queryset = filter_queryset
     try:   # v1.62.0 hidden self-service fields left out of API answers; sensitive numbers masked
         from .respfilter import install as _rf

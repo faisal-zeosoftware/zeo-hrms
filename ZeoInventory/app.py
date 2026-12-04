@@ -956,7 +956,8 @@ def jrows(journals):
 
 def rec_table(rec):
     return tbl('Inventory ↔ GL reconciliation', [('account', 'Inventory account', 'text'), ('valuation', 'Stock valuation', 'number'), ('gl', 'GL balance', 'number'),
-                                                ('unposted', 'Not yet in the GL', 'number'), ('difference', 'Difference', 'number')], rec['rows'])
+                                                ('unposted', 'Not yet in the GL', 'number'), ('difference', 'Difference', 'number')],
+               [{**r, 'gl': r.get('ledger', r['gl']), 'unposted': round(r['unposted'] + r.get('waiting', 0), 2)} for r in rec['rows']])   # v1.106.13 (B12-11)
 
 
 def op_check(o, request, old):
@@ -1804,7 +1805,8 @@ app.features = [
     _F('dropship', 'Drop shipping', 'Warehouse', 'The supplier delivers straight to the customer (no stock in between).', fields={'doc': ('supplier',)},
        in_use=_ex(StockDoc, kind='dropship')),
     _F('lots', 'Lots and serial numbers', 'Tracking', 'Batches and serial numbers with expiry, quality status, trace and recall; FEFO.', regs=('lot',),
-       fields={'line': ('lot', 'serial', 'expiry'), 'item': ('tracking', 'lot_prefix', 'min_life_days', 'shelf_life_days')},
+       # v1.106.13 (user request 3 Dec) pharma track and trace follows serial numbers and batches – it was on every item of a trading company
+       fields={'line': ('lot', 'serial', 'expiry'), 'item': ('tracking', 'lot_prefix', 'min_life_days', 'shelf_life_days', 'track_trace')},
        in_use=lambda: ItemSetting.objects.exclude(tracking='none').count() + LotRecord.objects.count()),
     _F('uom', 'Units of measure conversions', 'Items', 'Buy and sell in cartons, boxes …; the item\'s own conversions; rounding steps.', regs=('item_unit', 'unit'),
        fields={'line': ('uom',)}, in_use=lambda: ItemUnit.objects.count() + UnitSetting.objects.count()),

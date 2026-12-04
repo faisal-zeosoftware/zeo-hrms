@@ -358,7 +358,7 @@ def months_between(a, b, daily):
     if b < a:
         return ZERO
     if daily:
-        return (Decimal((b - a).days + 1) / Decimal('30.4375')).quantize(Decimal('0.01'))
+        return (Decimal((b - a).days + 1) / Decimal('30.4375')).quantize(Decimal('0.01'), rounding='ROUND_HALF_UP')
     return Decimal((b.year - a.year) * 12 + b.month - a.month + 1)
 
 

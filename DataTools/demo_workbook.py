@@ -36,7 +36,23 @@ def _eid(year, seven):
     return f'784-{year}-{seven}-{(10 - total % 10) % 10}'
 NAME = 'Desert Palm Trading LLC'
 FILE_NAME = 'ZEO_Demo_Data_Desert_Palm_Trading.xlsx'
-MONTHS = [(2026, 8), (2026, 9), (2026, 10)]
+MONTHS = [(2026, 8), (2026, 9), (2026, 10)]   # as made in November 2026; build() uses the three full months before today (v1.106.13)
+
+
+def _span():
+    import calendar
+    (y1, m1), (y2, m2) = _last_months()[0], _last_months()[-1]
+    return f'{calendar.month_name[m1]} {y1} – {calendar.month_name[m2]} {y2}'
+
+
+def _last_months(n=3, today=None):
+    """v1.106.13 (QA 13) the n full months before today's month – the workbook was fixed to August – October 2026."""
+    today = today or datetime.date.today()
+    y, m, out = today.year, today.month, []
+    for _ in range(n):
+        y, m = (y - 1, 12) if m == 1 else (y, m - 1)
+        out.append((y, m))
+    return list(reversed(out))
 BR = {'DPT-DXB': ('Dubai head office', 'Dubai', 'Office 1804, Bay Square 7, Business Bay'),
       'DPT-SHJ': ('Sharjah warehouse', 'Sharjah', 'Warehouse 12, Industrial Area 15')}
 # A new ZEO company already has the usual masters (departments Management, Finance, Human Resources, Sales, Logistics & Warehouse;
@@ -196,11 +212,14 @@ def build(template_path):
         acct = _n(c + 'acct', 16)
         bank_rows.append({'Employee code': c, 'Bank name': 'Emirates NBD', 'Account number': acct[-13:], 'IBAN': _iban('260', acct),
                           'Routing code': '302620122', 'Branch name': 'Business Bay', 'Active': 'Yes'})
-        doc_rows.append({'Employee code': c, 'Document type': 'Passport', 'Document number': 'P' + _n(c + 'pp', 7), 'Issue date': D(2021, 6, 1),
-                         'Expiry date': D(2031, 5, 31)})
+        ty = datetime.date.today().year   # v1.106.13 issue and expiry follow today (were 2021 / 2031, 2025 / 2027)
+        doc_rows.append({'Employee code': c, 'Document type': 'Passport', 'Document number': 'P' + _n(c + 'pp', 7), 'Issue date': D(ty - 5, 6, 1),
+                         'Expiry date': D(ty + 5, 5, 31)})
         doc_rows.append({'Employee code': c, 'Document type': 'Emirates ID', 'Document number': _eid(dob.year, _n(c + "eid", 7)),
-                         'Issue date': D(2025, 2, 1), 'Expiry date': D(2027, 1, 31) if c != 'DPT-012' else D(2026, 11, 30)})
-        open_rows.append({'Employee code': c, 'Leave type': 'Annual Leave', 'Days': 12 if joined < D(2025, 1, 1) else 5, 'As on date': D(2026, 7, 31),
+                         'Issue date': D(ty - 1, 2, 1), 'Expiry date': D(ty + 1, 1, 31) if c != 'DPT-012' else datetime.date.today() + datetime.timedelta(days=25)})
+        first_m = _last_months()[0]
+        open_rows.append({'Employee code': c, 'Leave type': 'Annual Leave', 'Days': 12 if joined < D(first_m[0] - 1, first_m[1], 1) else 5,
+                          'As on date': D(first_m[0], first_m[1], 1) - datetime.timedelta(days=1),
                           'Mode': 'set'})
     tsheet('Employees', emp_rows)
     tsheet('Employee salary', sal_rows)
@@ -242,7 +261,7 @@ def build(template_path):
 
     # ------------------------------------------------------------------ monthly: accrual, leave, commission, payroll, WPS
     acc, lv_req, lv_app, inputs, pay = [], [], [], [], []
-    for y, m in MONTHS:
+    for y, m in _last_months():
         mo = f'{y}-{m:02d}'
         acc.append({'@month': mo, '@date': f'{mo}-01', '@endpoint': '/leave-policy/api/accrual/', '@body': _j({'month': mo}),
                     '@note': f'Leave › Accrual of {mo} (run on the 1st)'})
@@ -285,7 +304,7 @@ def build(template_path):
     rm['A1'].font = Font(bold=True, size=14)
     rm['A2'] = ('Load it into a NEW company with HR and Payroll switched on: Settings › Data workbook › Upload → Check → Load. It makes 2 branches, '
                 '14 employees with their salaries, bank accounts and documents, logins for the 4 managers (user name = employee code), and '
-                'works August – October 2026: leave approved by the managers, a sales commission, the payroll of each branch approved by the '
+                f'works {_span()}: leave approved by the managers, a sales commission, the payroll of each branch approved by the '
                 'finance manager and the WPS file.')
     rm['A3'] = 'Every name, number and address in this file is invented. Loading it twice is safe – the second load skips what the first one made.'
     out = io.BytesIO()

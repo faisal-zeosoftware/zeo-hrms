@@ -54,12 +54,31 @@ class Base(APIView):
     zeo_access = False
     zeo_scope = False
     need = set()
+    admin_only = False   # v1.106.13 pages for HR users only (the AI log)
 
     def initial(self, request, *args, **kwargs):
+        from . import scope as _scope
+        _scope.set_ids(set())   # v1.106.13 nothing until the rights are known
         super().initial(request, *args, **kwargs)
         self.c = ctx(request)
-        if self.need and not self.can(self.need) and not self.is_manager():
-            from rest_framework.exceptions import PermissionDenied
+        from rest_framework.exceptions import PermissionDenied
+        # v1.106.13 (security test): "a manager may use the assistants for their own people" let any employee with a direct report
+        # through EVERY assistant – payroll runs and audits, candidates' CVs, salary budgets – and the lists covered the whole
+        # company (attendance patterns, people needing attention, certificates). Managers now: attendance and performance only,
+        # their direct reports only. Branch-limited HR users: the employees of their branches (the branch filter was ignored).
+        E = M('EmpManagement', 'emp_master')
+        if self.c.admin:
+            _scope.set_ids(None)
+        elif not self.need or self.can(self.need):
+            _scope.set_ids(None if self.c.branches is None else
+                           E.objects.filter(emp_branch_id__in=self.c.branches).values_list('id', flat=True))
+            if self.need and self.c.branches is None and not self.c.backoffice:
+                _scope.set_ids(set())
+        elif self.need in (ATTEND, PERF) and self.is_manager():
+            _scope.set_ids(E.objects.filter(emp_reporting_manager=request.user, is_active=True).values_list('id', flat=True))
+        else:
+            raise PermissionDenied(tr('You do not have the rights for this assistant.'))
+        if self.admin_only and not (self.c.admin or self.can(PAYROLL | ATTEND | RECRUIT | PERF | WORK)):
             raise PermissionDenied(tr('You do not have the rights for this assistant.'))
 
     def can(self, codes):
@@ -435,6 +454,8 @@ class AskView(Base):
 
 
 class LogView(Base):
+    admin_only = True   # v1.106.13 (security test): any login read who opened which candidate's CV
+
     def get(self, request):
         rows = AILog.objects.select_related('by')[:100]
         try:   # v1.62.0 talent-ops: the person's name, not the login name

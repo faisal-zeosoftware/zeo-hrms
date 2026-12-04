@@ -14,6 +14,13 @@ from  .utils import asset_schedule_escalation
 from EmpManagement.models import RequestNotification
 from django.db.models.signals import post_save
 
+
+def _emp_name(e):
+    """v1.106.13 (QA 8/16): the employee's name in an approver's notice ("… of Ali Hassan (Document No: …)")."""
+    if e is None:
+        return ''
+    return f"{getattr(e, 'emp_first_name', '') or ''} {getattr(e, 'emp_last_name', '') or ''}".strip()
+
 #branch model
 def _zt_step_user(user, employee):
     """v1.73.19 (item 5): the person who decides a level – the named approver, else branch HR → company HR → administrator."""
@@ -512,7 +519,7 @@ class AssetRequest(models.Model):
             ).first()
 
         if not workflow:
-            workflow = AssetApprovalWorkflow(asset_type=self.asset_type, approval_type=__import__('ZeoAdmin.approval_defaults', fromlist=['x']).fallback_kind())   # v1.88.0 (#203) no chain: approved as made in a company with no approval by default (else the reporting manager); v1.73.19 (item 5): no set-up – the step made at the start (reporting manager) decides; a 'No approval' set-up was saved here, so every later request of the type was approved by itself
+            workflow = AssetApprovalWorkflow(asset_type=self.asset_type, approval_type=__import__('ZeoAdmin.approval_defaults', fromlist=['x']).fallback_kind('Asset requests'))   # v1.88.0 (#203) no chain: approved as made in a company with no approval by default (else the reporting manager); v1.73.19 (item 5): no set-up – the step made at the start (reporting manager) decides; a 'No approval' set-up was saved here, so every later request of the type was approved by itself
 
         approval_type = workflow.approval_type
 
@@ -786,7 +793,7 @@ def create_initial_approval(sender, instance, created, **kwargs):
 
     if not workflow:
         workflow = AssetApprovalWorkflow(asset_type=instance.asset_type,
-                                         approval_type=__import__('ZeoAdmin.approval_defaults', fromlist=['x']).fallback_kind())
+                                         approval_type=__import__('ZeoAdmin.approval_defaults', fromlist=['x']).fallback_kind('Asset requests'))
 
     approval_type = workflow.approval_type
 
@@ -871,8 +878,8 @@ def create_initial_approval(sender, instance, created, **kwargs):
             branch=instance.employee.emp_branch_id,
             title="Asset Request Pending",
             notification_type="asset",
-            message=(f"Your AssetRequest {instance.asset_type}"
-                        f"(Document No: {instance.document_number}) requires your Approval."
+            message=(f"An asset request {instance.asset_type} of {_emp_name(instance.employee)} "   # v1.106.13 (QA 8/16): to the approver, not "Your AssetRequest"
+                        f"(Document No: {instance.document_number}) is waiting for your approval."
                     ),
             template_type="asset_created",
             context={
@@ -915,8 +922,8 @@ def create_initial_approval(sender, instance, created, **kwargs):
                 branch=instance.employee.emp_branch_id,
                 title="Asset Request Pending",
                 notification_type="asset",
-                message=(f"Your AssetRequest {instance.asset_type}"
-                        f"(Document No: {instance.document_number}) requires your Approval."
+                message=(f"An asset request {instance.asset_type} of {_emp_name(instance.employee)} "   # v1.106.13 (QA 8/16): to the approver, not "Your AssetRequest"
+                        f"(Document No: {instance.document_number}) is waiting for your approval."
                     ),
                 template_type="asset_created",
                 context={

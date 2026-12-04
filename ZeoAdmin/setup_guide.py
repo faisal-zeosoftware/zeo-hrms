@@ -988,7 +988,9 @@ def s_leave():
     missing = [c.ctgry_title for c in cats if c.pk not in covered] if not default else []
     Bal = M('calendars', 'emp_leave_balance')
     return {
-        'fills': ['Leave types per the Labour Law', 'Ready policies for 6 industries, DIFC and ADGM', 'Encashment component in payroll'],
+        # v1.106.13 (QA 13) DIFC and ADGM are UAE free zones – a Saudi, Indian or Qatari company was told about them
+        'fills': ['Leave types per the Labour Law', 'Ready policies for 6 industries, DIFC and ADGM' if is_ae() else 'Ready policies for 6 industries',
+                  'Encashment component in payroll'],
         'tables': [{'title': tr('Leave policies'), 'columns': [tr('Policy'), tr('Categories'), tr('Annual')], 'rows': rows, 'add': MS + 'leave-options/leave-policies'}],
         'fields': [field('types', 'Leave types', tr('{0} leave types', LT.objects.count()), readonly=True)],
         'actions': [{'key': 'load_leave', 'label': tr('Load the standard leave setup'), 'help': tr('Leave types and policies of the country; existing ones are kept.')}],
@@ -1226,6 +1228,13 @@ def approval_rows():
         ensure_loan_setup(cur_user())
     except Exception:   # noqa: BLE001
         pass
+    try:   # v1.106.13 (QA 14 ESS): the same for general, document and asset request types – the step said "No types yet", the
+        # chain chosen for them had nothing to apply to, and the types made later (first visit of My requests) approved by nobody
+        from SelfService.request_defaults import ensure_general_types, ensure_document_types, ensure_asset_types
+        for _mk in (ensure_general_types, ensure_document_types, ensure_asset_types):
+            _mk(cur_user())
+    except Exception:   # noqa: BLE001
+        log.exception('setup guide: standard request types')
     for label, wf_model, lv_model, path in APPROVAL_TYPES:
         if not has(lv_model) or (wf_model and not has(wf_model)):
             continue
@@ -1422,6 +1431,15 @@ def s_employees():
             iban = E.exclude(pk__in=have).count()
     except Exception:
         log.exception('setup guide: iban')
+    # v1.106.13 (H6) the WPS file leaves out an employee paid by bank without the 14-digit MOHRE person ID – said only when the file was made
+    no_pid = 0
+    try:
+        if n and payroll_on() and is_ae():
+            import re as _re
+            paid_by_bank = E.filter(bank_details__is_active=True).distinct()
+            no_pid = sum(1 for x in paid_by_bank.values_list('person_id', flat=True) if not _re.fullmatch(r'\d{14}', str(x or '').strip()))
+    except Exception:
+        log.exception('setup guide: person id')
     s = pp_settings()
     G = M('PayrollPlus', 'GoLiveEmployee') if has('PayrollPlus.GoLiveEmployee') else None
     Bal = M('calendars', 'emp_leave_balance')
@@ -1433,7 +1451,7 @@ def s_employees():
     golive = s.paid_up_to if s else None
     return {
         'fills': ['Employee codes from the numbering rule', 'Documents with expiry dates', 'Manager from the reporting line'],
-        'counts': {'employees': n, 'no_category': no_cat, 'no_manager': no_mgr, 'no_iban': iban},
+        'counts': {'employees': n, 'no_category': no_cat, 'no_manager': no_mgr, 'no_iban': iban, 'no_person_id': no_pid},
         'fields': [
             field('paid_up_to', 'Salary paid up to', iso(golive), 'date', purple=True,
                   help='Months up to this date were paid outside ZEO: payroll runs for them leave everybody out. Empty = no salary paid before ZEO.'),
@@ -1453,6 +1471,9 @@ def s_employees():
             chk('manager', no_mgr == 0, (tr('1 employee has no reporting manager.') if no_mgr == 1 else tr('{0} employees have no reporting manager.', no_mgr)), MS + 'sub-sidebar/employee-master', 'warn'),
             chk('iban', not payroll_on() or iban == 0, tr('1 employee without IBAN.') if iban == 1 else tr('{0} employees without IBAN.', iban),
                 MS + 'sub-sidebar/employee-master', 'warn'),   # v1.106.7 singular
+            chk('person_id', no_pid == 0, tr('1 employee paid through WPS has no MOHRE person ID (14 digits) – the WPS file leaves them out.') if no_pid == 1
+                else tr('{0} employees paid through WPS have no MOHRE person ID (14 digits) – the WPS file leaves them out.', no_pid),
+                MS + 'sub-sidebar/employee-master', 'warn'),   # v1.106.13 (H6)
             chk('paid_up_to', not payroll_on() or (s and s.paid_up_to) or 'paid_none' in (guide().policies or {}),
                 'Set "Salary paid up to" – or save it empty when no salary was paid before ZEO.', None, 'warn'),
         ],

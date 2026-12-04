@@ -85,7 +85,7 @@ class RegisterUserAPIView(viewsets.ModelViewSet):
     @action(detail=True, methods=['get'])
     def tenants(self, request, pk=None):
         user_profile = self.get_object()
-        tenants = user_profile.tenants.all()
+        tenants = user_profile.tenants.exclude(schema_name__startswith='zeo_template')   # v1.106.13 the company template is nobody's company
         try:   # v1.67.1 (companies) inactive and deleted companies are not in the company menu
             from ZeoCloud.lifecycle import live
             tenants = live(tenants)
@@ -590,16 +590,20 @@ class SendOTPView(APIView):
     @essential_mail   # v1.79.5 sent even when the company e-mails are off
     def post(self, request):
         user_id = request.data.get("user_id")
+        # v1.106.13 (security test): the code was sent for any user id, without the password step – the e-mail code then signed in
+        # on its own (verify-otp gave the tokens). Now only with the ticket of a correct password (15 minutes).
+        from .serializers import email_ticket_ok
+        user = CustomUser.objects.filter(id=user_id if str(user_id or '').isdigit() else 0, is_active=True).first()
+        if user is None or not email_ticket_ok(user.id, request.data.get("challenge")):
+            return Response({"error": "Sign in with your password first."}, status=400)
+        _blk = _zeo_code_blocked(user)
+        if _blk:
+            return Response({"error": _blk}, status=400)
 
-        try:
-            user = CustomUser.objects.get(id=user_id)
-        except CustomUser.DoesNotExist:
-            return Response({"error": "User not found"}, status=400)
-
-        import random
+        import secrets
         from django.utils import timezone
         
-        otp = random.randint(100000, 999999)
+        otp = secrets.randbelow(900000) + 100000   # v1.106.13 a random number from the system's secure source
         user.otp = str(otp)
         user.otp_created_at = timezone.now()
         user.is_2fa_verified = False
@@ -641,18 +645,18 @@ from django.utils import timezone
 class VerifyOTPView(APIView):
     def post(self, request):
         user_id = request.data.get("user_id")
-        otp = request.data.get("otp")
+        otp = str(request.data.get("otp") or '').strip()
 
-        try:
-            user = CustomUser.objects.get(id=user_id)
-        except CustomUser.DoesNotExist:
-            return Response({"error": "User not found"}, status=400)
+        from .serializers import email_ticket_ok   # v1.106.13 (security test) the code alone no longer signs in: the password step too
+        user = CustomUser.objects.filter(id=user_id if str(user_id or '').isdigit() else 0, is_active=True).first()
+        if user is None or not email_ticket_ok(user.id, request.data.get("challenge")):
+            return Response({"error": "Sign in with your password first."}, status=400)
 
         _blk = _zeo_code_blocked(user)   # v1.52.0 wrong codes lock the account for a while
         if _blk:
             return Response({"error": _blk}, status=400)
         # validate OTP
-        if not user.otp or user.otp != str(otp):
+        if not user.otp or not otp or user.otp != otp or not user.otp_created_at:
             _zeo_code_failed(user)
             return Response({"error": "Invalid OTP"}, status=400)
 
@@ -660,9 +664,7 @@ class VerifyOTPView(APIView):
         if user.otp_created_at + timezone.timedelta(minutes=5) < timezone.now():
             return Response({"error": "OTP expired"}, status=400)
 
-        # Set 2FA Verified
-        user.is_2fa_verified = True
-        user.save()
+        # v1.106.13 the sign-in code is not a password-reset pass (is_2fa_verified opened the self-service reset) – it is not set here
         try:   # v1.86.1 this device, network and country are known now – no code next time from here
             from ZeoCloud.security import trust_signin
             trust_signin(user, request)
@@ -713,7 +715,15 @@ class VerifyOTPView(APIView):
         tenant_ids = [tenant.schema_name for tenant in _tl]
 
         # Final Response
+        try:   # v1.106.13 what the password step's answer gave (the screens read it after the code now)
+            from ZeoCloud import security as _sx
+            _extra = {"password_expired": _sx.password_expired(user), "setup_2fa": _sx.needs_2fa(user, _sx.strictest(user))}
+        except Exception:
+            _extra = {}
         return Response({
+            **_extra,
+            "must_change_password": bool(getattr(user, 'must_change_password', False)),
+            "is_ess": bool(getattr(user, 'is_ess', False)), "is_superuser": bool(user.is_superuser), "email": user.email or '',
             "message": "Login successful",
             "access": str(refresh.access_token),
             "refresh": str(refresh),
@@ -732,12 +742,11 @@ class SendResetPasswordOTP(APIView):
         if not email:
             return Response({"error": "Email is required"}, status=status.HTTP_400_BAD_REQUEST)
 
-        try:
-            user = CustomUser.objects.filter(email__iexact=str(email).strip(), is_active=True).order_by('id').first()
-            if user is None:
-                raise CustomUser.DoesNotExist
-        except CustomUser.DoesNotExist:
-            return Response({"error": "No user has this e-mail address. Check the spelling or ask your administrator."}, status=status.HTTP_404_NOT_FOUND)
+        user = CustomUser.objects.filter(email__iexact=str(email).strip(), is_active=True).order_by('id').first()
+        if user is None:   # v1.106.13 (security test): "No user has this e-mail address" told which addresses have an account
+            return Response({"message": "OTP sent successfully"}, status=status.HTTP_200_OK)
+        if _zeo_code_blocked(user):
+            return Response({"message": "OTP sent successfully"}, status=status.HTTP_200_OK)
 
         # Generate OTP
         otp = generate_otp()
@@ -766,18 +775,15 @@ class VerifyResetOTP(APIView):
         if not email or not otp:
             return Response({"error": "Email and OTP are required"}, status=status.HTTP_400_BAD_REQUEST)
 
-        try:
-            user = CustomUser.objects.get(email=email)
-        except CustomUser.DoesNotExist:
-            return Response({"error": "User not found"}, status=status.HTTP_404_NOT_FOUND)
-
-        # Check OTP match
-        if user.otp != otp:
-            return Response({"error": "Invalid OTP"}, status=status.HTTP_400_BAD_REQUEST)
-
-        # Check expiry (valid for 10 minutes)
-        if (timezone.now() - user.otp_created_at).seconds > 600:
-            return Response({"error": "OTP expired"}, status=status.HTTP_400_BAD_REQUEST)
+        user = CustomUser.objects.filter(email__iexact=str(email).strip(), is_active=True).order_by('id').first()
+        if user is None:   # v1.106.13 the same answer as a wrong code
+            return Response({"error": "The code is wrong or has expired. Ask for a new code."}, status=status.HTTP_400_BAD_REQUEST)
+        _blk = _zeo_code_blocked(user)   # v1.106.13 (security test): wrong codes were not counted here – the code could be guessed
+        if _blk:
+            return Response({"error": _blk}, status=status.HTTP_400_BAD_REQUEST)
+        if not user.otp or not user.otp_created_at or str(user.otp) != str(otp).strip() or (timezone.now() - user.otp_created_at).total_seconds() > 600:
+            _zeo_code_failed(user)
+            return Response({"error": "The code is wrong or has expired. Ask for a new code."}, status=status.HTTP_400_BAD_REQUEST)
 
         return Response({"message": "OTP verified successfully"}, status=status.HTTP_200_OK)
 class ResetPassword(APIView):
@@ -786,10 +792,9 @@ class ResetPassword(APIView):
         new_password = request.data.get("new_password")
         otp = str(request.data.get("otp") or '').strip()
 
-        try:
-            user = CustomUser.objects.get(email=email)
-        except CustomUser.DoesNotExist:
-            return Response({"error": "User not found"}, status=status.HTTP_404_NOT_FOUND)
+        user = CustomUser.objects.filter(email__iexact=str(email or '').strip(), is_active=True).order_by('id').first()
+        if user is None:   # v1.106.13 the same answer as a wrong code
+            return Response({"error": "The code is wrong or has expired. Ask for a new code."}, status=status.HTTP_400_BAD_REQUEST)
 
         # v1.28.1: the new password is accepted only with the code that was e-mailed (before, the e-mail address alone
         # was enough to set a new password); the code is valid for 10 minutes
@@ -874,218 +879,117 @@ class ChangePasswordView(APIView):
             status=status.HTTP_400_BAD_REQUEST
         )
 
-def get_ess_employee(emp_code):
+def get_ess_employee(emp_code, schema=None):
     """
-    Search all tenant schemas and return the employee.
+    v1.106.13 (security test): the employee of THIS code in the company asked for. Before, every company was searched and the
+    first match won – employee codes repeat between companies, so the code of another company's employee was sent to the wrong
+    person. Without a company, a code found in more than one company finds nobody.
     """
-
-    for tenant in company.objects.exclude(schema_name="public"):
-
+    found = []
+    qs = company.objects.exclude(schema_name="public")
+    if schema:
+        qs = qs.filter(schema_name=schema)
+    for tenant in qs:
         try:
             with schema_context(tenant.schema_name):
-
-                employee = (
-                    emp_master.objects
-                    .select_related("users")
-                    .filter(
-                        emp_code=emp_code,
-                        is_ess=True,
-                        is_active=True
-                    )
-                    .first()
-                )
-
+                employee = (emp_master.objects.select_related("users")
+                            .filter(emp_code=emp_code, is_ess=True, is_active=True).first())
                 if employee:
-                    return employee
-
+                    found.append(employee)
         except Exception:
             continue
-
-    return None
+    return found[0] if len(found) == 1 else None
 
 from django.core.mail import EmailMessage
 from .utils import generate_otp
+
+ESS_SENT = "If the employee code is right, a code was sent to the employee's e-mail address."
+ESS_WRONG = "The code is wrong or has expired. Ask for a new code."
+
+
+def _ess_user(request):
+    emp_code = str(request.data.get("emp_code") or '').strip()
+    if not emp_code:
+        return None, None
+    employee = get_ess_employee(emp_code, request.data.get("schema") or request.query_params.get("schema"))
+    if employee is None or not employee.users or not employee.users.is_active:
+        return employee, None
+    return employee, employee.users
+
+
 class ESSSendResetPasswordOTP(APIView):
+    """v1.106.13 (security test): one answer whether or not the code exists; locked accounts get no new code"""
 
     @essential_mail   # v1.79.5 sent even when the company e-mails are off
     def post(self, request):
-
-        emp_code = request.data.get("emp_code")
-
-        if not emp_code:
-            return Response(
-                {
-                    "error": "Employee Code is required"
-                },
-                status=status.HTTP_400_BAD_REQUEST
-            )
-
-        employee = get_ess_employee(emp_code)
-
-        if employee is None:
-            return Response(
-                {
-                    "error": "ESS Employee not found"
-                },
-                status=status.HTTP_404_NOT_FOUND
-            )
-
-        if not employee.users:
-            return Response(
-                {
-                    "error": "Employee login account not found"
-                },
-                status=status.HTTP_400_BAD_REQUEST
-            )
-
-        user = employee.users
-
-        email = employee.emp_company_email or employee.emp_personal_email
-
-        if not email:
-            return Response(
-                {
-                    "error": "Employee email not available"
-                },
-                status=status.HTTP_400_BAD_REQUEST
-            )
-
-        user = employee.users
-
+        if not request.data.get("emp_code"):
+            return Response({"error": "Employee Code is required"}, status=status.HTTP_400_BAD_REQUEST)
+        employee, user = _ess_user(request)
+        email = (employee.emp_company_email or employee.emp_personal_email) if employee is not None else ''
+        if user is None or not email or _zeo_code_blocked(user):
+            return Response({"message": ESS_SENT}, status=status.HTTP_200_OK)
         otp = generate_otp()
-
         user.otp = otp
         user.otp_created_at = timezone.now()
         user.is_2fa_verified = False
-        user.save()
+        user.save(update_fields=['otp', 'otp_created_at', 'is_2fa_verified'])
+        try:
+            EmailMessage("Password Reset OTP", f"Your OTP for resetting password is: {otp}", to=[email]).send()
+        except Exception:
+            import logging
+            logging.getLogger(__name__).exception('self-service reset code e-mail')
+        return Response({"message": ESS_SENT}, status=status.HTTP_200_OK)
 
-        subject = "Password Reset OTP"
 
-        message = (
-            f"Your OTP for resetting password is: {otp}"
-        )
+def _ess_code_ok(user, otp):
+    if user is None:
+        return False
+    if _zeo_code_blocked(user):
+        return False
+    if not user.otp or not user.otp_created_at or str(user.otp) != str(otp or '').strip() or \
+            (timezone.now() - user.otp_created_at).total_seconds() > 600:
+        _zeo_code_failed(user)   # v1.106.13 wrong codes count (the code could be guessed before)
+        return False
+    return True
 
-        EmailMessage(
-            subject,
-            message,
-            to=[email]
-        ).send()
-
-        return Response(
-            {
-                "message": "OTP sent successfully"
-            },
-            status=status.HTTP_200_OK
-        )
 
 class ESSVerifyResetOTP(APIView):
 
     def post(self, request):
-        emp_code = request.data.get("emp_code")
-        otp = request.data.get("otp")
+        if not request.data.get("emp_code") or not request.data.get("otp"):
+            return Response({"error": "Employee Code and OTP are required"}, status=status.HTTP_400_BAD_REQUEST)
+        _e, user = _ess_user(request)
+        if not _ess_code_ok(user, request.data.get("otp")):
+            return Response({"error": _zeo_code_blocked(user) if user is not None and _zeo_code_blocked(user) else ESS_WRONG},
+                            status=status.HTTP_400_BAD_REQUEST)
+        return Response({"message": "OTP verified successfully"}, status=status.HTTP_200_OK)
 
-        if not emp_code or not otp:
-            return Response(
-                {"error": "Employee Code and OTP are required"},
-                status=status.HTTP_400_BAD_REQUEST
-            )
-
-        employee = get_ess_employee(emp_code)
-
-        if employee is None:
-            return Response(
-                {"error": "ESS Employee not found"},
-                status=status.HTTP_404_NOT_FOUND
-            )
-
-        if not employee.users:
-            return Response(
-                {"error": "User not found"},
-                status=status.HTTP_404_NOT_FOUND
-            )
-
-        user = employee.users
-
-        # Check OTP match
-        if str(user.otp) != str(otp):
-            return Response(
-                {"error": "Invalid OTP"},
-                status=status.HTTP_400_BAD_REQUEST
-            )
-
-        # Check expiry (valid for 10 minutes)
-        if (timezone.now() - user.otp_created_at).seconds > 600:
-            return Response(
-                {"error": "OTP expired"},
-                status=status.HTTP_400_BAD_REQUEST
-            )
-
-        # Mark OTP as verified
-        user.is_2fa_verified = True
-        user.save()
-
-        return Response(
-            {"message": "OTP verified successfully"},
-            status=status.HTTP_200_OK
-        )
 
 class ESSResetPassword(APIView):
+    """v1.106.13 (security test): the new password needs the e-mailed code itself (10 minutes). Before, a flag set by any earlier
+    code check (the sign-in code too) was enough, and it stayed set – the employee code alone then reset the password."""
 
     def post(self, request):
-        emp_code = request.data.get("emp_code")
         new_password = request.data.get("new_password")
-
-        if not emp_code:
-            return Response(
-                {"error": "Employee Code is required"},
-                status=status.HTTP_400_BAD_REQUEST
-            )
-
+        if not request.data.get("emp_code"):
+            return Response({"error": "Employee Code is required"}, status=status.HTTP_400_BAD_REQUEST)
         if not new_password:
-            return Response(
-                {"error": "New password is required"},
-                status=status.HTTP_400_BAD_REQUEST
-            )
-
-        employee = get_ess_employee(emp_code)
-
-        if employee is None:
-            return Response(
-                {"error": "ESS Employee not found"},
-                status=status.HTTP_404_NOT_FOUND
-            )
-
-        if not employee.users:
-            return Response(
-                {"error": "User not found"},
-                status=status.HTTP_404_NOT_FOUND
-            )
-
-        user = employee.users
-
-        if not user.is_2fa_verified:
-            return Response(
-                {"error": "Please verify OTP first"},
-                status=status.HTTP_400_BAD_REQUEST
-            )
+            return Response({"error": "New password is required"}, status=status.HTTP_400_BAD_REQUEST)
+        _e, user = _ess_user(request)
+        if not _ess_code_ok(user, request.data.get("otp")):
+            return Response({"error": ESS_WRONG}, status=status.HTTP_400_BAD_REQUEST)
         _bad = _zeo_password_rules(user, new_password)   # v1.52.0 the company's password rules
         if _bad:
             return Response({"error": _bad}, status=status.HTTP_400_BAD_REQUEST)
         _old = user.password
         user.set_password(new_password)
         _zeo_password_changed(user, _old)
-
-        # Clear OTP after successful reset
         user.otp = None
         user.otp_created_at = None
         user.is_2fa_verified = False
         user.must_change_password = False
         user.save()
-
-        return Response(
-            {"message": "Password reset successful"},
-            status=status.HTTP_200_OK
-        )
+        return Response({"message": "Password reset successful"}, status=status.HTTP_200_OK)
 
 
 from .models import company   # v1.22.2
@@ -1109,7 +1013,8 @@ class MyCompaniesView(APIView):
             _states = _life.state_map()
         except Exception:
             _life, _states = None, {}
-        _cos = u.tenants.exclude(schema_name='public').select_related('country').order_by('name')
+        _cos = u.tenants.exclude(schema_name='public').exclude(schema_name__startswith='zeo_template')   # v1.106.13 the company template is nobody's company
+        _cos = _cos.select_related('country').order_by('name')
         _a = getattr(request, 'auth', None)   # v1.67.6 (setup) item 14: "view as" – only the company it was started in
         if _a is not None and hasattr(_a, 'get') and _a.get('imp') and _a.get('isch'):
             _cos = _cos.filter(schema_name=_a.get('isch'))

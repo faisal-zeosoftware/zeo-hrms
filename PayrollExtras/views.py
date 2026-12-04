@@ -932,7 +932,7 @@ class EmployeeSalarySetupView(Base):
             if amt < 0:
                 probs[str(k)] = tr('0 or more.')
                 continue
-            amounts[cid] = amt.quantize(Decimal('0.01'))
+            amounts[cid] = amt.quantize(Decimal('0.01'), rounding='ROUND_HALF_UP')
         if probs:
             raise S.Refused(tr('Check the marked fields.'), problems=probs)
         if b.get('total') not in (None, ''):   # v1.79.9 (#207): a total salary split by the template's rules

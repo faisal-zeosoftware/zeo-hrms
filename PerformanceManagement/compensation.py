@@ -131,10 +131,10 @@ def totals(c):
     base = sum((ln.current_basic for ln in lines), Decimal(0))
     cost = sum((ln.new_basic - ln.current_basic for ln in lines), Decimal(0))
     budget = (base * c.budget_percent / 100).quantize(Q2, ROUND_HALF_UP)
-    return {'employees': len(lines), 'raised': sum(1 for ln in lines if ln.new_basic > ln.current_basic), 'basic_total': str(base.quantize(Q2)),
-            'cost_month': str(cost.quantize(Q2)), 'cost_year': str((cost * 12).quantize(Q2)), 'budget_month': str(budget),
-            'used_percent': str((cost * 100 / base).quantize(Q2)) if base else '0.00', 'over_budget': cost > budget,
-            'bonus_total': str(sum((ln.bonus_amount for ln in lines), Decimal(0)).quantize(Q2))}
+    return {'employees': len(lines), 'raised': sum(1 for ln in lines if ln.new_basic > ln.current_basic), 'basic_total': str(base.quantize(Q2, rounding='ROUND_HALF_UP')),
+            'cost_month': str(cost.quantize(Q2, rounding='ROUND_HALF_UP')), 'cost_year': str((cost * 12).quantize(Q2, rounding='ROUND_HALF_UP')), 'budget_month': str(budget),
+            'used_percent': str((cost * 100 / base).quantize(Q2, rounding='ROUND_HALF_UP')) if base else '0.00', 'over_budget': cost > budget,
+            'bonus_total': str(sum((ln.bonus_amount for ln in lines), Decimal(0)).quantize(Q2, rounding='ROUND_HALF_UP'))}
 
 
 def submit(c, user):

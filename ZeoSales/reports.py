@@ -172,13 +172,46 @@ def sales_reports(a, page):
         return ([('salesperson', 'Salesperson', 'text'), ('order', 'Order', 'text'), ('date', 'Date', 'date'), ('amount', 'Commission', 'number'), ('status', 'Status', 'text'),
                  ('statement', 'Statement', 'text')], rows, {'filters': ['salesperson', 'status']})
 
-    def _credit_rows():   # v1.89.0 (#197) one row per customer with sales orders or a limit
+    def _credit_rows(run=None):   # v1.89.0 (#197) one row per customer with sales orders or a limit
+        """v1.106.13 (QA 12, decision on 251.2): a credit limit is for the whole company. With branches chosen, the branches choose the
+        CUSTOMERS (those with a sales order or an invoice in them); each customer's owed, orders, exposure, overdue and limit are the whole
+        company's. Before, a branch compared the branch's balance only with the company-wide limit (Beyond the credit days: owed 2.45 M for the
+        company, -3.7 M over the branches)"""
+        from zeo.appkit.engine import SCOPE_BRANCHES as _SB
+        if _SB.get() is None:
+            return _credit_rows_()
+        pids = set(Order.objects.values_list('partner_id', flat=True))
+        try:
+            from django.apps import apps as _apps
+            pids |= set(_apps.get_model('ZeoLedger', 'Document').objects.filter(kind__in=('invoice', 'credit')).values_list('partner_id', flat=True))
+        except LookupError:
+            pass
+        tok = _SB.set(None)
+        try:
+            return _credit_rows_(only=pids)
+        finally:
+            _SB.reset(tok)
+
+    def _credit_rows_(only=None):
         from ZeoMasters.models import Partner
         from . import credit as CR, services as SS
         st = SS.settings()
         pids = set(Order.objects.values_list('partner_id', flat=True))
+        try:   # v1.106.13 also the customers who owe on an invoice made without a sales order (as under a branch)
+            from django.apps import apps as _apps
+            pids |= set(_apps.get_model('ZeoLedger', 'Document').objects.filter(kind__in=('invoice', 'credit')).values_list('partner_id', flat=True))
+        except LookupError:
+            pass
         out = []
-        for p in Partner.objects.filter(pk__in=pids, parent__isnull=True) | Partner.objects.filter(credit_limit__gt=0, parent__isnull=True):
+        # v1.106.13 a contact's orders and invoices count for its company (the family's head) – before, a customer whose invoices were all on
+        # its contacts was not in the list
+        if only is not None:   # the customers of the branches chosen
+            pids = set(only)
+        heads = set(Partner.objects.filter(pk__in=pids).values_list('parent_id', flat=True)) - {None}
+        cands = Partner.objects.filter(pk__in=pids | heads, parent__isnull=True)
+        if only is None:
+            cands = cands | Partner.objects.filter(credit_limit__gt=0, parent__isnull=True)
+        for p in cands:
             cp, fam = CR._family(p)
             if cp.pk != p.pk:
                 continue
@@ -196,14 +229,22 @@ def sales_reports(a, page):
                  ('exposure', 'Exposure', 'number'), ('available', 'Available', 'number'), ('used_pct', 'Used %', 'number'), ('overdue', 'Overdue', 'number'),
                  ('oldest_days', 'Oldest overdue (days)', 'number'), ('hold', 'On hold', 'text'), ('review', 'Review date', 'date')]
 
+    def _cred_meta(run):
+        from zeo.appkit.engine import SCOPE_BRANCHES as _SB
+        m = {'no_totals': ('used_pct', 'oldest_days', 'limit', 'available')}
+        if _SB.get() is not None:   # v1.106.13 the branches chose the customers; the figures are the company's
+            m['notes'] = ['The customers of the branches chosen, each with the whole company\'s figures – a credit limit is for the whole company.']
+            m['by_branch'] = True
+        return m
+
     def exposure(run):
-        return CRED_COLS, sorted(_credit_rows(), key=lambda x: -x['exposure']), {'no_totals': ('used_pct', 'oldest_days', 'limit', 'available')}
+        return CRED_COLS, sorted(_credit_rows(run), key=lambda x: -x['exposure']), _cred_meta(run)
 
     def near_limit(run):
-        return CRED_COLS, [x for x in _credit_rows() if x['used_pct'] is not None and x['used_pct'] >= 80], {'no_totals': ('used_pct', 'oldest_days', 'limit', 'available')}
+        return CRED_COLS, [x for x in _credit_rows(run) if x['used_pct'] is not None and x['used_pct'] >= 80], _cred_meta(run)
 
     def beyond_days(run):
-        return CRED_COLS, [x for x in _credit_rows() if x['oldest_days'] > x['grace']], {'no_totals': ('used_pct', 'oldest_days', 'limit', 'available')}
+        return CRED_COLS, [x for x in _credit_rows(run) if x['oldest_days'] > x['grace']], _cred_meta(run)
 
     def approvals_log(run):
         from .models import CreditRequest

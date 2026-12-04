@@ -61,8 +61,42 @@ def set_no_approval_mode(user=None):
                                                                        'by': getattr(user, 'email', '') or ''}})
 
 
-def new_kind():
-    """the kind of a chain a loader / a new type / a new branch gets: "No approval" in the no-approval mode, else as before"""
+CHOICE_KEY = 'approvals_choice'   # v1.106.13 (QA 14): {request kind label: 'no_approval' | 'reporting_manager'} chosen by the user
+
+
+def chosen_kind(label):
+    """v1.106.13 (QA 14 ESS): the kind the user chose for this request kind in the setup guide / Approvals (None: never chosen).
+    The choice was applied only to the chains that existed then – General, Document and Asset requests had no types yet, so the
+    types made later got "No approval" and a money request (general request with an amount) was approved by nobody."""
+    if not label:
+        return None
+    try:
+        r = _opt().objects.filter(key=CHOICE_KEY).first()
+        k = ((r.value or {}) if r else {}).get(label)
+        return k if k in ('no_approval', 'reporting_manager') else None
+    except Exception:   # noqa: BLE001
+        return None
+
+
+def remember_choices(choices, user=None):
+    from django.utils import timezone
+    keep = {k: v for k, v in (choices or {}).items() if v in ('no_approval', 'reporting_manager')}
+    if not keep:
+        return
+    r = _opt().objects.filter(key=CHOICE_KEY).first()
+    val = dict((r.value or {}) if r else {})
+    val.update(keep)
+    val['_at'] = timezone.now().isoformat()
+    val['_by'] = getattr(user, 'email', '') or ''
+    _opt().objects.update_or_create(key=CHOICE_KEY, defaults={'value': val})
+
+
+def new_kind(label=None):
+    """the kind of a chain a loader / a new type / a new branch gets: the user's choice for that request kind (v1.106.13), else
+    "No approval" in the no-approval mode, else as before"""
+    c = chosen_kind(label)
+    if c:
+        return c
     if no_approval_mode():
         return 'no_approval'
     try:
@@ -72,8 +106,12 @@ def new_kind():
         return 'reporting_manager'
 
 
-def fallback_kind():
-    """a request whose type / branch has no chain: approved as made in the no-approval mode, else the reporting manager (before 1.88.0)"""
+def fallback_kind(label=None):
+    """a request whose type / branch has no chain: the user's choice for the request kind (v1.106.13), else approved as made in the
+    no-approval mode, else the reporting manager (before 1.88.0)"""
+    c = chosen_kind(label)
+    if c:
+        return c
     return 'no_approval' if no_approval_mode() else 'reporting_manager'
 
 
@@ -147,12 +185,13 @@ def ensure(branches=None, user=None, kind=None, only=None):
         return []
     pay = _on('payroll')
     added = []
-    kind = kind or new_kind()   # v1.75.1 approval hierarchy off: "No approval"; v1.88.0 (#203) the no-approval mode: always "No approval"
+    given = kind   # v1.75.1 approval hierarchy off: "No approval"; v1.88.0 (#203) the no-approval mode: always "No approval"
     want = (lambda lbl: only is None or lbl in only)
-    role = ROLE if kind == 'reporting_manager' else 'No approval'
     for label, wf, lv in SIMPLE:
         if label in PAYROLL and not pay or not want(label):
             continue
+        kind = given or new_kind(label)   # v1.106.13 (QA 14): the user's choice for this request kind
+        role = ROLE if kind == 'reporting_manager' else 'No approval'
         W, L = _m(wf), _m(lv)
         if W is None or L is None:
             continue
@@ -173,6 +212,7 @@ def ensure(branches=None, user=None, kind=None, only=None):
     # leave types: one reporting-manager workflow per type and branch that has none
     LT, LW = _m('calendars.leave_type'), _m('calendars.LVApprovalWorkflow')
     if LT is not None and LW is not None and want('Leave'):
+        kind = given or new_kind('Leave')
         have = set(LW.objects.values_list('request_type_id', 'branch'))
         n = 0
         for t in LT.objects.all():
@@ -188,6 +228,8 @@ def ensure(branches=None, user=None, kind=None, only=None):
     # loan types: one reporting-manager workflow each
     LoT, LoW, LoL = _m('PayrollManagement.LoanType'), _m('PayrollManagement.LoanApprovalWorkflow'), _m('PayrollManagement.LoanApprovalLevels')
     if LoT is not None and LoW is not None and pay and want('Loans'):
+        kind = given or new_kind('Loans')
+        role = ROLE if kind == 'reporting_manager' else 'No approval'
         n = 0
         for t in LoT.objects.all():
             if t.use_common_workflow if hasattr(t, 'use_common_workflow') else False:
@@ -208,6 +250,7 @@ def ensure(branches=None, user=None, kind=None, only=None):
         T, Wf = _m(tmodel), _m(wmodel)
         if T is None or Wf is None or not want(label):
             continue
+        kind = given or new_kind(label)
         have = set(Wf.objects.values_list(f'{fk}_id', 'branch'))
         # a workflow of the type without branches is used for every branch (the request falls back to it) – kept as it is
         every = {t for t, b in have if b is None}
@@ -292,6 +335,7 @@ def plan_choices(choices):
 def apply_choices(choices, user=None):
     """every chain of the chosen request types becomes the chosen kind; branches / types without one get it too"""
     done = []
+    remember_choices(choices, user)   # v1.106.13 (QA 14): types and branches made later get the chosen kind too
     for label, wf, ens in CHOICES:
         k = (choices or {}).get(label)
         if k not in ('no_approval', 'reporting_manager'):

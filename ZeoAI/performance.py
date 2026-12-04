@@ -198,7 +198,8 @@ def training_status(department_id=None, branch_id=None, days=90):
     """Completion of nominated training (attended/passed) and overdue training needs."""
     Nom, PR, TN = M('LearningManagement', 'Nomination'), M('LearningManagement', 'ParticipantResult'), M('LearningManagement', 'TrainingNeed')
     since = _zt_today() - timedelta(days=days)
-    noms = Nom.objects.filter(session__start_date__gte=since).select_related('employee', 'session__course')
+    from .scope import limit   # v1.106.13 the user's employees only
+    noms = limit(Nom.objects.filter(session__start_date__gte=since).select_related('employee', 'session__course'), 'employee_id')
     if department_id:
         noms = noms.filter(employee__emp_dept_id=department_id)
     if branch_id:
@@ -210,7 +211,7 @@ def training_status(department_id=None, branch_id=None, days=90):
         rows.append({'employee': f'{n.employee.emp_first_name} {n.employee.emp_last_name or ""}'.strip(), 'course': n.session.course.title, 'date': n.session.start_date,
                      'status': 'passed' if r and r.passed else 'attended' if r and r.attended else 'failed' if r and r.attended is False else 'scheduled' if n.session.start_date >= _zt_today() else 'no result'})
     by = Counter(r['status'] for r in rows)
-    needs = TN.objects.exclude(status__in=('closed', 'completed', 'cancelled')).filter(target_date__lt=_zt_today()).select_related('employee', 'course')
+    needs = limit(TN.objects.exclude(status__in=('closed', 'completed', 'cancelled')).filter(target_date__lt=_zt_today()).select_related('employee', 'course'), 'employee_id')
     overdue = [{'employee': f'{n.employee.emp_first_name} {n.employee.emp_last_name or ""}'.strip(), 'course': n.course.title if n.course_id else n.need, 'target_date': n.target_date, 'priority': n.priority} for n in needs[:50]]
     return {'rows': rows, 'counts': dict(by), 'completion_pct': round(100 * (by['passed'] + by['attended']) / max(1, len([r for r in rows if r['status'] != 'scheduled']))), 'overdue_needs': overdue}
 
@@ -219,8 +220,9 @@ def certificates(employee_id=None, within=90):
     """Certificates (Learning) and employee documents expiring within N days, or already expired."""
     Cert, Doc = M('LearningManagement', 'Certificate'), M('EmpManagement', 'Emp_Documents')
     lim = _zt_today() + timedelta(days=within)
-    cq = Cert.objects.filter(expiry_date__lte=lim).select_related('employee', 'course')
-    dq = Doc.objects.filter(emp_doc_expiry_date__lte=lim).select_related('emp_id', 'document_type')
+    from .scope import limit   # v1.106.13 the user's employees only
+    cq = limit(Cert.objects.filter(expiry_date__lte=lim).select_related('employee', 'course'), 'employee_id')
+    dq = limit(Doc.objects.filter(emp_doc_expiry_date__lte=lim).select_related('emp_id', 'document_type'), 'emp_id_id')
     if employee_id:
         cq, dq = cq.filter(employee_id=employee_id), dq.filter(emp_id=employee_id)
     exp, done = [], []
@@ -270,7 +272,8 @@ def attention(branch_ids=None, within=90):
     """Employees who need attention, with why: a final rating of 2 or below, an open PIP, skill gaps against the role, certificates
     expiring or expired, overdue training needs. Read only; the same rules as the per-employee views above."""
     E = M('EmpManagement', 'emp_master')
-    emps = E.objects.filter(is_active=True).select_related('emp_dept_id', 'emp_desgntn_id')
+    from .scope import limit   # v1.106.13 the user's employees only
+    emps = limit(E.objects.filter(is_active=True).select_related('emp_dept_id', 'emp_desgntn_id'))
     if branch_ids is not None:
         emps = emps.filter(emp_branch_id__in=branch_ids)
     try:   # leavers whose last working day has passed need no development

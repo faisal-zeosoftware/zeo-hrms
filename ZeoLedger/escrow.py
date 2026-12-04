@@ -149,8 +149,12 @@ def card_spend(d0, d1):
     except Exception:   # noqa: BLE001
         vat_in = None
     out = defaultdict(lambda: D0)
-    for j in card_accounts():
-        ents = EntryLine.objects.filter(posted=True, account=j.account, credit__gt=0, date__gte=d0, date__lte=d1).values_list('entry_id', flat=True)
+    from zeo.appkit.engine import unscoped as _uns
+    for j in _uns(lambda: list(card_accounts()))():   # v1.106.13 (B12-09) every card – the expense line decides the branch
+        # v1.106.13 (QA 12, B12-09): the card's payments of every branch – the branch of the EXPENSE line decides (below). Before, a card paid
+        # from one branch for another branch's expense was in neither (10,249.92 for the company, 10,100.00 for the branches together)
+        ents = _uns(lambda: list(EntryLine.objects.filter(posted=True, account=j.account, credit__gt=0, date__gte=d0, date__lte=d1)
+                                 .values_list('entry_id', flat=True)))()
         for ln in EntryLine.objects.filter(entry_id__in=list(ents)).exclude(account=j.account).select_related('account'):
             if ln.account.type not in ('expense', 'asset') or ln.account.control or ln.account_id == vat_in or not (ln.debit or 0):
                 continue

@@ -153,6 +153,11 @@ def _scopes(d, read_only):
     return sorted(set(raw), key=SCOPE_KEYS.index), None
 
 
+def _today_v1_106_13():
+    from zeo.tz import today
+    return today()
+
+
 class ApiKeysView(Base):
     def get(self, request):
         self.need_admin()
@@ -171,15 +176,22 @@ class ApiKeysView(Base):
             return bad('Give the key a name and choose the user it acts as.')
         if u.is_superuser and not request.user.is_superuser:
             return bad('A key cannot act as the platform administrator.', 403)
-        ips = [x.strip() for x in (d.get('allowed_ips') or []) if str(x).strip()] if isinstance(d.get('allowed_ips'), list) else \
-            [x.strip() for x in str(d.get('allowed_ips') or '').replace(';', ',').split(',') if x.strip()]
+        if getattr(u, 'is_ess', False):   # v1.106.13 (QA 7/16) such a key was made, then refused at every call
+            return bad('An API key acts as a staff user – choose a user who is not a self-service employee.')
+        from .apikeys import parse_ips
+        ips, wrong = parse_ips(d.get('allowed_ips'))
+        if wrong:   # v1.106.13 any text was kept ("not-an-ip", "300.1.1.1") and the key then worked from nowhere
+            return bad(f'Not an IP address or network: {", ".join(wrong[:5])}. Write e.g. 94.200.1.5 or 10.0.0.0/24, one per line or separated by commas.')
+        exp = parse_date(str(d.get('expires_at') or '')) or None
+        if exp is not None and exp < _today_v1_106_13():
+            return bad('The expiry date is in the past – the key would not work. Choose a later date or leave it empty.')
         ro = str(d.get('read_only', True)).lower() not in ('0', 'false')
         scopes, prob = _scopes(d, ro)
         if prob:
             return bad(prob)
         prefix, raw = make_key()
         k = M.ApiKey.objects.create(name=name, prefix=prefix, key_hash=hash_key(raw), user=u, read_only=ro,
-                                    allowed_ips=ips, expires_at=parse_date(str(d.get('expires_at') or '')) or None, created_by=request.user,
+                                    allowed_ips=ips, expires_at=exp, created_by=request.user,
                                     scopes=scopes, v1_only=str(d.get('v1_only', False)).lower() in ('1', 'true'))
         return Response({**key_json(k), 'key': raw, 'note': 'Copy the key now – it is not shown again.'}, status=201)
 
@@ -238,6 +250,10 @@ class WebhooksView(Base):
         h.url = (d.get('url') or h.url or '').strip()
         if not h.name or not h.url.startswith(('https://', 'http://')):
             return bad('Give the name and the URL (https://…).')
+        from zeo.outbound import check_url   # v1.106.13 (QA 7/16) not the server's metadata address (nor, on ZEO Cloud, its network)
+        prob = check_url(h.url)
+        if prob:
+            return bad(prob)
         ms = [m for m in (d.get('models_list') or h.models_list or []) if valid_model(m)]
         evs = [e for e in (d.get('events') or h.events or []) if e in EVENTS]
         if not ms or not evs:
@@ -465,8 +481,12 @@ class CompanyEmailView(Base):
         return self.admin or bool(self.c and self.c.codes & {'change_emailconfiguration', 'add_emailconfiguration'})
 
     def get(self, request):
-        from zeo.mailguard import is_mail_off
-        return Response({'on': not is_mail_off(), 'can_edit': self._can()})
+        from zeo.mailguard import is_mail_off, FAIL_KEY
+        from ZeoApps.models import CompanyOption
+        f = (CompanyOption.objects.filter(key=FAIL_KEY).values_list('value', flat=True).first() or {}) if self._can() else {}
+        # v1.106.13 (QA 8/16): the e-mails the mail server refused (newest first)
+        return Response({'on': not is_mail_off(), 'can_edit': self._can(), 'failed_count': int(f.get('count') or 0), 'last_failure': f.get('last'),
+                         'failures': list(reversed(f.get('items') or []))[:20]})
 
     def put(self, request):
         if not self._can():
@@ -474,6 +494,11 @@ class CompanyEmailView(Base):
         from django.db import connection
         from ZeoApps.models import CompanyOption
         from zeo.mailguard import forget, is_mail_off
+        if request.data.get('clear_failures'):   # v1.106.13 (QA 8/16) clear the list of failed e-mails
+            from zeo.mailguard import FAIL_KEY
+            CompanyOption.objects.filter(key=FAIL_KEY).delete()
+            if 'on' not in request.data:
+                return Response({'on': not is_mail_off(), 'can_edit': True, 'failed_count': 0, 'last_failure': None, 'failures': []})
         on = bool(request.data.get('on'))
         CompanyOption.objects.update_or_create(key='company_email', defaults={'value': {'on': on, 'by': request.user.pk}})
         forget(connection.schema_name)

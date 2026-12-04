@@ -212,7 +212,7 @@ def _make(job, data, apps, user_id, own_thread=True, copy=None):
         try:
             from CountryPack import services as CP
             CP.clear_cache(schema)
-            res = CP.apply_defaults(user, schema_name=schema)
+            res = CP.apply_defaults(user, schema_name=schema, basic=True)   # v1.106.13 the basic leave types
             defaults = [f"{a['kind']}: {a['name']}" for a in res.get('added', [])]
         except Exception as e:   # the company exists; the defaults can be loaded in Settings → Country settings
             log.exception('country defaults of %s', schema)

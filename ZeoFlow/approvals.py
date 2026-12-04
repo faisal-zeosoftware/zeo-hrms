@@ -306,6 +306,11 @@ def decide(step, user, decision, comment='', attachment=None):
     if not req.flow.allow_self_approval and req.submitted_by_id == user.pk and not getattr(user, 'is_superuser', False):
         raise Refused('You cannot approve your own request.')
     with transaction.atomic():
+        # v1.106.13 (QA 5/16 – two users at once): the step locked and read again – two approvers of a group step (or an approver
+        # and the delegate) pressing Approve at the same moment both passed the check above and the request advanced twice
+        locked = type(step).objects.select_for_update().filter(pk=step.pk).first()
+        if locked is None or locked.status != 'pending':
+            raise Refused('This step was just decided by someone else – refresh it.')
         step.status, step.comment, step.decided_by, step.decided_at = decision, comment or '', user, timezone.now()
         if attachment is not None:
             step.attachment = attachment

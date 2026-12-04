@@ -88,12 +88,24 @@ def _natural_fields(model):
     return keys
 
 
+def _company_rows(model):
+    """v1.106.11 (import check): the rows a column may take – for logins, the active logins of THIS company (the template's examples and the
+    "valid values" listed every login of the installation: names of other companies, and values the import then refused)"""
+    base = model._default_manager.all()
+    if model._meta.label == 'UserManagement.CustomUser':
+        from django.db import connection as _c
+        _s = getattr(_c, 'schema_name', 'public')
+        if _s and _s != 'public':
+            base = base.filter(tenants__schema_name=_s, is_active=True)
+    return base
+
+
 def _example(model, request, limit=8):
     keys = _natural_fields(model)
     if not keys:
         return []
     try:
-        qs = model._default_manager.all()[:limit]
+        qs = _company_rows(model)[:limit]
         out = []
         for o in qs:
             v = getattr(o, keys[0], None)
@@ -292,6 +304,26 @@ def _resolve_link(model, raw, branch=None, many_out=None):
     return None
 
 
+
+def _within_row(model, raw, data):
+    """v1.106.11 several records of the same name: the one that belongs to a record the row already gives (the stage of the task's project)"""
+    try:
+        keys = _natural_fields(model)
+        q = Q()
+        for k in keys:
+            q |= Q(**{f'{k}__iexact': str(raw).strip()})
+        if not q:
+            return None
+        qs = model._default_manager.filter(q)
+        for fld in model._meta.fields:
+            if getattr(fld, 'many_to_one', False) and isinstance(data.get(fld.name), int):
+                ids = list(qs.filter(**{fld.name + '_id': data[fld.name]}).values_list('pk', flat=True)[:2])
+                if len(ids) == 1:
+                    return ids[0]
+    except Exception:   # noqa: BLE001
+        return None
+    return None
+
 def _valid_hint(model, raw, limit=12):
     """v1.62.0 workbook: after "not found" – the closest value and the values that exist (codes / names), so the fix is obvious."""
     try:
@@ -300,7 +332,7 @@ def _valid_hint(model, raw, limit=12):
         if not keys:
             return ''
         vals = []
-        for row in model._default_manager.values_list(*keys)[:400]:
+        for row in _company_rows(model).values_list(*keys)[:400]:
             vals += [str(x) for x in row if x not in (None, '')]
         if not vals:
             return ' – ' + tr('there are none yet: add them first (their own sheet loads earlier)')
@@ -383,7 +415,7 @@ def _data_uri_file(raw, key):
 
 
 def convert_row(ser, row):
-    data, problems = {}, []
+    data, problems, deferred = {}, [], []
     branch = _row_branch(ser, row)
     for key, raw in row.items():
         f = ser.fields.get(key)
@@ -400,6 +432,9 @@ def convert_row(ser, row):
             for v in vals:
                 several = []
                 pk = _resolve_link(model, v, branch=branch, many_out=several)
+                if pk is None and several and not many:   # v1.106.11 (import check): the one of the row's own record (a task's stage
+                    deferred.append((key, f, model, v))   # "Works" of ITS project – every project has a stage "Works")
+                    continue
                 if pk is None and several:
                     problems.append(tr('{0}: “{1}” matches several records – use the id or a unique code', f.label or key, str(v).strip()) + _many_hint(model, v))   # v1.62.0 workbook
                 elif pk is None:
@@ -434,9 +469,22 @@ def convert_row(ser, row):
                 try:
                     data[key] = _json.loads(str(raw))
                 except ValueError:
-                    problems.append(tr('{0}: write the rows as a list, e.g. {1}', f.label or key, '[{"level": 1, "approver": "…"}]'))
+                    child = getattr(f, 'child', None)
+                    plain = ((isinstance(f, serializers.JSONField) and re.search(r'(values|options|choices|tags|keywords)$', key))
+                             or (isinstance(f, serializers.ListField) and not isinstance(child, (serializers.Serializer, serializers.DictField, serializers.JSONField))))
+                    if plain and not re.search(r'[\[\]{}]', str(raw)):
+                        # v1.106.11 (import check): a list of values (the choices of a dropdown) written as "Red, Green, Blue"
+                        data[key] = [x.strip() for x in re.split(r'[,;\n|]', str(raw)) if x.strip()]
+                    else:   # the example was always approval levels, whatever the column held
+                        problems.append(tr('{0}: write the rows as a list, e.g. {1}', f.label or key, '["…", "…"] / [{"name": "…"}]'))
         else:
             data[key] = raw if isinstance(raw, (int, float)) else str(raw).strip()
+    for key, f, model, v in deferred:
+        pk = _within_row(model, v, data)
+        if pk is None:
+            problems.append(tr('{0}: “{1}” matches several records – use the id or a unique code', f.label or key, str(v).strip()) + _many_hint(model, v))
+        else:
+            data[key] = pk
     if branch is None and any('not found' in p for p in problems):
         # v1.62.0 workbook: "matches several records" only because the branch is unknown (its employee was not found) – said once the employee exists
         problems = [p for p in problems if 'matches several records' not in p] or problems

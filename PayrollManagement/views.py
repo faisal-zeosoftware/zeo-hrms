@@ -137,7 +137,7 @@ class SalaryComponentViewSet(viewsets.ModelViewSet):
                 lower = {k.lower(): k for k in v}
                 def _fmt(x):
                     try:
-                        return f'{Decimal(str(x)).quantize(Decimal("0.01")):,}'
+                        return f'{Decimal(str(x)).quantize(Decimal("0.01"), rounding='ROUND_HALF_UP'):,}'
                     except Exception:
                         return str(x)
                 used = {n: _fmt(v.get(n, v.get(lower.get(n.lower(), ''), ''))) for n in sorted(names)}
@@ -1012,7 +1012,7 @@ def ensure_loan_chain(t):
         return None
     from OrganisationManager.models import brnch_mstr
     from .models import LoanApprovalLevels
-    k = __import__('ZeoAdmin.approval_defaults', fromlist=['x']).new_kind()   # v1.88.0 (#203) "No approval" in a company with no approval by default
+    k = __import__('ZeoAdmin.approval_defaults', fromlist=['x']).new_kind('Loans')   # v1.88.0 (#203) "No approval" in a company with no approval by default
     w = LoanApprovalWorkflow.objects.create(loan_type=t, approval_type=k)
     LoanApprovalLevels.objects.create(workflow=w, level=1, role='Reporting Manager' if k == 'reporting_manager' else 'No approval')
     brs = list(t.branch.all()) or list(brnch_mstr.objects.all())
@@ -2551,6 +2551,12 @@ class CalculateLeaveEncashmentAPIView(APIView):
                 return Response({"error": "Invalid value for encashment_days."}, status=status.HTTP_400_BAD_REQUEST)
         else:
             encashment_days = available_balance
+        # v1.106.13 (QA 4/16): the preview refuses what the request refuses – no negative days, not more than the balance
+        if encashment_days <= 0 and request.data.get('encashment_days') is not None:
+            return Response({"error": "encashment_days must be greater than 0."}, status=status.HTTP_400_BAD_REQUEST)
+        if encashment_days > available_balance:
+            return Response({"error": "Encashment days cannot exceed available leave balance.", "leave_balance": str(available_balance)},
+                            status=status.HTTP_400_BAD_REQUEST)
 
         from .models import SalaryComponent, EmployeeSalaryStructure, PayStructure
         from .utils import evaluate_formula
@@ -2595,7 +2601,7 @@ class CalculateLeaveEncashmentAPIView(APIView):
             "encashment_days": encashment_days,
             "basic_salary": basic_salary,
             "formula_used": component.formula if component else "basic_salary / 30 * encashment_days",
-            "encashment_amount": encashment_amount.quantize(Decimal("0.01"))
+            "encashment_amount": encashment_amount.quantize(Decimal("0.01"), rounding='ROUND_HALF_UP')
         }, status=status.HTTP_200_OK)
 
 

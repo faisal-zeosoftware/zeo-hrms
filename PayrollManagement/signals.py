@@ -436,7 +436,7 @@ def pension_variables(employee, start_date=None, end_date=None, rows=None):
             _gross = (sum((Decimal(str(r.amount or 0)) for r in rows if r.component.component_type == 'addition'), Decimal('0')) if rows is not None else
                       sum((Decimal(str(r.amount or 0)) for r in ESS.objects.filter(employee=employee, is_active=True, component__component_type='addition')), Decimal('0')))
             t = adpf_terms(employee, _gross, on)
-            out['pension_salary'] = t['base'].quantize(Decimal('0.01'))
+            out['pension_salary'] = t['base'].quantize(Decimal('0.01'), rounding='ROUND_HALF_UP')
             out['pension_employee_rate'], out['pension_employer_rate'] = t['emp'], t['er']
             return out
     except ImportError:
@@ -444,7 +444,7 @@ def pension_variables(employee, start_date=None, end_date=None, rows=None):
     try:   # v1.62.3: old / new law limits and the employer's 15 % from AED 20,000 (new law) – PayrollPlus.legal.gpssa_terms
         from PayrollPlus.legal import gpssa_terms
         t = gpssa_terms(employee, sal, on)
-        out['pension_salary'] = t['base'].quantize(Decimal('0.01'))
+        out['pension_salary'] = t['base'].quantize(Decimal('0.01'), rounding='ROUND_HALF_UP')
         out['pension_employee_rate'], out['pension_employer_rate'] = t['emp'], t['er']
         return out
     except ImportError:
@@ -452,7 +452,7 @@ def pension_variables(employee, start_date=None, end_date=None, rows=None):
     if sal:
         sal = min(max(sal, _rate('ae_gpssa_salary_min', on, '3000')), _rate('ae_gpssa_salary_max', on, '70000'))
     joined = getattr(employee, 'emp_joined_date', None)
-    out['pension_salary'] = sal.quantize(Decimal('0.01'))
+    out['pension_salary'] = sal.quantize(Decimal('0.01'), rounding='ROUND_HALF_UP')
     out['pension_employee_rate'] = _rate('ae_gpssa_employee_new', on, '0.11') if (joined and joined >= GPSSA_NEW_LAW) else _rate('ae_gpssa_employee_old', on, '0.05')
     out['pension_employer_rate'] = _rate('ae_gpssa_employer', on, '0.125')
     return out
@@ -2355,7 +2355,7 @@ def _process_payroll(
                 _employed = _window - Decimal(_not_employed)
                 _v16714_ne = max(Decimal('0'), Decimal(str(total_days)) - min(_employed, Decimal(str(total_days))))
             else:
-                _v16714_ne = (Decimal(_not_employed) * Decimal(str(total_days)) / _window).quantize(Decimal('0.01'))
+                _v16714_ne = (Decimal(_not_employed) * Decimal(str(total_days)) / _window).quantize(Decimal('0.01'), rounding='ROUND_HALF_UP')
             unpaid_leave_days += _v16714_ne
 
         # ====================================================
@@ -2555,7 +2555,7 @@ def _process_payroll(
                     # v1.62.2 (item 45): a formula component valid only part of the period (valid_from / valid_until)
                     _share = getattr(salary_structure, "v1622_share", None)
                     if _share is not None and _share < 1:
-                        amount = (amount * _share).quantize(Decimal("0.01"))
+                        amount = (amount * _share).quantize(Decimal("0.01"), rounding='ROUND_HALF_UP')
 
                 # ============================================
                 # VARIABLE WITHOUT FORMULA
@@ -2598,7 +2598,7 @@ def _process_payroll(
                 amount -= (amount / Decimal(str(total_days))) * _v16714_ne
                 if amount < 0:
                     amount = Decimal("0.00")
-                amount = amount.quantize(Decimal("0.01"))
+                amount = amount.quantize(Decimal("0.01"), rounding='ROUND_HALF_UP')
 
             if (
                 getattr(comp, "deduct_leave", False)
@@ -2765,7 +2765,7 @@ def _process_payroll(
 
             if _v16722_f is not None and emi_amount > 0:   # v1.67.22 (pending C11): this period's share of the instalment
                 _v16722_bal = Decimal(str(loan.amount_requested or "0.00")) - Decimal(str(_paid_so_far))
-                emi_amount = min((Decimal(str(loan.emi_amount or "0.00")) * _v16722_f).quantize(Decimal("0.01")), _v16722_bal)
+                emi_amount = min((Decimal(str(loan.emi_amount or "0.00")) * _v16722_f).quantize(Decimal("0.01"), rounding='ROUND_HALF_UP'), _v16722_bal)
                 if Decimal("0.00") < _v16722_bal - emi_amount <= LOAN_LEFTOVER:
                     emi_amount = _v16722_bal
 

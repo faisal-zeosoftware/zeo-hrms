@@ -117,7 +117,8 @@ class OccasionsView(APIView):
         opts = {'kinds': [{'value': k, 'label': tr(l)} for k, l in LeaveOccasion.KINDS],
                 'pay': [{'value': k, 'label': tr(l)} for k, l in LeaveOccasion.PAY],
                 'date_fields': O.date_fields(),
-                'leave_types': [{'id': i, 'name': n, 'type': t} for i, n, t in LT.objects.order_by('name').values_list('id', 'name', 'type')],
+                'leave_types': [{'id': i, 'name': _ltn.get(i, n), 'type': t} for _ltn in [__import__('LeavePolicy.views', fromlist=['lt_names']).lt_names(LT.objects.all())]
+                                for i, n, t in LT.objects.order_by('name').values_list('id', 'name', 'type')],   # v1.106.13 the branch when a name repeats
                 'categories': [{'id': x.pk, 'name': x.ctgry_title} for x in M('OrganisationManager', 'ctgry_master').objects.all()],
                 'departments': [{'id': x.pk, 'name': x.dept_name} for x in M('OrganisationManager', 'dept_master').objects.all()],
                 'branches': [{'id': x.pk, 'name': x.branch_name} for x in M('OrganisationManager', 'brnch_mstr').objects.all()]}

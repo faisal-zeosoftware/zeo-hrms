@@ -350,6 +350,29 @@ def withdraw(emp, key, pk):
     return True, _tr('{0} {1} withdrawn.', _tr(label), getattr(obj, 'document_number', '') or '').replace('  ', ' ')
 
 
+_WHY_FIELDS = ('rejection_reason', 'reject_reason', 'reason_for_rejection', 'decision_note', 'hr_note', 'manager_note', 'rejected_note')
+
+
+def _why_rejected(r, am=None, fk=None):
+    """v1.106.13 (QA 14 ESS): the reason the approver gave for a rejection – the employee saw "Rejected" and no reason anywhere."""
+    try:
+        for f in _WHY_FIELDS:
+            v = getattr(r, f, None)
+            if v and str(v).strip():
+                return str(v).strip()[:500]
+        AM = M(am) if am else None
+        if AM is not None and fk:
+            a = AM.objects.filter(**{fk: r}).filter(status__iexact='rejected').order_by('-id').first()
+            if a is not None:
+                for f in ('rejection_reason', 'note', 'comment', 'remarks'):
+                    v = getattr(a, f, None)
+                    if v and str(v).strip():
+                        return str(v).strip()[:500]
+    except Exception:   # noqa: BLE001
+        pass
+    return ''
+
+
 def my_requests(emp, limit=None):
     rows = []
     for key, label, rm, am, fk, dfield, summ in REQUESTS:
@@ -364,12 +387,19 @@ def my_requests(emp, limit=None):
                 text = ''
             rows.append({'module': key, 'module_label': label, 'id': r.id, '_m': rm, '_id': r.id, 'document_number': getattr(r, 'document_number', None),
                          'summary': text, 'date': _date_of(r, dfield), 'status': r.status, 'status_key': _status_key(r.status),
-                         'can_withdraw': can_withdraw(key, r)})   # v1.73.1 (ESS test B7)
+                         'can_withdraw': can_withdraw(key, r),   # v1.73.1 (ESS test B7)
+                         'why': _why_rejected(r, am, fk) if _status_key(r.status) == 'rejected' else ''})
     if emp:   # v1.17.1: the newer modules (expense, corrections, shift requests, profile changes, letters, complaints, asset returns, timesheets)
         from .dash171 import requests_of
         for r in requests_of([emp.id]):
+            why = ''
+            if r.get('status_key') == 'rejected' and r.get('_m'):
+                try:
+                    why = _why_rejected(M(r['_m']).objects.filter(pk=r['_id']).first())
+                except Exception:   # noqa: BLE001
+                    why = ''
             rows.append(dict({k: r[k] for k in ('module', 'module_label', 'id', '_m', '_id', 'document_number', 'summary', 'date', 'status', 'status_key')},
-                             status_label=r['status']))
+                             status_label=r['status'], why=why))
     rows.sort(key=lambda x: (x['date'] or date.min, x['id']), reverse=True)
     return rows[:limit] if limit else rows
 

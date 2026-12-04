@@ -70,7 +70,10 @@ def _real(lw, known):
     if lw in known or lw in english():
         return True
     for end, add in (('ies', 'y'), ('ied', 'y'), ('ing', ''), ('ing', 'e'), ('ers', ''), ('ers', 'e'), ('er', ''), ('er', 'e'), ('ed', ''), ('ed', 'e'),
-                     ('es', ''), ('s', ''), ('ly', ''), ('ment', ''), ('ness', '')):
+                     ('es', ''), ('s', ''), ('ly', ''), ('ment', ''), ('ness', ''),
+                     # v1.106.13: productive → product, creative → create, productivity → productive, personal → person
+                     ('ive', ''), ('ive', 'e'), ('ivity', 'ive'), ('ity', ''), ('ity', 'e'), ('al', ''), ('ful', ''), ('less', ''),
+                     ('able', ''), ('able', 'e'), ('ation', 'e'), ('ation', '')):
         if lw.endswith(end) and len(lw) - len(end) >= 3:
             root = lw[:-len(end)] + add
             if root in known or root in english():
@@ -135,8 +138,9 @@ def _sub(text, phrase, means):
     return re.sub(r'(?<![\w])' + re.escape(phrase) + r'(?![\w])', means, text, flags=re.I)
 
 
-def understand(question):
-    """(the question with the company's words and spelling corrections, [{'from', 'to', 'kind'}])"""
+def understand(question, spelling=True):
+    """(the question with the company's words and spelling corrections, [{'from', 'to', 'kind'}]); spelling=False: the company's own
+    words only (v1.106.13 – the text sent to the company's AI: it understands any English; a guess changed "productive" to "product")"""
     syn, spell, _fx, known, vocab = _company()
     q = question or ''
     fixes = []
@@ -155,7 +159,8 @@ def understand(question):
             return w
         fixes.append({'from': lw, 'to': best[0], 'kind': 'spelling'})
         return best[0]
-    q = re.sub(r'[A-Za-z]+', fix, q)
+    if spelling:
+        q = re.sub(r'[A-Za-z]+', fix, q)
     return q, fixes
 
 

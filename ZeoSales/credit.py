@@ -82,7 +82,8 @@ def check(o, amount=None):
         if getattr(x, 'credit_hold', False):
             hard.append((f'{x} is on credit hold' if x.pk == p.pk else f'Its head office {x} is on credit hold') + f': {x.credit_hold_reason or "see the partner"}.')
     out = {'problems': [], 'hard': hard, 'exposure': D0, 'limit': None, 'over_amount': D0, 'over_pct': D0, 'overdue_days': 0, 'level': 1}
-    if st.credit_control == 'off' or getattr(st, 'invoices_in', 'ledger') != 'ledger':   # v1.89.0 (#192) no customer balance in ZEO
+    from .services import made_in as _made_in
+    if st.credit_control == 'off' or _made_in() == 'connected':   # v1.89.0 (#192) no customer balance in ZEO; v1.106.13 ZEO tax invoices count (H12)
         return out
     lim = limit_of(cp)
     open_, overdue, oldest = _balance(fam if lim is not None or len(fam) > 1 else [p.pk], st)
@@ -95,7 +96,7 @@ def check(o, amount=None):
     if lim is not None and exposure > lim:
         over = exposure - lim
         out['over_amount'] = over
-        out['over_pct'] = (over * 100 / lim).quantize(Decimal('0.01'))
+        out['over_pct'] = (over * 100 / lim).quantize(Decimal('0.01'), rounding='ROUND_HALF_UP')
         who = f'the head office {cp} and its branches' if len(fam) > 1 else 'the customer'
         out['problems'].append(f'Over the credit limit of {who}: {exposure:,.2f} owed and ordered against {lim:,.2f} (over by {over:,.2f}).')
     g = grace_of(cp, st)

@@ -397,26 +397,31 @@ regs['lease'].check = lease_check2
 
 
 def rent_for_period(o):
-    """Rent for the whole lease: months × annual rent / 12 (days when shorter than a month), minus rent-free days, with stepped rent when set."""
-    days = (o.end - o.start).days + 1
-    months = round(days / 30.4)
-    if months < 1:
-        return money(o.annual_rent * Decimal(days) / 365)
-    if o.rent_steps:
-        total = ZERO
-        steps = sorted([x for x in o.rent_steps if x.get('from') and x.get('annual_rent')], key=lambda x: x['from'])
-        cursor = o.start
-        for i in range(months):
-            frm = add_months(o.start, i)
-            rate = o.annual_rent
-            for st in steps:
-                if date.fromisoformat(str(st['from'])[:10]) <= frm:
-                    rate = Decimal(str(st['annual_rent']))
-            total += Decimal(rate) / 12
-            cursor = frm
-        total = money(total)
-    else:
-        total = money(o.annual_rent * Decimal(months) / 12)
+    """Rent for the whole lease: whole calendar months × annual rent / 12, the days left over × annual rent / 365, minus rent-free days,
+    with stepped rent when set.
+
+    v1.106.13 (QA 4/16): the months were the days ÷ 30.4 rounded – a year and 14 days was billed as 12 months (14 days free), a year and
+    16 days as 13 months (two weeks too much), 3 months and 10 days as 3 months. Whole-month leases give the same rent as before."""
+    if o.end < o.start:
+        return ZERO
+    months = 0
+    while add_months(o.start, months + 1) - timedelta(days=1) <= o.end:
+        months += 1
+    extra = (o.end - add_months(o.start, months)).days + 1 if months else (o.end - o.start).days + 1
+    steps = sorted([x for x in (o.rent_steps or []) if x.get('from') and x.get('annual_rent')], key=lambda x: x['from'])
+
+    def rate_on(d):
+        r = o.annual_rent
+        for st in steps:
+            if date.fromisoformat(str(st['from'])[:10]) <= d:
+                r = Decimal(str(st['annual_rent']))
+        return Decimal(r or 0)
+    total = ZERO
+    for i in range(months):
+        total += rate_on(add_months(o.start, i)) / 12
+    if extra > 0:
+        total += rate_on(add_months(o.start, months)) * Decimal(extra) / 365
+    total = money(total)
     if o.rent_free_days:
         total -= money(o.annual_rent * Decimal(o.rent_free_days) / 365)
     return max(ZERO, money(total))
@@ -438,9 +443,15 @@ def lease_schedule2(o):
         n = o.payments
         months = max(1, round(((o.end - o.start).days + 1) / 30.4))
         part = money(total / n)
+        span = (o.end - o.start).days + 1
         for i in range(n):
-            frm = add_months(o.start, i * months // n)
-            to = (add_months(o.start, (i + 1) * months // n) - timedelta(days=1)) if i < n - 1 else o.end
+            if months >= n:
+                frm = add_months(o.start, i * months // n)
+                to = (add_months(o.start, (i + 1) * months // n) - timedelta(days=1)) if i < n - 1 else o.end
+            else:   # v1.106.13 (QA 13) more payments than months (8 payments over 2½ months): split by days – the months gave
+                    # periods that ended before they started (17/12 – 16/12) and five payments on one day
+                frm = o.start + timedelta(days=span * i // n)
+                to = (o.start + timedelta(days=span * (i + 1) // n - 1)) if i < n - 1 else o.end
             amt = part if i < n - 1 else total - part * (n - 1)
             due = frm + timedelta(days=o.rent_free_days) if i == 0 and o.rent_free_days else frm
             bills.append(make_bill(party=o.party, unit=o.unit, lease=o, ch=rent, amount=amt, due=due, desc=f'Rent {i + 1}/{n} {o.unit.label}', pfrom=frm, pto=to, source='lease', vat_percent=vat))
@@ -1059,9 +1070,9 @@ def a_bill_credit(o, request, f):
     amt = money(f.n('amount') or o.balance)
     if amt <= 0 or amt > o.total:
         raise AppError(f'Up to {cur()} {o.total} can be credited.', 'amount')
-    cn = Bill.objects.create(number=app.next_number('credit', 'CN'), party=o.party, owner=o.owner, unit=o.unit, lease=o.lease, sale=o.sale, charge=o.charge, description=f'Credit note for {o.number}: {f.s("reason")}'[:200],
+    cn = Bill.objects.create(number=app.next_number('credit', 'PCN'), party=o.party, owner=o.owner, unit=o.unit, lease=o.lease, sale=o.sale, charge=o.charge, description=f'Credit note for {o.number}: {f.s("reason")}'[:200],
                              due_date=today(), amount=amt, vat=ZERO, total=amt, paid=amt, status='paid', source='credit', is_credit=True, credit_of=o)
-    rc = Receipt.objects.create(number=app.next_number('receipt', 'RCT'), party=o.party, owner=o.owner, received_on=today(), amount=amt, method='credit', reference=f'Credit note {cn.number}', note=f.s('reason')[:200])
+    rc = Receipt.objects.create(number=app.next_number('receipt', 'PRC'), party=o.party, owner=o.owner, received_on=today(), amount=amt, method='credit', reference=f'Credit note {cn.number}', note=f.s('reason')[:200])
     post_receipt(rc, request.user, [o.pk])
     app.event('bill', o.pk, f'Credit note {cn.number} for {cur()} {amt} – {f.s("reason")}', request.user)
     app.event('bill', cn.pk, f'Credit note for {o.number} – {f.s("reason")}', request.user)
@@ -1119,6 +1130,8 @@ R(Reg('settlement', SettlementPlan, 'Settlement plan', 'Settlement plans', 'Fina
 def recurring_saver(o, request, creating, old):
     if not o.party_id and not o.owner_id:
         raise AppError('Choose who pays.', 'party')
+    if o.until and o.next_due and o.until < o.next_due and o.status == 'active':   # v1.106.13 (QA 13) an active charge that could never bill
+        raise AppError(f'"Until" ({o.until:%d/%m/%Y}) is before the next billing date ({o.next_due:%d/%m/%Y}) – move one of them, or end the charge.', 'until')
     if o.lease_id and not o.party_id:
         o.party = o.lease.party
     if o.lease_id and not o.unit_id:
@@ -1315,9 +1328,9 @@ def a_budget_reconcile(o, request, f):
             b.save(update_fields=['budget'])
             extra += 1
         elif diff < -1:
-            cn = Bill.objects.create(number=app.next_number('credit', 'CN'), party=p, owner=ow, unit=u, charge=ch, description=f'Service charge reconciliation {o.year} – {u.label} (credit)', due_date=today(),
+            cn = Bill.objects.create(number=app.next_number('credit', 'PCN'), party=p, owner=ow, unit=u, charge=ch, description=f'Service charge reconciliation {o.year} – {u.label} (credit)', due_date=today(),
                                      amount=-diff, total=-diff, paid=-diff, status='paid', source='credit', is_credit=True, budget=o)
-            rc = Receipt.objects.create(number=app.next_number('receipt', 'RCT'), party=p, owner=ow, received_on=today(), amount=-diff, method='credit', reference=f'Credit note {cn.number}')
+            rc = Receipt.objects.create(number=app.next_number('receipt', 'PRC'), party=p, owner=ow, received_on=today(), amount=-diff, method='credit', reference=f'Credit note {cn.number}')
             post_receipt(rc, request.user)
             credit += 1
     o.status = 'reconciled'
@@ -1651,7 +1664,7 @@ R(Reg('vendor', Vendor, 'Vendor', 'Vendors', 'Portfolio', cols=('number', 'name'
                Act('unblock', 'Unblock', lambda o, r, f: (setattr(o, 'status', 'active'), o.save(update_fields=['status']), o)[-1], when(('blocked', 'inactive'), *MGR))],
       help='Cleaning, security, MEP and other vendors with licence, insurance and tax details, SLA, coverage and rating. A blocked vendor gets no purchase orders.'))
 R(Reg('purchase_order', PurchaseOrder, 'Purchase order', 'Purchase orders', 'Finance', cols=('number', 'vendor', 'building', 'unit', 'description', 'total', 'needed_by', 'charge_to', 'status', 'invoice_no'),
-      form=('vendor', 'building', 'unit', 'description', 'lines', 'ordered_on', 'needed_by', 'charge_to', 'mnt_work_order_id', 'note'), number=('purchase_order', 'PO'), manage=MGR + FIN + ('prop_leasing',),
+      form=('vendor', 'building', 'unit', 'description', 'lines', 'ordered_on', 'needed_by', 'charge_to', 'mnt_work_order_id', 'note'), number=('purchase_order', 'PPO'), manage=MGR + FIN + ('prop_leasing',),
       view=ALL_STAFF, search=('number', 'description', 'vendor__name'), filters=('status', 'vendor', 'building', 'charge_to'), subtitle='vendor', saver=po_saver, edit_when=lambda o: o.status in ('draft', 'approval'),
       tables={'lines': [('item', 'Item', 'text'), ('qty', 'Qty', 'number'), ('price', 'Unit price', 'number')]}, info=('invoice_no', 'invoice_amount', 'external_ref'), links={'mnt_work_order_id': 'maintenance.work_orders'}, pdf='Purchase order',
       actions=[Act('submit', 'Submit for approval', a_po_submit, when(('draft',), *MGR + FIN + ('prop_leasing',)), style='primary'),
@@ -2043,7 +2056,7 @@ def h_accounting_posted(kind, pk, ref, status='posted', paid=False):
             b.external_ref, b.external_status = ref or b.external_ref, status
             b.save(update_fields=['external_ref', 'external_status'])
             if paid and b.status in ('issued', 'part_paid') and b.party_id:
-                r = Receipt.objects.create(number=app.next_number('receipt', 'RCT'), party=b.party, owner=b.owner, received_on=today(), amount=b.balance, method='transfer', reference=f'Paid in accounting {ref}')
+                r = Receipt.objects.create(number=app.next_number('receipt', 'PRC'), party=b.party, owner=b.owner, received_on=today(), amount=b.balance, method='transfer', reference=f'Paid in accounting {ref}')
                 post_receipt2(r, None, [b.pk])
     elif kind == 'receipts':
         Receipt.objects.filter(pk=pk).update(external_ref=ref)

@@ -337,3 +337,29 @@ class FaceProfile(models.Model):
     last_distance = models.FloatField(null=True, blank=True)
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
+
+
+class UnmatchedPunch(models.Model):
+    """v1.106.13 (QA 7/16 – integrations) a punch a device sent that ZEO could not save yet: no employee has its PIN / code, its time
+    could not be read, or saving it failed. Before, such punches were counted and dropped – the device was told "OK" and deleted
+    them, so they were lost. They are now kept here and saved as soon as the employee (or the PIN mapping) exists
+    (AttendancePlus.services.replay_unmatched – also at each push of the device and by `manage.py device_unmatched`)."""
+    REASONS = (('no_employee', 'No employee with this PIN / code'), ('bad_time', 'The time could not be read'), ('error', 'Not saved – an error'))
+    device = models.ForeignKey(Device, null=True, blank=True, on_delete=models.SET_NULL, related_name='unmatched')
+    pin = models.CharField(max_length=64, db_index=True)
+    time_text = models.CharField(max_length=40, blank=True)
+    ts = models.DateTimeField(null=True, blank=True)
+    status_key = models.CharField(max_length=20, blank=True)
+    reason = models.CharField(max_length=12, choices=REASONS, default='no_employee')
+    detail = models.CharField(max_length=255, blank=True)
+    seen = models.PositiveIntegerField(default=1, help_text='how many times the device sent it')
+    saved_at = models.DateTimeField(null=True, blank=True, db_index=True)
+    punch_id = models.IntegerField(null=True, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ['-id']
+        constraints = [models.UniqueConstraint(fields=['device', 'pin', 'time_text'], name='attplus_unmatched_once')]
+
+    def __str__(self):
+        return f'{self.pin} {self.time_text}'

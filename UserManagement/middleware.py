@@ -97,8 +97,13 @@ class SchemaMiddleware(MiddlewareMixin):
         self.get_response = get_response
 
     def __call__(self, request):
+        try:   # v1.106.14 the feature switches are kept per thread for one request only: a server thread that answered within the last
+            from zeo.appkit import features as _feat   # 2 s gave the switches as they were before another thread changed them
+            _feat.forget()
+        except Exception:   # noqa: BLE001
+            pass
         # Skip schema activation for public apps
-        public_schema_apps = ["users", "core", "cloud", "mobile", "group", "licence", "scim"]   # v1.23.0 cloud, v1.25.0 mobile: public schema; v1.54.0 scim
+        public_schema_apps = ["users", "core", "cloud", "mobile", "group", "licence", "scim", "health"]   # v1.23.0 cloud, v1.25.0 mobile: public schema; v1.54.0 scim; v1.106.12 health (uptime monitors)
         app_name = request.path.split('/')[1]
 
         if app_name in public_schema_apps:
@@ -117,7 +122,10 @@ class SchemaMiddleware(MiddlewareMixin):
             try:
                 from AttendancePlus.services import find_schema_for_serial
                 schema_name = find_schema_for_serial(request.GET.get('SN') or request.GET.get('sn') or '')
-            except Exception:
+            except Exception as e:
+                from zeo.dbguard import down_response, is_down   # v1.106.13: the database is down – the device sends again later
+                if is_down(e):
+                    return down_response(request)
                 schema_name = None
             if not schema_name:
                 from django.http import HttpResponse
@@ -142,7 +150,21 @@ class SchemaMiddleware(MiddlewareMixin):
         except TenantModel.DoesNotExist:
             return JsonResponse({"error": "Invalid schema name"}, status=400)
         except Exception as e:
-            return JsonResponse({"error": str(e)}, status=400)
+            # v1.106.13 (QA 7/16 and QA 10/16) every error of a company request was answered 400 with its text: a lost database showed its
+            # address ("connection to server at … port 5432 failed") and a crash looked like a wrong input and was never logged.
+            # A lost database → 503; a wrong input (ValueError, validation, a constraint) → 400 with its message as before;
+            # anything else → 500, logged with its traceback, without the internal text.
+            from django.core.exceptions import ValidationError as _VE
+            from django.db import DataError, IntegrityError
+            from zeo.dbguard import down_response, is_down   # v1.106.14 merge: QA 7/16 and QA 10/16
+            if is_down(e):
+                logging.getLogger('zeo.dbguard').error('database unavailable: %s %s – %s', request.method, request.path, str(e).splitlines()[0][:200] if str(e) else e)
+                return down_response(request)
+            if isinstance(e, (ValueError, _VE, IntegrityError, DataError)):
+                return JsonResponse({"error": str(e)}, status=400)
+            logging.getLogger('zeo.request').exception('%s %s (schema %s)', request.method, request.path, schema_name)
+            return JsonResponse({"error": "Something went wrong on the server. It has been logged – please tell your administrator if it "
+                                          "happens again.", "code": "server_error"}, status=500)
 
 def _company_closed(schema_name):
     """v1.67.1 (companies): 403 for every request of an inactive or deleted company (sign-in, screens, devices, the API)."""

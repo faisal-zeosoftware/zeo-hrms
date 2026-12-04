@@ -305,7 +305,7 @@ def create_workflow_and_default_level(sender, instance, created, **kwargs):
     #    Now the reporting manager approves, or "No approval" in a company that chose no approval by default – as for the other types.
     workflow = AssetApprovalWorkflow.objects.create(
         asset_type=instance,
-        approval_type=__import__('ZeoAdmin.approval_defaults', fromlist=['x']).new_kind()
+        approval_type=__import__('ZeoAdmin.approval_defaults', fromlist=['x']).new_kind('Asset requests')
     )
 
     # 2. the type's branches – v1.106.10: they are saved after the type (the API sets them after this signal), so the chain had none;

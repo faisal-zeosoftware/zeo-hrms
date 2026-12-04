@@ -927,8 +927,9 @@ class LvApprovalNotify(models.Model):
                 if lt is not None and not context.get('request_type'):
                     context['request_type'] = getattr(lt, 'name', None) or str(lt)
                 context['recipient_name'] = _person_name(self.recipient_user, self.recipient_employee if self.recipient_user is None else None) or recipient_name
-                subject = Template(email_template.subject).render(Context(context)).replace('\n', ' ').strip()
-                html_message = Template(email_template.body).render(Context(context))
+                from zeo import mailtemplate as _mt   # v1.106.13 (security test) the restricted engine
+                subject = _mt.render(email_template.subject, context).replace('\n', ' ').strip()
+                html_message = _mt.render(email_template.body, context)
                 plain_message = strip_tags(html_message)
 
                 # Send the email

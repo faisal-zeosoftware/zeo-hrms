@@ -401,7 +401,7 @@ class Builder:
         if self.date is None:   # v1.70.5: no fallback to today – a journal needs the document's date
             raise Refused('The document has no date, so its journal cannot be made. Enter the date on the document first.')
         if b is None:
-            b = JournalBatch(idempotency_key=key, source=self.source, source_id=self.source_id, created_by=user if getattr(user, 'pk', None) else None)
+            b = JournalBatch(idempotency_key=key, source=self.source, source_id=self.source_id, created_by=_acting(user))   # v1.106.13
         b.source_label, b.reference = self.label, self.reference[:120]
         b.document_date = self.doc_date   # v1.70.5
         if not (b.pk and b.posting_date_set):   # a posting date the user changed is kept when the journal is built again
@@ -1405,10 +1405,28 @@ def post(batch, user=None):
         b.status, b.last_error = 'failed', str(ex)[:2000]
         b.save(update_fields=['status', 'last_error'])
         logit(b, 'post', False, ex, user)
-        raise Refused(f'The accounting application refused the journal: {ex}', status=502)
+        # v1.106.13 (QA 7/16): "refused" also when the application could not be reached – say which, and that the journal waits
+        txt = str(ex)
+        if 'cannot be reached' in txt or 'too many requests' in txt or ' 50' in txt[:40]:
+            raise Refused(f'Not posted – {txt}. The journal is kept as "Failed" and is posted again every hour (or press Post).', status=503)
+        raise Refused(f'The accounting application refused the journal: {txt}', status=502)
     mark_done(b, 'posted', user, ext_id, ext_ref)
     logit(b, 'post', True, f'{st.connector} {ext_ref or ext_id}', user)
     return b
+
+
+def _acting(user=None):
+    """v1.106.13 (QA 5/16 – history): the user given, else the signed-in user of the request being served (journals built and
+    posted on their own – stock, Property, payroll – had no "made by" / "posted by"); None in a background job."""
+    if getattr(user, 'pk', None):
+        return user
+    try:
+        from Chatter.tracking import current_request
+        r = current_request()
+        u = getattr(r, 'user', None) if r is not None else None
+        return u if (u is not None and getattr(u, 'is_authenticated', False) and getattr(u, 'pk', None)) else None
+    except Exception:   # noqa: BLE001
+        return None
 
 
 def post_to_ledger(batch, user=None):
@@ -1421,8 +1439,9 @@ def post_to_ledger(batch, user=None):
             if b.status in DONE:
                 return b
             LS.import_outbox(b, user if getattr(user, 'pk', None) else None, make_missing=False)
-            if getattr(user, 'pk', None):
-                JournalBatch.objects.filter(pk=b.pk).update(posted_by=user)
+            who = _acting(user)   # v1.106.13 (QA 5/16) the journals posted on their own show who caused them
+            if who is not None:
+                JournalBatch.objects.filter(pk=b.pk).update(posted_by=who)
     except LS.LedgerError as ex:
         raise Refused(f'ZEO Accounting refused the journal: {getattr(ex, "message", ex)}', status=409)
     b.refresh_from_db()
@@ -1494,7 +1513,7 @@ def reverse(batch, user=None, on=None):
                                     date=on, document_date=on, reference=f'Reversal {batch.number}', connector=batch.connector, reversal_of=batch,
                                     total_debit=batch.total_credit, total_credit=batch.total_debit, lines_count=batch.lines_count,
                                     idempotency_key=f'reversal:{batch.pk}', rules=batch.rules, status='ready',
-                                    created_by=user if getattr(user, 'pk', None) else None, branch_id=batch.branch_id)
+                                    created_by=_acting(user), branch_id=batch.branch_id)   # v1.106.13
     r.number = f'ZJ-{on:%Y}-{r.pk:05d}'
     r.save(update_fields=['number'])
     JournalLine.objects.bulk_create([JournalLine(batch=r, seq=l.seq, account=l.account, base_account=l.base_account, label=f'Reversal – {l.label}'[:255],
@@ -1773,7 +1792,8 @@ def retry_failed():
             pass
     # a "posting" stuck for an hour (server stopped mid-way): try again – the connector finds an entry already made
     stuck = timezone.now() - timezone.timedelta(hours=1)
-    for b in JournalBatch.objects.filter(status='posting', attempts__lt=5, created_at__lt=stuck):
+    # v1.106.13 (QA 7/16) also after the 5th attempt: such a journal stayed "Posting" for ever (now "Failed" – Post sends it again)
+    for b in JournalBatch.objects.filter(status='posting', created_at__lt=stuck):
         b.status = 'failed'
         b.save(update_fields=['status'])
     return n

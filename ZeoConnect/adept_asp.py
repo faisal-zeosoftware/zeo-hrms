@@ -111,10 +111,16 @@ class AdeptAsp(Base):
         else:
             buyer['emirate'] = (getattr(partner, 'state', '') or '').strip() or None
         lines = []
-        for i, ln in enumerate(doc.get('lines') or [], 1):
+        i = 0
+        for ln in doc.get('lines') or []:
             it = ln.get('item') or {}
-            qty = Decimal(str(ln.get('qty') or 0)) or Decimal(1)
-            price = Decimal(str(ln.get('price') or 0))
+            qty0 = Decimal(str(ln.get('qty') or 0))
+            net0 = Decimal(str(ln.get('net') or 0))
+            if not qty0 and not net0:   # v1.106.13 (QA 7/16) a note / section line (no quantity, no amount) is not an invoice line:
+                continue                 # it was sent as quantity 1 at its unit price, so the e-invoice did not add up to the invoice
+            i += 1
+            qty = qty0 or Decimal(1)
+            price = Decimal(str(ln.get('price') or 0)) if qty0 else Decimal(0)
             if not price and ln.get('net'):
                 price = Decimal(str(ln['net'])) / qty
             disc = qty * price * Decimal(str(ln.get('discount') or 0)) / 100
@@ -168,11 +174,21 @@ class AdeptAsp(Base):
     def push(self, doc, link, rule):
         self.must(doc.get('type'))
         body, rec = self.payload(doc)
-        r = self.http('POST', self.url + '/api/v1/documents', self.h(), json=body)
+        try:
+            r = self.http('POST', self.url + '/api/v1/documents', self.h(), json=body)
+        except ConnectorError as e:
+            # v1.106.13 (QA 7/16) the connector refuses invalid data with HTTP 400 too: the invoice is marked rejected and the reasons are
+            # listed in words (was "Adept ASP Connector 400: {'status': 'invalid', 'errors': [...]}" and the invoice still "Ready")
+            if not e.retry and ' 400: ' in e.message:
+                self._mark(rec, 'invalid')
+                raise ConnectorError('The e-invoice was refused: ' + e.message.split(' 400: ', 1)[1][:400]
+                                     + ' – correct the invoice data (or the customer) and send it again.', retry=False)
+            raise
         st = str((r or {}).get('status') or '')
         if st == 'invalid':   # the connector answered 200 but the data is wrong
             self._mark(rec, st)
-            raise ConnectorError('The e-invoice was refused: ' + '; '.join(str(e) for e in (r.get('errors') or []))[:400], retry=False)
+            raise ConnectorError('The e-invoice was refused: ' + '; '.join(str(e) for e in (r.get('errors') or []))[:400]
+                                 + ' – correct the invoice data (or the customer) and send it again.', retry=False)
         self._mark(rec, st, r.get('uuid') or '')
         return str(r.get('id') or body['source_ref']), f"{st} {r.get('uuid') or r.get('asp_reference') or ''}".strip()
 

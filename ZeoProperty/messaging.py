@@ -52,7 +52,9 @@ def send_sms(to, text, channel='sms'):
         return False
     try:
         import requests
-        r = requests.post(s.messaging_url, json={'to': to, 'text': text, 'channel': channel, 'key': get_secret(s)}, timeout=10)
+        from zeo.outbound import check   # v1.106.12 fix (QA 15)
+        check(s.messaging_url, 'The messaging address')
+        r = requests.post(s.messaging_url, allow_redirects=False, json={'to': to, 'text': text, 'channel': channel, 'key': get_secret(s)}, timeout=10)
         return 200 <= r.status_code < 300
     except Exception as e:   # the provider is down – the e-mail / portal message still goes
         log.warning('property messaging: %s', e)

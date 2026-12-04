@@ -379,6 +379,7 @@ def people(spec, size):
     """The employees of a demo company: [{code, first, last, gender, dob, joined, nat, branch, dept, desig, cat, marital, mgr,
     total, flags}]. size 'small' ≈ 10, 'full' ≈ 20."""
     key, cc, ind, name, code, cities, sub = unpack(spec)
+    Y0 = datetime.date.today().year   # v1.106.13 dates of birth and joining follow the year (1968 / 2016 = Y0 - 58 / - 10 in 2026)
     C, I = COUNTRIES[cc], INDUSTRIES[ind]
     rows = []
     top = max(r[3] for r in I['roles'])
@@ -412,8 +413,9 @@ def people(spec, size):
                 break
         used.add((r['first'], r['last']))
         senior = r['aed'] >= 20000
-        r['dob'] = D(1968 + int(_n(s + 'y', 2)) % (14 if senior else 26) + (0 if senior else 8), 1 + int(_n(s + 'm', 2)) % 12, 1 + int(_n(s + 'd', 2)) % 28)
-        r['joined'] = D(2016 + int(_n(s + 'j', 2)) % 8, 1 + int(_n(s + 'jm', 2)) % 12, 1 + int(_n(s + 'jd', 2)) % 27)
+        # v1.106.13 (QA 13) birth and joining dates follow today's year (were fixed: 1968… / 2016–2023)
+        r['dob'] = D(Y0 - 58 + int(_n(s + 'y', 2)) % (14 if senior else 26) + (0 if senior else 8), 1 + int(_n(s + 'm', 2)) % 12, 1 + int(_n(s + 'd', 2)) % 28)
+        r['joined'] = D(Y0 - 10 + int(_n(s + 'j', 2)) % 8, 1 + int(_n(s + 'jm', 2)) % 12, 1 + int(_n(s + 'jd', 2)) % 27)
         if r['joined'] < D(r['dob'].year + 21, r['dob'].month, 1):   # at least 21 when joining; still before the demo months
             r['dob'] = D(r['joined'].year - 22 - int(_n(s + 'age', 1)) % 6, r['dob'].month, r['dob'].day)
         r['marital'] = 'Married' if (r['dob'].year < 1992 and not _chance(s + 'ms', 20)) else 'Single'
@@ -631,7 +633,7 @@ def build(spec, level, today, ctx, template_path):
     B.tsheet('Company details', [cd])
     B.tsheet('Branches', [{'Branch code': b, 'Branch name': f'{c} – {I["title"].lower()}' if i else f'{c} head office', 'City': c,
                            'Address': C['cities'][c], 'Phone': C['phone'] + _n(b, 7), 'E-mail': f'{b.lower()}@{domain}',
-                           'Start date': D(2015, 1, 1), 'Probation (days)': 180, 'Active': 'Yes'} for i, (b, c) in enumerate(br.items())])
+                           'Start date': D(today.year - 11, 1, 1), 'Probation (days)': 180, 'Active': 'Yes'} for i, (b, c) in enumerate(br.items())])   # v1.106.13 before the first joining
     have = {k: {x.lower() for x in ctx.get(k, [])} for k in ('depts', 'desigs', 'cats')}
     def _uniq(k, h):   # v1.106.5 once each, whatever the capitals ("General manager" / "General Manager" were two rows – the second refused)
         return sorted({r[k].strip().lower(): r[k].strip() for r in rows if r[k].strip().lower() not in have[h]}.values())
@@ -676,19 +678,19 @@ def build(spec, level, today, ctx, template_path):
                        'Branch name': bank_branch if wps_route or not routing else f'{bank_branch} (IFSC {routing})', 'Active': 'Yes'})
         if r['nat'] != C['national'] or cc == 'IN':
             d_rows.append({'Employee code': c, 'Document type': 'Passport', 'Document number': 'P' + _n(c + 'pp', 7),
-                           'Issue date': D(2021, 6, 1), 'Expiry date': soon if i == 3 else D(2031, 5, 31)})
+                           'Issue date': D(today.year - 5, 6, 1), 'Expiry date': soon if i == 3 else D(today.year + 5, 5, 31)})   # v1.106.13 from today (were 2021 / 2031)
         idn = _national_id(cc, r)
         if idn and C['id_doc'] in ctx['docs']:
-            d_rows.append({'Employee code': c, 'Document type': C['id_doc'], 'Document number': idn, 'Issue date': D(2025, 2, 1),
-                           'Expiry date': NO_EXPIRY if cc == 'IN' else (soon if i == 5 else D(2027, 1, 31))})
+            d_rows.append({'Employee code': c, 'Document type': C['id_doc'], 'Document number': idn, 'Issue date': D(today.year - 1, 2, 1),
+                           'Expiry date': NO_EXPIRY if cc == 'IN' else (soon if i == 5 else D(today.year + 1, 1, 31))})   # v1.106.13 (was 2027-01-31: all expired from February 2027)
         if cc == 'IN' and 'PAN card' in ctx['docs']:
-            d_rows.append({'Employee code': c, 'Document type': 'PAN card', 'Document number': _pan(c, r['last']), 'Issue date': D(2018, 4, 1),
+            d_rows.append({'Employee code': c, 'Document type': 'PAN card', 'Document number': _pan(c, r['last']), 'Issue date': D(today.year - 8, 4, 1),
                            'Expiry date': NO_EXPIRY})
         if ctx.get('leave', {}).get('annual'):
             o_rows.append({'Employee code': c, 'Leave type': ctx['leave']['annual'], 'Days': 12 if r['joined'] < first.replace(year=first.year - 1) else 5,
-                           'As on date': first - datetime.timedelta(days=1), 'Mode': 'set'})
+                           'As on date': first, 'Mode': 'set'})   # v1.106.13 (QA 13) the period's first day (was the day before it)
         if ctx.get('leave', {}).get('sick') and cc in SICK_OPENING:   # countries whose sick leave is a balance (Saudi Arabia …)
-            o_rows.append({'Employee code': c, 'Leave type': ctx['leave']['sick'], 'Days': SICK_OPENING[cc], 'As on date': first - datetime.timedelta(days=1),
+            o_rows.append({'Employee code': c, 'Leave type': ctx['leave']['sick'], 'Days': SICK_OPENING[cc], 'As on date': first,
                            'Mode': 'set'})
         if r['marital'] == 'Married' and i % 3 == 1:
             males, females, _ = NAMES.get(r['nat'], NAMES['Indian'])
@@ -743,7 +745,8 @@ def build(spec, level, today, ctx, template_path):
     for k, (y, m, last) in enumerate(months):
         mo = f'{y}-{m:02d}'
         current = (y, m) == (today.year, today.month)
-        acc.append({'@month': mo, '@date': f'{mo}-01', '@endpoint': '/leave-policy/api/accrual/', '@body': {'month': mo}, '@note': f'Leave accrual {mo}'})
+        if not current:   # v1.106.13 (QA 13) the accrual of a month is posted on its last day – this month's would be dated in the future
+            acc.append({'@month': mo, '@date': f'{mo}-01', '@endpoint': '/leave-policy/api/accrual/', '@body': {'month': mo}, '@note': f'Leave accrual {mo}'})
         att.append({'@month': mo, 'job': 'demo-attendance', 'month': mo, 'until': (today if current else D(y, m, last)).isoformat()})
         n_leave = 2 if L['size'] == 'small' else 3
         for t in range(n_leave + (1 if current else 0)):
@@ -816,7 +819,7 @@ def build(spec, level, today, ctx, template_path):
     lm = f'{months[-1][0]}-{months[-1][1]:02d}'   # after everything else of the last month (the business flow made its records first)
     B.nsheet('Every screen', 'job', '', 'monthly', ['@month', 'job', 'n', 'start', 'end', 'industry', 'months', 'seed', 'apps'], [
         {'@month': lm, 'job': 'demo-screens', 'n': per, 'start': fr, 'end': to, 'seed': 7, 'apps': only},
-        {'@month': lm, 'job': 'demo-documents', 'industry': ind, 'months': len(months), 'seed': 11, 'apps': only},
+        {'@month': lm, 'job': 'demo-documents', 'industry': ind, 'months': len(months), 'start': fr, 'seed': 11, 'apps': only},   # v1.106.13 the period's first day
         {'@month': lm, 'job': 'demo-hr', 'n': per, 'start': fr, 'end': to, 'seed': 5, 'apps': only}],
         f'Every screen of the apps gets at least {per} records, made through the screen itself and taken through its workflow '
         '(most all the way, some waiting, a few rejected); the Document Center (folders, files, versions, approvals, expiry); '

@@ -42,8 +42,12 @@ class Zoho:
                 'refresh_token': secure.get(self.st, 'zoho_refresh_token'), 'client_id': self.st.zoho_client_id,
                 'client_secret': secure.get(self.st, 'zoho_client_secret'), 'grant_type': 'refresh_token'}, timeout=30)
         except requests.RequestException as ex:
-            raise ConnectorError(f'Zoho accounts cannot be reached: {ex}')
-        d = r.json() if r.content else {}
+            from zeo.outbound import why   # v1.106.13 (QA 7/16)
+            raise ConnectorError(f'Zoho accounts cannot be reached: {why(ex, 30)}')
+        try:
+            d = r.json() if r.content else {}
+        except ValueError:
+            d = {'error': r.status_code}
         if r.status_code >= 400 or 'access_token' not in d:
             raise ConnectorError(f"Zoho refused the refresh token: {d.get('error') or r.text[:200]}")
         if d.get('api_domain') and d['api_domain'].rstrip('/') != self.api:
@@ -59,13 +63,18 @@ class Zoho:
             r = requests.request(method, f'{self.api}/books/v3{path}', params=p, json=body,
                                  headers={'Authorization': f'Zoho-oauthtoken {self.token()}'}, timeout=60)
         except requests.RequestException as ex:
-            raise ConnectorError(f'Zoho Books cannot be reached: {ex}')
+            from zeo.outbound import why   # v1.106.13 (QA 7/16)
+            raise ConnectorError(f'Zoho Books cannot be reached: {why(ex, 60)}')
         if r.status_code == 401 and again:
             self.token(fresh=True)
             return self.req(method, path, body, params, again=False)
         if r.status_code == 429:
             raise ConnectorError('Zoho Books: too many requests today / this minute – it will be tried again later.')
-        d = r.json() if r.content else {}
+        try:
+            d = r.json() if r.content else {}
+        except ValueError:   # v1.106.13 (QA 7/16) a gateway page (502 / 503) instead of data
+            from zeo.outbound import answer_text
+            raise ConnectorError(f'Zoho Books {r.status_code}: {answer_text(r, 200)}')
         if r.status_code >= 400 or d.get('code', 0) not in (0, None):
             raise ConnectorError(f"Zoho Books {r.status_code}: {d.get('message') or r.text[:300]}")
         return d

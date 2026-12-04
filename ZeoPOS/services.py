@@ -147,7 +147,7 @@ def list_price_on_till(product, register=None):
         return price
     item_incl, till_incl = bool(getattr(t, 'inclusive', False)), inclusive(register)
     if till_incl and not item_incl:
-        return (Decimal(price) * (100 + rate) / 100).quantize(Decimal('0.01'))
+        return (Decimal(price) * (100 + rate) / 100).quantize(Decimal('0.01'), rounding='ROUND_HALF_UP')
     if item_incl and not till_incl:
         return (Decimal(price) * 100 / (100 + rate)).quantize(Decimal('0.0001'))
     return price
@@ -409,6 +409,10 @@ def close_shift(shift, count=None, counted=None, other=None, user=None, offline=
     must(shift.status == 'open', 'This shift is closed already.')
     waiting = Sale.objects.filter(shift=shift, status='parked').count()
     must(not waiting, f'{waiting} parked bill(s) on this shift – finish or void them first.')
+    # v1.106.13 (QA 13) a close without a count was taken as 0.00 counted: the float and the whole cash takings went to cash short
+    # (661.50 a shift in a demo – Cash in hand below zero). The cash is counted – by notes and coins or as one amount (0 when it is 0)
+    must(offline or any(int(v or 0) for v in (count or {}).values()) or (counted is not None and str(counted).strip() != ''),
+         'Count the cash in the drawer – by notes and coins, or the amount counted (0.00 only when the drawer is empty).', 'counted')
     with transaction.atomic():
         shift.count = {str(k): int(v or 0) for k, v in (count or {}).items() if int(v or 0)}
         shift.counted_cash = count_total(shift.count) if shift.count else r2(counted)
@@ -474,7 +478,8 @@ def _line(sale, x, store, cashier, st, approve_pin=None):
     if p is not None:
         must(p.is_active and p.is_sold, f'{p.name} is not for sale.')
         must(p.kind not in NOT_AT_TILL, f'{p.name} is a {p.get_kind_display().lower()} – it is not sold at the till.')   # v1.106.6
-    qty = dec(x.get('qty') or 1)
+    # v1.106.13 (QA 4/16) a quantity of 0 typed on the till sold 1 (0 or 1 = 1) – only a line without a quantity is 1
+    qty = dec(x['qty']) if x.get('qty') not in (None, '') else Decimal(1)
     must(qty != 0, f'{x.get("name") or p}: the quantity is 0.')
     cust = sale.customer if sale.customer_id else None
     book = sale.order_type.price_book if sale.order_type_id and sale.order_type.price_book_id else None
@@ -706,7 +711,7 @@ def save_sale(data, register, cashier, user=None, offline=False):
         audit('approval', f'{sale.number}: {sale.get_vat_treatment_display()} approved by {sale.approved_by}.', user, register.pk)
     for x in lines:
         if sale.kind == 'return':
-            x = dict(x, qty=-abs(dec(x.get('qty') or 1)))
+            x = dict(x, qty=-abs(dec(x['qty']) if x.get('qty') not in (None, '') else Decimal(1)))   # v1.106.13 a 0 is not a 1
         if sale.source in ('qr', 'web') and x.get('product'):
             from ZeoMasters.models import Product
             from .more import item_available
@@ -952,6 +957,8 @@ def _payments(sale, pays, cashier, pin, offline, add=False):
             p.rate, p.amount = _fx(m, p.foreign_amount)
         else:
             p.amount = r2(x.get('amount'))
+        # v1.106.13 (QA 4/16) a sale paid card 51.09 + cash -10.00: the card was charged 10 more and the drawer paid it out – a refund is a return
+        must(sale.kind != 'sale' or p.amount >= 0, f'{m.name}: a payment of a sale cannot be below 0 – a refund is a return.', 'payments')
         if m.needs_reference and sale.kind == 'sale' and p.amount > 0:
             must(p.reference, f'{m.name}: enter the approval or reference number.', 'reference')
         if m.kind in ('giftcard', 'storecredit'):

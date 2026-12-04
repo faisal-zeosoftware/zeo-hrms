@@ -36,7 +36,8 @@ GOODS = {
     'MFG': [('RES', 'PP resin (kg)', 5.5, 0), ('PIG', 'Colour pigment (kg)', 28, 0), ('PAL', 'Wooden pallet', 25, 0), ('CRT', 'Plastic crate 40 l', 0, 32)],
     'FIN': [('PPR', 'A4 paper (box)', 95, 0), ('TNR', 'Toner cartridge', 260, 0)],
     'EDU': [('BKS', 'Text book set', 140, 190), ('UNF', 'School uniform set', 85, 130), ('STA', 'Stationery kit', 25, 40)],
-    'IT': [('LAP', 'Laptop 14"', 52000, 61000), ('LIC', 'Office licence (1 year)', 6500, 8200), ('MON', 'Monitor 27"', 14000, 17500)],
+    # v1.106.13 (QA 13) these were rupees, then turned into rupees again (×9): a laptop at 468,000 and the bank of the demo at -40 million
+    'IT': [('LAP', 'Laptop 14"', 5800, 6800), ('LIC', 'Office licence (1 year)', 720, 910), ('MON', 'Monitor 27"', 1550, 1950)],
     'FNB': [('CHK', 'Chicken shawarma plate', 9, 28), ('FAL', 'Falafel wrap', 3, 12), ('JCE', 'Fresh orange juice', 2.5, 14), ('KNF', 'Kunafa', 6, 22)],
     'AUT': [('OIL', 'Engine oil 5W-30 (l)', 22, 38), ('OFL', 'Oil filter', 18, 35), ('BRK', 'Brake pads (set)', 120, 220), ('TYR', 'Tyre 225/45 R17', 260, 390)],
     'TRD': [('CBL', 'Electric cable 2.5 mm² (roll)', 85, 115), ('A4P', 'A4 paper (carton)', 75, 98), ('PVC', 'PVC pipe 4" (length)', 22, 31), ('TPE', 'Packing tape (carton)', 48, 66)],
@@ -44,7 +45,7 @@ GOODS = {
 }
 SERVICE = {'CON': ('Site supervision (day)', 1500), 'FM': ('Maintenance visit', 650), 'PM': ('Property management fee', 2500),
            'OG': ('Well testing (day)', 18000), 'RET': ('Gift wrapping', 15), 'HC': ('Corporate health check', 350), 'MFG': ('Tooling charge', 1200),
-           'FIN': ('Advisory fee', 6000), 'EDU': ('Summer camp fee', 1800), 'IT': ('Development (man-day)', 32000), 'FNB': ('Catering service', 1500),
+           'FIN': ('Advisory fee', 6000), 'EDU': ('Summer camp fee', 1800), 'IT': ('Development (man-day)', 3600), 'FNB': ('Catering service', 1500),
            'AUT': ('Labour (hour)', 180), 'TRD': ('Delivery charge', 150), 'SRV': ('Consulting (man-day)', 3500)}
 SUPPLIERS = {'CON': ['Gulf Cement Trading', 'Emirates Steel Supply', 'Al Noor Building Materials'],
              'FM': ['Cool Air Spares', 'Bright Lighting Trading', 'Clean Pro Chemicals'],
@@ -190,6 +191,36 @@ def add(B, spec, level, today, ctx, rows, months, br, br_of, customers):
     mst.append({'@ref': 'SRV', '@skip_if': _q('ZeoMasters.Product', code=f'{code}-SRV'), '@endpoint': '/zeo-masters/api/r/item/', '@body': {'kind': 'service', 'code': f'{code}-SRV', 'name': snm, 'is_sold': True,
                                                                                  'is_purchased': False, 'sale_price': money(sp)}})
     B.nsheet('ERP – masters', 'action', '', 'setup', AS, mst, 'Inventory › Warehouses, Masters › Customers, suppliers and items', 'Masters', 'Masters')
+    # v1.106.13 (QA 13) a demo company started with an empty bank: six months of supplier payments and salaries took the bank to
+    # -385,368 while the customers' money came in later – it opens with a bank balance (Accounting › Opening balances). The sample data
+    # of a new company too (its bank was -84,774.90 after 6 months): the batch says it is sample data, to delete with the sample records
+    sample = str(key).startswith('sample_')
+    if acc:
+        mo0 = f'{months[0][0]}-{months[0][1]:02d}'
+        d0 = f'{mo0}-01'
+        cap = money(2500000 if big else 600000)
+        if sample:   # a new company has Opening balances switched off (a feature): a journal entry of the general journal instead
+            note = 'Sample data: the bank balance of the sample records – delete it with them before entering your own opening balances'
+            B.nsheet('ERP – opening balances', 'action', '', 'monthly', MA, [
+                {'@month': mo0, '@ref': 'OPN1', '@date': d0, '@endpoint': '/zeo-ledger/api/r/entry/',
+                 '@body': {'journal': _q('ZeoLedger.Journal', kind='general'), 'date': d0, 'reference': 'SAMPLE-OPENING', 'narration': note}},
+                {'@month': mo0, '@date': d0, '@endpoint': '/zeo-ledger/api/r/eline/',
+                 '@body': {'entry': '{ref:OPN1}', 'account': _q('ZeoLedger.GLAccount', code='1010'), 'description': note[:120], 'debit': cap}},
+                {'@month': mo0, '@date': d0, '@endpoint': '/zeo-ledger/api/r/eline/',
+                 '@body': {'entry': '{ref:OPN1}', 'account': _q('ZeoLedger.GLAccount', code='3900'), 'description': note[:120], 'credit': cap}},
+                {'@month': mo0, '@date': d0, '@endpoint': '/zeo-ledger/api/r/entry/{ref:OPN1}/do/post/', '@body': {}}],
+                'Accounting › Journal entries: the bank balance of the sample records on the first day', 'Accounting', 'Accounting')
+    if acc and not sample:
+        mo0 = f'{months[0][0]}-{months[0][1]:02d}'
+        d0 = f'{mo0}-01'
+        cap = money(2500000 if big else 600000)
+        B.nsheet('ERP – opening balances', 'action', '', 'monthly', MA, [
+            {'@month': mo0, '@ref': 'OPN1', '@date': d0, '@endpoint': '/zeo-ledger/api/r/opening/',
+             '@body': {'date': d0, 'notes': 'Demo: the bank balance the company starts with',
+                       'rows': [{'code': '1010', 'name': 'Bank – current account', 'debit': cap},
+                                {'code': '3900', 'name': 'Opening balance equity', 'credit': cap}]}},
+            {'@month': mo0, '@date': d0, '@endpoint': '/zeo-ledger/api/r/opening/{ref:OPN1}/do/post/', '@body': {}}],
+            'Accounting › Opening balances: the bank balance on the first day', 'Accounting', 'Accounting')
 
     bought = [k for k, g in enumerate(goods) if g[2]]
     BOM = SD.get('bom') or (1.8, 0.02)          # per finished unit: the first and second material
@@ -370,10 +401,12 @@ def add(B, spec, level, today, ctx, rows, months, br, br_of, customers):
                 ref = f'SH{k}{day}'
                 tl.append({'@month': mo, '@ref': ref, '@date': dd, '@time': '09:00', '@endpoint': '/zeo-pos/api/pos/open/',
                            '@body': {'register': '{ref:REG1}', 'cashier': '{ref:CSH1}', 'float': money(500), 'offline': True, 'at': f'{dd}T09:00:00{tz}'}})
+                cash = 0.0
                 for s in range(4):
                     lines = [{'product': '{ref:ITM' + str(sold[(s + j) % len(sold)]) + '}', 'qty': 1 + (s + j) % 3,
                               'price': money(goods[sold[(s + j) % len(sold)]][3])} for j in range(2)]
                     tot = round(sum(x['qty'] * x['price'] for x in lines), 2)   # shelf prices include VAT at the till
+                    cash += tot if s % 2 == 0 else 0
                     tl.append({'@month': mo, '@date': dd, '@time': f'{10 + 2 * s}:15', '@endpoint': '/zeo-pos/api/pos/sale/',
                                '@body': {'register': '{ref:REG1}', 'cashier': '{ref:CSH1}', 'shift': '{ref:' + ref + '}', 'uuid': f'demo-{code}-{ref}-{s}',
                                          'at': f'{dd}T{10 + 2 * s:02d}:15:00{tz}', 'lines': lines,
@@ -381,6 +414,9 @@ def add(B, spec, level, today, ctx, rows, months, br, br_of, customers):
                                                        **({} if s % 2 == 0 else {'reference': f'AUTH{_n(ref + str(s), 6)}'})}]}})
                 tl.append({'@month': mo, '@date': dd, '@time': '22:00', '@endpoint': '/zeo-pos/api/pos/close/',
                            '@body': {'register': '{ref:REG1}', 'cashier': '{ref:CSH1}', 'shift': '{ref:' + ref + '}', 'post': True, 'note': 'Day closed (demo).',
+                                     # v1.106.13 (QA 13) the drawer counted: the float and the cash sales (without a count the whole
+                                     # drawer was booked as cash short – Cash in hand below zero)
+                                     'counted': money(500 + cash),
                                      'offline': True, 'at': f'{dd}T22:00:00{tz}'}})
         B.nsheet('POS – shifts', 'action', '', 'monthly', MA, tl, 'POS › Shifts opened, sales at the till, the shift closed and posted', 'POS', 'POS')
 

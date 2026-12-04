@@ -184,8 +184,15 @@ def partner_check(o, request, old):
     if o.parent_id:
         if o.parent_id == o.pk:
             raise AppError('A partner cannot be its own company.', 'parent')
-        if o.parent.kind != 'company':
+        # v1.106.11 (field check): checked when the company is chosen or changed – a partner that became a person later (a tenant of
+        # Property) left its contacts that could no longer be saved at all
+        was = type(o).objects.filter(pk=o.pk).values_list('parent_id', flat=True).first() if o.pk else None
+        if o.parent.kind != 'company' and was != o.parent_id:
             raise AppError('The company of a contact must be a company partner.', 'parent')
+    if o.pk and o.kind != 'company' and Partner.objects.filter(parent_id=o.pk).exists():
+        # v1.106.13 (QA 2/16) a company with contacts made an individual left its contacts under an individual
+        n_ = Partner.objects.filter(parent_id=o.pk).count()
+        raise AppError(f'{o.name} has {n_} contact{"s" if n_ != 1 else ""} – it stays a company. Move the contacts to another company first.', 'kind')
     if o.email:
         o.email = o.email.strip().lower()
     codes = PT.role_codes(o)
@@ -207,6 +214,9 @@ def partner_check(o, request, old):
     force = str(request.data.get('force_duplicate', '')).lower() in ('1', 'true', 'yes')
     keys = PT.keys_of(o)
     if s.duplicate_check and not force and keys and (old is None or PT.keys_of(old) != keys):
+        from zeo.appkit.engine import xact_lock   # v1.106.13 (QA 5/16): two users saving the same partner at the same instant
+        for k in sorted(keys):
+            xact_lock('partner-key', k)
         q = Q()
         for k in keys:
             q |= Q(search_keys__contains=k + ' ')
@@ -513,6 +523,8 @@ def item_check(o, request, old):
         for f, label in (('code', 'code'), ('barcode', 'barcode')):
             v = (getattr(o, f) or '').strip()
             if v and (old is None or getattr(old, f) != v):
+                from zeo.appkit.engine import xact_lock   # v1.106.13 (QA 5/16): two users saving the same code / barcode at once
+                xact_lock('item-' + f, v.upper())
                 dup = Product.objects.filter(**{f + '__iexact': v}).exclude(pk=o.pk or 0).first()
                 if dup:
                     raise AppError(f'{dup.name} ({dup.number or dup.code}) already has this {label}. Open it, or save again to keep both.', f,
@@ -687,6 +699,9 @@ preg.actions = list(preg.actions) + [
         fields=(('reset', 'Reset the password (a login exists)', 'bool', False),), confirm='The customer / supplier gets a login to the portal by e-mail.'),
     Act('portal_off', 'Close the portal login', lambda o, r, f: _TP.revoke_action(o, r, f), lambda o, r: bool(o.portal_user_id) and app.any(r, *EDIT), style='danger')]
 preg.info = tuple(getattr(preg, 'info', ()) or ()) + ('portal_user',)
+# v1.106.11 (field check): a contact's company is chosen from the company partners only (the list of every partner let a person be
+# chosen, and the contact then could not be saved: "The company of a contact must be a company partner")
+preg.field_options = {**(getattr(preg, 'field_options', None) or {}), 'parent': 'companies'}
 
 
 # ------------------------------------------------------------------ v1.101.3 proposal designs (quotations and estimates printed as proposals)
@@ -812,3 +827,6 @@ app.reg(Reg('data_export', DataExport, 'Data export', 'Data exports', 'Setup', n
                  'Masters (accounts, customers, suppliers, items, employees) come in full; transactions and their lines in the period. '
                  'The .zip has import-ready accounting sheets (chart of accounts, contacts, items, opening balances, journals, invoices, bills, payments) '
                  'and every table of the chosen area, as Excel workbooks or CSV files. Passwords, keys and tokens are never exported. Company admins only.'))
+
+# v1.106.13 (QA 2/16) the Company of a contact: only company partners are offered (every partner was, and saving refused an individual)
+app.regs['partner'].field_options = {**(getattr(app.regs['partner'], 'field_options', None) or {}), 'parent': 'companies'}

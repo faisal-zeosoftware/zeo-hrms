@@ -30,7 +30,7 @@ SOURCE_LABEL = {'opening': 'Opening balance', 'crm': 'CRM', 'project': 'Project'
 
 
 def r2(v):
-    return Decimal(v or 0).quantize(Decimal('0.01'))
+    return Decimal(v or 0).quantize(Decimal('0.01'), rounding='ROUND_HALF_UP')
 
 
 def _dec(v, field, required=False):

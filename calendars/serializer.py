@@ -798,6 +798,11 @@ class AttendanceSerializer(serializers.ModelSerializer):
         instance.date = new_date
         instance.check_in_time = validated_data.get('check_in_time', instance.check_in_time)
         instance.check_out_time = validated_data.get('check_out_time', instance.check_out_time)
+        # v1.106.13 (QA 2/16) the other fields of the form (location, remarks …) were dropped without a word – saved as given
+        _many = {f.name for f in instance._meta.many_to_many}
+        for _k, _v in validated_data.items():
+            if _k not in ('shift', 'date', 'check_in_time', 'check_out_time') and _k not in _many:
+                setattr(instance, _k, _v)
 
         # Calculate total hours if check-out time is updated
         if instance.check_in_time and instance.check_out_time:
@@ -1760,6 +1765,13 @@ class EmployeeOvertimeSerializer(serializers.ModelSerializer):
     class Meta:
         model = EmployeeOvertime
         fields = '__all__'
+
+    def validate_hours(self, v):
+        # v1.106.13 (QA 4/16) -5 hours of approved manual overtime was saved – the payslip's overtime went below 0 and cut the salary
+        if v is not None and (v < 0 or v > 24):
+            raise serializers.ValidationError(tr('Overtime hours: 0 to 24 in a day.'))
+        return v
+
     def to_representation(self, instance):
         rep = super(EmployeeOvertimeSerializer, self).to_representation(instance)
         if instance.employee:  

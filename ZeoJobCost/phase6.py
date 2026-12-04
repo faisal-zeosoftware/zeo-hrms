@@ -50,7 +50,18 @@ def jobs_for(request=None, include_excluded=False, status=None, partner=None, jo
 
 
 def job_docs(job):
-    """ids and querysets of everything made for the job in the other apps"""
+    """ids and querysets of everything made for the job in the other apps.
+    v1.106.13 (QA 12, B12-05): in a job-wise report filtered by branches the user picked, the job decides the branch – its orders, bills,
+    production and stock documents follow it whatever branch they carry. Before, a job without a branch whose purchase orders were in Dubai
+    was in no branch at all (Purchase register 1,230,000.00 for the company, 0.00 under every branch and "No branch"). A user limited to
+    some branches keeps the scope of each document."""
+    from zeo.appkit import engine as _E
+    if _E.SCOPE_STRICT.get():
+        return _E.unscoped(_job_docs)(job)
+    return _job_docs(job)
+
+
+def _job_docs(job):
     pid = job.project_id
     out = {'quotations': [], 'orders': [], 'pos': [], 'bills': [], 'sinv': [], 'mos': [], 'stock': [], 'expenses': [], 'tasks': 0, 'requests': [],
            'journals': 0, 'cust_docs': set(), 'supp_docs': set()}
@@ -1097,6 +1108,9 @@ def p6_reports(a, page):
     acc = [a.code('jc_manager'), a.code('jc_accounts')]
 
     def J():
+        held = _JOBS.get()
+        if held is not None:
+            return list(held)
         return list(jobs_for(include_excluded=False, status='all').select_related('partner', 'contract'))
 
     def in_period(d, run_):
@@ -1371,6 +1385,15 @@ def p6_reports(a, page):
                  ('kind', 'Overtime kind', 'text'), ('idle', 'Idle h', 'number'), ('cost', 'Cost', 'number'), ('source', 'From', 'text')], rows, {'filters': ['job', 'who', 'source']})
 
     def price_hist(run_):
+        # v1.106.13 (QA 12, B12-05): the prices of the items on every document – a price list, not a branch figure (before: empty under any branch)
+        from zeo.appkit.engine import SCOPE_BRANCHES as _SB
+        tok = _SB.set(None)
+        try:
+            return _price_hist(run_)
+        finally:
+            _SB.reset(tok)
+
+    def _price_hist(run_):
         rows = []
         items = set(EstimateLine.objects.exclude(product=None).values_list('product_id', flat=True))
         PL = M('ZeoPurchase.OrderLine')
@@ -1441,7 +1464,29 @@ def p6_reports(a, page):
         'jc-monthly-budget': ('Monthly budget against actual', 'Job Costing', 'The monthly budget of each job by category against the actual cost of the month.', monthly_budget, 'year', codes),
         'jc-product-categ': ('Cost by product category (tree)', 'Job Costing', 'Material cost of the jobs by product category, sub-category and sub-sub-category.', product_categ, 'year', acc),
     }
+    # v1.106.13 (QA 12, B12-05): branches picked on a job-wise report choose the JOBS (by the job's branch); everything of a chosen job is then
+    # counted whatever branch its documents carry – before, the supplier statement, open bills and price history were 0.00 under every branch
+    for k, v in list(out.items()):
+        if 'J' in getattr(getattr(v[3], '__code__', None), 'co_freevars', ()):   # only the reports that go through the jobs
+            out[k] = v[:3] + (_jobwise(v[3], J),) + v[4:]
     return out
+
+
+_JOBS = __import__('contextvars').ContextVar('zeo_jc_jobs', default=None)
+
+
+def _jobwise(fn, J):
+    def run_(r, *a, **k):
+        from zeo.appkit import engine as _E
+        if not _E.SCOPE_STRICT.get() or _JOBS.get() is not None:
+            return fn(r, *a, **k)
+        tok = _JOBS.set(J())
+        try:
+            return _E.unscoped(fn)(r, *a, **k)
+        finally:
+            _JOBS.reset(tok)
+    run_.__name__ = getattr(fn, '__name__', 'report')   # no __wrapped__: the report runner adds the branch scope around it
+    return run_
 
 
 RP.EXTRA.append(p6_reports)

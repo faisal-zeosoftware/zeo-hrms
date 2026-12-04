@@ -41,7 +41,7 @@ def paid(loan):
 
 
 def balance(loan):
-    return max(Decimal('0'), Decimal(str(loan.amount_requested or 0)) - paid(loan)).quantize(Q2)
+    return max(Decimal('0'), Decimal(str(loan.amount_requested or 0)) - paid(loan)).quantize(Q2, rounding='ROUND_HALF_UP')
 
 
 def schedule(loan, today=None):
@@ -61,7 +61,7 @@ def schedule(loan, today=None):
         run -= Decimal(str(r.amount_paid))
         pr = getattr(r.payslip, 'payroll_run', None) if r.payslip_id else None
         rows.append({'n': len(rows) + 1, 'month': (date(pr.year, pr.month, 1) if pr else (r.repayment_date or today).replace(day=1)),
-                     'amount': str(Decimal(str(r.amount_paid)).quantize(Q2)), 'balance': str(max(run, Decimal(0)).quantize(Q2)),
+                     'amount': str(Decimal(str(r.amount_paid)).quantize(Q2, rounding='ROUND_HALF_UP')), 'balance': str(max(run, Decimal(0)).quantize(Q2, rounding='ROUND_HALF_UP')),
                      'state': 'paid' if r.payslip_id else ('written off' if r.pk in _wo_ids else 'paid outside payroll')})
     bal = balance(loan)
     emi = Decimal(str(loan.emi_amount or 0))
@@ -75,7 +75,7 @@ def schedule(loan, today=None):
         for m in _past_skips:   # after the last row of an earlier month (the list stays in the order the money moved)
             at = max([i for i, r in enumerate(rows) if r['month'] < m and r['state'] in ('paid', 'skipped')], default=-1)
             rows.insert(at + 1, {'n': 0, 'month': m, 'amount': '0.00', 'state': 'skipped',
-                                 'balance': rows[at]['balance'] if at >= 0 else str(Decimal(str(loan.amount_requested or 0)).quantize(Q2))})
+                                 'balance': rows[at]['balance'] if at >= 0 else str(Decimal(str(loan.amount_requested or 0)).quantize(Q2, rounding='ROUND_HALF_UP'))})
         for i, r in enumerate(rows):
             r['n'] = i + 1
     _floor = today.replace(day=1)
@@ -97,13 +97,13 @@ def schedule(loan, today=None):
         guard = 0
         while bal > 0 and guard < 240:
             if f'{nxt.year}-{nxt.month:02d}' in _skips:   # v1.67.11 (loans, item 113): no instalment this month, the plan moves
-                rows.append({'n': len(rows) + 1, 'month': nxt, 'amount': '0.00', 'balance': str(bal.quantize(Q2)), 'state': 'skipped'})
+                rows.append({'n': len(rows) + 1, 'month': nxt, 'amount': '0.00', 'balance': str(bal.quantize(Q2, rounding='ROUND_HALF_UP')), 'state': 'skipped'})
                 nxt = add_months(nxt, 1)
                 guard += 1
                 continue
             amt = min(emi, bal)
             bal -= amt
-            rows.append({'n': len(rows) + 1, 'month': nxt, 'amount': str(amt.quantize(Q2)), 'balance': str(bal.quantize(Q2)),
+            rows.append({'n': len(rows) + 1, 'month': nxt, 'amount': str(amt.quantize(Q2, rounding='ROUND_HALF_UP')), 'balance': str(bal.quantize(Q2, rounding='ROUND_HALF_UP')),
                          'state': 'paused' if loan.status == 'Paused' and not loan.resume_date else 'planned'})
             nxt = add_months(nxt, 1)
             guard += 1
@@ -122,8 +122,8 @@ def summary(loan):
     # v1.62.11 (item 259): a 'carry' event (loan balance carried on after the last planned instalment) is labelled
     return {'id': loan.pk, 'number': loan.document_number or str(loan.pk), 'employee_id': loan.employee_id,
             'employee': ' '.join(x for x in (loan.employee.emp_first_name, loan.employee.emp_last_name) if x), 'code': loan.employee.emp_code,
-            'type': str(loan.loan_type), 'status': loan.status, 'amount': str(Decimal(str(loan.amount_requested or 0)).quantize(Q2)),
-            'paid': str((paid(loan) - _wo).quantize(Q2)), 'balance': str(balance(loan)), 'emi': str(Decimal(str(loan.emi_amount or 0)).quantize(Q2)),
+            'type': str(loan.loan_type), 'status': loan.status, 'amount': str(Decimal(str(loan.amount_requested or 0)).quantize(Q2, rounding='ROUND_HALF_UP')),
+            'paid': str((paid(loan) - _wo).quantize(Q2, rounding='ROUND_HALF_UP')), 'balance': str(balance(loan)), 'emi': str(Decimal(str(loan.emi_amount or 0)).quantize(Q2, rounding='ROUND_HALF_UP')),
             'period': loan.repayment_period, 'months_paid': len([r for r in rows if r['state'] not in ('planned', 'paused', 'skipped')]),
             'months_left': len(planned), 'terms': _v16711_t, 'rule': _v16711_r,   # v1.67.11 (loans)
             'last_month': planned[-1]['month'] if planned else None, 'pause_start': loan.pause_start_date, 'resume_date': loan.resume_date,
@@ -148,7 +148,7 @@ def topup(loan, amount, months=None, user=None, note=''):
     """Lend more on a running loan: the new balance is spread over `months` (default: the months left)."""
     if loan.status not in ACTIVE:
         raise LoanError('Only a running loan can be topped up.')
-    amount = Decimal(str(amount or 0)).quantize(Q2)
+    amount = Decimal(str(amount or 0)).quantize(Q2, rounding='ROUND_HALF_UP')
     if amount <= 0:
         raise LoanError('Give the top-up amount.')
     lt = loan.loan_type
@@ -156,7 +156,7 @@ def topup(loan, amount, months=None, user=None, note=''):
         raise LoanError(f'The balance would be above the limit of this loan type ({lt.max_amount}).')
     left = int(months or 0) or max(1, len([r for r in schedule(loan) if r['state'] != 'paid' and not r['state'].startswith('paid')]))
     old_emi, old_period = loan.emi_amount, loan.repayment_period
-    loan.amount_requested = (Decimal(str(loan.amount_requested)) + amount).quantize(Q2)
+    loan.amount_requested = (Decimal(str(loan.amount_requested)) + amount).quantize(Q2, rounding='ROUND_HALF_UP')
     bal = balance(loan)
     loan.emi_amount = (bal / left).quantize(Q2, rounding=ROUND_HALF_UP)
     loan.repayment_period = _months_paid(loan) + left
@@ -181,7 +181,7 @@ def reschedule(loan, emi=None, months=None, user=None, note=''):
             raise LoanError('Give the months left.')
         new = (bal / months).quantize(Q2, rounding=ROUND_HALF_UP)
     elif emi:
-        new = Decimal(str(emi)).quantize(Q2)
+        new = Decimal(str(emi)).quantize(Q2, rounding='ROUND_HALF_UP')
         if new <= 0:
             raise LoanError('Give the new instalment.')
         months = int((bal / new).to_integral_value(rounding='ROUND_CEILING'))

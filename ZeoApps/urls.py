@@ -17,6 +17,7 @@ urlpatterns = [
     path('api/apps/<str:key>/wizard/', V.AppWizardView.as_view()),      # v1.102.0 the wizards asked when an app is opened
     path('api/setup-overview/', V.SetupOverviewView.as_view()),        # v1.102.0 Settings › Setup of the apps
     path('api/numbering/', V.NumberingView.as_view()),                # v1.67.6 (setup) item 4
+    path('api/numbering/yearly/', V.YearlyNumberingView.as_view()),   # v1.106.13 restart every financial year
     path('api/permission-groups/', PG.GroupsView.as_view()),          # v1.67.6 (setup) item 10
     path('api/permission-catalogue/', PG.CatalogueView.as_view()),    # v1.67.6 (setup) item 10
     path('api/user-employee/', UE.UserEmployeeView.as_view()),        # v1.67.6 (setup) item 9

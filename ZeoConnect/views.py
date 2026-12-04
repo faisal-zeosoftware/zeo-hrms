@@ -98,6 +98,11 @@ def _conn_from(c, d):
         raise ValueError('The address starts with https://')
     if c.kind in ('odoo', 'bc', 'sage300', 'rest') and not c.url:
         raise ValueError('Enter the address of the other system.')
+    if c.url:   # v1.106.13 (QA 7/16) not the server's metadata address (nor, on ZEO Cloud, its own network)
+        from zeo.outbound import check_url
+        prob = check_url(c.url)
+        if prob:
+            raise ValueError(prob)
     _secret_fields(c, d)
 
 

@@ -110,14 +110,14 @@ class cost_preload:
 def basic_of(e):
     rows = salary_rows(e)
     b = sum((Decimal(str(r.amount or 0)) for r in rows if r.component.payroll_category == 'basic' and r.component.component_type == 'addition'), ZERO)
-    return b.quantize(Q2)
+    return b.quantize(Q2, rounding='ROUND_HALF_UP')
 
 
 def gross_of(e):
     rows = salary_rows(e)
     g = sum((Decimal(str(r.amount or 0)) for r in rows if r.component.component_type == 'addition' and r.component.component_value_type == 'fixed'
              and r.component.show_in_payslip), ZERO)
-    return g.quantize(Q2)
+    return g.quantize(Q2, rounding='ROUND_HALF_UP')
 
 
 # ------------------------------------------------------------------ the monthly input components
@@ -175,7 +175,7 @@ def commission_of(plan, sales, target=None):
     if plan.basis == 'target':
         if not target or q2(target) <= 0:
             raise Refused(tr('Enter the target of the month – this plan pays on the % of the target reached.'), problems={'target': tr('Required.')})
-        measure = (sales * 100 / q2(target)).quantize(Q2)
+        measure = (sales * 100 / q2(target)).quantize(Q2, rounding='ROUND_HALF_UP')
     else:
         measure = sales
     out, br = ZERO, []
@@ -493,7 +493,7 @@ def quota(employees=None):
             'target_pct': float(target), 'required': need, 'gap': gap, 'fine_per_head_month': float(q2(S.fine_per_head_month)),
             'exposure_month': float(fine_m), 'exposure_year': float(fine_m * 12), 'period_label': S.period_label,
             'deadline': S.deadline.isoformat() if S.deadline else '', 'nafis_registered': len(nafis), 'salary_support': len(support),
-            'share_pct': float((Decimal(len(nat_sk)) * 100 / len(skilled)).quantize(Q2)) if skilled else 0.0, 'min_nationals': S.min_nationals,
+            'share_pct': float((Decimal(len(nat_sk)) * 100 / len(skilled)).quantize(Q2, rounding='ROUND_HALF_UP')) if skilled else 0.0, 'min_nationals': S.min_nationals,
             'skilled_levels': S.skilled_levels, 'note': S.note, 'basis': prog['basis'], 'programme': prog['programme']}
 
 
@@ -537,7 +537,7 @@ def preview_bulk(ba):
             skip = tr('Has an open advance.')
         elif a <= 0:
             skip = tr('No salary to work out the amount from.')
-        lines.append({'employee_id': e.pk, 'name': emp_name(e), 'amount': float(a), 'instalment': float((a / max(ba.instalments, 1)).quantize(Q2)),
+        lines.append({'employee_id': e.pk, 'name': emp_name(e), 'amount': float(a), 'instalment': float((a / max(ba.instalments, 1)).quantize(Q2, rounding='ROUND_HALF_UP')),
                       'skipped': skip, 'advance_id': None, 'number': ''})
     return sorted(lines, key=lambda x: x['name'])
 

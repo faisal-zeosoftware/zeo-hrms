@@ -126,7 +126,8 @@ def model_fits(provider, model):
     others = {f for f in (_family(p) for p in ('anthropic', 'openai', 'gemini')) if f and f != own}
     if provider in ('openai', 'azure'):   # OpenAI-compatible servers run many model names – only the other providers' are refused
         return not any(m.startswith(f) for f in others - {_family('openai')})
-    return m.startswith(own) if own else True
+    # v1.106.13: a provider without a standard model name here (Anthropic) – any name except the other providers' families
+    return m.startswith(own) if own else not any(m.startswith(f) for f in others)
 
 
 def call(request, meter, system, messages, tools=None, max_tokens=1500, feature='ask', small=False):
@@ -288,7 +289,12 @@ def _finish(request, c, shield, meter, text, links, source, intent, lang, legal=
 def _cache_key(c, question, lang, intent, branch='', suite=''):
     # v1.106.9 (Ask ZEO check): the branch filter and the app panel are part of the question – the same words asked for another
     # branch got the first branch's answer from the cache
-    h = hashlib.sha256(f'{question.strip().lower()}|{lang}|{intent}|{branch}|{suite}'.encode()).hexdigest()[:24]
+    try:   # v1.106.13 (QA 14): a new provider / model answers at once – the cache gave the previous provider's answer for 30 minutes
+        _r = _row()
+        prov = f'{_r.provider}:{_r.model}:{_r.api_url}'
+    except Exception:   # noqa: BLE001
+        prov = ''
+    h = hashlib.sha256(f'{question.strip().lower()}|{lang}|{intent}|{branch}|{suite}|{prov}'.encode()).hexdigest()[:24]
     return f'askzeo:ai:{connection.schema_name}:{c.user.pk}:{_zt_today().isoformat()}:{h}'
 
 

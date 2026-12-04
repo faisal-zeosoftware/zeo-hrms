@@ -817,9 +817,15 @@ def _finish(run, status):
         run.finished_at = timezone.now()
     if status == 'failed':
         run.error = next((s['detail'] for s in reversed(run.steps) if s.get('status') == 'failed'), 'failed')
+    # v1.106.13 (QA 8/16 failed sends): a step that failed with "continue on error" (an e-mail the mail server refused) left the
+    # run "ok" with no error and the rule's error count at 0 – the failure was only visible inside the run's steps.
+    soft = [s for s in (run.steps or []) if s.get('status') == 'failed'] if status in ('ok', 'stopped') else []
+    if soft:
+        run.error = '; '.join(f"step {s.get('index', '')} {s.get('label', '')} failed: {s.get('detail', '')}".replace('  ', ' ') for s in soft)[:1000] \
+            + ' (the next steps ran – continue on error)'
     run.save()
     Workflow.objects.filter(pk=run.workflow_id).update(last_run_at=timezone.now(), runs_count=models_F('runs_count') + 1,
-                                                       **({'errors_count': models_F('errors_count') + 1} if status == 'failed' else {}))
+                                                       **({'errors_count': models_F('errors_count') + 1} if status == 'failed' or soft else {}))
 
 
 def models_F(name):

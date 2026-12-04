@@ -31,8 +31,8 @@ def _m(a, n):
         return None
 
 
-def _kind():
-    return __import__('ZeoAdmin.approval_defaults', fromlist=['x']).new_kind()
+def _kind(label=None):
+    return __import__('ZeoAdmin.approval_defaults', fromlist=['x']).new_kind(label)   # v1.106.13: the choice for the kind
 
 
 def _branches():
@@ -60,7 +60,7 @@ def ensure_general_types(user=None):
             t = T.objects.create(name=name, description=what, created_by=owner)
             t.branch.set(brs)
             if not W.objects.filter(request_type=t).exists():
-                w = W.objects.create(request_type=t, approval_type=_kind())
+                w = W.objects.create(request_type=t, approval_type=_kind('General requests'))
                 w.branch.set(brs)
                 L.objects.create(workflow=w, level=1, role='Auto Level', approver=None)
             made.append(name)
@@ -77,7 +77,7 @@ def ensure_document_types(user=None):
             t = T.objects.create(type_name=name, description=what)
             t.branch.set(brs)
             if not W.objects.filter(request_type=t).exists():
-                w = W.objects.create(request_type=t, approval_type=_kind())
+                w = W.objects.create(request_type=t, approval_type=_kind('Document requests'))
                 w.branch.set(brs)
                 L.objects.create(workflow=w, level=1, role='Auto Level', approver=None)
             made.append(name)

@@ -196,7 +196,7 @@ class SettingsView(_Admin):
             if row.provider == 'azure' and not row.api_url:
                 errors['api_url'] = tr('Enter the address of your Azure OpenAI deployment.')
             if not (row.model or S.DEFAULT_MODELS.get(row.provider)) and row.provider != 'azure':
-                errors['model'] = tr('Enter the model name.')
+                errors['model'] = tr('Enter the model name as your AI provider lists it.')
         if errors:
             return Response({'detail': ' '.join(errors.values()), 'errors': errors}, status=400)
         row.updated_by_id = request.user.pk

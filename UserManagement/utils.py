@@ -14,7 +14,8 @@ from django.utils import timezone
 from datetime import timedelta
 
 def generate_otp():
-    return str(random.randint(100000, 999999))
+    import secrets   # v1.106.13 the system's secure random source (random is predictable)
+    return str(secrets.randbelow(900000) + 100000)
 
 def is_otp_valid(user):
     if not user.otp_created_at:

@@ -240,7 +240,7 @@ def top_up(year, globe_income, covered_taxes, payroll=D0, tangible=D0, revenue_e
     pct = max(D0, MIN_RATE - etr)
     excess = max(D0, gi - sbie)
     tax = r2(excess * pct / 100 - Decimal(str(prior_qdmtt or 0)))
-    return {'in_scope': in_scope, 'etr': etr.quantize(Decimal('0.01')), 'top_up_pct': pct.quantize(Decimal('0.01')), 'sbie': sbie, 'excess': r2(excess),
+    return {'in_scope': in_scope, 'etr': etr.quantize(Decimal('0.01'), rounding='ROUND_HALF_UP'), 'top_up_pct': pct.quantize(Decimal('0.01'), rounding='ROUND_HALF_UP'), 'sbie': sbie, 'excess': r2(excess),
             'top_up': max(D0, tax) if in_scope else D0, 'payroll_pct': pr, 'tangible_pct': tg}
 
 

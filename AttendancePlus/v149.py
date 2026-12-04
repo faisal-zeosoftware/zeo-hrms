@@ -224,7 +224,7 @@ def breakdown(employee, year, month):
             rate = E._ot_rate(employee, rule, t, night=o.date in nights)
         h = Decimal(str(o.hours or 0))
         w = ((E.weighted_ot(h, rate, splits[o.date]) if o.date in splits and o.source != 'MANUAL' and t == 'NORMAL'   # v1.62.11 (item 255)
-              else h * Decimal(str(rate)))).quantize(Decimal('0.01'))
+              else h * Decimal(str(rate)))).quantize(Decimal('0.01'), rounding='ROUND_HALF_UP')
         rows.append({'date': o.date, 'type': labels.get(t, t), 'hours': str(h), 'rate': str(rate), 'weighted': str(w), 'approved': approved,
                      'night': o.date in nights})
         if approved:
@@ -238,7 +238,7 @@ def breakdown(employee, year, month):
     return {'employee_id': employee.id, 'year': year, 'month': month, 'rows': rows,
             'totals': [{'type': labels[k], 'hours': str(v['hours']), 'weighted': str(v['weighted'])} for k, v in tot.items()],
             'weighted_hours': str(weighted), 'payslip_id': slip.pk if slip else None, 'components': comps, 'paid': str(paid),
-            'hourly': str((paid / weighted).quantize(Decimal('0.01'))) if weighted and paid else '',
+            'hourly': str((paid / weighted).quantize(Decimal('0.01'), rounding='ROUND_HALF_UP')) if weighted and paid else '',
             'law': law()}
 
 

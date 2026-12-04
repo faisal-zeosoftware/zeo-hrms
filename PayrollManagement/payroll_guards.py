@@ -41,9 +41,13 @@ def _d(v):
 
 
 def _opt(key, default=None):
+    """v1.106.13 read once per request (the employee list read these options 6 times per employee)"""
+    import copy
+    from zeo import reqcache
     try:
-        o = M('ZeoApps', 'CompanyOption').objects.filter(key=key).first()
-        return o.value if o is not None else default
+        v = reqcache.get('company-option', key, lambda: (lambda o: (o.value,) if o is not None else None)(
+            M('ZeoApps', 'CompanyOption').objects.filter(key=key).first()), models=('ZeoApps.CompanyOption',))
+        return copy.deepcopy(v[0]) if v is not None else default
     except Exception:
         return default
 
@@ -69,7 +73,7 @@ def save_net_settings(keep=None, pct='__keep__'):
     if keep is not None:
         cur['keep_net_positive'] = bool(keep)
     if pct != '__keep__':
-        cur['max_deduction_pct'] = None if pct in (None, '') else str(Decimal(str(pct)).quantize(Q2))
+        cur['max_deduction_pct'] = None if pct in (None, '') else str(Decimal(str(pct)).quantize(Q2, rounding='ROUND_HALF_UP'))
     _set_opt(SETTING_KEY, cur)
     return net_settings()
 
@@ -106,7 +110,19 @@ def room_of(gross, st=None, lim=None):
 
 # ------------------------------------------------------------------ notes of a payslip
 def notes_of(payslip_id):
-    return _opt(_NOTES.format(payslip_id), {}) or {}
+    """v1.106.13 the payslips that have notes are listed once per request (one query); a payslip without notes – most of them – asks
+    nothing more (the employee list asked once per payslip: 90 of 654 queries for 15 employees)"""
+    from zeo import reqcache
+    key = _NOTES.format(payslip_id)
+    prefix = _NOTES.split('{', 1)[0]
+    try:
+        have = reqcache.get('payslip-notes', prefix, lambda: frozenset(
+            M('ZeoApps', 'CompanyOption').objects.filter(key__startswith=prefix).values_list('key', flat=True)), models=('ZeoApps.CompanyOption',))
+    except Exception:
+        have = None
+    if have is not None and key not in have:
+        return {}
+    return _opt(key, {}) or {}
 
 
 def _add_note(payslip_id, kind, item):
@@ -323,7 +339,7 @@ def apply(payslip, employee):
     items = _carries(employee.pk)
     pending = [x for x in items if x.get('status') == 'pending' and x.get('from_payslip') != payslip.pk and not x.get('parked')]   # v1.67.15 (C10): + parked
     if pending:
-        amt = sum((_d(x.get('amount')) for x in pending), Decimal('0')).quantize(Q2)
+        amt = sum((_d(x.get('amount')) for x in pending), Decimal('0')).quantize(Q2, rounding='ROUND_HALF_UP')
         if amt > 0:
             comp = _carry_component(employee)
             pc, made = PC.objects.get_or_create(payslip=payslip, component=comp, defaults={'amount': amt})
@@ -356,7 +372,7 @@ def apply(payslip, employee):
                 if k in share:
                     share[k] -= take
                 if take < a:
-                    x.amount = take.quantize(Q2)
+                    x.amount = take.quantize(Q2, rounding='ROUND_HALF_UP')
                     x.save(update_fields=['amount'])
                     if k in ('loan', 'advance'):
                         # v1.67.11 (loans): the loan / advance keeps what was not deducted – it is added to its next instalment
@@ -368,12 +384,12 @@ def apply(payslip, employee):
                         except ImportError:
                             pass
                     out_lines.append({'component_id': x.component_id, 'name': x.component.name, 'kind': k,
-                                      'amount': str((a - take).quantize(Q2)), 'why': reason})
+                                      'amount': str((a - take).quantize(Q2, rounding='ROUND_HALF_UP')), 'why': reason})
             if limit_lines or out_lines:
-                _add_note(payslip.pk, 'limit', {'why': why, 'gross': str(gross.quantize(Q2)), 'room': str(room.quantize(Q2)),
+                _add_note(payslip.pk, 'limit', {'why': why, 'gross': str(gross.quantize(Q2, rounding='ROUND_HALF_UP')), 'room': str(room.quantize(Q2, rounding='ROUND_HALF_UP')),
                                                 'pct': str(lim['legal_pct']) if lim['legal_pct'] is not None else '',
                                                 'lines': limit_lines + [{**o, 'cut': o['amount']} for o in out_lines]})
-            amt = sum((_d(o['amount']) for o in out_lines), Decimal('0')).quantize(Q2)
+            amt = sum((_d(o['amount']) for o in out_lines), Decimal('0')).quantize(Q2, rounding='ROUND_HALF_UP')
             if amt > 0:
                 run = payslip.payroll_run
                 carried = {'from_payslip': payslip.pk, 'month': f'{run.year}-{int(run.month):02d}', 'amount': str(amt), 'lines': out_lines,

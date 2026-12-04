@@ -490,6 +490,13 @@ def validate(doc, st=None):
     wh = doc.warehouse
     _TL.warnings = []
     W.check_containers(doc, lines)   # v1.105.3 a line taken from a pallet: no more than the pallet holds
+    # v1.106.13 (QA 5/16 – two users at once): the items leaving this warehouse are locked (in a fixed order) before their stock is
+    # read. Two deliveries of the last 5 units posted at the same instant both saw 5 available and both posted – the stock went to
+    # -5 although negative stock is blocked. Now the second waits for the first, then sees 0 and is refused.
+    if out_need:
+        from zeo.appkit.engine import xact_lock
+        for pid in sorted({k[0] for k in out_need}):
+            xact_lock('inv-stock', pid, wh.pk if wh is not None else 0)
     for (pid, lot, ser), need in out_need.items():
         p = next(x.product for x in lines if x.product_id == pid)
         pol = neg_policy(p, wh, st)
@@ -1322,21 +1329,49 @@ def revalue_standard(product, new_cost, on, user=None, note=''):
     new_cost = Decimal(str(new_cost))
     if new_cost < 0:
         raise InvError('The standard cost cannot be negative.', 'cost')
+    # v1.106.13 (QA 5/16 data integrity): only an item costed at standard is revalued. Before, a standard cost entered for an
+    # average / FIFO item revalued its stock by (new − "old standard") – the old standard taken from the item's cost price, not
+    # what the stock was carried at: the stock value of the demo items went below zero and their cost price negative.
+    meth = method_of(product, st)
+    if meth != 'standard':
+        from .models import METHODS
+        raise InvError(f'{product} is costed by {dict(METHODS).get(meth, meth).split(" –")[0].lower()} – a standard cost applies only to items costed '
+                       f'at standard (Inventory › Item settings › Method).', 'product')
     old = std_cost(product, on)
+    # v1.106.13 a later standard cost (entered before this back-dated one) revalued from the cost before this date; from now on its
+    # "old" cost is this one – the difference is corrected on its date (before: the stock was revalued twice)
+    nxt = StandardCost.objects.filter(product=product, effective_from__gt=on).order_by('effective_from').first()
     StandardCost.objects.update_or_create(product=product, effective_from=on, defaults={'cost': new_cost, 'note': note[:255]})
     made = []
+    # v1.106.13 (QA 13) an item on average / FIFO costing was revalued as if it were on the standard cost (its purchase price 2,500.00 taken
+    # as the old standard: 720 LED bulbs held at 6.00 lost 763,200.00 and Inventory went below zero): the cost is kept for when the item
+    # moves to standard costing, and only stock on standard costing is revalued – from the value it is held at, to the new cost
+    if method_of(product, st) != 'standard':
+        return made
     keys = set(StockMove.objects.filter(product=product).values_list('costing_key', flat=True).distinct())
+
+    def _reval(k, when, amt, text):
+        m = StockMove.objects.filter(costing_key=k).select_related('warehouse').order_by('-date', '-seq').first()
+        return StockValue.objects.create(product=product, warehouse=m.warehouse, costing_key=k, valuation_date=when, seq=next_seq(), kind='revaluation',
+                                         amount=amt, inventory_account=account('inventory', product, m.warehouse, st), offset_role='revaluation',
+                                         offset_account=account('revaluation', product, m.warehouse, st),
+                                         gl='none' if st.accounting_mode == 'periodic' else 'pending', note=text[:255])
     for k in keys:
         q = Decimal(StockMove.objects.filter(costing_key=k, date__lt=on).aggregate(s=Sum('qty'))['s'] or 0)
         if not q:
             continue
-        m = StockMove.objects.filter(costing_key=k).select_related('warehouse').order_by('-date', '-seq').first()
+        # v1.106.14 merge: QA 13 revalued "from the value it is held at" (the sum of the value rows) – on standard costing the receipt's row
+        # is at the purchase price and its price variance is booked apart, so 10 held at 10 (bought at 12) went to 90 instead of 110. Only
+        # items on standard costing reach this line (QA 5's check above), so the difference of the two standard costs is right
         amt = q2(q * (new_cost - old))
         if amt:
-            made.append(StockValue.objects.create(product=product, warehouse=m.warehouse, costing_key=k, valuation_date=on, seq=next_seq(), kind='revaluation',
-                                                  amount=amt, inventory_account=account('inventory', product, m.warehouse, st), offset_role='revaluation',
-                                                  offset_account=account('revaluation', product, m.warehouse, st),
-                                                  gl='none' if st.accounting_mode == 'periodic' else 'pending', note=f'Standard cost {old} → {new_cost}'))
+            made.append(_reval(k, on, amt, f'Standard cost {old} → {new_cost}'))
+        if nxt is not None and new_cost != old:
+            qn = Decimal(StockMove.objects.filter(costing_key=k, date__lt=nxt.effective_from).aggregate(s=Sum('qty'))['s'] or 0)
+            fix = q2(qn * (old - new_cost))
+            if fix:
+                made.append(_reval(k, nxt.effective_from, fix,
+                                   f'Standard cost of {nxt.effective_from:%d/%m/%Y} now from {new_cost} (cost of {on:%d/%m/%Y} entered later), not {old}'))
     recost_keys(keys, st)
     gl_after_post(st)
     _sync_products({product.pk})
@@ -2068,6 +2103,18 @@ def gl_balance(acc, on):
     return q2(Decimal(agg['d'] or 0) - Decimal(agg['c'] or 0))
 
 
+def outbox_waiting(acc, on):
+    """v1.106.13 (QA 12, B12-11) the stock journals of the account still waiting in the outbox (made, not yet in the ledger) – with
+    Accounting on; 0 without it (the outbox is then the GL)"""
+    if not _ledger_on():
+        return Z
+    JB, JL = _jb()
+    ob = JL.objects.filter(account=acc, batch__date__lte=on).exclude(batch__status__in=('cancelled', 'failed', 'draft')) \
+        .exclude(batch__status='posted', batch__connector='ledger')
+    agg = ob.aggregate(d=Sum('debit'), c=Sum('credit'))
+    return q2(Decimal(agg['d'] or 0) - Decimal(agg['c'] or 0))
+
+
 def reconciliation(on=None):
     on = on or today()
     st = settings()
@@ -2077,9 +2124,14 @@ def reconciliation(on=None):
         val = value_on(on, a)
         gl = gl_balance(a, on)
         pend = q2(StockValue.objects.filter(inventory_account=a, in_stock=True, valuation_date__lte=on, gl='pending').aggregate(s=Sum('amount'))['s'] or 0)
+        # v1.106.13 (QA 12, B12-11): 'gl' stays the ledger + the stock journals waiting in the outbox (the period close and the checks use it);
+        # 'ledger' and 'waiting' split it for the screens – before, the report showed the waiting journals as in the GL (GL 1,439,390.57, not
+        # yet in the GL 0.00, while the ledger had 1,434,420.43 and 4,970.14 was waiting)
+        waiting = outbox_waiting(a, on)
         periodic = st.accounting_mode == 'periodic'
         diff = q2(val - gl - (Z if periodic else pend))
         rows.append({'account': a, 'valuation': float(val), 'gl': float(gl), 'unposted': float(pend), 'difference': float(diff),
+                     'ledger': float(q2(gl - waiting)), 'waiting': float(waiting),
                      'note': 'Periodic: the closing stock JV of the period brings the GL to the valuation' if periodic and diff else ''})
     grni = account('grni', st=st)
     return {'as_of': on.isoformat(), 'mode': st.accounting_mode, 'rows': rows, 'grni': {'account': grni, 'gl': float(gl_balance(grni, on))}}

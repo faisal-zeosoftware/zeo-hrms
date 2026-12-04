@@ -103,7 +103,7 @@ def describe(shift, rule, day, source, off=False):
         start, end = spans[0][0], spans[-1][1]
         gap = sum(int((b[0] - a[1]).total_seconds() // 60) for a, b in zip(spans, spans[1:]))
     if not off:
-        hours = (Decimal((end - start).total_seconds()) / Decimal(3600) - Decimal(brk + gap) / Decimal(60)).quantize(Decimal('0.01'))
+        hours = (Decimal((end - start).total_seconds()) / Decimal(3600) - Decimal(brk + gap) / Decimal(60)).quantize(Decimal('0.01'), rounding='ROUND_HALF_UP')
         if hours < 0:
             hours = ZERO
     night = (rule.night_shift if (rule is not None and not rule.night_auto) else crosses_midnight(shift))

@@ -103,11 +103,41 @@ def managed_type_ids():
 # type they cannot request, and their requests on their own branch's type had no policy rule at all (no balance check,
 # notice, first-year rule, pay slabs). A line now covers the copies of its type in the other branches: an employee gets the
 # line on the copy of their own branch, unless the policy has a line of its own for that copy.
+_req = _threading.local()   # v1.106.13 the leave-type index for one request (see _type_index)
+
+
+def _forget_types(*args, **kwargs):
+    _req.types = None
+
+
+def _connect_type_signals():
+    """the request scope starts empty, and a saved / deleted leave type is read again at once"""
+    from django.core.signals import request_started
+    from django.db.models.signals import post_save, post_delete
+    request_started.connect(_forget_types, dispatch_uid='zeo_leave_types_request')
+    lt = M('calendars', 'leave_type')
+    post_save.connect(_forget_types, sender=lt, dispatch_uid='zeo_leave_types_save')
+    post_delete.connect(_forget_types, sender=lt, dispatch_uid='zeo_leave_types_delete')
+
+
 def _type_index():
-    """({id: (branch_id, code, name)}, {(branch_id, code): id}, {(branch_id, name): id}) – code and name lower case."""
+    """({id: (branch_id, code, name)}, {(branch_id, code): id}, {(branch_id, name): id}) – code and name lower case.
+    v1.106.13 read once per request and company (at most 5 s old, for Celery): it was read again for every policy line of every
+    employee – the leave reports ran a query per line (989 of 1,362 queries of "Unpaid leave" for 15 employees)."""
     cached = getattr(_run, 'types', None)
     if cached is not None:
         return cached
+    import time as _t
+    from django.db import connection as _c
+    hit = getattr(_req, 'types', None)
+    if hit is not None and hit[0] == getattr(_c, 'schema_name', '') and _t.monotonic() - hit[1] < 5:
+        return hit[2]
+    v = _type_index_read()
+    _req.types = (getattr(_c, 'schema_name', ''), _t.monotonic(), v)
+    return v
+
+
+def _type_index_read():
     by_id, by_code, by_name = {}, {}, {}
     for i, b, c, n in M('calendars', 'leave_type').objects.values_list('id', 'branch_id', 'code', 'name').order_by('id'):
         c, n = (c or '').strip().lower(), (n or '').strip().lower()

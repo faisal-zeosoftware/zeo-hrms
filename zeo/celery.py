@@ -5,7 +5,7 @@ from celery import Celery
 
 os.environ.setdefault('DJANGO_SETTINGS_MODULE', 'zeo.settings')
 
-app = Celery('zeo')
+app = Celery('zeo', task_cls='zeo.jobwatch:SlotTask')   # v1.106.12 fix (QA 15): a scheduled run delivered twice runs once
 
 # Load task modules from all registered Django app configs.
 app.config_from_object('django.conf:settings', namespace='CELERY')

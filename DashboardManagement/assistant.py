@@ -911,7 +911,13 @@ def ask_basic(request, question, branch, suite='', lang=None):
         hrms_off = not is_active('hrms')
     except Exception:
         pass
-    if not pj and not hrms_off and re.search(r'\b(my|i|me)\b', q) and re.search(r'leave|balance|payslip|salary|document|asset|loan', q):
+    # v1.106.13 (QA 14): "show me the salary of Bilal" named another person and was answered with the asker's own summary
+    try:
+        from AskZeo.engine import _names_other
+        _other = _names_other(q) and not re.search(r'\b(my|mine|myself)\b', q)
+    except Exception:   # noqa: BLE001
+        _other = False
+    if not pj and not hrms_off and not _other and re.search(r'\b(my|i|me)\b', q) and re.search(r'leave|balance|payslip|salary|document|asset|loan', q):
         tools = Tools(request, branch)
         d = tools.my_summary()
         if d.get('error'):

@@ -432,7 +432,7 @@ class PayLinkView(PortalBase):
         if not ref:
             raise AppError('Enter the payment reference.', 'reference')
         from .models import Receipt
-        r = Receipt.objects.create(number=app.next_number('receipt', 'RCT'), party=p, owner=o, received_on=today(), amount=f.n('amount') or b.balance, method='online', reference=ref[:60],
+        r = Receipt.objects.create(number=app.next_number('receipt', 'PRC'), party=p, owner=o, received_on=today(), amount=f.n('amount') or b.balance, method='online', reference=ref[:60],
                                    note=f'Paid online for {b.number} (portal)')
         app.event('receipt', r.pk, f'Online payment reported in the portal by {(p or o).name} for {b.number} – to be confirmed by finance', request.user)
         app.tell(app.users_with_role('prop_finance'), f'Online payment to confirm: {r.number}', f'{(p or o).name} paid {cur()} {r.amount} for {b.number} – ref. {ref}', 'receipt', r.pk, r.number,

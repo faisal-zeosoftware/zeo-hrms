@@ -835,6 +835,8 @@ class DevicePushView(TokenView):
     """Generic JSON push: header X-Device-Key (or api_key), body {"punches": [{"pin"|"employee_code", "time", "type"}]}."""
 
     def post(self, request):
+        if not isinstance(request.data, dict):   # v1.106.13 (QA 7/16) a list or text body answered 500
+            return Response({'detail': tr('Send a JSON object: {"punches": [{"pin", "time", "type"}]}.')}, status=400)
         key = request.META.get('HTTP_X_DEVICE_KEY') or request.data.get('api_key')
         d = M.Device.objects.filter(api_key=key, is_active=True).first() if key else None
         if not d:

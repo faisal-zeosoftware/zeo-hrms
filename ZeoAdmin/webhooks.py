@@ -211,14 +211,20 @@ def deliver(delivery_id):
     body = json.dumps(d.payload, separators=(',', ':'), default=str).encode()
     sig = hmac.new((get_secret(h.secret) or '').encode(), body, hashlib.sha256).hexdigest()
     d.tries += 1
+    from zeo.outbound import answer_text, check_url, why   # v1.106.13 (QA 7/16)
+    bad = check_url(h.url)
     try:
-        r = requests.post(h.url, data=body, timeout=TIMEOUT, headers={'Content-Type': 'application/json', 'User-Agent': 'ZEO-Webhook/1.52',
-                                                                     'X-ZEO-Event': d.event, 'X-ZEO-Delivery': str(d.pk),
-                                                                     'X-ZEO-Signature': f'sha256={sig}'})
+        if bad:   # an address of the server itself (cloud metadata) – never called, and its answer never shown on the screen
+            raise ValueError(bad)
+        r = requests.post(h.url, data=body, timeout=TIMEOUT, allow_redirects=False,
+                          headers={'Content-Type': 'application/json', 'User-Agent': 'ZEO-Webhook/1.52',
+                                   'X-ZEO-Event': d.event, 'X-ZEO-Delivery': str(d.pk), 'X-ZEO-Signature': f'sha256={sig}'})
         ok = 200 <= r.status_code < 300
-        d.code, d.response = r.status_code, (r.text or '')[:255]
-    except Exception as e:
+        d.code, d.response = r.status_code, (r.text or '')[:255] if ok else answer_text(r, 255)
+    except ValueError as e:
         ok, d.code, d.response = False, None, str(e)[:255]
+    except Exception as e:   # was the whole urllib3 text ("HTTPConnectionPool(host=…): Max retries exceeded …")
+        ok, d.code, d.response = False, None, why(e, TIMEOUT)[:255]
     now = timezone.now()
     if ok:
         d.status, d.next_try = 'sent', None
@@ -236,10 +242,19 @@ def deliver(delivery_id):
     return d
 
 
+QUEUED_STALE = 2   # v1.106.13 minutes after which a delivery still "queued" counts as interrupted
+
+
 def retry_due():
+    """the failed deliveries whose time came – v1.106.13 (QA 7/16) and those still "queued" after 2 minutes: the thread that sends
+    right after the save did not run (the server was restarted or the worker stopped in between) and they were never sent"""
+    from django.db.models import Q
     from .models import WebhookDelivery
+    now = timezone.now()
+    due = (Q(status='failed', next_try__isnull=False, next_try__lte=now)
+           | Q(status='queued', at__lte=now - datetime.timedelta(minutes=QUEUED_STALE)))
     n = 0
-    for d in WebhookDelivery.objects.filter(status='failed', next_try__isnull=False, next_try__lte=timezone.now(), webhook__active=True)[:200]:
+    for d in WebhookDelivery.objects.filter(due, webhook__active=True).order_by('id')[:200]:
         deliver(d.pk)
         n += 1
     return n

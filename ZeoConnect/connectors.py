@@ -83,10 +83,15 @@ class Base:
 
     # REST helpers
     def http(self, method, url, auth_headers, **kw):
+        from zeo.outbound import url_problem, why   # v1.106.12 fix (QA 15): a connection's address is checked before each call
+        p = url_problem(url, f'The address of {self.label}')
+        if p:
+            raise ConnectorError(p, retry=False)
+        kw.pop('allow_redirects', None)   # never followed (passed below)
         try:
-            r = requests.request(method, url, headers={'Accept': 'application/json', **auth_headers}, timeout=TIMEOUT, **kw)
+            r = requests.request(method, url, headers={'Accept': 'application/json', **auth_headers}, timeout=TIMEOUT, allow_redirects=False, **kw)
         except requests.RequestException as ex:
-            raise ConnectorError(f'{self.label} cannot be reached: {type(ex).__name__}')
+            raise ConnectorError(f'{self.label} cannot be reached: {why(ex, TIMEOUT)}. ZEO tries again.')   # was "…: ConnectionError" 
         if r.status_code == 429:
             raise ConnectorError(f'{self.label}: too many requests – tried again later.')
         if r.status_code in (401, 403):
@@ -100,16 +105,9 @@ class Base:
 
 
 def _msg(r):
-    try:
-        d = r.json()
-    except ValueError:
-        return (r.text or '')[:300]
-    if isinstance(d, dict):
-        e = d.get('error')
-        if isinstance(e, dict):
-            return str(e.get('message') or e)[:300]
-        return str(d.get('message') or e or d.get('detail') or d)[:300]
-    return str(d)[:300]
+    # v1.106.13 (QA 7/16) the other system's errors list and HTML pages in a line (was a Python dict or a whole HTML page)
+    from zeo.outbound import answer_text
+    return answer_text(r, 300)
 
 
 # ====================================================================== Odoo
@@ -139,6 +137,10 @@ class Odoo(Base):
             if self.db:
                 h['X-Odoo-Database'] = self.db
             return self.http('POST', f'{self.url}/json/2/{model}/{method}', h, data=json.dumps(body, default=str))
+        from zeo.outbound import check_url, why   # v1.106.13 (QA 7/16)
+        bad = check_url(self.url)
+        if bad:
+            raise ConnectorError(f'Odoo: {bad}', retry=False)
         try:
             if self._uid is None:
                 self._uid = xmlrpc.client.ServerProxy(f'{self.url}/xmlrpc/2/common', allow_none=True).authenticate(self.db, self.c.username, self.key, {})
@@ -153,7 +155,7 @@ class Odoo(Base):
         except xmlrpc.client.Fault as ex:
             raise ConnectorError(f'Odoo: {ex.faultString[:400]}', retry=False)
         except (OSError, xmlrpc.client.ProtocolError) as ex:
-            raise ConnectorError(f'Odoo cannot be reached: {type(ex).__name__}')
+            raise ConnectorError(f'Odoo cannot be reached: {why(ex)}. ZEO tries again.')
 
     def fields(self, model):
         if model not in self._fields:

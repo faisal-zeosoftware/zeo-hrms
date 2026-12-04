@@ -974,6 +974,11 @@ def refresh_count(cc):
 def finish_count(cc, user=None):
     """the count saved; a difference to the book is posted to cash over and short"""
     must(cc.status == 'draft', 'The count is already done.')
+    # v1.106.13 (QA 13) counts finished out of date order: the 30/11 count was put right against a book that the 26/11 count changed
+    # afterwards, the two corrections added up and Cash in hand went below zero. Counts of a journal are finished in date order
+    later = cc.__class__.objects.filter(journal_id=cc.journal_id, status='done', date__gt=cc.date).order_by('-date').first()
+    must(later is None, f'The count of {later.date:%d/%m/%Y} is done already – counts of {cc.journal} are finished in date order: '
+                        f'date this count on or after {later.date:%d/%m/%Y}.' if later else '')
     refresh_count(cc)
     if cc.difference:
         d = cc.difference

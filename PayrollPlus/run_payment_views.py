@@ -122,12 +122,16 @@ class RunPaymentFileView(_R):
                        skipped=[dict(x, reason=tr(x.get('reason') or '')) for x in res.get('skipped') or []], summary=res.get('summary'),
                        establishments=res.get('establishments') or [], branch_ids=res.get('branch_ids') or br)
             if not preview:
+                from .bankfile_views import _ready_to_pay   # v1.106.13 (QA 7/16) approved run, employees in it, employer ID and routing code
+                _ready_to_pay(run, res)
                 B.log_file({'profile': acc, 'agent': res['agent'], 'layout': res['layout'], 'run': run.pk, 'file_name': res['file_name'],
                             'employees': (res.get('summary') or {}).get('employees'), 'total': (res.get('summary') or {}).get('total'),
                             'accounts': res.get('accounts') or {}, 'by': request.user.username, 'at': datetime.datetime.now().isoformat(timespec='seconds')})
         else:
             if not ls:
                 raise S.Refused(tr('No employee to pay by this method in the run.'))
+            if not preview and str(run.status or '').lower() not in ('approved', 'paid'):   # v1.106.13 (QA 7/16)
+                raise S.Refused(tr('Approve the payroll run first – the bank file is made from an approved run (the preview shows it already).'))
             nums = {}
             if method == 'cheque':
                 st = str(d.get('cheque_start') or '').strip()

@@ -8,8 +8,8 @@ Every external call is written to AICallLog (who, when, feature, sizes – never
 from django.db import models
 
 MODES = (('builtin', 'Built-in (free, data stays on the server)'), ('external', 'External AI'))
-PROVIDERS = (('anthropic', 'Claude (Anthropic)'), ('openai', 'ChatGPT (OpenAI) or OpenAI-compatible'), ('gemini', 'Gemini (Google)'),
-             ('azure', 'Azure OpenAI'))   # v1.72.0: Claude, ChatGPT and Gemini connections
+PROVIDERS = (('anthropic', 'Anthropic'), ('openai', 'ChatGPT (OpenAI) or OpenAI-compatible'), ('gemini', 'Gemini (Google)'),
+             ('azure', 'Azure OpenAI'))   # v1.72.0: Anthropic, OpenAI and Google connections (v1.106.13: no product names)
 FEATURES = (('ask', 'Ask ZEO'), ('documents', 'Documents'), ('tickets', 'HR tickets'), ('crm', 'CRM assistant'), ('test', 'Test connection'))
 
 

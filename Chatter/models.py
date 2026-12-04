@@ -393,6 +393,10 @@ class MessageLog(models.Model):
     status = models.CharField(max_length=10, default='queued')   # queued / sent / failed / skipped
     result = models.CharField(max_length=255, blank=True)
     at = models.DateTimeField(auto_now_add=True)
+    # v1.106.13 (QA 7/16) a gateway that is down or busy: the message is sent again after 1, 5, 30 minutes, 2 and 6 hours
+    # (before, a failed message was never sent again)
+    tries = models.PositiveSmallIntegerField(default=0)
+    next_try = models.DateTimeField(null=True, blank=True, db_index=True)
 
     class Meta:
         ordering = ['-id']

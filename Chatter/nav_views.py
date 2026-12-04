@@ -220,6 +220,12 @@ def _version():
 class WhatsNewView(Base):
     def get(self, request):
         seen = (N.flags(request.user).get('whatsnew') or {}).get('seen', '')
+        if not seen:   # v1.106.13 (user request 3 Dec) a new user (a new company) starts at this version: no release notes of what was there
+            seen = _version()   # before they came – the next update's notes open as usual
+            try:
+                N.set_flag(request.user, 'whatsnew', {'seen': seen, 'at': timezone.now().isoformat(), 'new_user': True})
+            except Exception:   # noqa: BLE001
+                pass
         # v1.67.19 (apps): an item may name the apps it is about (4th value) – shown only to companies with one of them
         try:
             from ZeoApps.services import active_keys

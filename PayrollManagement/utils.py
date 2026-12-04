@@ -34,6 +34,12 @@ def get_gratuity_variables(
         if basic_salary
         else Decimal("0.00")
     )
+    try:   # v1.106.13 (QA 4/16) the company's End of service › Gratuity daily wage – the accrual followed basic ÷ 30 whatever it said
+        from CountryPack.services import eos_daily_basis as _edb
+        if basic_salary and _edb() == 'basic_365':
+            daily_wage = Decimal(basic_salary) * 12 / Decimal("365")
+    except ImportError:
+        pass
 
     # ------------------------------------------------
     # CALCULATE TOTAL GRATUITY DAYS BAND-WISE
@@ -173,28 +179,8 @@ def get_gratuity_variables(
 # Set up logging
 logger = logging.getLogger(__name__)
 
-def eval_formula(formula, components_dict):
-    """Evaluate the payroll formula, defaulting missing components to 0."""
-    import re
-    # Extract variables from the formula
-    variables = set(re.findall(r'[a-zA-Z_]+', formula))
-    
-    # Check for missing components
-    missing_vars = [var for var in variables if var not in components_dict and var not in ['+', '-', '*', '/', '(', ')']]
-    if missing_vars:
-        logger.warning(f"Missing components in formula: {missing_vars}. Defaulting to 0.")
-        for var in missing_vars:
-            components_dict[var] = Decimal('0.00')
-    
-    # Replace component names with their values
-    for name, value in components_dict.items():
-        formula = formula.replace(name, str(value))
-    
-    try:
-        return Decimal(str(eval(formula)))
-    except Exception as e:
-        raise ValueError(f"Error evaluating formula '{formula}': {e}")
-    
+# v1.106.13 eval_formula (plain eval() of a formula, used nowhere) removed – formulas go through evaluate_formula.
+
 def evaluate_formula(formula, variables, employee, component):
     """v1.11.0: calculated by PayrollManagement.formula (same rules as the check when the component is saved)."""
     from .formula import calculate

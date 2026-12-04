@@ -44,7 +44,8 @@ def load():
         return []
     now = time.time()
     c = _cache.get(sch)
-    if c and c[0] > now:
+    ver = _version(sch)
+    if c and c[0] > now and c[3] == ver:
         return c[1]
     with _lock:
         try:
@@ -57,7 +58,7 @@ def load():
         for r in rules:
             if r.get('model') and r.get('field') and r.get('mode') in MODES and r.get('active', True):
                 idx.setdefault(_norm(r['model']), []).append(r)
-        _cache[sch] = (now + TTL, rules, idx)
+        _cache[sch] = (now + TTL, rules, idx, ver)
         return rules
 
 
@@ -67,8 +68,25 @@ def _index():
     return c[2] if c else {}
 
 
+def _version(sch):
+    """v1.106.13 the rules' version shared by every server process (the Django cache – Redis in production): with several gunicorn
+    workers a rule added or removed was seen by the other workers only after 30 s – a removed rule still hid the field, and the same
+    rule could be added twice"""
+    try:
+        from django.core.cache import cache
+        return cache.get(f'zeo:field_access:{sch}') or 0
+    except Exception:   # noqa: BLE001
+        return 0
+
+
 def forget():
-    _cache.pop(_schema(), None)
+    sch = _schema()
+    _cache.pop(sch, None)
+    try:
+        from django.core.cache import cache
+        cache.set(f'zeo:field_access:{sch}', time.time_ns(), None)
+    except Exception:   # noqa: BLE001
+        pass
 
 
 def save(rules, user=None):

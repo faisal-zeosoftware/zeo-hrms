@@ -390,6 +390,15 @@ def run_plans(on=None, user=None):
                             technician=p.technician, vendor=p.vendor, estimate=p.estimate, user=user)
                     made += 1
             continue
+        # v1.106.12 fix (QA 15): a plan far behind (the server was off, or a start date in the past) made up to 24 overdue work
+        # orders – and 24 e-mails to the technician – on every run until it caught up (a daily plan a year behind: 365 of them).
+        # Missed dates are skipped: the work order is made for the last date that is due, and for the dates within the lead days.
+        hop = 0
+        while p.next_due and p.next_due < on and hop < 5000:
+            nxt = step(p.next_due, p.every, p.unit)
+            if not nxt or nxt > on or nxt <= p.next_due:
+                break
+            p.next_due, hop = nxt, hop + 1
         guard = 0
         while p.next_due and p.next_due - timedelta(days=p.lead_days) <= on and guard < 24:
             guard += 1

@@ -12,7 +12,7 @@ from rest_framework.views import APIView
 
 from . import packs as P
 from .engine import (DYN, clean_note, dyn_defs, dyn_map, dyn_meta, dyn_raw, dyn_show)  # noqa: E402  v1.67.27
-from .engine import (REGISTRY, AppError, CompanyMember, In, action_ok, d, detail, field_of, fmeta, guard, jsonable, link_options,
+from .engine import (REGISTRY, AppError, CompanyMember, In, action_ok, locked_again, d, detail, field_of, fmeta, form_defaults, guard, jsonable, link_options,
                      need, other_app, ser, save, tables, user_name)
 
 
@@ -28,6 +28,35 @@ class Base(APIView):
         r = self.app.regs.get((kwargs or {}).get('kind')) if self.app is not None else None
         return r.model if r is not None else None
 
+
+
+def _with_links(r, qs):
+    """v1.106.13 the records linked from the list columns read with the rows (one join / one extra query per column) – the label of
+    each link was read row by row: 6 queries a row for the CRM opportunities list; and the record id as the last sort key"""
+    from .engine import ftype
+    fks, m2ms = [], []
+    for n in r.cols:
+        if n.startswith(DYN) or n in getattr(r, 'links', {}):
+            continue
+        try:
+            t = ftype(field_of(r.model, n))
+        except Exception:   # noqa: BLE001 – a computed column
+            continue
+        (fks if t == 'fk' else m2ms if t == 'm2m' else []).append(n)
+    try:
+        if fks:
+            qs = qs.select_related(*fks)
+        if m2ms:
+            qs = qs.prefetch_related(*m2ms)
+        # a stable order: rows with the same sort value (two accounts of the same name, no order at all) came back in any order,
+        # so a page (offset / limit) could repeat or miss a row – the record id breaks the ties
+        order = list(qs.query.order_by) or list(qs.model._meta.ordering or [])
+        names = {str(o).lstrip('-') for o in order if isinstance(o, str)}
+        if not ({'pk', 'id'} & names):
+            qs = qs.order_by(*order, 'pk')
+    except Exception:   # noqa: BLE001 – a queryset that cannot take it (values, union …) is read as before
+        pass
+    return qs
 
 def can_setup(app, request):
     return app.is_admin(request) or app.is_manager(request)
@@ -389,7 +418,7 @@ def reg_meta(r, request):
 
 def _reg_meta_plain(r, request):
     return {'kind': r.kind, 'label': r.label, 'plural': r.plural, 'group': r.group, 'help': clean_note(r.help), 'child_of': r.child_of,
-            'cols': [fmeta(r, c) for c in r.cols if not r.link_off(c)], 'form': [fmeta(r, c) for c in r.form if not r.link_off(c)],
+            'cols': [fmeta(r, c) for c in r.cols if not r.link_off(c)], 'form': form_defaults(r, [fmeta(r, c) for c in r.form if not r.link_off(c)]),   # v1.106.13 the only branch / warehouse filled in
             'filters': [fmeta(r, c) for c in r.filters if not r.link_off(c)], 'can_create': r.can_create(request) and r.create != 'none',
             'manages': r.manages(request), 'files': r.files, 'review': r.review,
             # v1.45.0 mass actions and Duplicate: the workflow actions (run on many rows), deletable, can duplicate
@@ -520,7 +549,7 @@ class RegisterListView(Base):
         qs = filtered(r, request)
         limit = max(1, min(1000, int(q.get('limit') or 200)))
         offset = max(0, int(q.get('offset') or 0))
-        return Response({'count': qs.count(), 'results': jsonable([ser(r, x, request) for x in qs[offset:offset + limit]])})
+        return Response({'count': qs.count(), 'results': jsonable([ser(r, x, request) for x in _with_links(r, qs)[offset:offset + limit]])})
 
     @guard
     def post(self, request, kind):
@@ -683,6 +712,10 @@ class RegisterActionView(Base):
             if req and t not in ('bool', 'file', 'files') and f.d.get(n) in (None, ''):
                 raise AppError(f'{l} is required.', n)
         with transaction.atomic():
+            # v1.106.13 (QA 5/16 – two users at once): the record is locked and read again, and the action checked again on it.
+            # Two users pressing Post on the same draft at the same instant both passed the check above (made before either had
+            # posted): the delivery was posted twice – two stock movements. Now the second waits for the first and is refused.
+            obj = locked_again(r, obj, a, request)
             res = a.run(obj, request, f)
         if isinstance(res, HttpResponse):
             dl = as_download(res, request)
@@ -921,6 +954,14 @@ def form_values(r, obj):
     return out
 
 
+def _optional(r, name):
+    try:
+        f = field_of(r.model, name)
+        return bool(getattr(f, 'blank', False) or getattr(f, 'null', False))
+    except Exception:   # noqa: BLE001
+        return False
+
+
 def dup_possible(r):
     """v1.106.9 (sweep) a copy can be saved only when what makes the record unique can change by itself: an item's unit, a lot, the cost
     category of an item, a rate of the day … are unique by their item / unit / date – Duplicate always ended in "already exists" (or
@@ -945,8 +986,13 @@ def copy_values(r, obj):
     """The values of a copy: unique codes get -COPY (-COPY2…), the title gets "(copy)"; numbers and statuses start again."""
     d = form_values(r, obj)
     for n in ('partner', 'item', 'model_item'):   # links to the shared masters: the copy gets its own (or the user picks one)
-        if n in d and n != getattr(r, 'child_of', None):
+        # v1.106.13 (QA 2/16) only when the link is the record's own master (one to one): a copied invoice, sales order or reward
+        # lost its customer / item and Duplicate always ended in "Partner is required"
+        if n in d and n != getattr(r, 'child_of', None) and getattr(field_of(r.model, n), 'unique', False):
             d.pop(n)
+    for n in ('supplier_ref', 'barcode', 'rfid_tag'):   # v1.106.13 (QA 2/16) the supplier's own bill number belongs to one bill – a copied bill said "already entered"; an asset's barcode to one asset
+        if n in d:
+            d[n] = ''
     for n in list(d):
         if n.startswith(DYN):   # v1.67.27 dynamic field: copied as it is
             continue
@@ -977,7 +1023,8 @@ def copy_values(r, obj):
     except Exception:   # noqa: BLE001
         pass
     t = r.title if isinstance(r.title, str) else None
-    if t and t in d and isinstance(d[t], str) and not getattr(field_of(r.model, t), 'unique', False):
+    if t and t in d and isinstance(d[t], str) and not getattr(field_of(r.model, t), 'unique', False) \
+            and not getattr(field_of(r.model, t), 'choices', None):   # v1.106.13 a title that is a choice ("checkin") stays a valid choice
         d[t] = (d[t] + ' (copy)')[:getattr(field_of(r.model, t), 'max_length', None) or 255]
     return d
 
@@ -997,7 +1044,18 @@ class RegisterDuplicateView(Base):
             request.data['force_duplicate'] = True
         except Exception:
             pass
-        new = save(r, r.model(), In(_Data(d)), request, True)
+        # v1.106.13 (QA 2/16) a value that must be unique per record but is not a database key (an asset's barcode, RFID tag, serial
+        # number …) made every copy fail: such a field – when it is not required – is left empty on the copy and the copy is saved
+        for _try in range(6):
+            try:
+                with transaction.atomic():
+                    new = save(r, r.model(), In(_Data(d)), request, True)
+                break
+            except AppError as e_:
+                f_ = getattr(e_, 'field', None)
+                if _try == 5 or not f_ or f_ not in d or d[f_] in (None, '', []) or not _optional(r, f_):
+                    raise
+                d[f_] = None if getattr(field_of(r.model, f_), 'null', False) else ''
         self.app.event(r.kind, new.pk, f'Duplicated from {getattr(obj, "number", "") or obj.pk} by {user_name(request.user)}', request.user)
         return Response(detail(r, r.model.objects.get(pk=new.pk), request), status=status.HTTP_201_CREATED)
 
@@ -1031,7 +1089,13 @@ class RegisterBulkView(Base):
                 if failed:
                     return Response({'done': [], 'failed': failed, 'message': 'Nothing was done – take these rows out of the selection.'})
                 with transaction.atomic():
-                    res = a.run([objs[i] for i in ids], request, In(_Data(d)))
+                    # v1.106.13 two users at once: the records are locked (in id order) and checked again
+                    fresh = {o.pk: o for o in r.model.objects.select_for_update().filter(pk__in=ids).order_by('pk')}
+                    gone = [i for i in ids if i not in fresh or not action_ok(r, a, fresh[i], request)]
+                    if gone:
+                        raise AppError(f'"{a.label}" is not possible any more for {len(gone)} of the selected records – someone else changed them. '
+                                       f'Refresh the list.', status=409)
+                    res = a.run([fresh[i] for i in ids], request, In(_Data(d)))
                 res = res if isinstance(res, dict) else {}
                 return Response({'done': ids, 'failed': [], **jsonable(res)})
         elif act == 'set':
@@ -1049,6 +1113,7 @@ class RegisterBulkView(Base):
                     if a is not None:
                         if not action_ok(r, a, obj, request):
                             raise AppError(f'"{a.label}" is not possible for this record now.')
+                        obj = locked_again(r, obj, a, request)   # v1.106.13 two users at once
                         a.run(obj, request, In(_Data(d)))
                     elif act == 'set':
                         if not r.can_edit(obj, request):

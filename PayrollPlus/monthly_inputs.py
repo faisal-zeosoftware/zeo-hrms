@@ -58,7 +58,7 @@ class Refused(Exception):
 
 
 def q2(v):
-    return Decimal(str(v or 0)).quantize(Q2)
+    return Decimal(str(v or 0)).quantize(Q2, rounding='ROUND_HALF_UP')
 
 
 def first_of(d):
@@ -439,7 +439,7 @@ def _number(v):
         return None, tr('Enter 0 or more.')
     if d > MAX_VALUE:
         return None, tr('The number is too large.')
-    if d != d.quantize(Q2):
+    if d != d.quantize(Q2, rounding='ROUND_HALF_UP'):
         return None, tr('Use at most 2 decimals.')
     return q2(d), None
 

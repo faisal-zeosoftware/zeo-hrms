@@ -127,14 +127,14 @@ def _branch_scheme(scheme, employee, rows, nat):
         b = t['base']
         if b <= 0:
             return ZERO3
-        return b.quantize(Q2), (b * t['emp']).quantize(Q2, ROUND_HALF_UP), (b * t['er']).quantize(Q2, ROUND_HALF_UP)
+        return b.quantize(Q2, rounding='ROUND_HALF_UP'), (b * t['emp']).quantize(Q2, ROUND_HALF_UP), (b * t['er']).quantize(Q2, ROUND_HALF_UP)
     if not BS.is_dews(employee) or BS.is_gcc_national(employee) or on < BS.dews_start(employee):
         return ZERO3
     t = dews_terms(employee, base_amount(rows, 'basic'), base_amount(rows, 'gross'), on)
     b = t['base']
     if b <= 0:
         return ZERO3
-    return b.quantize(Q2), Decimal('0.00'), (b * t['rate']).quantize(Q2, ROUND_HALF_UP)
+    return b.quantize(Q2, rounding='ROUND_HALF_UP'), Decimal('0.00'), (b * t['rate']).quantize(Q2, ROUND_HALF_UP)
 
 
 def compute(scheme, employee, rows=None, national=None):
@@ -163,7 +163,7 @@ def compute(scheme, employee, rows=None, national=None):
         from .legal import _on as _on_in
         b = base_amount(rows, scheme.base)
         e_, r_ = _IN.slab_for(scheme, employee, b, _on_in(None))
-        return b.quantize(Q2), e_.quantize(Q2, ROUND_HALF_UP), r_.quantize(Q2, ROUND_HALF_UP)
+        return b.quantize(Q2, rounding='ROUND_HALF_UP'), e_.quantize(Q2, ROUND_HALF_UP), r_.quantize(Q2, ROUND_HALF_UP)
     gross = base_amount(rows, 'gross')
     if scheme.eligible_gross_max is not None and gross > _d(scheme.eligible_gross_max):
         return Decimal('0'), Decimal('0'), Decimal('0')
@@ -194,7 +194,7 @@ def compute(scheme, employee, rows=None, national=None):
         emp, er = (_annual_tax(scheme, base) / 12), Decimal('0')
     else:
         emp = er = Decimal('0')
-    return base.quantize(Q2), emp.quantize(Q2, ROUND_HALF_UP), er.quantize(Q2, ROUND_HALF_UP)
+    return base.quantize(Q2, rounding='ROUND_HALF_UP'), emp.quantize(Q2, ROUND_HALF_UP), er.quantize(Q2, ROUND_HALF_UP)
 
 
 def active_schemes():

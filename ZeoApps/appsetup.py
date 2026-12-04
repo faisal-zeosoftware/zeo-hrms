@@ -193,7 +193,9 @@ def _auto(app, key):
             users = company_perms().filter(is_superuser=False, profile__is_active=True)
             # v1.105.4 (wizard check): a company with only its administrators (who have every app) – the owner who just made it –
             # had to skip this step in each of the 16 wizards. It ticks itself until the first other user is added.
-            return users.filter(q).exists() or not users.exists()
+            # v1.106.13 the cheap question first: with no other user yet the join through groups and permissions (1 s on a server with
+            # many companies, twice per app) is not run – Get started took 12 s to appear for a new trading company
+            return not users.exists() or users.filter(q).exists()
     except Exception:   # noqa: BLE001
         return False
     return False
@@ -626,6 +628,10 @@ class AppSetupGateMiddleware:
                     if rx.match(request.path):
                         try:
                             st = state(app)
+                            if st['blocked']:   # v1.106.13 (H15) checked again before refusing: the masters just added (a building, a
+                                # warehouse) were seen only after the 20-second cache – the first lease was refused "Finish the setup"
+                                forget(app)
+                                st = state(app)
                         except Exception:   # noqa: BLE001 – never stop a company because the check failed
                             break
                         if st['blocked']:

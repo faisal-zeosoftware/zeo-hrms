@@ -45,10 +45,32 @@ def _save(task, **kw):
 _started = {}
 
 
+class _ErrorCatcher(logging.Handler):
+    """v1.106.12 fix (QA 15): the daily jobs run each company on its own and write a company's error to the log – the job itself
+    then ended "ok", so a company whose job failed every night (a wrong recurring entry, a broken reminder) showed nothing in
+    System health. The errors logged while a scheduled job runs are counted and the last one kept."""
+    def __init__(self):
+        super().__init__(level=logging.ERROR)
+        self.count, self.last = 0, ''
+
+    def emit(self, record):
+        self.count += 1
+        try:
+            self.last = (record.getMessage() + (f' – {record.exc_info[0].__name__}: {record.exc_info[1]}' if record.exc_info else ''))[:300]
+        except Exception:   # noqa: BLE001
+            self.last = 'error'
+
+
+_catchers = {}
+
+
 def on_prerun(sender=None, task_id=None, task=None, **kw):
     name = getattr(task, 'name', None) or getattr(sender, 'name', None)
     if name in scheduled():
         _started[task_id] = time.time()
+        h = _ErrorCatcher()
+        logging.getLogger().addHandler(h)
+        _catchers[task_id] = h
         _save(name, started=time.time(), running=True)
 
 
@@ -57,8 +79,12 @@ def on_postrun(sender=None, task_id=None, task=None, state=None, retval=None, **
     if name not in scheduled():
         return
     t0 = _started.pop(task_id, None)
+    h = _catchers.pop(task_id, None)
+    if h is not None:
+        logging.getLogger().removeHandler(h)
     ok = state in (None, 'SUCCESS')
-    row = {'ended': time.time(), 'running': False, 'secs': round(time.time() - t0, 1) if t0 else None, 'ok': ok}
+    row = {'ended': time.time(), 'running': False, 'secs': round(time.time() - t0, 1) if t0 else None, 'ok': ok,
+           'errors': h.count if h else 0, 'last_error': h.last if h else ''}
     if ok:
         row.update(last_ok=time.time(), error='')
     _save(name, **row)
@@ -124,6 +150,8 @@ def status(now=None):
             st = 'missing'
         elif r.get('ok') is False:
             st = 'failed'
+        elif r.get('errors'):   # v1.106.12 fix: ran, but a company's part failed (see the log)
+            st = 'errors'
         elif not last:
             st = 'never'
         elif now - last > every * 2 + 900:
@@ -131,5 +159,58 @@ def status(now=None):
         else:
             st = 'ok'
         out.append({'job': name, 'task': task, 'every': every, 'last_run': last, 'last_ok': r.get('last_ok'), 'secs': r.get('secs'),
-                    'running': bool(r.get('running')), 'state': st, 'error': r.get('error') or ''})
+                    'running': bool(r.get('running')), 'state': st,
+                    'error': r.get('error') or (f"{r.get('errors')} error(s) in the log, the last: {r.get('last_error')}" if st == 'errors' else '')})
     return out
+
+
+# ------------------------------------------------------------------ v1.106.12 fix (QA 15): a scheduled job runs once in its slot
+def slot_key(task_name, now=None):
+    """the key of this run's slot: the hour of an hourly job, the day of a daily or weekly one, the month of a monthly one; None for
+    jobs every few minutes (they are safe to run again)"""
+    ent = scheduled().get(task_name)
+    if not ent:
+        return None, 0
+    every = every_seconds(ent[1])
+    if every < 3600:
+        return None, 0
+    t = time.gmtime(now or time.time())
+    if every < 86400:
+        slot = time.strftime('%Y%m%d%H', t)
+    elif every <= 7 * 86400:
+        slot = time.strftime('%Y%m%d', t)
+    else:
+        slot = time.strftime('%Y%m', t)
+    return f'{KEY}:slot:{task_name}:{slot}', int(min(every, 32 * 86400))
+
+
+try:
+    from celery import Task as _CeleryTask
+except Exception:   # noqa: BLE001
+    _CeleryTask = object
+
+
+class SlotTask(_CeleryTask):
+    """Celery delivers a task at least once: after a worker restart, a lost acknowledgement or the Redis visibility timeout the
+    same scheduled run comes again, and a daily job then sent its reminders, escalations and e-mails twice. A run sent by beat
+    (header zeo_beat) that finds its slot already taken is skipped. A job started by hand (Run now, a shell) is never skipped."""
+
+    def __call__(self, *args, **kwargs):
+        beat = None
+        try:
+            req = self.request
+            beat = getattr(req, 'zeo_beat', None) or ((getattr(req, 'headers', None) or {}).get('zeo_beat'))
+        except Exception:   # noqa: BLE001
+            beat = None
+        if beat:
+            key, ttl = slot_key(self.name)
+            if key:
+                try:
+                    from django.core.cache import cache
+                    if not cache.add(key, time.time(), ttl):
+                        log.warning('scheduled job %s (%s) already ran in this slot – this delivery is skipped', self.name, beat)
+                        return 'skipped: already ran in this slot'
+                except Exception:   # noqa: BLE001 – without the cache the job runs as before
+                    pass
+        return super().__call__(*args, **kwargs)
+

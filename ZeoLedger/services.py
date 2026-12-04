@@ -22,7 +22,7 @@ CENT = Decimal('0.01')
 # account roles (default codes of the standard chart; a company changes them in the set-up)
 ROLE_CODES = {'receivable': '1200', 'payable': '2100', 'vat_out': '2210', 'vat_in': '1350', 'vat_settle': '2220', 'pdc_in': '1250', 'pdc_out': '2250',
               'retained': '3200', 'opening': '3900', 'fx_gain': '4910', 'fx_loss': '6910', 'rounding': '6990', 'suspense': '1999',
-              'ct_payable': '2230', 'ct_expense': '8900', 'revenue': '4000', 'expense': '6000',
+              'ct_payable': '2230', 'ct_expense': '8900', 'revenue': '4000', 'expense': '5100',   # v1.106.13 (H9) was 6000 Salaries and wages
               'disc_allowed': '4150', 'disc_received': '4930',   # v1.89.0 (#198) early-payment discounts
               'late_fee': '4940'}   # v1.94.0 (#229)
 ROLE_LABELS = {'receivable': 'Customer balances (receivable)', 'payable': 'Supplier balances (payable)', 'vat_out': 'VAT output', 'vat_in': 'VAT recoverable (input)',
@@ -82,8 +82,32 @@ def must(cond, message, field=None):
         raise LedgerError(message, field)
 
 
+def must_plain_account(a, field, label, old_id=None):
+    """v1.106.13 (QA 12, B12-04): a lease, a prepayment / accrual schedule … posts by journal, never to an account kept by its own sub-ledger –
+    the customer / supplier control accounts (the ageing), the VAT accounts (the VAT return) or the stock accounts (the stock valuation): a demo
+    lease on Inventory and VAT output put the stock value 178,098.92 and the VAT 201 2,902.14 off their accounts. Checked when the account is
+    chosen (new record or changed), so a record made before keeps posting."""
+    if a is None or (old_id is not None and a.pk == old_id):
+        return
+    roles = settings().accounts or {}
+    keep = {roles.get(r) or ROLE_CODES.get(r) for r in ('receivable', 'payable', 'vat_out', 'vat_in', 'vat_settle')}
+    try:
+        from ZeoInventory import services as _inv
+        from django.apps import apps as _apps
+        st = _inv.settings()
+        keep |= {_inv.account(k, st=st) for k in ('inventory', 'grni')}
+        keep |= set(_apps.get_model('ZeoInventory', 'StockValue').objects.values_list('inventory_account', flat=True).distinct())
+    except Exception:   # noqa: BLE001 – no Inventory in the company
+        pass
+    bad = a.code in {x for x in keep if x} or a.control in ('receivable', 'payable') or a.group == 'tax' or a.group == 'inventory'
+    from Translations.i18n import tr as _tr   # the user's language ({0} = the account)
+    must(not bad, _tr('{0} is kept by its own ledger (customers, suppliers, VAT or stock) – choose another account.', str(a)), field)
+
+
 def r2(x):
-    return Decimal(x or 0).quantize(CENT, rounding=ROUND_HALF_UP)
+    """money rounded to the company currency's decimals (v1.106.13: 3 for KWD, OMR, BHD – it was always 2)"""
+    from zeo.money import rmoney
+    return rmoney(x)
 
 
 def settings():
@@ -148,6 +172,8 @@ def balance_on(doc, on):
         paid_by = sum(((x.doc_amount or x.amount) + (x.discount or D0)
                        for x in doc.allocations.exclude(payment__status__in=('reversed', 'bounced', 'cancelled', 'draft'))), D0)
         back += max(r2(doc.total - doc.balance - paid_by), D0)
+    if (doc.total or 0) < 0:   # v1.106.13 (B12-02) a negative document: never more negative than its total
+        return r2(max(doc.balance + back, doc.total))
     return r2(min(doc.balance + back, doc.total))
 
 
@@ -156,8 +182,11 @@ def open_instalments(doc, on=None):
     v1.106.11 on: as at the end of that day (balance_on)"""
     from ZeoMasters import terms as T
     bal = balance_on(doc, on) if on is not None else doc.balance
-    if doc.schedule:
+    if doc.schedule and (doc.total or 0) > 0:
         return T.open_instalments(doc.schedule, doc.total, bal)
+    # v1.106.13 (QA 12, B12-02): a document with a negative total (e.g. a claim whose deductions were more than the work) is one open
+    # amount at its due date – before, its schedule had only negative instalments, none counted as open, and the ageing, open items and
+    # statements left it out while the receivable / payable account had it (Customer ageing 84.17 M against the account's 47.33 M)
     return [{'seq': 1, 'due': doc.due_date or doc.date, 'open': bal, 'label': '', 'amount': doc.total}] if bal else []
 
 
@@ -314,16 +343,36 @@ def check_open(on, manager=False, prior_year=False, module='gl', user=None):
 
 
 # ------------------------------------------------------------------ entries
-def next_number(prefix):
+def acting_user(user=None):
+    """v1.106.13 (QA 5/16 – history): the user given, else the signed-in user of the request being served. The journals that
+    Inventory, Property, Payroll … post on their own (the outbox) were made with no user – 366 of 937 entries of the demo company
+    showed no "Created by" / "Posted by", although the change history knew who pressed the button. A background job keeps none."""
+    if getattr(user, 'pk', None):
+        return user
+    try:
+        from Chatter.tracking import current_request
+        r = current_request()
+        u = getattr(r, 'user', None) if r is not None else None
+        if u is not None and getattr(u, 'is_authenticated', False) and getattr(u, 'pk', None):
+            return u
+    except Exception:   # noqa: BLE001
+        pass
+    return user
+
+
+def next_number(prefix, on=None):
+    """v1.106.13 `on` = the document's date (financial year of the number when numbering restarts every year)."""
     from .app import app
-    return app.next_number(prefix, prefix)
+    return app.next_number(prefix, prefix, on=on)
 
 
 def make_entry(journal, on, lines, *, narration='', reference='', source='manual', source_ref='', partner=None, branch=None, currency='',
                rate=None, user=None, post=True, manager=False, auto_reverse=None, prior_year=False):
     """lines: [{account, debit, credit, partner, cost_centre, description, amount_currency, tax, tax_base, vat_box, emirate, due_date, doc}]"""
+    # v1.106.13 (QA 5/16) "Created by": the user whose action made it, also for the journals the other apps post (the posting
+    # rights below are still checked with the user given – a journal posted on its own is not refused for the clerk's rights)
     e = Entry.objects.create(journal=journal, date=on, narration=narration[:255], reference=reference[:80], source=source, source_ref=str(source_ref)[:60],
-                             partner=partner, branch=branch, currency=currency or '', rate=rate, created_by=user, auto_reverse=auto_reverse)
+                             partner=partner, branch=branch, currency=currency or '', rate=rate, created_by=acting_user(user), auto_reverse=auto_reverse)
     for ln in lines:
         if not ln.get('debit') and not ln.get('credit'):
             continue
@@ -394,8 +443,8 @@ def post_entry(e, user=None, manager=False, prior_year=False):
     from . import banking as BK   # v1.83.2.1 a reconciled bank account takes nothing on or before its reconciled date
     BK.check_entry_lock(e)
     if not e.number:
-        e.number = next_number(e.journal.code)
-    e.status, e.total, e.posted_at, e.posted_by = 'posted', r2(dr), timezone.now(), user
+        e.number = next_number(e.journal.code, e.date)
+    e.status, e.total, e.posted_at, e.posted_by = 'posted', r2(dr), timezone.now(), acting_user(user)   # v1.106.13 who posted it, also automatically
     e.save()
     e.lines.update(posted=True, date=e.date)
     _reporting_amounts(e)
@@ -615,6 +664,12 @@ def post_doc(doc, user=None):
              f'A note on {o.number} is in its currency ({ocur or base_currency()}).', 'currency')
         if cur and cur != base_currency():
             rate = Decimal(o.rate) if o.rate else fx(cur, o.date)
+        # v1.106.13 (QA 13) the notes of one invoice / bill together are at most its total (each note alone was not checked)
+        before = Document.objects.filter(original_id=o.pk, kind=doc.kind).exclude(pk=doc.pk).exclude(status__in=('draft', 'cancelled')) \
+            .aggregate(t=Sum('total'))['t'] or D0
+        must(r2(before + (doc.total or D0)) <= r2(o.total) + Decimal('0.01'),
+             f'{o.number} is {o.total:,.2f}; its {doc.get_kind_display().lower()}s would come to {before + (doc.total or D0):,.2f} '
+             f'({before:,.2f} posted already) – a note cannot be more than what is left of it.', 'lines')
     doc.rate = rate if cur and cur != base_currency() else None
     emirate = doc.emirate or branch_emirate(doc.branch_id) or st.emirate   # v1.106.9 gap 4
     out = []
@@ -688,9 +743,9 @@ def post_doc(doc, user=None):
         prefix = {'invoice': 'INV', 'credit': 'CN', 'bill': 'BILL', 'debit': 'DBN'}[doc.kind]
         if doc.kind in ('invoice', 'credit'):   # v1.106.5 a number no other app (Sales, Projects billing) issued already
             from ZeoMasters.docnumbers import free
-            doc.number = free(lambda: next_number(prefix))
+            doc.number = free(lambda: next_number(prefix, doc.date))
         else:
-            doc.number = next_number(prefix)
+            doc.number = next_number(prefix, doc.date)
     j = doc.journal or journal_of(doc.kind)
     e = make_entry(j, doc.date, out, narration=f'{doc.get_kind_display()} {doc.number} – {doc.partner}', reference=doc.number, source='invoice',
                    source_ref=doc.pk, partner=doc.partner, branch=doc.branch, currency=cur if cur != base_currency() else '', rate=doc.rate, user=user)
@@ -810,7 +865,7 @@ def post_payment(p, user=None):
             p.to_amount = r2(to_amt)
         e = make_entry(p.journal, p.date, lines_, narration=f'Transfer {p.journal.code} → {p.to_journal.code}', reference=p.reference, source='payment',
                        source_ref=p.pk, user=user, branch=p.branch)
-        p.number = p.number or next_number('TRF')
+        p.number = p.number or next_number('TRF', p.date)
         p.entry, p.status = e, 'posted'
         p.save()
         return p
@@ -887,7 +942,7 @@ def post_payment(p, user=None):
         else:
             lines_.append({'account': account('fx_loss'), 'debit': -fx_total, 'description': 'Realised exchange loss'})
     lines_ = _merge_bank(lines_ + _charge_lines(p, rate), bank_acc)
-    p.number = p.number or next_number('RCT' if sale else 'PAY')
+    p.number = p.number or next_number('RCT' if sale else 'PAY', p.date)
     e = make_entry(p.journal, p.date, lines_, narration=f'{p.get_kind_display()} {p.number} – {p.partner}', reference=p.reference or p.cheque_no,
                    source='payment', source_ref=p.pk, partner=p.partner, branch=p.branch, currency=cur if cur != base_currency() else '', rate=rate, user=user)
     p.entry, p.unallocated, p.status = e, rest, ('pdc' if pdc else 'posted')
@@ -944,7 +999,7 @@ def _post_gl_voucher(p, cur, rate, base, pdc, user):
             lines_.append({'account': va, 'debit': D0 if sale else vat, 'credit': vat if sale else D0, 'description': f'VAT – {x.description or p.reference}',
                            'tax': x.tax, 'vat_box': box})
     lines_ = _merge_bank(lines_ + _charge_lines(p, rate), p.journal.account)
-    p.number = p.number or next_number('RCT' if sale else 'PAY')
+    p.number = p.number or next_number('RCT' if sale else 'PAY', p.date)
     e = make_entry(p.journal, p.date, lines_, narration=f'{"Receipt" if sale else "Payment"} {p.number} – {p.reference or "general ledger"}', reference=p.reference or p.cheque_no,
                    source='payment', source_ref=p.pk, branch=p.branch, currency=cur if cur != base_currency() else '', rate=rate, user=user)
     p.entry, p.unallocated, p.status = e, D0, 'posted'
@@ -1466,8 +1521,13 @@ def import_outbox(batch, user=None, make_missing=True):
     for x in out:   # v1.83.1 the branch of the line is kept (before: dropped – payroll journals had no branch); only a branch of this company
         if x.get('branch_id') and not _branch_exists(x['branch_id']):
             x.pop('branch_id', None)
+    one = {x.get('branch_id') for x in out}   # v1.106.13 (QA 13) every line in one branch: the entry is in that branch too (Branches in the books –
+    br = None                                    # a stock journal of the Sharjah store was listed under no branch)
+    if len(one) == 1 and None not in one:
+        from OrganisationManager.models import brnch_mstr
+        br = brnch_mstr.objects.filter(pk=one.pop()).first()
     e = make_entry(j, batch.date, out, narration=f'{batch.get_source_display()} – {batch.source_label}'[:255], reference=batch.number or str(batch.pk),
-                   source='outbox', source_ref=batch.pk, user=user)
+                   source='outbox', source_ref=batch.pk, user=user, **({'branch': br} if br is not None else {}))
     batch.status, batch.connector, batch.external_id, batch.external_ref, batch.posted_at = 'posted', 'ledger', str(e.pk), e.number, timezone.now()
     batch.save(update_fields=['status', 'connector', 'external_id', 'external_ref', 'posted_at'])
     try:   # v1.106.7 provision balances and the air ticket provision used follow the posting (as when Odoo / Zoho Books post it)
@@ -1521,39 +1581,86 @@ def outbox_waiting():
 
 
 # ------------------------------------------------------------------ recurring, daily
-@transaction.atomic
+def recurring_lines_problem(lines):
+    """v1.106.12 fix (QA 15): the lines of a recurring entry checked before they are kept – a wrong one failed every night"""
+    if not isinstance(lines, list) or not lines:
+        return 'Add the lines (account, debit or credit).'
+    dr = cr = D0
+    for i, x in enumerate(lines, 1):
+        if not isinstance(x, dict):
+            return f'Line {i} is not valid.'
+        code = str(x.get('account') or '').strip()
+        if not code:
+            return f'Line {i}: the account code.'
+        if not GLAccount.objects.filter(code=code).exists():
+            return f'Line {i}: there is no account {code}.'
+        try:
+            d, c = Decimal(str(x.get('debit') or 0)), Decimal(str(x.get('credit') or 0))
+        except Exception:   # noqa: BLE001
+            return f'Line {i}: debit and credit are amounts.'
+        if d < 0 or c < 0:
+            return f'Line {i}: no amount below 0.'
+        if d and c:
+            return f'Line {i} is either a debit or a credit.'
+        if not d and not c:
+            return f'Line {i}: the debit or the credit.'
+        cc = str(x.get('cost_centre') or '').strip()
+        if cc and not CostCentre.objects.filter(code=cc).exists():
+            return f'Line {i}: there is no cost centre {cc}.'
+        dr, cr = dr + d, cr + c
+    if r2(dr) != r2(cr):
+        return f'The debits ({r2(dr):,.2f}) and the credits ({r2(cr):,.2f}) are not equal.'
+    return ''
+
+
+def _recurring_next(r, anchor_day):
+    """the next date: the same day of the month as the first entry (31 Jan → 28 Feb → 31 Mar, not the 28th for ever)"""
+    m = {'month': 1, 'quarter': 3, 'year': 12}[r.every]
+    y, mo = divmod(r.next_date.month - 1 + m, 12)
+    yy, mm = r.next_date.year + y, mo + 1
+    return r.next_date.replace(year=yy, month=mm, day=min(anchor_day, calendar.monthrange(yy, mm)[1]))
+
+
 def run_recurring(on=None, user=None):
+    """v1.106.12 fix (QA 15): each recurring entry on its own – one wrong template rolled back all of them, every night, and the
+    job still showed as run; a template whose lines are wrong is skipped (and logged) and the others are made"""
     on = on or timezone.localdate()
     made = 0
     for r in Recurring.objects.filter(is_active=True, next_date__lte=on):
-        while r.next_date <= on and (not r.end_date or r.next_date <= r.end_date):
-            ls = [{'account': GLAccount.objects.get(code=x['account']), 'debit': Decimal(str(x.get('debit') or 0)), 'credit': Decimal(str(x.get('credit') or 0)),
-                   'description': x.get('description', ''), 'cost_centre': CostCentre.objects.filter(code=x.get('cost_centre') or '').first()} for x in r.lines]
-            cur = (r.currency or '').upper()
-            rate = None
-            if cur and cur != base_currency():   # v1.105.5 the lines are in the currency: each time at the rate of its date, the amount in currency kept
-                rate = fx(cur, r.next_date)
-                for x in ls:
-                    x['currency'], x['amount_currency'] = cur, r2(x['debit'] - x['credit'])
-                    x['debit'], x['credit'] = r2(x['debit'] * rate), r2(x['credit'] * rate)
-                diff = r2(sum((x['debit'] - x['credit'] for x in ls), D0))
-                if diff and ls:   # rounding: the last line takes the cent
-                    big = max(ls, key=lambda x: x['debit'] + x['credit'])
-                    if big['debit']:
-                        big['debit'] = r2(big['debit'] - diff)
+        problem = recurring_lines_problem(r.lines)
+        if problem:
+            log.error('recurring entry %s (%s) skipped: %s', r.pk, r.name, problem)
+            continue
+        first = Entry.objects.filter(source='recurring', source_ref=r.pk).order_by('date').values_list('date', flat=True).first()
+        anchor = (first or r.next_date).day
+        try:
+            with transaction.atomic():
+                while r.next_date <= on and (not r.end_date or r.next_date <= r.end_date):
+                    ls = [{'account': GLAccount.objects.get(code=x['account']), 'debit': Decimal(str(x.get('debit') or 0)), 'credit': Decimal(str(x.get('credit') or 0)),
+                           'description': x.get('description', ''), 'cost_centre': CostCentre.objects.filter(code=x.get('cost_centre') or '').first()} for x in r.lines]
+                    cur = (r.currency or '').upper()
+                    rate = None
+                    if cur and cur != base_currency():   # v1.105.5 the lines are in the currency: each time at the rate of its date, the amount in currency kept
+                        rate = fx(cur, r.next_date)
+                        for x in ls:
+                            x['currency'], x['amount_currency'] = cur, r2(x['debit'] - x['credit'])
+                            x['debit'], x['credit'] = r2(x['debit'] * rate), r2(x['credit'] * rate)
+                        diff = r2(sum((x['debit'] - x['credit'] for x in ls), D0))
+                        if diff and ls:   # rounding: the last line takes the cent
+                            big = max(ls, key=lambda x: x['debit'] + x['credit'])
+                            if big['debit']:
+                                big['debit'] = r2(big['debit'] - diff)
+                            else:
+                                big['credit'] = r2(big['credit'] + diff)
                     else:
-                        big['credit'] = r2(big['credit'] + diff)
-            else:
-                cur = ''
-            make_entry(r.journal, r.next_date, ls, narration=r.name, source='recurring', source_ref=r.pk, user=user, post=r.auto_post, currency=cur, rate=rate)
-            made += 1
-            m = {'month': 1, 'quarter': 3, 'year': 12}[r.every]
-            y, mo = divmod(r.next_date.month - 1 + m, 12)
-            nd = r.next_date.replace(year=r.next_date.year + y, month=mo + 1, day=min(r.next_date.day, calendar.monthrange(r.next_date.year + y, mo + 1)[1]))
-            r.next_date = nd
-        r.save(update_fields=['next_date'])
+                        cur = ''
+                    make_entry(r.journal, r.next_date, ls, narration=r.name, source='recurring', source_ref=r.pk, user=user, post=r.auto_post, currency=cur, rate=rate)
+                    made += 1
+                    r.next_date = _recurring_next(r, anchor)
+                r.save(update_fields=['next_date'])
+        except Exception:   # noqa: BLE001
+            log.exception('recurring entry %s (%s)', r.pk, r.name)
     return made
-
 
 def daily():
     out = {'recurring': 0, 'pdc_cleared': 0}

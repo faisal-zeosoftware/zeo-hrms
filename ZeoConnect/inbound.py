@@ -33,11 +33,51 @@ class Refused(Exception):
         self.msg, self.field = msg, field
 
 
-def _dec(v, name):
+def _dec(v, name, low=None, high=None):
     try:
-        return Decimal(str(v if v not in (None, '') else 0))
+        d = Decimal(str(v if v not in (None, '') else 0))
     except (InvalidOperation, ValueError):
         raise Refused(f'{name} is a number.', name)
+    if not d.is_finite():   # v1.106.13 (QA 7/16) "NaN" / "Infinity" reached the database (400 as a bare list)
+        raise Refused(f'{name} is a number.', name)
+    if low is not None and d < low:   # v1.106.13 negative prices, discounts over 100 % were taken (a PO total of -5.25)
+        raise Refused(f'{name} is not below {low}.', name)
+    if high is not None and d > high:
+        raise Refused(f'{name} is at most {high}.', name)
+    return d
+
+
+def _tax(code, field='tax_code'):
+    """v1.106.13 (QA 7/16) a line's tax code ZEO does not have (ZZZ) was kept and charged 0 % VAT without a word. Line codes are the
+    tax codes of the books (SR-P, ZR-P …, or the UAE-style code of the same treatment in another country); returns the code to keep"""
+    if not code:
+        return ''
+    code = str(code).strip()
+    try:
+        from ZeoLedger.models import Tax
+        if not Tax.objects.exists():   # books without tax codes: nothing to check against
+            return code
+        t = Tax.objects.filter(code__iexact=code).first()
+        if t is not None:
+            return t.code
+        from ZeoPurchase.services import tax_of
+        if tax_of(code) is not None or tax_of(code, 'sale') is not None:
+            return code.upper()
+        have = ', '.join(Tax.objects.filter(is_active=True).values_list('code', flat=True)[:20])
+    except Refused:
+        raise
+    except Exception:   # noqa: BLE001 – no Accounting tables: as before
+        return code
+    raise Refused(f'No tax code {code} in ZEO – use one of: {have}.', field)
+
+
+def _item_tax(code):
+    """the item master's tax code (ZeoMasters.TaxCode: VAT5, VAT0, EXEMPT, OOS …) – v1.106.13 an unknown one is refused"""
+    from ZeoMasters.models import TaxCode
+    t = TaxCode.objects.filter(code__iexact=str(code).strip()).first()
+    if t is None:
+        raise Refused(f'No tax code {code} for items in ZEO – use one of: ' + ', '.join(TaxCode.objects.values_list('code', flat=True)[:20]) + '.', 'tax_code')
+    return t
 
 
 class ErpBase(V1):
@@ -215,9 +255,10 @@ def _lines(d, need_price=False):
         q = _dec(x.get('qty') or x.get('quantity'), f'lines[{i}].qty')
         if q <= 0:
             raise Refused(f'Line {i}: the quantity is more than 0.', 'lines')
-        out.append({'product': p, 'qty': q, 'price': None if x.get('price') in (None, '') else _dec(x.get('price'), f'lines[{i}].price'),
-                    'discount': _dec(x.get('discount'), f'lines[{i}].discount'), 'description': str(x.get('description') or (p.name if p else ''))[:250],
-                    'tax_code': str(x.get('tax_code') or '')[:12], 'note': str(x.get('note') or '')[:200]})
+        out.append({'product': p, 'qty': q, 'price': None if x.get('price') in (None, '') else _dec(x.get('price'), f'lines[{i}].price', low=0),
+                    'discount': _dec(x.get('discount'), f'lines[{i}].discount', low=0, high=100),
+                    'description': str(x.get('description') or (p.name if p else ''))[:250],
+                    'tax_code': _tax(x.get('tax_code'), f'lines[{i}].tax_code')[:12], 'note': str(x.get('note') or '')[:200]})
     return out
 
 
@@ -255,7 +296,12 @@ def c_partner(d, user):
         Partner.objects.filter(pk=have.pk).update(roles=roles)
         have.refresh_from_db()
         return have
-    return _partner(dict(p, number=''), role)
+    got = _partner(dict(p, number=''), role)
+    # v1.106.13 (QA 7/16) found by its name / e-mail (a customer "Acme" sent as a supplier): it was returned without the new role
+    if role not in (got.roles or []):
+        Partner.objects.filter(pk=got.pk).update(roles=sorted(set(list(got.roles or []) + [role])))
+        got.refresh_from_db()
+    return got
 
 
 def c_item(d, user):
@@ -267,10 +313,10 @@ def c_item(d, user):
     code = str(it.get('code') or it.get('sku') or '')[:40]
     if code and Product.objects.filter(Q(code=code) | Q(number=code)).exists():
         raise Refused(f'Item {code} is in ZEO already.', 'code')
-    tax = TaxCode.objects.filter(code=it.get('tax_code')).first() if it.get('tax_code') else TaxCode.objects.filter(is_default=True).first()
+    tax = _item_tax(it.get('tax_code')) if it.get('tax_code') else TaxCode.objects.filter(is_default=True).first()
     kind = it.get('kind') if it.get('kind') in ('goods', 'service', 'consumable', 'spare_part', 'fee') else ('service' if it.get('service') else 'goods')
     return Product.objects.create(number=mapp.next_number('item', 'ITM'), code=code, name=str(it['name'])[:200], kind=kind, barcode=str(it.get('barcode') or '')[:60],
-                                  sale_price=_dec(it.get('sale_price'), 'sale_price'), purchase_price=_dec(it.get('cost_price') or it.get('purchase_price'), 'cost_price'),
+                                  sale_price=_dec(it.get('sale_price'), 'sale_price', low=0), purchase_price=_dec(it.get('cost_price') or it.get('purchase_price'), 'cost_price', low=0),
                                   tax=tax, is_sold=True, is_purchased=True, track_stock=kind == 'goods' and bool(it.get('track_stock', True)))
 
 

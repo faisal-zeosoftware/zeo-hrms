@@ -332,5 +332,6 @@ class RequestsView(APIView):
         for r in rows:
             out.append({'module': r.get('module'), 'label': tr(r.get('module_label') or r.get('module') or ''), 'id': r.get('id'),
                         'document_number': r.get('document_number'), 'summary': r.get('summary'), 'date': r.get('date'),
-                        'status': r.get('status_label') or r.get('status'), 'status_key': r.get('status_key')})
+                        'status': r.get('status_label') or r.get('status'), 'status_key': r.get('status_key'),
+                        'why': r.get('why') or ''})   # v1.106.13 (QA 14 ESS): the reason of a rejection
         return Response(out)

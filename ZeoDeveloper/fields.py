@@ -198,7 +198,7 @@ def _child_value(f, c, v, n):
             d = Decimal(s.replace(',', ''))
         except (InvalidOperation, ValueError):
             raise FieldError(_tr('{0}: enter a number.', label), f['key'])
-        return str(d.quantize(Decimal('0.01'))) if t == 'money' else format(d.normalize(), 'f')
+        return str(d.quantize(Decimal('0.01'), rounding='ROUND_HALF_UP')) if t == 'money' else format(d.normalize(), 'f')
     if t == 'date':
         import datetime
         try:

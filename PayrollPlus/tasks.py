@@ -26,8 +26,19 @@ def _each(fn, table, schema=None):
 
 @shared_task
 def month_end_provisions(schema=None):
-    from .provisions import make_run
-    return _each(lambda: str(make_run().month), 'PayrollPlus_provisionrun', schema)
+    """v1.106.12 fix (QA 15): beat ran this on the 1st in Asia/Kolkata (20:50 UTC on the last day) – 23:50 on the LAST day in
+    Saudi Arabia, Qatar, Kuwait and Bahrain, so those companies provisioned the month before and the month just ended came a month
+    late. It now runs every day and each company makes the run of the month just ended on its own 1st (company time zone), or on
+    a later day up to the 5th when the 1st was missed (server off)."""
+    from .models import ProvisionRun
+    from .provisions import last_month_end, make_run, month_end, _zt_today
+
+    def one():
+        t = _zt_today()
+        if t.day == 1 or (t.day <= 5 and not ProvisionRun.objects.filter(month=month_end(last_month_end(t))).exists()):
+            return str(make_run().month)
+        return 'not due'
+    return _each(one, 'PayrollPlus_provisionrun', schema)
 
 
 @shared_task

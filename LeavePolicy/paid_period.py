@@ -273,7 +273,7 @@ def info_of(req, pl):
     return {
         'code': 'period_paid', 'detail': head, 'title': tr('Salary already paid') if paid else tr('Salary already processed'),
         'month': mtxt, 'next_month': nxt, 'paid': paid, 'days': when, 'day_count': float(len(days) if not req.dis_half_day else 0.5),
-        'amount_preview': str(amt.quantize(Decimal('0.01'))), 'employee_id': req.employee_id,
+        'amount_preview': str(amt.quantize(Decimal('0.01'), rounding='ROUND_HALF_UP')), 'employee_id': req.employee_id,
         'hr_text': (tr('Cancel to change nothing, or add the pay difference ({0}) to the {1} salary.', _money(amt), nxt) if amt
                     else (tr('This short leave makes no pay difference: Add to {0} salary records it without changing pay.', nxt) if pl.get('hourly')
                           else tr('These days make no pay difference (paid leave): Add to {0} salary records the leave without changing pay.', nxt))),

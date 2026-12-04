@@ -474,7 +474,7 @@ def kpi_calculate(period=None, user=None):
         if kv and kv.source == 'manual':
             continue
         if v is not None:
-            v = Decimal(v).quantize(Decimal('0.01'))
+            v = Decimal(v).quantize(Decimal('0.01'), rounding='ROUND_HALF_UP')
         dev = bool(v is not None and k.target is not None and ((v < k.target) if k.higher_is_better else (v > k.target)))
         KPIValue.objects.update_or_create(kpi=k, period=period, defaults={'value': v, 'target': k.target, 'source': 'auto', 'deviation': dev})
         from . import links as L

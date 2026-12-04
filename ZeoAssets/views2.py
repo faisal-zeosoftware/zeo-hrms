@@ -31,7 +31,8 @@ class CalendarView(Base):
         if (to - frm).days > 400:
             raise AppError('Choose a period of up to a year.')
         a = self.app
-        need(a.regs['work_order'].can_open(request), 'You have no access to work orders.')
+        from zeo.appkit.views import get_reg   # v1.106.13 (QA 2/16) a switched-off Maintenance said "no access" to an administrator
+        get_reg(a, 'work_order', request)
         wos = a.regs['work_order'].scope(request)
         plans = a.regs['plan'].scope(request) if a.regs['plan'].can_open(request) else a.regs['plan'].model.objects.none()
         if q.get('technician', '').isdigit():

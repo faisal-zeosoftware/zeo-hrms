@@ -244,6 +244,23 @@ def sync_attendance_calendar(employee, start_date, end_date):
                 current_leave = l
                 break
         
+        # v1.106.15 fix (QA 15 retest, holidays): a public holiday or day off inside a leave that the leave type does not count
+        # (include holiday / include weekend off) is a Holiday / Weekend, not a leave day. Before, the nightly attendance recompute
+        # wrote every day of the request as Leave – a holiday inside an unpaid leave became an unpaid day and payroll deducted it
+        # (unpaid leave 1–4 Dec 2026 = 2 leave days, 4 days deducted).
+        if current_leave:
+            try:
+                from LeavePolicy import engine as _lp
+                if current_leave.pk not in _steps:
+                    _steps[current_leave.pk] = {d: (p, u) for d, p, u in _lp.paid_split(current_leave)}
+                _counted = _steps[current_leave.pk]
+            except Exception:
+                _counted = None
+            if _counted is not None and day not in _counted:
+                _pd = _plan.day(employee, day)
+                if _pd.holiday or _pd.off:
+                    current_leave = None
+
         if current_leave:
             status = "Leave"
             leave_obj = current_leave.leave_type
@@ -336,7 +353,7 @@ def schedule_escalation(approval, level_rule):
 
     if total_seconds > 0 and level_rule.escalate_to:
         schema_name = connection.schema_name
-        escalate_approval_task.apply_async((approval.id, schema_name), countdown=total_seconds)
+        __import__('zeo.enqueue', fromlist=['enqueue']).enqueue(escalate_approval_task, (approval.id, schema_name), countdown=total_seconds, what='leave escalation')   # v1.106.18 Redis down: the leave escalation sweep escalates
         print(f"🕒 Escalation task scheduled for approval {approval.id} after {total_seconds} seconds.")
 
 def get_employee_group_values(employee):

@@ -323,6 +323,10 @@ def price_line(ln):
                             ln.price_source = f'Promotion {r.name}: price {r.value:,.2f}'
         if not ln.tax_code:
             ln.tax_code = default_tax(p)
+    elif not ln.tax_code and (getattr(ln, 'row_type', 'item') or 'item') == 'item':
+        # v1.106.17 (K8): a line typed without an item (installation labour, a fee, a service from a scanned PO) had no VAT code – 0 VAT on
+        # the invoice; standard rate as for an item without its own tax (change it on the line for zero-rated / exempt supplies)
+        ln.tax_code = 'SR'
     if getattr(ln, 'foc', ''):   # v1.105.4 bonus goods / a sample: free of charge
         ln.price, ln.discount, ln.rule = Decimal(0), Decimal(0), None
         ln.price_source = 'Free of charge – ' + ('bonus goods' if ln.foc == 'bonus' else 'sample / gift')
@@ -349,11 +353,34 @@ def book_price(order, product, qty):
     return Decimal(product.sale_price or 0), 'List price of the item'
 
 
+def tax_of(code, use='sale'):
+    """v1.106.16 (QA 13 on 1.106.15) the company's active tax code of the treatment a UAE-style code names (SR → KSA-SR 15 %, IN-GST18 …),
+    as Purchase does (v1.106.9). Since 1.106.14 a line's VAT code must exist: every sales order line of a Saudi, Omani, Bahraini or Indian
+    company was refused ("VAT code "SR" does not exist") – the line takes SR by default – and before that it was taxed at 5 % (the UAE rate)"""
+    from ZeoLedger.models import Tax
+    tr = str(code or '').upper().split('-')[0]
+    if tr not in ('SR', 'ZR', 'EX', 'OS', 'RC', 'IM'):
+        return None
+    return Tax.objects.filter(use=use, treatment=tr, is_active=True).order_by('id').first()
+
+
+def _own(code):
+    """the company's own code for a UAE-style code (SR → KSA-SR), or the code itself"""
+    try:
+        from ZeoLedger.models import Tax
+        if not code or not Tax.objects.exists() or Tax.objects.filter(code=code).exists():
+            return code
+        t = tax_of(code)
+        return t.code if t is not None else code
+    except Exception:   # noqa: BLE001
+        return code
+
+
 def default_tax(product):
     if product.tax_id:
         rate = Decimal(product.tax.rate or 0)
-        return 'SR' if rate > 0 else ('ZR' if getattr(product, 'tax_category', '') == 'Z' else ('EX' if getattr(product, 'tax_category', '') == 'E' else 'SR'))
-    return 'SR'
+        return _own('SR' if rate > 0 else ('ZR' if getattr(product, 'tax_category', '') == 'Z' else ('EX' if getattr(product, 'tax_category', '') == 'E' else 'SR')))
+    return _own('SR')
 
 
 
@@ -369,13 +396,21 @@ def tax_known(code):
         if Tax.objects.exists():
             if Tax.objects.filter(code=code).exists():
                 return True
-            try:
-                return tax_of(code) is not None
-            except NameError:
-                return False
+            # v1.106.16 a line's treatment code (SR, ZR, EX, OS – what an item without its own code gets) is the company's own sales code
+            # of that treatment: India IN-GST18, Oman … – it called tax_of, which Sales does not have, so every such line was refused
+            return sale_tax_of(code) is not None
     except Exception:   # noqa: BLE001 – without Accounting: the standard codes
         pass
     return code in KNOWN_TAX
+
+
+def sale_tax_of(code):
+    """v1.106.16 the company's active sales tax code of the treatment a UAE-style code names (SR → IN-GST18, SA-SR …), as Purchase's tax_of"""
+    from ZeoLedger.models import Tax
+    tr = str(code or '').upper().split('-')[0]
+    if tr not in ('SR', 'ZR', 'EX', 'OS'):
+        return None
+    return Tax.objects.filter(use='sale', treatment=tr, is_active=True).order_by('id').first()
 
 
 def vat_rate(code):
@@ -383,7 +418,7 @@ def vat_rate(code):
         return D0
     try:
         from ZeoLedger.models import Tax
-        t = Tax.objects.filter(code=code).first()
+        t = Tax.objects.filter(code=code).first() or tax_of(code)   # v1.106.16 SR in a Saudi company: KSA-SR 15 % (was 5 %)
         if t is not None:
             return Decimal(t.rate) if t.treatment in ('SR', 'BL') else D0
     except Exception:   # noqa: BLE001
@@ -515,7 +550,7 @@ def confirm(o, user=None, manager=False, release=False, reason=''):
         probs = c['hard'] + ([note] if note else [])
     if not o.number:
         pre = (o.order_type.prefix or o.order_type.code) if o.order_type_id else ''
-        o.number = app().next_number(f'order-{pre}', pre) if pre else app().next_number('order', 'SO')
+        o.number = app().next_number(f'order-{pre}', pre, on=o) if pre else app().next_number('order', 'SO', on=o)
     dropped = [ln.description for ln in o.lines.filter(optional=True)]
     if dropped:   # v1.83.3.1 the optional lines the customer did not take
         o.lines.filter(optional=True).delete()
@@ -893,7 +928,7 @@ def deliver_together(orders, on=None, user=None):
             share = value - sum((x.value for x in out), D0)
         dv = Delivery.objects.create(order=o, date=on, ship_to=_ship_text(o), stock_doc_id=(doc or {}).get('id'), stock_number=(doc or {}).get('number', ''),
                                      lines=[{'line': ln.pk, 'qty': str(q)} for ln, q in picked], value=share, created_by=user,
-                                     number=app().next_number('delivery', 'DN'), status='shipped')
+                                     number=app().next_number('delivery', 'DN', on=on), status='shipped')   # v1.106.16 (K2) numbered by the document date
         for ln, q in picked:
             ln.delivered += q
             ln.save(update_fields=['delivered'])
@@ -1065,7 +1100,7 @@ def do_return(rt, user=None):
         ln.save(update_fields=['returned', 'invoiced_qty'])
     rt.status = 'done'
     if not rt.number:
-        rt.number = app().next_number('return', 'SRT')
+        rt.number = app().next_number('return', 'SRT', on=rt)
     rt.save()
     return rt
 
@@ -1294,7 +1329,7 @@ def approve_agreement(ag, user):
     must(ag.lines.exists(), 'Add the prices of the agreement.')
     must(not ag.date_to or ag.date_to >= ag.date_from, 'The agreement ends before it starts.', 'date_to')
     if not ag.number:
-        ag.number = app().next_number('agreement', 'PA')
+        ag.number = app().next_number('agreement', 'PA', on=ag)
     ag.status, ag.approved_by = 'active', user
     ag.save()
     return ag
@@ -1646,7 +1681,7 @@ def pick(o, qtys=None, on=None, user=None, carrier=None):
         must(q <= left, f'{ln.description}: only {qn(left)} left to deliver – {qn(q)} is more than was ordered.')
         picked.append({'line': ln.pk, 'qty': str(q)})
     must(picked, 'Nothing left to deliver.')
-    return Delivery.objects.create(order=o, date=on, ship_to=_ship_text(o), lines=picked, status='picking', number=app().next_number('delivery', 'DN'), carrier=carrier or o.carrier,
+    return Delivery.objects.create(order=o, date=on, ship_to=_ship_text(o), lines=picked, status='picking', number=app().next_number('delivery', 'DN', on=on), carrier=carrier or o.carrier,
                                    consignment=bool(o.consignment_warehouse_id), created_by=user)
 
 
@@ -2136,7 +2171,7 @@ def run_dunning(on, user=None, partner_ids=None):
         if DunningLetter.objects.filter(partner_id=pid, level__level__gte=lv.level, date__gte=oldest_due).exists():
             continue
         tot = r2(sum((Decimal(x['balance']) for x in items), D0))
-        lt = DunningLetter.objects.create(number=app().next_number('dunning', 'DL'), partner_id=pid, date=on, level=lv, items=items, total=tot, days=days)
+        lt = DunningLetter.objects.create(number=app().next_number('dunning', 'DL', on=on), partner_id=pid, date=on, level=lv, items=items, total=tot, days=days)
         if lv.hold:
             from ZeoMasters.models import Partner
             Partner.objects.filter(pk=pid).update(credit_hold=True, credit_hold_reason=f'Dunning {lt.number}: {tot:,.2f} overdue by {days} days')
@@ -2358,7 +2393,7 @@ def drop_shipped(o, on=None, user=None):
     if stock and inventory_on():
         doc = call('ZeoInventory', 'post_doc', kind='dropship', warehouse_id=_wh(o), lines=stock, date=on, partner_id=o.partner_id, reference=o.reference or o.number,
                    origin_app='sales', origin_ref=o.number, user=user, project_id=o.project_id)
-    Delivery.objects.create(order=o, date=on, ship_to=_ship_text(o), status='shipped', number=app().next_number('delivery', 'DN'), stock_doc_id=(doc or {}).get('id'),
+    Delivery.objects.create(order=o, date=on, ship_to=_ship_text(o), status='shipped', number=app().next_number('delivery', 'DN', on=on), stock_doc_id=(doc or {}).get('id'),
                             stock_number=(doc or {}).get('number', ''), lines=[{'line': ln.pk, 'qty': str(ln.qty)} for ln in lines], value=Decimal(str((doc or {}).get('value') or 0)),
                             created_by=user)
     _status(o)

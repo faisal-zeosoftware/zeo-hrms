@@ -23,6 +23,20 @@ def _ip(request):
 
 
 # ------------------------------------------------------------------ PDF helper
+import contextvars as _cv   # noqa: E402
+_PRINT_LANG = _cv.ContextVar('zeo_hr_print_lang', default='')   # v1.106.16 (QA 11) 'ar' / 'both': the labels in English and Arabic
+
+
+def _ar(text):
+    if _PRINT_LANG.get('') not in ('ar', 'both') or not text:
+        return ''
+    try:
+        from zeo.appkit.proprint import ar_of
+        return ar_of(str(text))
+    except Exception:   # noqa: BLE001
+        return ''
+
+
 class Doc:
     """A plain A4 document: heading, key / value lines, paragraphs, tables, a signature image."""
 
@@ -54,6 +68,9 @@ class Doc:
             self.y -= 9 * mm
         self.c.setFont(self.bold, 15)
         self.c.drawString(self.x, self.y, self.shape(title))
+        t_ar = _ar(title.split(' – ')[0])   # v1.106.16 (QA 11) the Arabic title on the right
+        if t_ar:
+            self.c.drawRightString(self.w - 20 * mm, self.y, self.shape(t_ar))
         self.y -= 10 * mm
 
     def need(self, h):
@@ -70,6 +87,11 @@ class Doc:
             self.c.drawString(self.x, self.y, self.shape(str(k)))
             self.c.setFont(self.reg, 10)
             self.c.drawString(self.x + 45 * self.mm, self.y, self.shape(str(v))[:95])
+            k_ar = _ar(k)   # v1.106.16 (QA 11) the Arabic label under the English one
+            if k_ar:
+                self.y -= 4 * self.mm
+                self.c.setFont(self.reg, 8)
+                self.c.drawString(self.x, self.y, self.shape(k_ar))
             self.y -= 6 * self.mm
         self.y -= 3 * self.mm
 
@@ -77,6 +99,11 @@ class Doc:
         self.need(12 * self.mm)
         self.c.setFont(self.bold, 11.5)
         self.c.drawString(self.x, self.y, self.shape(text))
+        import re as _re
+        num = _re.match(r'^(\d+\.\s*)', str(text))
+        h_ar = _ar(text) or ((num.group(1) + _ar(str(text)[num.end():])) if num and _ar(str(text)[num.end():]) else '')
+        if h_ar:   # v1.106.16 (QA 11) the Arabic heading on the right
+            self.c.drawRightString(self.w - 20 * self.mm, self.y, self.shape(h_ar))
         self.y -= 7 * self.mm
 
     def para(self, text, size=10):
@@ -102,6 +129,15 @@ class Doc:
         for cname, wdt in zip(cols, widths):
             self.c.drawString(xx, self.y, self.shape(cname))
             xx += wdt * mm
+        if any(_ar(c) for c in cols):   # v1.106.16 (QA 11) the Arabic column heads under the English ones
+            self.y -= 4 * mm
+            self.c.setFont(self.reg, 8)
+            xx = self.x
+            for cname, wdt in zip(cols, widths):
+                if _ar(cname):
+                    self.c.drawString(xx, self.y, self.shape(_ar(cname)))
+                xx += wdt * mm
+            self.c.setFont(self.bold, 9.5)
         self.y -= 2 * mm
         self.c.line(self.x, self.y, self.w - 20 * mm, self.y)
         self.y -= 5 * mm
@@ -123,6 +159,10 @@ class Doc:
         self.need(40 * mm)
         self.c.setFont(self.bold, 10)
         self.c.drawString(self.x, self.y, self.shape(label))
+        if _ar(label):   # v1.106.16 (QA 11)
+            self.y -= 4 * mm
+            self.c.setFont(self.reg, 8.5)
+            self.c.drawString(self.x, self.y, self.shape(_ar(label)))
         self.y -= 4 * mm
         if sig and sig.startswith('data:image'):
             try:
@@ -218,12 +258,24 @@ class PdfView(Base):
             data = o.signed_document.open('rb').read()
         else:
             data = None
-            try:   # v1.62.0 print – the company's default design of the warning letter / asset handover form
+            lg = request.query_params.get('lang', '') or ''
+            if not lg:   # v1.106.16 (QA 11) the employee's language (Arabic: the form in English and Arabic)
+                try:
+                    from Translations.i18n import lang_for_user
+                    lg = 'both' if lang_for_user(getattr(o.employee, 'users', None)) == 'ar' else ''
+                except Exception:   # noqa: BLE001
+                    lg = ''
+            try:   # v1.62.0 print – the company's default design of the warning letter / asset handover form (v1.106.16 in that language)
                 from PrintTemplates import hooks as _ph
-                data = {'case': _ph.warning_pdf, 'handover': _ph.handover_pdf}.get(kind, lambda x: None)(o)
+                data = {'case': _ph.warning_pdf, 'handover': _ph.handover_pdf}.get(kind, lambda x, lang=None: None)(
+                    o, lang={'both': 'bi', 'ar': 'ar'}.get(lg) or None)
             except ImportError:
                 pass
-            data = data or {'case': case_pdf, 'handover': handover_pdf, 'exit_interview': exit_pdf}[kind](o)
+            tok = _PRINT_LANG.set(lg if lg in ('ar', 'both') else '')
+            try:
+                data = data or {'case': case_pdf, 'handover': handover_pdf, 'exit_interview': exit_pdf}[kind](o)
+            finally:
+                _PRINT_LANG.reset(tok)
         resp = HttpResponse(data, content_type='application/pdf')
         resp['Content-Disposition'] = f'inline; filename="{o.number}.pdf"'
         return resp

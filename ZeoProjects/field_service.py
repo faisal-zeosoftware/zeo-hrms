@@ -27,6 +27,7 @@ from django.db.models import Sum
 
 from . import services as S
 from .models import (CustomerEquipment, JobPart, ServiceVisit, SupportAllocation, Ticket, WorkLog)
+from Translations.i18n import msg as _msg   # v1.106.16 (QA 11) e-mails in English and Arabic
 
 log = logging.getLogger(__name__)
 ZERO = Decimal('0')
@@ -203,9 +204,9 @@ def _send_report(pk):
         return
     try:
         pdf = report_pdf(v)
-        S.send_mail(to, f'Service report {v.number} – {v.ticket.number}',
-                    f'Dear customer,\n\nPlease find the service report {v.number} for {v.ticket.number} "{v.ticket.subject}" attached.\n\n'
-                    f'Work done: {v.work_done}\n\nThank you.\n', attachments=[(f'{v.number}.pdf', pdf, 'application/pdf')])
+        S.send_mail(to, _msg('Service report {0} – {1}', v.number, v.ticket.number),   # v1.106.16 (QA 11) in English and Arabic
+                    _msg('Dear customer,\n\nPlease find the service report {0} for {1} "{2}" attached.\n\nWork done: {3}\n\nThank you.\n',
+                         v.number, v.ticket.number, v.ticket.subject, v.work_done), attachments=[(f'{v.number}.pdf', pdf, 'application/pdf')])
         ServiceVisit.objects.filter(pk=pk).update(report_sent_to=', '.join(to)[:255], report_sent_at=S.now())
     except Exception:   # noqa: BLE001 – the job stays finished; the report can be downloaded and sent again
         log.exception('service report %s not sent', v.number)
@@ -225,7 +226,7 @@ def resend_report(v, to=None):
     to = [x.strip() for x in (to or '').replace(';', ',').split(',') if x.strip()] or report_emails(v.ticket)
     if not to:
         raise FieldError('The customer has no e-mail address – enter one.', 'to')
-    S.send_mail(to, f'Service report {v.number} – {v.ticket.number}', f'Please find the service report {v.number} attached.\n',
+    S.send_mail(to, _msg('Service report {0} – {1}', v.number, v.ticket.number), _msg('Please find the service report {0} attached.\n', v.number),
                 attachments=[(f'{v.number}.pdf', report_pdf(v), 'application/pdf')])
     v.report_sent_to, v.report_sent_at = ', '.join(to)[:255], S.now()
     v.save(update_fields=['report_sent_to', 'report_sent_at'])

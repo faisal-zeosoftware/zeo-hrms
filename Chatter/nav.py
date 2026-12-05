@@ -162,8 +162,9 @@ def search(request, q):
         return {'q': q, 'results': []}
     res = search_employees(request, q) + search_records(request, q)
     ql = q.lower()
-    res.sort(key=lambda x: (0 if (x.get('number') or '').lower() == ql or x['title'].lower() == ql else
-                            1 if x['title'].lower().startswith(ql) else 2))
+    # v1.106.16 (console QA) a record's number can be a number (Decimal) – it crashed the search (500)
+    res.sort(key=lambda x: (0 if str(x.get('number') or '').lower() == ql or str(x['title']).lower() == ql else
+                            1 if str(x['title']).lower().startswith(ql) else 2))
     return {'q': q, 'results': res}
 
 
@@ -359,11 +360,21 @@ def team_hub(request, include_indirect=False):
     for l in S.leave_on(ids, today + timedelta(days=1), today + timedelta(days=14), statuses=('approved', 'pending')).order_by('start_date'):
         upcoming.setdefault(l.employee_id, l)
     docs = {}
+    # v1.106.16 (security test on 1.106.15): a manager without HR rights saw the passport and Emirates ID NUMBERS of the team
+    # here; the type and the expiry are what the manager needs – the number only for HR (employee document rights) / admins
+    try:
+        from AccessControl.access import ctx as _zctx
+        _c = _zctx(request)
+        _see_numbers = bool(_c.admin or any(q.startswith('EmpManagement.') and 'emp_documents' in q for q in _c.qcodes))
+    except Exception:   # noqa: BLE001
+        _see_numbers = False
     try:
         from DashboardManagement.documents import current_documents
         for d in current_documents(ids, today):
             if d['days'] is not None and d['days'] <= 60:
-                docs.setdefault(d['employee_id'], []).append({'type': d['type'], 'number': d['number'], 'expiry': d['expiry'], 'days': d['days']})
+                _n = d['number'] or ''
+                _n = _n if _see_numbers or not _n else '•••' + str(_n)[-3:]
+                docs.setdefault(d['employee_id'], []).append({'type': d['type'], 'number': _n, 'expiry': d['expiry'], 'days': d['days']})
     except Exception:
         pass
     goals = {}
@@ -452,6 +463,39 @@ def set_flag(user, key, value):
 
 
 RELEASES = [
+    {'version': '1.107.1', 'date': '2026-12-05', 'title': "The QA teams' second round on 1.106.15 merged: security, setup, processes, calculations, APIs, country rules, reports, speed, screens and Help & support", 'items': [   # v1.107.1 = 1.107.0 + the 15 team patches on 1.106.15 (QA 1–16)
+        ('block', "Screen actions need the screen's right", 'Bulk uploads (employees, salary structures, leave openings, bank details, documents), air-ticket allocation, bulk payslip confirm / approve and sample workflows can no longer be run by a login without the right.'),
+        ('history', 'Audit log by rights', 'Users who may read the audit log but are not administrators see only the record types they may open; API keys, webhooks and rights changes only for administrators; secrets are never logged or shown.'),
+        ('receipt_long', 'VAT codes of your country on sales', "A sales line in Saudi Arabia, Oman, Bahrain or India takes the company's own VAT code (KSA-SR 15 %) instead of being refused."),
+        ('mail', 'Request e-mails say what and whose', 'The e-mails a company gets for its nine HR requests (general, document, leave, late in, loan, salary advance, air ticket, asset, resignation) now name the request number, the employee, the type and the reason; the approver no longer reads "Your general request has been created", and a rejection gives its reason. Existing companies: zeo_fix_1_107_1_mail --apply (only templates nobody changed).'),
+        ('document_scanner', 'The scan goes with the record', 'A supplier invoice, customer PO or quote read with Document Capture is attached to the bill, order or request it makes, so it is in that record’s folder and the partner’s folder of the Document Center, ready to copy as a managed document and approve.'),
+        ('event', 'Depreciation by exact days', 'With the "by days" convention the amount is worked out on the exact days (10 days of a 36-month life on 12,000 is 109.51, not 110.00 from 0.33 months); the months shown on the run stay at 2 decimals.'),
+        ('timer', 'Time and cost of every question', 'Settings › Ask ZEO shows how long each answer took and what it cost with the AI, plus the average answer time.'),
+        ('timer', 'A slow partner never holds the screen', 'While a screen waits, all calls to other systems (Odoo, Zoho, REST, e-invoicing, gateways, webhooks) share 15 seconds; a slower partner gets "no answer within … seconds" and the work goes on in the background. Odoo XML-RPC calls, mail and the bank\'s SFTP had no limit at all.'),
+        ('currency_exchange', 'The company currency in every app', 'A company in Saudi Arabia, Qatar, Oman, Kuwait, India … has its own currency in Accounting, Sales, Purchase, Inventory, POS and the other apps (they were in AED).'),
+        ('fact_check', 'Report totals checked against the books', "Trial balance, P&L, balance sheet, ageing, stock, VAT, payroll and leave were added up again from the transactions on two years of data. A leave balance kept on another branch's copy of a leave type is on the Leave balance report again, and the stock value of a branch is its own warehouses' value."),
+        ('cloud_upload', 'Bring a company from your own server', 'A company on an on-premise ZEO server comes into ZEO Cloud – in the shared cloud or in your own database: its data, files, users, roles and settings, checked row by row. Adept does it for you.'),
+        ('cloud_sync', 'Moving a company to its own database', 'A company with records of people who have left it (activities, approvals) or records linked to a role now moves to an own database (Premium) and back; before, the move stopped and the company stayed in the shared cloud.'),
+        ('speed', 'Screens open faster', 'Screens are loaded when you first open them: the app sent at sign-in is half the size and the first load is about a third faster.'),
+        ('payments', 'Payroll a third faster', 'A payroll run of 500 employees takes about 50 seconds instead of 70, with the same payslips and the same change history.'),
+        ('title', 'Captions in Title Case', 'Labels, buttons, column headers, headings, tabs, menus and tooltips are in Title Case, with one spelling everywhere (E-mail, Payslip, Timesheet) and 71 misspelt captions corrected.'),
+        ('support_agent', 'Help & support', 'Raise a ticket to the ZEO Books support team from the ? menu: subject, app, priority, description and screenshots. Follow it and reply on the same screen.'),
+    ]},
+    {'version': '1.107.0', 'date': '2026-12-05', 'title': 'Refer & Earn and the Partner Program, and a fuller ZEO Cloud console', 'items': [   # v1.107.0 console improvements + Refer & Earn / Partner Program
+        ('redeem', 'Refer & Earn', 'Anyone can ask for a referral link on the Refer & Earn page. A company that signs up with the link gets a discount on its first year; the referrer earns a share of what the company pays in its first year.'),
+        ('handshake', 'Partner Program', 'Consultants and resellers apply on the partner page. Approved partners have a Partner portal: their link, deal registration, their customers, trials ending and renewals due, and what they have earned.'),
+        ('payments', 'Payouts and statements', 'The console keeps every reward and margin, waits 30 days for refunds, lists what is ready to pay, and sends Excel statements.'),
+        ('monitor_heart', 'Console: server health and failed jobs', 'Disk, database, the company template, workers, e-mail and own databases at a glance; a failed sign-up or company creation can be tried again without the customer signing up again.'),
+        ('notifications_active', 'Console: alerts, trials and the log', 'Adept is told about sign-ups, failed jobs, trials ending and invoices due; a trials list with extend and e-mail; a log of every change made in the console.'),
+        ('travel_explore', 'Console: customer tools', 'Why a customer cannot create a company or database, trial switches per customer, e-mail the owner, export the customer list, void or refund an invoice, merge duplicate countries and keep or drop removed databases.'),
+    ]},
+    {'version': '1.106.16', 'date': '2026-12-04', 'title': 'Create company: every app can be chosen', 'items': [   # v1.106.16 – live report: a new company could not be created
+        ('add_business', 'Create company offers every app', 'Choose company › Create company lists HR, Accounting, Sales, Purchase, Inventory and the other apps; before, only six apps were offered, so an account with HR only could tick nothing and could not create a company.'),
+        ('science', 'Try every app during the free trial', 'During the free trial any app can be used in any company of the account, not only the apps chosen at the sign-up.'),
+        ('edit_note', 'The full company form for every account', 'Account owners create companies with the full form: country, currency, timezone, apps by kind of business, starting setup, sample data, financial year, address and logo – and the database it goes in when there are several.'),
+        ('add_business', 'Create company at any time', 'The company menu in the top bar has Create company, and "All companies and databases" shows the list even when the app opens your company by itself.'),
+        ('storage', 'Create database', 'Choose a company › Create database next to Create company: own databases on Premium, and on every plan during the free trial.'),
+    ]},
     {'version': '1.106.15', 'date': '2026-12-04', 'title': 'Licences for every app, numbering that restarts every financial year, and safer packages', 'items': [   # v1.106.15 = 1.106.14 + QA 16/16 (remaining system checks) merged
         ('workspace_premium', 'Every app checks its licence', 'Accounting, Sales, Purchase, Inventory, Manufacturing, POS, Garage, Job Costing and Documents now follow their licence like the other apps.'),
         ('lock', 'An app not in your plan stays closed', 'An app that is not in the plan or licence cannot be opened through the menu, a link or the API; an app whose licence ended stays readable (view, export, print).'),

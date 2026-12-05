@@ -10,7 +10,21 @@ def settings_json(c):
     return {'approval_required': c.approval_required, 'enquiry_email': c.enquiry_email, 'tell_customer': c.tell_customer,
             'copy_trial_days': c.copy_trial_days, 'trial_one_company': c.trial_one_company, 'updated_at': c.updated_at.isoformat() if c.updated_at else None,
             'updated_by': getattr(c.updated_by, 'email', '') if c.updated_by_id else '',
-            'fallback_email': ', '.join(AP.enquiry_to(c)) if not c.enquiry_email else ''}
+            'fallback_email': ', '.join(AP.enquiry_to(c)) if not c.enquiry_email else '',
+            # v1.107.0 trial rules and the alerts to Adept
+            'trial_all_apps': c.trial_all_apps, 'trial_databases': c.trial_databases, 'alert_email': c.alert_email,
+            'alerts': {k: bool((c.alerts or {}).get(k, True)) for k in _alert_kinds()}, 'alert_kinds': _alert_kinds(),
+            'alert_to': ', '.join(_alert_to())}
+
+
+def _alert_kinds():
+    from .alerts import KINDS
+    return KINDS
+
+
+def _alert_to():
+    from .alerts import to
+    return to()
 
 
 class ConsoleSettingsView(ConsoleBase):
@@ -26,6 +40,16 @@ class ConsoleSettingsView(ConsoleBase):
             c.trial_one_company = bool(d['trial_one_company'])
         if 'tell_customer' in d:
             c.tell_customer = bool(d['tell_customer'])
+        for k in ('trial_all_apps', 'trial_databases'):   # v1.107.0
+            if k in d:
+                setattr(c, k, bool(d[k]))
+        if 'alert_email' in d:
+            raw = str(d.get('alert_email') or '').strip()[:300]
+            if [x for x in raw.replace(';', ',').split(',') if x.strip() and '@' not in x]:
+                return Response({'detail': tr('Enter valid e-mail addresses, separated by commas.')}, status=400)
+            c.alert_email = raw
+        if isinstance(d.get('alerts'), dict):
+            c.alerts = {k: bool(d['alerts'].get(k, (c.alerts or {}).get(k, True))) for k in _alert_kinds()}
         if 'enquiry_email' in d:
             raw = str(d.get('enquiry_email') or '').strip()[:300]
             bad = [x for x in raw.replace(';', ',').split(',') if x.strip() and '@' not in x]

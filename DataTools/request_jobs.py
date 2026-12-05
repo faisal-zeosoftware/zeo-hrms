@@ -268,7 +268,8 @@ def result_of(token, schema=None):
         return None
 
 
-REPORT_WAIT = float(os.environ.get('ZEO_REPORT_WAIT_SECONDS', '20') or 20)
+# v1.106.17 (QA 10/16): 8 s (was 20) – a longer report is followed as a job on the screen instead of holding a web worker
+REPORT_WAIT = float(os.environ.get('ZEO_REPORT_WAIT_SECONDS', '8') or 8)
 
 
 def get_in_background(request, title, wait=None, report=False, detail='', page=''):

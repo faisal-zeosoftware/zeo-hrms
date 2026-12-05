@@ -145,6 +145,16 @@ def _opt():
 
 
 def settings():
+    """v1.106.17 (QA 10/16): read once inside a payroll run (a copy each time – the callers may change it)."""
+    import copy
+    try:
+        from PayrollManagement.perf import memo
+    except ImportError:
+        return _settings()
+    return copy.deepcopy(memo('v10617-lending-settings', _settings))
+
+
+def _settings():
     out = _defaults()
     cur = _opt()
     for sec, vals in out.items():

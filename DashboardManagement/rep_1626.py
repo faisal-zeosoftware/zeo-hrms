@@ -64,6 +64,7 @@ def r_bradford(run):
     from .reports import EMP_COLS, emp_cols, src, drill, full_name
     sp = spells(run)
     rows = []
+    sick_names = '|'.join(sorted(set(M('calendars', 'leave_type').objects.filter(name__icontains='sick').values_list('name', flat=True))))   # as spells()
     for e in run.employees:
         lst = sp.get(e.id, [])
         s = len(lst)
@@ -73,7 +74,9 @@ def r_bradford(run):
                      'absent_spells': sum(1 for x in lst if x[3] == 'Absent'), 'score': score, 'band': band(score),
                      'last': max((x[1] for x in lst), default=None), **src(e)})
         per, who = {'from': run.date_from, 'to': run.date_to}, {'employee': full_name(e)}
-        rows[-1]['_cell'] = {'absent_spells': drill('attendance', dict(who, status='Absent'), **per), 'sick_spells': drill('leave', who, **per)}
+        # v1.106.16 (QA 12) the sick-leave spells open the employee's approved sick leave (every leave type was listed)
+        rows[-1]['_cell'] = {'absent_spells': drill('attendance', dict(who, status='Absent'), **per),
+                             'sick_spells': drill('leave', dict(who, status='Approved', type=sick_names), **per)}
     rows.sort(key=lambda r: -r['score'])
     return EMP_COLS + [('spells', 'Spells (S)', 'number'), ('days', 'Days (D)', 'number'), ('score', 'Bradford factor (S² × D)', 'number'),
                        ('band', 'Band', 'text'), ('sick_spells', 'Sick-leave spells', 'number'), ('absent_spells', 'Absence spells', 'number'),

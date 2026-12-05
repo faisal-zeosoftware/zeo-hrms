@@ -585,7 +585,7 @@ class LeaveRequestSerializer(serializers.ModelSerializer):
             rep['leave_type_id'] = instance.leave_type_id   # v1.65.0: the screens need the id of the type too
         try:   # v1.65.0 (items 82, 83, 84): birth date, days given back, extension link
             from LeavePolicy.leave_rules import info_of
-            i = info_of(instance)
+            i = _info_of_cached(instance) if instance.pk and instance.employee_id else info_of(instance)   # v1.106.16
             if i is not None:
                 rep['birth_date'] = i.birth_date
                 rep['extension_of'] = i.extension_of_id
@@ -594,7 +594,9 @@ class LeaveRequestSerializer(serializers.ModelSerializer):
         except Exception:
             pass
 
-        if instance.status == 'pending':   # v1.18.0: roster / staffing conflict for the approvers
+        # v1.106.17 (QA 10/16): ?lite=1 on the leave-request list leaves the approvers' conflict notes out – about 12 queries per pending
+        # request; the approvals screen and a single request keep them
+        if instance.status == 'pending' and self.context.get('conflicts', True):   # v1.18.0: roster / staffing conflict for the approvers
             try:
                 from ShiftPlanner.services import leave_roster_conflicts
                 rep['roster_conflict'] = leave_roster_conflicts(instance)
@@ -1395,6 +1397,38 @@ class LvApprovalLevelSerializer(serializers.ModelSerializer):
             rep['escalate_to_name'] = _uname(instance.escalate_to)   # v1.62.0 people: the person's name (the login name stays in 'escalate_to')
         return rep
     
+# v1.106.16 (QA 10/16 on 1.106.15 – the employee list nests every leave request with its approvals): read per employee, once per
+# request, instead of one query per leave request. Saves of these tables clear the cache (zeo.reqcache watches them).
+def _balances_of(emp_id):
+    from zeo import reqcache
+
+    def read():
+        out = {}
+        for lt, bal in emp_leave_balance.objects.filter(employee_id=emp_id).values_list('leave_type_id', 'balance'):
+            out.setdefault(lt, bal)
+        return out
+    return reqcache.get('leave-balance-of', emp_id, read, models=('calendars.emp_leave_balance',))
+
+
+def _info_of_cached(req):
+    from zeo import reqcache
+    from LeavePolicy.models import LeaveRequestInfo
+
+    def read():
+        ids = list(employee_leave_request.objects.filter(employee_id=req.employee_id).values_list('pk', flat=True))
+        return {i.request_id: i for i in LeaveRequestInfo.objects.filter(request_id__in=ids)}
+    m = reqcache.get('leave-info-of', req.employee_id, read, models=('LeavePolicy.LeaveRequestInfo', 'calendars.employee_leave_request'))
+    return m.get(req.pk)
+
+
+def _emp_code_of(emp_id):
+    from zeo import reqcache
+
+    def read():
+        return emp_master.objects.filter(id=emp_id).values_list('emp_code', flat=True).first()
+    return reqcache.get('emp-code', emp_id, read, models=('EmpManagement.emp_master',))
+
+
 class LvApprovalSerializer(serializers.ModelSerializer):
     created_at = serializers.DateField(read_only=True)
     delegation_details = serializers.SerializerMethodField()
@@ -1410,8 +1444,8 @@ class LvApprovalSerializer(serializers.ModelSerializer):
         lr = obj.leave_request
         if lr is not None:
             try:
-                b = emp_leave_balance.objects.filter(employee_id=lr.employee_id, leave_type_id=lr.leave_type_id).first()
-                d['balance'] = float(b.balance) if b is not None and b.balance is not None else None
+                b = _balances_of(lr.employee_id).get(lr.leave_type_id)   # v1.106.16: one query per employee, not per request
+                d['balance'] = float(b) if b is not None else None
             except Exception:
                 d['balance'] = None
             d['leave_type_name'] = getattr(lr.leave_type, 'name', '')
@@ -1442,11 +1476,7 @@ class LvApprovalSerializer(serializers.ModelSerializer):
         if instance.leave_request:
             rep['leave_request'] = instance.leave_request.document_number 
         if instance.employee_id:
-            try:
-                emp = emp_master.objects.get(id=instance.employee_id)
-                rep['employee_id'] = emp.emp_code
-            except emp_master.DoesNotExist:
-                rep['employee_id'] = None 
+            rep['employee_id'] = _emp_code_of(instance.employee_id)   # v1.106.16: once per employee and request (was a query per row)
         if instance.deligate_to:
                 rep['deligate_to'] = instance.deligate_to.id if instance.deligate_to else None
         return rep

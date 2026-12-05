@@ -73,6 +73,9 @@ class IssuedLicence(models.Model):
     text = models.TextField()
     request = models.ForeignKey(EnterpriseRequest, on_delete=models.SET_NULL, null=True, blank=True, related_name='licences')
     note = models.TextField(blank=True)
+    # v1.106.17 ZEO Books support from the client's own servers: '' allowed while the licence is valid, 'allow', 'block'
+    support = models.CharField(max_length=6, blank=True, default='')
+    support_customer_id = models.PositiveIntegerField(null=True, blank=True)
     issued_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True, related_name='+')
     issued_at = models.DateTimeField(auto_now_add=True)
 

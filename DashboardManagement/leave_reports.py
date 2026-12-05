@@ -61,7 +61,8 @@ def r_leave_by_month(run):
         row = rows.get(k)
         if row is None:
             row = rows[k] = {**emp_cols(r.employee), 'leave_category': _cat(r.leave_type), **{x: 0.0 for x in keys}, 'total': 0.0,
-                             '_cell': {}}
+                             '_cell': {}, '_types': set()}
+        row['_types'].add(r.leave_type.name)
         for d, paid, unit in _split(r):
             if not (run.date_from <= d <= run.date_to):
                 continue
@@ -71,7 +72,9 @@ def r_leave_by_month(run):
                 row['total'] = round(row['total'] + unit, 2)
     out = sorted(rows.values(), key=lambda r: (r['employee'], r['leave_category']))
     for r in out:
-        r['_cell'] = {'total': drill('leave', {'employee': r['employee']}, **{'from': run.date_from, 'to': run.date_to})}
+        # v1.106.16 (QA 12) the row is one leave category: its approved leave only (every category of the employee was listed)
+        r['_cell'] = {'total': drill('leave', {'employee': r['employee'], 'type': '|'.join(sorted(r.pop('_types', ()))), 'status': 'Approved'},
+                                     **{'from': run.date_from, 'to': run.date_to})}
     return EMP_COLS + [('leave_category', 'Leave category', 'text')] + [(x, f'{m:%b %Y}', 'number') for x, m in zip(keys, months)] + \
         [('total', 'Total', 'number')], out
 
@@ -113,6 +116,12 @@ def r_leave_lop(run):
         [('unpaid', 'Unpaid days (total)', 'number'), ('part_paid', 'Part-paid days', 'number')], out
 
 
+def _names(cats):
+    """'A|B' – the leave types of these categories, as a drill-down filter"""
+    from django.apps import apps as _apps
+    return '|'.join(sorted(set(_apps.get_model('calendars', 'leave_type').objects.filter(leave_category__in=cats).values_list('name', flat=True))))
+
+
 def r_leave_bradford(run):
     from LeavePolicy.categories import keys_like
     cats = keys_like('sick') | keys_like('casual')
@@ -137,7 +146,9 @@ def r_leave_bradford(run):
         band = 'High' if score >= 500 else 'Watch' if score >= 125 else 'Low'
         e = reqs[0].employee
         rows.append({**emp_cols(e), 'spells': spells, 'days': round(days, 2), 'score': round(score, 1), 'band': band,
-                     '_cell': {'spells': drill('leave', {'employee': emp_cols(e)['employee']}, **{'from': run.date_from, 'to': run.date_to})}, **src(e)})
+                     # v1.106.16 (QA 12) the spells open the employee's approved sick and casual leave – every leave type was listed
+                     '_cell': {'spells': drill('leave', {'employee': emp_cols(e)['employee'], 'status': 'Approved', 'type': _names(cats)},
+                                               **{'from': run.date_from, 'to': run.date_to})}, **src(e)})
     rows.sort(key=lambda r: -r['score'])
     return EMP_COLS + [('spells', 'Spells (S)', 'number'), ('days', 'Days (D)', 'number'), ('score', 'Bradford score (S² × D)', 'number'),
                        ('band', 'Band', 'text')], rows

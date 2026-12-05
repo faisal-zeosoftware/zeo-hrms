@@ -12,6 +12,15 @@ from Translations.i18n import tr, current_lang
 M = apps.get_model
 
 
+
+def _company_cur():
+    """v1.106.13 (QA 11) the company currency on the statement (it said AED in every country)"""
+    try:
+        from CountryPack.services import company_currency_code
+        return company_currency_code() or 'AED'
+    except Exception:   # noqa: BLE001
+        return 'AED'
+
 def _font(rtl):
     if not rtl:
         return ('Helvetica', 'Helvetica-Bold')
@@ -121,7 +130,7 @@ def statement_context(case):
                     'signature_path': _img(getattr(prof, 'signature', None))},
         'document': {'title': tr('Final settlement statement'), 'number': st.get('number') or '', 'status': case.get('stage_label', ''),
                      'calc_date': st.get('calc_date'), 'due_date': case.get('due_date'), 'paid_on': st.get('paid_on'),
-                     'payment_ref': st.get('payment_ref') or '', 'currency': 'AED'},
+                     'payment_ref': st.get('payment_ref') or '', 'currency': _company_cur()},
         'employee': {'name': case.get('employee'), 'code': case.get('employee_code'), 'designation': case.get('designation', ''),
                      'department': case.get('department', ''), 'branch': case.get('branch', ''), 'joined': case.get('joined'),
                      'last_working_date': case.get('last_working_date'), 'notice_date': case.get('notice_date'), 'notice_days': case.get('notice_days'),

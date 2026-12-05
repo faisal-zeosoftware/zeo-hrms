@@ -57,13 +57,22 @@ class ThrottledMailHandler(logging.Handler):
         self._busy = False
 
     def emit(self, record):
-        if self._busy or record.name.startswith('zeo.alerts') or not recipients():
+        if self._busy or record.name.startswith('zeo.alerts'):
             return
         self._busy = True
         try:
             msg = record.getMessage()
             where = f'{record.name}:{record.lineno}'
-            if not _once(f'log:{where}:{msg[:120]}', 1800):
+            ref = ''
+            try:   # v1.106.16 (QA 16/16 item 12) every error: its bug reference and a line in the error register (zeo/monitor.py)
+                from . import monitor
+                ref, ewhere, ekind, emsg = monitor.ref_for_record(record)
+                monitor.record_error(ref, ewhere, ekind, emsg)
+            except Exception:   # noqa: BLE001
+                pass
+            if not recipients():
+                return
+            if not _once(f'log:{ref or where}:{"" if ref else msg[:120]}', 1800):
                 return
             text = self.format(record) if self.formatter else msg
             if record.exc_info and not self.formatter:
@@ -75,7 +84,8 @@ class ThrottledMailHandler(logging.Handler):
                 schema = getattr(connection, 'schema_name', '')
             except Exception:   # noqa: BLE001
                 pass
-            _send(f'Error: {msg[:90]}', f'{record.levelname} in {where}' + (f' (company {schema})' if schema else '') + f'\n\n{text}')
+            _send(f'Error {ref}: {msg[:80]}' if ref else f'Error: {msg[:90]}', (f'Bug reference {ref} – put it on the ticket; the daily error report '
+                  f'counts it.\n' if ref else '') + f'{record.levelname} in {where}' + (f' (company {schema})' if schema else '') + f'\n\n{text}')
         except Exception:   # noqa: BLE001
             pass
         finally:

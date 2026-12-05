@@ -6,11 +6,13 @@ from decimal import ROUND_HALF_UP, Decimal
 from django.db.models import Count, F, Q, Sum
 
 from zeo.appkit.engine import (in_branches, dash_period, Act, App, AppError, Reg, add_months, call, d, emp_name, linked, link_label, now, today, user_name)
+from zeo.appkit.engine import ids_link   # v1.106.16 (QA 12) cards open exactly what they count
 
 from .models import (Agreement, Allocation, Bill, Building, ChargeType, ChecklistItem, Cheque, Commission, Lease, MoveOut, Owner,
                      OwnerStatement, Party, PropertyEvent, PropertyFile, PropertySequence, PropertySettings, ROLES, Receipt,
                      Reservation, SaleContract, Unit, UnitType)
 from .packs import PACKS
+from Translations.i18n import msg as _msg   # v1.106.16 (QA 11) e-mails in English and Arabic
 
 PAGE = '/main-sidebar/zeo-property/'
 ZERO = Decimal('0')
@@ -113,7 +115,8 @@ def active_lease(u):
 # ------------------------------------------------------------------ party ↔ CRM contact
 def party_dict(p):
     return {'name': p.name, 'email': p.email, 'phone': p.phone, 'party_id': p.pk, 'crm_contact_id': p.crm_contact_id,
-            'type': 'buyer' if p.kind == 'buyer' else 'tenant', 'partner_id': p.partner_id}   # v1.41.0 partner
+            'type': 'buyer' if p.kind == 'buyer' else 'tenant', 'partner_id': p.partner_id,   # v1.41.0 partner
+            'kind': p.party_type, 'company': p.company_name}   # v1.106.16 (QA 2/16) the contact made for a company tenant is a company too
 
 
 def party_saver(o, request, creating, old):
@@ -618,9 +621,9 @@ def a_cheque_status(new, text):
             app.tell(users, f'Cheque bounced: {o.cheque_no}', f'{o.party.name} – {cur()} {o.amount} ({o.bank}). {f.s("note")}', 'cheque', o.pk,
                      o.number, PAGE + f'r/cheque/{o.pk}', summary=f'Bounced cheque {o.cheque_no} – {o.party.name}')
             if o.party.email:
-                app.send_mail([o.party.email], 'Cheque returned unpaid',
-                              f'Dear {o.party.name},\n\nYour cheque {o.cheque_no} ({o.bank}) for {cur()} {o.amount} was returned unpaid. '
-                              'Please contact us to replace it.\n')
+                app.send_mail([o.party.email], _msg('Cheque returned unpaid'),   # v1.106.16 (QA 11) in English and Arabic
+                              _msg('Dear {0},\n\nYour cheque {1} ({2}) for {3} {4} was returned unpaid. Please contact us to replace it.\n',
+                                   o.party.name, o.cheque_no, o.bank, cur(), o.amount))
         return o
     return run
 
@@ -678,9 +681,9 @@ def a_statement_issue(o, request, f):
     o.status = 'issued'
     o.save()
     if o.owner.email:
-        app.send_mail([o.owner.email], f'Owner statement {o.number}',
-                      f'Dear {o.owner.name},\n\nYour statement for {d(o.period_from)} – {d(o.period_to)} is ready in the owner portal.\n'
-                      f'Collected {cur()} {o.collected}, expenses {o.expenses}, fees {o.fees}, net {o.net}.\n')
+        app.send_mail([o.owner.email], _msg('Owner statement {0}', o.number),   # v1.106.16 (QA 11) in English and Arabic
+                      _msg('Dear {0},\n\nYour statement for {1} – {2} is ready in the owner portal.\nCollected {3} {4}, expenses {5}, fees {6}, net {7}.\n',
+                           o.owner.name, d(o.period_from), d(o.period_to), cur(), o.collected, o.expenses, o.fees, o.net))
     app.event('statement', o.pk, 'Issued to the owner', request.user)
     return o
 
@@ -1032,7 +1035,7 @@ def dashboard(request):
     show_money = app.any(request, *FIN + MGR + VIEW)
     cards = [{'label': 'Units', 'value': units.count(), 'link': 'r/unit'},
              {'label': 'Occupancy', 'value': f'{round(100 * let_ / total)}%', 'hint': f'{let_} let · {by.get("available", 0)} available'},
-             {'label': 'Leases ending in 90 days', 'value': exp.count(), 'link': 'r/lease?status=active', 'tone': 'warn' if exp.exists() else 'ok'},
+             {'label': 'Leases ending in 90 days', 'value': exp.count(), 'link': ids_link('lease', exp), 'tone': 'warn' if exp.exists() else 'ok'},
              {'label': 'Active reservations', 'value': in_branches(Reservation.objects.all(), request).filter(status='active').count(), 'link': 'r/reservation?status=active'}]
     if show_money:
         cards += [{'label': f'Overdue ({c})', 'value': f'{float(sum((b.balance for b in overdue), ZERO)):,.0f}', 'tone': 'bad' if overdue.exists() else 'ok',
@@ -1085,8 +1088,9 @@ def daily():
         app.tell(app.users_with_role('prop_leasing'), f'Lease {lease.number} ends in {left} days', f'{lease.unit.label} – {lease.party.name}, ends {d(lease.end)}',
                  'lease', lease.pk, lease.number, PAGE + f'r/lease/{lease.pk}', summary=f'Renewal: {lease.number} ends {d(lease.end)}')
         if lease.renewal_status in ('due', 'offered') and lease.party.email and min(due) in (90, 60, 30):
-            app.send_mail([lease.party.email], 'Your lease renewal', f'Dear {lease.party.name},\n\nYour lease of {lease.unit.label} ends on {d(lease.end)}. '
-                          'Please tell us whether you would like to renew – you can reply in the tenant portal.\n')
+            app.send_mail([lease.party.email], _msg('Your lease renewal'),   # v1.106.16 (QA 11) in English and Arabic
+                          _msg('Dear {0},\n\nYour lease of {1} ends on {2}. Please tell us whether you would like to renew – you can reply in the tenant portal.\n',
+                               lease.party.name, lease.unit.label, d(lease.end)))
         call(app, 'ZeoCRM', 'renewal', {'id': lease.pk, 'number': lease.number, 'unit_id': lease.unit_id, 'unit_label': lease.unit.label,
                                         'rent': float(lease.annual_rent), 'end': lease.end, 'party': party_dict(lease.party)})
         out['renewal_alerts'] += 1

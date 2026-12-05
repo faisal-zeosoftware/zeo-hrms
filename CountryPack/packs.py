@@ -295,7 +295,8 @@ STATUTORY = {
     ],
     'QA': [
         {'code': 'grsia', 'name': 'GRSIA pension (Qatari nationals)', 'authority': 'GRSIA', 'kind': 'percent', 'applies_to': 'nationals', 'base': 'basic_housing_transport',
-         'employee_rate': 7, 'employer_rate': 14, 'law_reference': 'Law No. 1 of 2022 on social insurance: employee 7 %, employer 14 % of the pension salary (basic + social + housing allowance)'},
+         'employee_rate': 7, 'employer_rate': 14, 'law_reference': 'Law No. 1 of 2022 on social insurance: employee 7 %, employer 14 % of the pension salary (basic + social + housing allowance) – '
+                          'ZEO works out that wage for a Qatar branch (an addition named "social …" is the social allowance) (v1.106.17)'},
     ],
     'OM': [
         {'code': 'om_savings', 'name': 'Savings scheme for non-Omanis (replaces the gratuity)', 'authority': 'Social Protection Fund', 'kind': 'percent',

@@ -8,7 +8,7 @@ from decimal import Decimal
 from django.db import transaction
 from django_tenants.utils import schema_context
 
-SCHEMA = os.environ.get('SCHEMA', 'qa1')
+SCHEMA = os.environ.get('SCHEMA') or os.environ.get('ZEO_TEST_SCHEMA') or 'qa1'   # v1.106.15 QA retest: also ZEO_TEST_SCHEMA, as the other suites
 R = []
 
 
@@ -28,15 +28,23 @@ with schema_context(SCHEMA):
     from django.db.models import Sum
     try:
         with transaction.atomic():
+            from ZeoApps import yearly
+            yearly.set_on(True)   # a company that issued numbers before 1.106.15 has it off; the checks below need it on (rolled back)
             st = S.settings()
             st.lock_date = None
             st.prior_year_posting = False
             st.save()
+            Journal.objects.update(recon_locked=None)
+            from ZeoApps import yearly as _yearly
+            _yearly.set_on(True)   # v1.106.15 QA retest: a company that already issued numbers starts with the option off (by design)   # v1.106.15 QA retest: a company with reconciled banks (sample data) – rolled back at the end
             base = S.base_currency()
             rec('setup', 'company currency', True, base)
             gen = Journal.objects.filter(kind='general').first()
             sale_j = S.journal_of('sale') if hasattr(S, 'journal_of') else Journal.objects.filter(kind='sale').first()
             bank = Journal.objects.filter(kind='bank', account__isnull=False).filter(currency__in=['', base]).first()
+            if bank is not None and getattr(bank, 'recon_locked', None):   # a bank reconciled already (sample data): the checks post in the past (rolled back)
+                Journal.objects.filter(pk=bank.pk).update(recon_locked=None)
+                bank.refresh_from_db()
             cash_acc = bank.account
             exp = GLAccount.objects.filter(type='expense').first()
             inc = GLAccount.objects.filter(type='income').first()

@@ -556,6 +556,7 @@ def setup(app, MANAGE, VIEW):
         r.dyn_store = 'extra'
         r.dyn_prepare = prep
         r.choices_fn = dict(r.choices_fn or {}, industry=active_industries)
+        r.cell_label = dict(getattr(r, 'cell_label', None) or {}, industry=pack_label)   # v1.106.16 an industry no longer active shows its name, not its code
         if 'industry' not in r.form:
             form = list(r.form)
             at = {'lead': 0, 'enquiry': 1, 'opportunity': form.index('pipeline') + 1 if 'pipeline' in form else 0,

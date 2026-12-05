@@ -24,7 +24,8 @@ from . import licence as L
 from .models import EnterpriseRequest, IssuedLicence, LicenceFile
 from .signing import LicenceError, sign
 
-APPS = ['hrms', 'payroll', 'projects', 'crm', 'property', 'maintenance', 'assets', 'hse', 'inventory', 'accounting', 'sales', 'purchase', 'manufacturing']   # v1.36.0: People is part of HRMS (no own licence key)
+APPS = ['hrms', 'payroll', 'projects', 'crm', 'property', 'maintenance', 'assets', 'hse', 'inventory', 'accounting', 'sales', 'purchase', 'manufacturing',
+        'pos', 'garage', 'jobcosting']   # v1.106.15 fix (QA 16 retest) POS, Garage, Job Costing can be licensed; Documents comes with every licence. v1.36.0: People is part of HRMS (no own licence key)
 FEATURES = ['group']
 
 
@@ -220,7 +221,7 @@ class ConsoleLicencesView(APIView):
         feats = [f for f in (d.get('features') if d.get('features') is not None else FEATURES) if f in FEATURES]
         lid = 'LIC-' + uuid.uuid4().hex[:12].upper()
         payload = {'product': 'zeo', 'edition': 'enterprise', 'licence_id': lid, 'client': client, 'installation_id': inst,
-                   'valid_from': vf.isoformat(), 'valid_until': vu.isoformat(), 'limits': limits, 'apps': apps, 'features': feats,
+                   'valid_from': vf.isoformat(), 'valid_until': vu.isoformat(), 'limits': limits, 'apps': apps, 'apps_known': list(APPS), 'features': feats,
                    'issued_at': timezone.now().isoformat(timespec='seconds'), 'issued_by': 'Adept Business Solutions'}
         try:
             text = sign(payload)

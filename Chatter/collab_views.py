@@ -414,6 +414,12 @@ class MailCheckView(APIView):
 
 
 # ------------------------------------------------------------------ v1.46.0 company-wide audit log
+# v1.106.16 integration and rights settings: their changes only for administrators (an HR role may hold "view API key")
+ADMIN_ONLY_AUDIT = {'zeoadmin.apikey', 'zeoadmin.webhook', 'zeoadmin.securityright', 'zeoadmin.accessgrant', 'zeoadmin.ipallow',
+                    'organisationmanager.userbranchaccess', 'orgstructure.userlocationaccess', 'zeoledger.postingright',
+                    'askzeo.agentpermission', 'aisettings.aisettings', 'zeoconnect.connection'}
+
+
 class AuditView(APIView):
     """GET audit/?q=&model=&user=&action=&from=&to=&offset=&limit=&export=csv – every change of every record (admins and
     holders of Chatter.view_audit_log)."""
@@ -431,8 +437,48 @@ class AuditView(APIView):
         act = active_keys()
         all_models = list(RecordLog.objects.values_list('model', flat=True).distinct().order_by('model')[:400])
         off_models = [k for k in all_models if not shown(k, active=act)]
+        # v1.106.16 (security test on 1.106.15): the holders of "view audit log" who are not administrators (the HR Manager role,
+        # limited to one branch) read EVERY change of EVERY record – payslips with gross and net pay, salary structures, bank
+        # details, API keys, sales orders. Now only the record types they may open themselves; administrators see all.
+        try:
+            from AccessControl.access import ctx as _zctx
+            from django.apps import apps as _apps2
+            _c = _zctx(request)
+            if not _c.admin:
+                for k in all_models:
+                    try:
+                        _m = _apps2.get_model(k)
+                    except Exception:   # noqa: BLE001
+                        _m = None
+                    if k not in off_models and (_m is None or not _c.model_right('view', _m) or k.lower() in ADMIN_ONLY_AUDIT
+                                                or k.split('.')[0] in ('ZeoCloud', 'ZeoLicence', 'ZeoDeveloper')):
+                        off_models.append(k)
+        except Exception:   # noqa: BLE001
+            pass
         if off_models:
             qs = qs.exclude(model__in=off_models)
+        try:   # v1.106.16 users limited to branches: changes of employee records only for the employees of their branches
+            if not _c.admin and _c.branches is not None:
+                from django.db.models import Q as _Q
+                from AccessControl.access import emp_path as _ep
+                _cut = _Q()
+                for k in all_models:
+                    if k in off_models:
+                        continue
+                    try:
+                        _m = _apps2.get_model(k)
+                    except Exception:   # noqa: BLE001
+                        continue
+                    _p = _ep(_m)
+                    if _p is None:
+                        continue
+                    _f = (_p + '__' if _p else '') + 'emp_branch_id__in'
+                    _ok = [str(x) for x in _m._default_manager.filter(**{_f: list(_c.branches)}).values_list('pk', flat=True)]
+                    _cut |= _Q(model=k) & ~_Q(object_id__in=_ok)
+                if _cut:
+                    qs = qs.exclude(_cut)
+        except Exception:   # noqa: BLE001
+            pass
         try:   # print designs of the documents of other apps (payslip in a company without Payroll …)
             from django.apps import apps as _apps
             from PrintTemplates.appdocs import app_active
@@ -492,8 +538,12 @@ def _model_label(key):
 
 def _audit_row(l):
     ch = []
+    from .tracking import SECRET_FIELD
     for k, v in (l.changes or {}).items():
         if isinstance(v, dict):
+            if SECRET_FIELD.search(str(k)):   # v1.106.16 rows written before: the field is shown as changed, never its value
+                ch.append({'field': k, 'label': v.get('label', k), 'old': '•••' if v.get('old') not in (None, '') else None, 'new': '•••'})
+                continue
             ch.append({'field': k, 'label': v.get('label', k), 'old': v.get('old'), 'new': v.get('new')})
     return {'id': l.id, 'at': l.at, 'user': l.user_name or uname(l.user), 'action': l.action, 'model': l.model, 'model_label': _model_label(l.model),
             'object_id': l.object_id, 'record': l.record_label, 'changes': ch[:60], 'ip': l.ip, 'path': l.path}

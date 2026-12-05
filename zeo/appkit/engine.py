@@ -98,6 +98,17 @@ def branch_narrowed(request):
     return bool(c is not None and c.admin and getattr(c, 'pick', None))
 
 
+def ids_link(kind, objs, extra=''):
+    """v1.106.16 (QA 12) the link of a dashboard card that opens exactly the records it counts: 'r/<kind>?ids=1,2,3' (a queryset, model
+    objects, dicts with an 'id' or plain ids; at most 1,000; none: ids=0 – the list is empty, as the card)"""
+    if hasattr(objs, 'values_list'):
+        ids = list(objs.values_list('pk', flat=True)[:1000])
+    else:
+        ids = [(o.get('id') if isinstance(o, dict) else getattr(o, 'pk', o)) for o in list(objs)[:1000]]
+    ids = [str(int(x)) for x in ids if str(x).lstrip('-').isdigit()] or ['0']
+    return f"r/{kind}?ids={','.join(ids)}" + (f'&{extra}' if extra else '')
+
+
 def has_branch(model):
     try:
         f = model._meta.get_field('branch')
@@ -108,6 +119,22 @@ def has_branch(model):
 
 _BLINK = {}
 _BLINK_SKIP = ('OrganisationManager', 'EmpManagement', 'UserManagement', 'ZeoMasters')
+# v1.106.16 (QA 12, B15-02): records whose branch is the branch of an OPTIONAL link – the order a scrap report, an inspection or a credit
+# request is for, the job a garage message is about … branch_link follows required links only, so these were in every branch: a user
+# limited to one branch saw the scrap, inspections, non-conformances, RFQs, supplier quotes, netting and garage messages of every branch.
+# A record whose link is empty stays shared (as a record without a branch). Company-wide records (fiscal years, periods, budget
+# versions, VAT / CT returns, opening batches) are deliberately not here.
+OPTIONAL_BRANCH_LINKS = {
+    'ZeoInventory.TraceEvent': 'doc__branch', 'ZeoInventory.Container': 'last_doc__branch',
+    'ZeoLedger.Netting': 'receipt__branch', 'ZeoLedger.AssetReval': 'entry__branch',
+    'ZeoSales.CreditRequest': 'order__branch', 'ZeoSales.Warranty': 'order__branch',
+    'ZeoPurchase.Rfq': 'request__branch', 'ZeoPurchase.Quote': 'rfq__request__branch', 'ZeoPurchase.EInvoiceIn': 'order__branch',
+    'ZeoMfg.ScrapReport': 'order__branch', 'ZeoMfg.Inspection': 'order__branch', 'ZeoMfg.Nonconformance': 'inspection__order__branch',
+    'ZeoMfg.RetainedSample': 'order__branch', 'ZeoMfg.ActivityUse': 'order__branch', 'ZeoMfg.QualityAlert': 'order__branch',
+    'ZeoMfg.PlanSlot': 'order__branch',
+    'ZeoGarage.Reminder': 'appointment__branch', 'ZeoGarage.Message': 'job__branch', 'ZeoGarage.Technician': 'bay__branch',
+    'ZeoGarage.LoanOut': 'job__branch', 'ZeoGarage.TyreStorage': 'job__branch',
+}
 
 
 def branch_link(model, depth=2):
@@ -118,7 +145,9 @@ def branch_link(model, depth=2):
     if key in _BLINK:
         return _BLINK[key]
     out = None
-    if has_branch(model):
+    if getattr(model, 'BRANCH_LINK', None):   # v1.106.16 (QA 12) a model that names its path to a branch over an optional link
+        out = model.BRANCH_LINK
+    elif has_branch(model):
         out = 'branch'
     elif depth > 0:
         for f in model._meta.concrete_fields:
@@ -129,6 +158,8 @@ def branch_link(model, depth=2):
                 if sub:
                     out = f'{f.name}__{sub}'
                     break
+    if out is None:
+        out = OPTIONAL_BRANCH_LINKS.get(model._meta.label)   # v1.106.16 (B15-02)
     _BLINK[key] = out
     return out
 
@@ -943,6 +974,9 @@ class App:
     def next_number(self, kind, default_prefix, on=None):
         """v1.106.13 `on` = the document's date: with "Restart numbering every financial year" (ZeoApps.yearly) the counter is the
         financial year's own and the year is in the number (INV-2026-00001)."""
+        import datetime as _dt
+        if on is not None and not isinstance(on, (_dt.date, str)):   # v1.106.16 a record: numbered by its own date
+            on = _doc_date(on)
         try:
             from ZeoApps import yearly
             if yearly.applies(self.label, kind) and yearly.is_on():
@@ -973,13 +1007,28 @@ class App:
             from django.apps import apps as _apps
             key = LABEL_KEY.get(self.label)
             if key in SERIES and kind in {k for k, _, _ in SERIES[key]}:
+                # v1.106.16 (QA 13 on 1.106.15) a location with its own series (Location numbering) keeps it: with the yearly numbering of
+                # a new company the Sharjah purchase order was PO-2026-00001 instead of SHJ-PO-00001 – the location's series was skipped
+                try:
+                    from OrgStructure.location import override_number
+                    mb = main_branch()
+                    own = override_number(code(key, kind), getattr(mb, 'pk', mb))
+                    if own:
+                        return own
+                except Exception:
+                    pass
                 row = _apps.get_model('OrganisationManager.DocumentNumbering').objects.filter(branch_id=main_branch(), type=code(key, kind)).first()
                 if row is not None and row.automatic_numbering and (row.prefix or '').strip():
                     prefix = row.prefix.strip().rstrip('-/')
         except Exception:
             pass
         with transaction.atomic():
-            seq, _ = self.sequence_model.objects.select_for_update().get_or_create(kind=yearly.seq_kind(kind, on))
+            key = yearly.seq_kind(kind, on)
+            legacy = yearly.legacy_seq_kind(kind, on)
+            if legacy != key and not self.sequence_model.objects.filter(kind=key).exists() \
+                    and self.sequence_model.objects.filter(kind=legacy).exists():
+                key = legacy   # v1.106.16 a long series already counting under its 1.106.15 key keeps that counter (no restart, no repeat)
+            seq, _ = self.sequence_model.objects.select_for_update().get_or_create(kind=key)
             seq.last += 1
             seq.save()
         return yearly.number(prefix, seq.last, on)
@@ -1018,7 +1067,12 @@ class App:
                     sender = cfg.email_host_user
             except Exception:
                 conn = None
-            EmailMessage(subject=subject[:200], body=body, from_email=sender, to=to, connection=conn).send(fail_silently=False)
+            try:   # v1.106.16 (QA 11) every e-mail of the apps in English and in the company's other language (Arabic)
+                from Translations.i18n import bilingual
+                subject, body = bilingual(subject, subject=True), bilingual(body)
+            except Exception:   # noqa: BLE001
+                pass
+            EmailMessage(subject=str(subject)[:200], body=str(body), from_email=sender, to=to, connection=conn).send(fail_silently=False)
             return True
         except Exception:
             log.exception('%s e-mail failed', self.label)
@@ -1492,7 +1546,8 @@ def dyn_show(df, v):
         return 'Yes' if v else 'No'
     if t in ('number', 'money'):
         try:
-            return f'{float(v):,.2f}' if t == 'money' else (f'{v:,}' if isinstance(v, int) else f'{float(v):,.2f}'.rstrip('0').rstrip('.'))
+            from zeo.money import fmt   # v1.106.16 the company's decimals
+            return fmt(v) if t == 'money' else (f'{v:,}' if isinstance(v, int) else f'{float(v):,.2f}'.rstrip('0').rstrip('.'))
         except Exception:   # noqa: BLE001
             return str(v)
     if t == 'date':
@@ -1807,7 +1862,10 @@ def ser(r, obj, request, cols=None):
         v, lbl = value(r, obj, n, hide)
         ch = choices_of(r, n, request) if getattr(r, 'choices_fn', None) else None
         if ch is not None:
-            lbl = dict(ch).get(str(v or ''), v or '')
+            lbl = dict(ch).get(str(v or ''))
+            if lbl is None:   # v1.106.16 a value no longer offered (an industry switched off) shows its name, not its code
+                lf = (getattr(r, 'cell_label', None) or {}).get(n)
+                lbl = (lf(v) if lf and v else None) or v or ''
         if n in getattr(r, 'translate_cols', ()):   # v1.67.8 (fixes) item 14: stored English app names / roles in the reader's language
             v = tr_cell(v)
         out[n] = v
@@ -1838,8 +1896,45 @@ def ser(r, obj, request, cols=None):
     return out
 
 
+def stamp(r, obj):
+    """v1.106.16 (QA 2/16) a fingerprint of what the form of the record can change: the form sends it back with a change, and a record
+    changed after it was opened (in another tab, by another user) answers 409 instead of being saved over without a word"""
+    import hashlib
+    vals = []
+    for n in r.form:
+        try:
+            f = field_of(r.model, n)
+        except Exception:   # noqa: BLE001
+            continue
+        try:
+            if getattr(f, 'many_to_many', False):
+                v = sorted(getattr(obj, n).values_list('pk', flat=True)) if obj.pk else []
+            else:
+                v = getattr(obj, getattr(f, 'attname', n), None)
+        except Exception:   # noqa: BLE001
+            v = None
+        vals.append((n, str(v)))
+    if getattr(r, 'dyn', None):
+        vals.append(('_dyn', json.dumps(getattr(obj, r.dyn_store, None), sort_keys=True, default=str)))
+    return hashlib.sha1(json.dumps(vals, default=str).encode()).hexdigest()[:16]
+
+
+def check_stamp(r, obj, request):
+    data = getattr(request, 'data', None) or {}
+    seen = data.get('_stamp') if hasattr(data, 'get') else None
+    if not seen or str(data.get('force_overwrite', '')).lower() in ('1', 'true', 'yes'):
+        return
+    if str(seen) != stamp(r, obj):
+        raise AppError('This record was changed (in another tab or by another user) after you opened it. Reload to see the changes, '
+                       'or save yours over them.', status=409, data={'code': 'changed'})
+
+
 def detail(r, obj, request):
     out = ser(r, obj, request, tuple(dict.fromkeys(r.cols + r.form + r.info)) + tuple(dyn_map(r, request)))
+    try:
+        out['_stamp'] = stamp(r, obj)
+    except Exception:   # noqa: BLE001
+        pass
     _fh = fa_sets(r, request)[0]
     out['info'] = [fmeta(r, n) for n in r.info if not r.link_off(n) and n not in _fh]
     out['can_edit'] = r.can_edit(obj, request)
@@ -2048,7 +2143,7 @@ def assign(r, obj, f, request, creating):
         elif isinstance(fld, M.TimeField):   # v1.104.1 (checklist): 09:30, 9.30, 930, 9am, 2:30 pm – otherwise a clear message
             setattr(obj, n, _time_of(f.s(n), label_of(fld), n))
         else:
-            setattr(obj, n, f.s(n)[:fld.max_length] if getattr(fld, 'max_length', None) else f.s(n))
+            setattr(obj, n, _text_of(fld, n, f.s(n), getattr(obj, n, None)))
     if getattr(r, 'dyn', None):   # v1.67.27 dynamic fields: only those the form sent change
         vals = dict(dyn_raw(r, obj))
         for name, df in dyn_map(r, request).items():
@@ -2060,6 +2155,60 @@ def assign(r, obj, f, request, creating):
                     vals[df['code']] = v
         setattr(obj, r.dyn_store, vals)
     return m2m
+
+
+
+# v1.106.16 (QA 2/16, field rules): text fields kept what was typed without a check – a value longer than the column was cut off
+# without a word (an import or an API call lost the end of an address), and an e-mail "not-an-email" or a phone "abc" were saved.
+# The screen already stops at the length; the server now says what is wrong, field by field.
+_PHONE_NAME = re.compile(r'(^|_)(phone|mobile|tel|telephone|fax|whatsapp)(_|$)')
+_TRN_NAME = re.compile(r'(^|_)(trn|vat_trn|tax_registration(_no|_number)?)$')
+_IBAN_NAME = re.compile(r'(^|_)iban$')
+_EID_NAME = re.compile(r'(^|_)(emirates_id|eid)(_no|_number)?$')
+_MAILS_NAME = re.compile(r'(^|_)e?mails?(_to|_cc|_bcc)?$|^(cc|bcc)$')   # a text field of one or more e-mail addresses
+_TAXID_NAME = re.compile(r'(^|_)(tax_id|tax_no|tax_number|vat_no|vat_number)$')
+
+
+def _text_of(fld, n, v, old=None):
+    lab = label_of(fld)
+    mx = getattr(fld, 'max_length', None)
+    if mx and len(v) > mx:
+        raise AppError(f'{lab} can have at most {mx} characters ({len(v)} given).', n)
+    if not v or v == (old or ''):   # a value saved before these checks stays as it is (other fields of the record can still be changed)
+        return v
+    if isinstance(fld, M.EmailField):
+        from django.core.validators import validate_email
+        from django.core.exceptions import ValidationError
+        try:
+            validate_email(v)
+        except ValidationError:
+            raise AppError(f'{lab}: enter a valid e-mail address (for example name@company.com).', n)
+    elif isinstance(fld, M.CharField) and not fld.choices:
+        if _MAILS_NAME.search(n) and '{' not in v:   # "a@x.com, b@y.com" – every address checked
+            from django.core.validators import validate_email
+            from django.core.exceptions import ValidationError
+            for a in [x for x in re.split(r'[,;\s]+', v) if x]:
+                try:
+                    validate_email(a)
+                except ValidationError:
+                    raise AppError(f'{lab}: "{a[:60]}" is not a valid e-mail address (separate several with commas).', n)
+        elif _TAXID_NAME.search(n):   # any country's tax number: letters, digits, spaces, - / . – and at least one digit
+            if not re.fullmatch(r'[A-Za-z0-9 ./-]+', v) or not re.search(r'\d', v):
+                raise AppError(f'{lab}: enter the tax number with its digits (letters, digits, spaces and - / . only).', n)
+        elif _PHONE_NAME.search(n):   # the same rule and words as the employee's mobile number
+            if not re.fullmatch(r'[+]?[\d\s().\-/]{5,}(\s*(x|ext\.?)\s*\d{1,6})?', v, re.I) or len(re.sub(r'\D', '', v)) < 5:
+                raise AppError(f'{lab}: enter a valid phone number (digits, spaces, + and -).', n)
+        elif _TRN_NAME.search(n):
+            x = re.sub(r'[\s-]', '', v)   # a foreign tax number (GB123456789) is kept; a name or a short number is not
+            if not re.search(r'\d', x) or (x.isdigit() and len(x) != 15):
+                raise AppError(f'{lab}: a UAE TRN has 15 digits (a foreign tax number may have letters).', n)
+        elif _IBAN_NAME.search(n) or _EID_NAME.search(n):   # the same checks as the employee page (IBAN by the company's country,
+            from EmployeeProfile.validators import clean_iban_any as clean_iban, clean_emirates_id   # any country (a supplier abroad); Emirates ID with its check digit)
+            try:
+                v = (clean_iban if _IBAN_NAME.search(n) else clean_emirates_id)(v) or v
+            except ValueError as e:
+                raise AppError(f'{lab}: {e}', n)
+    return v
 
 
 DATE_PAIRS = (('start', 'end'), ('start_date', 'end_date'), ('date_from', 'date_to'), ('period_from', 'period_to'),
@@ -2135,22 +2284,45 @@ def validate(r, obj):
                 pass
 
 
+def _doc_date(obj):
+    """v1.106.16 (yearly numbering): the date a new record is numbered by – its document / posting / order date, today without one."""
+    import datetime as _dt
+    for n in ('document_date', 'date', 'order_date', 'invoice_date', 'bill_date', 'posting_date', 'issue_date', 'request_date'):
+        v = getattr(obj, n, None)
+        if isinstance(v, _dt.date):
+            return v
+        if isinstance(v, str) and len(v) >= 10:
+            try:
+                return _dt.date.fromisoformat(v[:10])
+            except ValueError:
+                pass
+    return None
+
+
 def save(r, obj, f, request, creating):
     old = r.model.objects.get(pk=obj.pk) if obj.pk else None
     with transaction.atomic():
-        if not creating and obj.pk and r.edit_when:
+        if not creating and obj.pk:
             # v1.106.13 (QA 5/16 – two users at once): the record locked and read again; a change saved while someone else
             # posts / confirms it waits for them and is then refused (before: the edit of a draft could land on a posted document)
             fresh = r.model.objects.select_for_update().filter(pk=obj.pk).first()
             if fresh is None:
                 raise AppError('This record was deleted meanwhile.', status=409)
-            if not r.edit_when(fresh):
+            if r.edit_when and not r.edit_when(fresh):
                 raise AppError('Someone else has just moved this record on – it can no longer be changed here. Refresh it.', status=409)
+            # v1.106.16 (QA 5/16 E1): the fields this save does not send are taken from the record as saved now – two users who
+            # change different fields of the same record at the same moment both keep their change (before: the second save wrote
+            # back the first user's field with the value it had read before the first save)
+            sent = set(getattr(f, 'd', {}) or {})
+            for fld in r.model._meta.concrete_fields:
+                if fld.primary_key or fld.name in sent or fld.attname in sent:
+                    continue
+                setattr(obj, fld.attname, getattr(fresh, fld.attname))
             old = fresh
         m2m = assign(r, obj, f, request, creating)
         if creating:
             if r.number and not (getattr(obj, 'number', '') and 'number' in r.form):   # v1.73.2: a code the user typed is kept
-                obj.number = r.app.next_number(r.number[0], r.number[1])
+                obj.number = r.app.next_number(r.number[0], r.number[1], on=_doc_date(obj))   # v1.106.16 the year of the document's date
             if r.defaults:
                 try:
                     r.defaults(obj, request)

@@ -12,6 +12,7 @@ from django.utils import timezone
 
 from . import services as S
 from .models import Bill, EInvoiceIn, Order, SupplierAdvance
+from Translations.i18n import msg as _msg   # v1.106.16 (QA 11) e-mails in English and Arabic
 
 log = logging.getLogger(__name__)
 D0 = Decimal('0')
@@ -50,7 +51,7 @@ def request_advance(o, amount=None, percent=None, note='', user=None, on=None):
     must(amount > 0, 'Enter the amount or the percentage.', 'amount')
     left = advance_left(o)
     must(amount <= left, f'At most {left:,.2f} – the order total less the advances already asked.', 'amount')
-    a = SupplierAdvance.objects.create(number=S.app().next_number('advance', 'SADV'), order=o, date=on or today(), amount=amount, percent=percent or None,
+    a = SupplierAdvance.objects.create(number=S.app().next_number('advance', 'SADV', on=on or today()), order=o, date=on or today(), amount=amount, percent=percent or None,
                                        note=(note or '')[:255], created_by=user if getattr(user, 'is_authenticated', False) else None)
     try:
         S.app().tell(S.app().users_with_role('pur_manager'), f'Advance to approve: {a.number}', f'{o.supplier} – {amount:,.2f} on {o.number}. {note}',
@@ -229,7 +230,7 @@ def receive_einvoice(xml, source='upload', ei=None):
     ei.xml, ei.source = xml, source or ei.source
     ei.supplier = find_supplier(d['supplier_trn'], d['supplier_name'])
     if not ei.number:
-        ei.number = S.app().next_number('einvoice', 'EIN')
+        ei.number = S.app().next_number('einvoice', 'EIN', on=getattr(ei, 'date', None))
     ei.save()
     dup = EInvoiceIn.objects.filter(supplier=ei.supplier, invoice_no=ei.invoice_no).exclude(pk=ei.pk).exclude(status__in=('rejected',)) if ei.supplier_id and ei.invoice_no else None
     if (dup is not None and dup.exists()) or (ei.supplier_id and ei.invoice_no and S.duplicate_bill(ei.supplier_id, ei.invoice_no)):
@@ -380,13 +381,14 @@ def send_rfq(rfq, channel='email', request=None, user=None):
     must(rfq.suppliers.exists(), 'Add the suppliers first.', 'suppliers')
     out = []
     for s, url in rfq_links(rfq, request):
-        text = (f'Dear {getattr(s, "contact_name", "") or s}, please quote for our request {rfq.number}'
-                + (f' by {rfq.reply_by:%d/%m/%Y}' if rfq.reply_by else '') + f': {url}\n{_company()}')
+        text = _msg(('Dear {0}, please quote for our request {1} by {2}: {3}\n{4}' if rfq.reply_by else 'Dear {0}, please quote for our request {1}: {3}\n{4}'),
+                    getattr(s, 'contact_name', '') or s, rfq.number, f'{rfq.reply_by:%d/%m/%Y}' if rfq.reply_by else '', url, _company())   # v1.106.16 (QA 11)
         if channel == 'whatsapp':
-            sent, wa, why = DL.send_whatsapp(DL.phone_of(s), text) if DL.phone_of(s) else (False, '', 'no mobile number')
+            from Translations.i18n import bilingual as _bi
+            sent, wa, why = DL.send_whatsapp(DL.phone_of(s), _bi(text)) if DL.phone_of(s) else (False, '', 'no mobile number')
             out.append({'supplier': str(s), 'sent': sent, 'link': url, 'whatsapp': wa, 'why': why})
         else:
-            ok = S.app().send_mail([getattr(s, 'email', '')], f'Request for quotation {rfq.number} – {_company()}', text) if getattr(s, 'email', '') else False
+            ok = S.app().send_mail([getattr(s, 'email', '')], _msg('Request for quotation {0} – {1}', rfq.number, _company()), text) if getattr(s, 'email', '') else False
             out.append({'supplier': str(s), 'sent': bool(ok), 'link': url, 'why': '' if ok else 'no e-mail address / the mail failed'})
     if rfq.status == 'draft':
         rfq.status = 'sent'
@@ -428,11 +430,13 @@ def chase(o, user=None, on=None, force=False):
         return False
     from ZeoMasters.docout import _company
     lines = '\n'.join(f'- {ln.description}: {q.normalize():f} still to deliver' for ln, q in left)
-    text = (f'Dear {getattr(o.supplier, "contact_name", "") or o.supplier},\n\nOur purchase order {o.number} was due on {due:%d/%m/%Y}'
-            + (' (the date you promised)' if o.supplier_promise else '') + f' and is {(on - due).days} day(s) late:\n{lines}\n\n'
-            'Please confirm when it will be delivered.\n\n' + _company())
+    lines = '\n'.join(str(_msg('- {0}: {1} still to deliver', ln.description, f'{q.normalize():f}')) for ln, q in left)   # v1.106.16 (QA 11)
+    text = _msg(('Dear {0},\n\nOur purchase order {1} was due on {2} (the date you promised) and is {3} day(s) late:\n{4}\n\n'
+                 if o.supplier_promise else 'Dear {0},\n\nOur purchase order {1} was due on {2} and is {3} day(s) late:\n{4}\n\n')
+                + 'Please confirm when it will be delivered.\n\n{5}',
+                getattr(o.supplier, 'contact_name', '') or o.supplier, o.number, f'{due:%d/%m/%Y}', (on - due).days, lines, _company())
     if st.chase_supplier and getattr(o.supplier, 'email', ''):
-        S.app().send_mail([o.supplier.email], f'Late delivery – purchase order {o.number}', text)
+        S.app().send_mail([o.supplier.email], _msg('Late delivery – purchase order {0}', o.number), text)   # v1.106.16 (QA 11)
     who = [o.buyer] if o.buyer_id else []
     who += [o.created_by] if o.created_by_id else []
     if not who:

@@ -6,3 +6,5 @@ class CoreConfig(AppConfig):
     name = 'Core'
     def ready(self):
         import Core.signals
+        from Core import number_guard   # v1.106.16 (QA 2/16) numbers no screen can mean are refused before a save
+        number_guard.connect()

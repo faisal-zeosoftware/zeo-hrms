@@ -243,10 +243,11 @@ def _head_map(row):
         c0 = re.sub(r'\s+', ' ', (c or '').strip().lower()).strip(':')
         if not c0:
             continue
-        for key, words in HEAD.items():
-            if key not in out and (c0 in words or any(c0.startswith(w + ' ') or c0 == w for w in words)):
-                out[key] = i
-                break
+        # v1.106.17 (K3): an exact heading wins over a prefix – "Unit Price" is the price, not the unit
+        key = next((k for k, words in HEAD.items() if k not in out and c0 in words), None) or \
+            next((k for k, words in HEAD.items() if k not in out and any(c0.startswith(w + ' ') for w in words)), None)
+        if key:
+            out[key] = i
     return out if (('qty' in out or 'price' in out) and ('description' in out or 'code' in out)) else None
 
 
@@ -276,6 +277,11 @@ def _table_lines(rows):
 UNITS = r'(?:nos?|no\.|pcs?|pieces?|units?|ea|each|sets?|boxes|box|rolls?|coils?|cyl(?:inders?)?|kg|kgs|m|mtrs?|meters?|ltrs?|litres?|liters?|pairs?|lengths?|bags?|cartons?|ctns?|drums?|tins?|packs?|pkts?)'
 SKIP = re.compile(r'(?i)^\s*(?:[a-z .]{0,25}\b(?:date|ref(?:erence)?|no\.?|number|po|lpo|quotation|quote|invoice|delivery|validity|valid|payment|terms|attn|attention|subject|tel|phone|fax|mob(?:ile)?|e-?mail|trn|vat|total|sub ?total|grand total|discount|from|to|cc|regards|dear|hello|hi|thanks?|thank you)\b[^:]{0,20}:|.*\b(?:sub ?total|grand total|total before|total after|vat \d|amount in words)\b)')
 TAIL = re.compile(r'^(?P<body>.+?)\s+(?P<qty>\d+(?:\.\d+)?)\s*(?P<unit>' + UNITS + r'\.?)?\s+(?:AED\s*)?(?P<price>\d{1,3}(?:,\d{3})*(?:\.\d+)?|\d+(?:\.\d+)?)(?:\s+(?:AED\s*)?(?P<amount>\d{1,3}(?:,\d{3})*(?:\.\d+)?|\d+(?:\.\d+)?))?\s*$', re.I)
+# v1.106.17 (QA 14 documents): "TAX INVOICE No. INV-7781" became an item of 7,781; "A4 paper box 10 x 25.00 250.00" became 25 at 250
+HEADER = re.compile(r'(?i)^\s*(?:tax\s+invoice|invoice|proforma(?:\s+invoice)?|credit\s+note|debit\s+note|quotation|purchase\s+order|'
+                    r'delivery\s+note|receipt|statement)\b')
+QXP = re.compile(r'(?i)^(?P<body>.+?)\s+(?P<qty>\d+(?:\.\d+)?)\s*(?:x|×|\*|@)\s*(?:AED\s*)?(?P<price>\d{1,3}(?:,\d{3})*(?:\.\d+)?|\d+(?:\.\d+)?)'
+                 r'(?:\s*=?\s+(?:AED\s*)?(?P<amount>\d{1,3}(?:,\d{3})*(?:\.\d+)?|\d+(?:\.\d+)?))?$')
 CODE = re.compile(r'^(?=[A-Za-z0-9./\-]*\d)(?=[A-Za-z0-9./\-]*[A-Za-z])[A-Za-z0-9][A-Za-z0-9./\-]{2,}$')
 
 
@@ -296,9 +302,18 @@ def _text_lines(text):
         return lines
     for raw in text.splitlines():
         s = re.sub(r'\s+', ' ', raw.strip(' -•*\t>'))
-        if not s or len(s) > 220 or SKIP.match(s) or '@' in s or not re.search(r'[A-Za-z]{3,}', s):
+        if not s or len(s) > 220 or SKIP.match(s) or HEADER.match(s) or ('@' in s and not QXP.match(s)) or not re.search(r'[A-Za-z]{3,}', s):
             continue
         s = re.sub(r'^\d{1,3}[.)]\s+', '', s)   # "1. ", "2) " line numbers
+        m = QXP.match(s)   # v1.106.17: "A4 paper box 10 x 25.00 250.00" – quantity × price (= amount)
+        if m:
+            qty, price = float(m.group('qty')), _num(m.group('price'))
+            amount = _num(m.group('amount')) if m.group('amount') else None
+            if price and (amount is None or abs(qty * price - amount) <= max(1, amount * 0.02)):
+                code, desc = _split_code(m.group('body').strip(' |:'))
+                if qty > 0 and desc:
+                    lines.append({'code': code, 'description': desc, 'qty': qty, 'unit': '', 'price': price, 'discount_pct': 0, 'amount': amount})
+                    continue
         m = re.match(r'(?i)^(\d+(?:\.\d+)?)\s*(?:x|×|\*)\s*(.{3,})$', s) or re.match(r'(?i)^(\d+(?:\.\d+)?)\s*(' + UNITS + r')\.?\s+(?:of\s+)?(.{3,})$', s)
         if m:
             g = m.groups()
@@ -337,9 +352,20 @@ def builtin_extract(kind, text, rows=None):
     m = re.search(r'[\w.+-]+@[\w-]+\.[\w.-]+', t)
     if m:
         out['partner']['email'] = m.group(0)
-    m = re.search(r'(?i)\bfrom:\s*"?([^"<\n]+?)"?\s*<', t) or re.search(r'(?im)^\s*(?:customer|client|supplier|vendor|company|from)\s*(?:name)?\s*[:\-]\s*(.+)$', t)
+    # v1.106.17 (K7): the partner is the other side – on a customer's document (enquiry, PO) "Supplier:" / "Vendor:" is this company,
+    # on a supplier's document (quote, invoice) "Customer:" / "Bill to:" is; the labels of this company's side are not the partner.
+    # No label of the partner's side: the letterhead (the first line naming a business) is who sent it.
+    side = r'(?:customer|client|buyer|company|from)' if kind.startswith('sales') else r'(?:supplier|vendor|seller|company|from)'
+    m = re.search(r'(?i)\bfrom:\s*"?([^"<\n]+?)"?\s*<', t) or re.search(r'(?im)^\s*' + side + r'\s*(?:name)?\s*[:\-]\s*(.+)$', t)
     if m:
         out['partner']['name'] = m.group(1).strip()[:120]
+    else:
+        for ln in t.splitlines()[:6]:
+            ln = re.sub(r'\s+', ' ', ln).strip(' :-|')
+            if len(ln) >= 3 and re.search(r'[A-Za-z]{3,}', ln) and not re.search(
+                    r'(?i)\b(tax invoice|invoice|purchase order|quotation|quote|enquiry|inquiry|request|order|price list|statement|page)\b|@|\d{5,}', ln):
+                out['partner']['name'] = ln[:120]
+                break
     m = re.search(r'(?i)\bTRN\s*(?:no\.?|number)?\s*[:\-]?\s*(\d{15})', t) or re.search(r'\b(100\d{12})\b', t)
     if m:
         out['partner']['trn'] = m.group(1)
@@ -350,6 +376,7 @@ def builtin_extract(kind, text, rows=None):
                  'sales_quote': r'(?:RFQ|enquiry|inquiry|ref)', 'purchase_request': r'(?:request|PR|ref)',
                  'supplier_bill': r'(?:tax invoice|invoice|bill|receipt)'}.get(kind, r'ref')   # v1.81.0
     m = re.search(rf'(?i)\b{ref_words}\s*(?:no\.?|number|#|ref\.?)?\s*[:\-#]\s*((?=[\w/\-.]*\d)[A-Z0-9][\w/\-.]{{1,40}})', t) or \
+        re.search(rf'(?i)\b{ref_words}\s*(?:no\.|no\b|number|#)\s*((?=[\w/\-.]*\d)[A-Z0-9][\w/\-.]{{1,40}})', t) or \
         re.search(r'(?i)\b(?:ref(?:erence)?|po|lpo|quotation|quote|enquiry|rfq)\s*(?:no\.?|number|#)?\s*[:\-#]\s*((?=[\w/\-.]*\d)[A-Z0-9][\w/\-.]{1,40})', t)
     if m:
         out['reference'] = m.group(1).strip('.')

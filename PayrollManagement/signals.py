@@ -330,7 +330,13 @@ def last_working_days(employees):
 
 
 def last_working_day(employee):
-    """v1.18.0 – the employee's last working day when leaving (approved resignation / termination or Employment info)."""
+    """v1.18.0 – the employee's last working day when leaving (approved resignation / termination or Employment info).
+    v1.106.17 (QA 10/16): read once per employee inside a payroll run (it was read 5 times for each payslip)."""
+    from .perf import memo
+    return memo(('v10617-lwd', employee.pk, getattr(employee, 'emp_joined_date', None)), lambda: _last_working_day(employee))
+
+
+def _last_working_day(employee):
     days = []
     try:
         R = apps.get_model("EmpManagement", "EmployeeResignation")
@@ -3147,7 +3153,7 @@ def _process_payroll(
         try:
             from PayrollPlus import recoveries as _v1630_rec
             from django.db import transaction as _v1630_tx
-            with _v1630_tx.atomic():
+            with _v1630_tx.atomic(), _v10617_undo():   # v1.106.17: its history rows go with its rollback
                 _v1630_rec.on_payslip(instance, payslip, employee, _pp_skip_events)
         except ImportError:
             pass
@@ -3166,7 +3172,7 @@ def _process_payroll(
         try:
             from PayrollPlus import accruals as _v1627_acc
             from django.db import transaction as _v1627_tx
-            with _v1627_tx.atomic():   # own savepoint: a failure here never breaks the run
+            with _v1627_tx.atomic(), _v10617_undo():   # v1.106.17: its history rows go with its rollback   # own savepoint: a failure here never breaks the run
                 _v1627_acc.on_payslip(instance, payslip, employee, _pp_skip_events)
         except ImportError:
             pass
@@ -3182,7 +3188,7 @@ def _process_payroll(
         try:
             from PayrollPlus import payctl as _v16211_pc
             from django.db import transaction as _v16211_tx
-            with _v16211_tx.atomic():
+            with _v16211_tx.atomic(), _v10617_undo():   # v1.106.17: its history rows go with its rollback
                 if _v16211_pc.on_payslip(instance, payslip, employee, _pp_skip_events)['released']:
                     payslip.refresh_from_db()
                     totals = {'total_additions': payslip.total_additions, 'total_deductions': payslip.total_deductions,
@@ -3267,14 +3273,33 @@ def _calc_part(instance, employees_qs, ids, start_date, end_date, total_days, ba
     from django.db import transaction as _tx
     for part in _batches(ids, batch):
         if batch:
-            with _tx.atomic():
+            with _tx.atomic(), _v10617_buffered():   # v1.106.17 (QA 10/16): the batch's history rows in one insert
                 process_payroll(instance, employees_qs.filter(pk__in=part), start_date, end_date, total_days)
                 if after:
                     after(part)
         else:
-            process_payroll(instance, employees_qs.filter(pk__in=part), start_date, end_date, total_days)
+            with _v10617_buffered():
+                process_payroll(instance, employees_qs.filter(pk__in=part), start_date, end_date, total_days)
             if after:
                 after(part)
+
+
+def _v10617_buffered():
+    try:
+        from Chatter.tracking import buffered
+        return buffered()
+    except ImportError:
+        import contextlib
+        return contextlib.nullcontext()
+
+
+def _v10617_undo():
+    try:
+        from Chatter.tracking import undo_on_error
+        return undo_on_error()
+    except ImportError:
+        import contextlib
+        return contextlib.nullcontext()
 
 
 def calculate_run(instance, employees_qs, batch=0):

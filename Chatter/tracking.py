@@ -60,6 +60,49 @@ def paused():
         _local.paused = prev
 
 
+@contextmanager
+def buffered():
+    """v1.106.17 (QA 10/16) – the history rows of the block are kept and written in one insert at its end, instead of one
+    savepoint and one insert per saved record (a payroll run of 500 employees wrote ~12,000 rows one by one). The rows are the
+    same. When the block fails inside a transaction, its rows go with the rollback; outside one they are still written."""
+    if getattr(_local, 'buf', None) is not None:   # already buffering (nested): the outer block writes
+        yield
+        return
+    _local.buf = []
+    ok = False
+    try:
+        yield
+        ok = True
+    finally:
+        rows, _local.buf = _local.buf, None
+        if rows and (ok or not connection.in_atomic_block):
+            _flush(rows)
+
+
+@contextmanager
+def undo_on_error():
+    """v1.106.17 – for a savepoint inside buffered() whose failure is caught and the work carries on: the history rows written
+    in it are dropped with its rollback (as they were when each row was inserted in the savepoint)."""
+    buf = getattr(_local, 'buf', None)
+    n = len(buf) if buf is not None else 0
+    try:
+        yield
+    except BaseException:
+        if buf is not None:
+            del buf[n:]
+        raise
+
+
+def _flush(rows):
+    from django.db import DatabaseError, transaction
+    from .models import RecordLog
+    try:
+        with transaction.atomic():
+            RecordLog.objects.bulk_create(rows, batch_size=500)
+    except DatabaseError:
+        logger.debug('record log skipped (history table not available yet)')
+
+
 def _tracked(sender):
     if getattr(_local, 'paused', False) or connection.schema_name == 'public':
         return False
@@ -84,9 +127,13 @@ def _plain(v):
     return str(v)
 
 
+# v1.106.16 (security test on 1.106.15): the audit log kept API key hashes, webhook / integration secrets and codes – never logged now
+SECRET_FIELD = __import__('re').compile(r'(password|secret|token|otp|hash|api_key|private_key|client_secret|pin_code|^pin$)', __import__('re').I)
+
+
 def _fields(model):
     return [f for f in model._meta.concrete_fields
-            if not f.primary_key and f.name not in SKIP_FIELDS and not getattr(f, 'auto_now', False)
+            if not f.primary_key and f.name not in SKIP_FIELDS and not SECRET_FIELD.search(f.name) and not getattr(f, 'auto_now', False)
             and not getattr(f, 'auto_now_add', False)]
 
 
@@ -176,12 +223,18 @@ def _write(instance, action, changes):
     try:
         # v1.13.1: a savepoint, so a company schema that is still being created (history table not there yet)
         # never breaks the save that triggered the log line
+        row = dict(
+            model=model_key(type(instance)), object_id=str(instance.pk), record_label=label, action=action,
+            changes=changes, user=user, user_name=name[:150] or ('System' if user is None else ''),
+            ip=ip[:64], path=(getattr(req, 'path', '') or '')[:255], method=getattr(req, 'method', '') or '',
+            agent=(meta.get('HTTP_USER_AGENT') or '')[:255])
+        buf = getattr(_local, 'buf', None)
+        if buf is not None:   # v1.106.17: written at the end of buffered()
+            from django.utils import timezone
+            buf.append(RecordLog(at=timezone.now(), **row))
+            return
         with transaction.atomic():
-            RecordLog.objects.create(
-                model=model_key(type(instance)), object_id=str(instance.pk), record_label=label, action=action,
-                changes=changes, user=user, user_name=name[:150] or ('System' if user is None else ''),
-                ip=ip[:64], path=(getattr(req, 'path', '') or '')[:255], method=getattr(req, 'method', '') or '',
-                agent=(meta.get('HTTP_USER_AGENT') or '')[:255])
+            RecordLog.objects.create(**row)
     except DatabaseError:
         logger.debug('record log skipped for %s (history table not available yet)', model_key(type(instance)))
 

@@ -15,7 +15,7 @@ approval. get() keeps the answer for the rest of the request:
 import threading
 import time
 
-from django.core.signals import request_started
+from django.core.signals import request_finished, request_started
 
 _local = threading.local()
 _watched = set()
@@ -25,7 +25,17 @@ def clear(*args, **kwargs):
     _local.d = {}
 
 
-request_started.connect(clear, dispatch_uid='zeo_reqcache_request')
+def _start(*args, **kwargs):
+    _local.d = {}
+    _local.in_request = True
+
+
+def _finish(*args, **kwargs):
+    _local.in_request = False
+
+
+request_started.connect(_start, dispatch_uid='zeo_reqcache_request')
+request_finished.connect(_finish, dispatch_uid='zeo_reqcache_request_done')
 
 
 def forget(ns):
@@ -50,8 +60,12 @@ def _watch(ns, models):
         _watched.add((ns, label))
 
 
-def get(ns, key, fn, models=(), ttl=5.0):
+def get(ns, key, fn, models=(), ttl=5.0, outside=True):
+    """outside=False: kept inside a request only – in a Celery task, a command or a script every call reads again (v1.107.1: the settings
+    row of an app, cached since QA 10, was up to 5 s old in a worker or a script after a change made through the screens)"""
     from django.db import connection
+    if not outside and not getattr(_local, 'in_request', False):
+        return fn()
     if models:
         _watch(ns, models)
     d = getattr(_local, 'd', None)

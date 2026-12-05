@@ -39,4 +39,5 @@ urlpatterns = [
     path('api/export/', V.ExportView.as_view()),
     path('api/import/preview/', V.ImportPreviewView.as_view()),
     path('api/import/', V.ImportView.as_view()),
+    path('api/uninstall/', V.UninstallView.as_view()),             # v1.106.17 remove modules and all that belongs to them
 ]

@@ -49,6 +49,15 @@ def heartbeat():
 
 
 @shared_task
+def error_report():
+    """v1.106.16 (QA 16/16 item 12): yesterday's errors (bug references) and slow requests e-mailed to ZEO_ALERT_EMAILS (zeo/monitor.py)"""
+    from zeo.monitor import daily_report
+    r = daily_report()
+    r.pop('text', None)
+    return r
+
+
+@shared_task
 def health_alert():
     """v1.106.12 fix (QA 15): red health checks e-mailed to ZEO_ALERT_EMAILS (zeo/alerts.py)"""
     from zeo.alerts import health_alert as run

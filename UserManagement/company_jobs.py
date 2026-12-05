@@ -92,7 +92,7 @@ def _schema_for(name):
     return schema
 
 
-def start(validated_data, apps, user, run_now=False, copy=None):
+def start(validated_data, apps, user, run_now=False, copy=None, account=None):
     """Returns (job, schema). validated_data comes from CompanySerializer (already checked); copy: the checked copy plan."""
     job = uuid.uuid4().hex[:16]
     data = _detach_files(validated_data)
@@ -103,9 +103,9 @@ def start(validated_data, apps, user, run_now=False, copy=None):
     args = (job, data, list(apps or []), getattr(user, 'pk', None))
     cache.set(CREATING.format(schema), job, 60 * 60 * 12)   # v1.73.4
     if run_now:
-        _make(*args, own_thread=False, copy=copy)
-    else:
-        threading.Thread(target=_make, args=args, kwargs={'own_thread': True, 'copy': copy}, daemon=True).start()
+        _make(*args, own_thread=False, copy=copy, account=account)
+    else:   # v1.106.16 account: {'id', 'extra', 'db'} – the company is made for a ZEO Cloud account (the full Create company form)
+        threading.Thread(target=_make, args=args, kwargs={'own_thread': True, 'copy': copy, 'account': account}, daemon=True).start()
     return job, schema
 
 
@@ -146,7 +146,7 @@ def _after_clone(comp):
 PLAN_COPY = PLAN[:3] + [('copy', 'Copying the setup', 10)] + PLAN[3:]
 
 
-def _make(job, data, apps, user_id, own_thread=True, copy=None):
+def _make(job, data, apps, user_id, own_thread=True, copy=None, account=None):
     from django.db import close_old_connections
     if own_thread:
         close_old_connections()
@@ -193,6 +193,14 @@ def _make(job, data, apps, user_id, own_thread=True, copy=None):
                 _after_clone(comp)
             except Exception:
                 log.exception('rename the template branch of %s', schema)
+        acc = None
+        if account:   # v1.106.16: on the account before its apps and users are set up (licence places, user limit and access follow it)
+            from ZeoCloud.models import Account, AccountCompany
+            connection.set_schema_to_public()
+            acc = Account.objects.get(pk=account['id'])
+            AccountCompany.objects.create(company=comp, account=acc, extra=bool(account.get('extra')), db_alias='')
+            from ZeoCloud.services import forget as _forget
+            _forget(schema)
         if copy:   # v1.62.1: name and code of the new branch (a template copy keeps the template's; numbering follows the code)
             try:
                 from django_tenants.utils import schema_context
@@ -250,6 +258,8 @@ def _make(job, data, apps, user_id, own_thread=True, copy=None):
             from ZeoCloud.services import grant_admin
             connection.set_schema_to_public()
             admins = list(CustomUser.objects.filter(is_superuser=True, is_active=True).exclude(is_ess=True))
+            if acc is not None:   # v1.106.16 a ZEO Cloud company: its account owner and its creator only (Adept staff are not added)
+                admins = [u for u in [acc.owner] if u is not None]
             if user is not None and user not in admins:
                 admins.append(user)
             for u in admins:
@@ -265,10 +275,34 @@ def _make(job, data, apps, user_id, own_thread=True, copy=None):
             fill_sample(schema, user, lvl, sub=next((str(k)[4:] for k in (apps or []) if str(k).startswith('sub:')), ''),
                         progress=lambda f, d='': P.sub(f, d))
         P.begin('finish', 'Opening the company')
+        if acc is not None:   # v1.106.16 recorded on the account; Premium: moved to the account's own database
+            from ZeoCloud import services as CS
+            connection.set_schema_to_public()
+            target = account.get('db') or acc.db_alias
+            from ZeoCloud.models import DatabaseServer
+            if target and DatabaseServer.objects.filter(key=target, account=acc, state='ready').exists():
+                try:
+                    from ZeoCloud import owndb
+                    owndb.start_move(comp, target, by=user, settle=0, run_now=True, account=acc)
+                except Exception:
+                    log.exception('move %s to its database', schema)
+            CS.event(acc, 'company', f'Company created – {comp.name}' + (' (extra company)' if account.get('extra') else ''), user, schema=schema)
+            cache.delete(f'zeo:cloud:usage:{acc.pk}')
         P.finish('done', company_id=comp.pk)
     except Exception as e:
         log.exception('create company %s', schema)
         P.finish('failed', error=str(e)[:400])
+        try:   # v1.107.0 kept for the console (Failed jobs) and Adept is told – a ZEO Cloud account's company, or any on a cloud server
+            from ZeoCloud.services import cloud_on
+            if account or cloud_on():
+                from ZeoCloud import alerts
+                from ZeoCloud.models import Account as _A
+                alerts.job_failed('company_full', e, job=job, account=_A.objects.filter(pk=(account or {}).get('id')).first() if account else None,
+                                  name=str(data.get('name') or ''), schema=schema, step=str((cache.get(JOB.format(job)) or {}).get('step') or ''),
+                                  req={'data': {k: v for k, v in data.items() if k not in ('logo', 'owner')}, 'apps': list(apps or []),
+                                       'account': account, 'copy': copy}, user=CustomUser.objects.filter(pk=user_id).first())
+        except Exception:   # noqa: BLE001
+            log.exception('failed job record')
         try:
             from django_tenants.utils import schema_exists
             from .models import company as Company

@@ -160,9 +160,20 @@ def doc_for_model(model):
 def app_active(doc_type):
     try:
         from ZeoApps.services import is_active
-        return is_active(DOC_APP.get(doc_type, 'hrms'))
+        if not is_active(DOC_APP.get(doc_type, 'hrms')):
+            return False
     except Exception:
         return True
+    return not app_closed(doc_type)
+
+
+def app_closed(doc_type):
+    """v1.106.16 (QA 8/16 on 1.106.15): '' or why the document's app is not in the licence / plan (its records are not printed)."""
+    try:
+        from ZeoLicence.middleware import app_closed as _closed
+        return _closed(DOC_APP.get(doc_type, 'hrms'))
+    except Exception:
+        return ''
 
 
 def M(label):

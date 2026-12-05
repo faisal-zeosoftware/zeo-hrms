@@ -520,6 +520,11 @@ def ftype(f):
     return 'text'
 
 
+_INT_RANGE = {'PositiveSmallIntegerField': (0, 32767), 'SmallIntegerField': (-32768, 32767), 'PositiveIntegerField': (0, 2147483647),
+              'IntegerField': (-2147483648, 2147483647), 'BigIntegerField': (-9223372036854775808, 9223372036854775807),
+              'PositiveBigIntegerField': (0, 9223372036854775807)}
+
+
 def label_of(f):
     v = str(f.verbose_name)
     return v[:1].upper() + v[1:]
@@ -660,6 +665,10 @@ def assign(r, obj, f, request, creating):
             setattr(obj, n, None if f.d.get(n) in (None, '') else f.b(n))
         elif t == 'int':
             v = f.i(n)
+            if v is not None:   # v1.106.16 (QA 2/16) 999999999999999999 in "Inspect every (days)" stopped the save with a server error
+                lo, hi = _INT_RANGE.get(fld.get_internal_type(), (-2147483648, 2147483647))
+                if not lo <= v <= hi:
+                    raise S.HSEError(f'{label_of(fld)}: enter a number from {lo:,} to {hi:,}.', n)
             setattr(obj, n, v if v is not None else (fld.default if fld.default is not M.NOT_PROVIDED else None))
         elif t == 'decimal':
             v = f.n(n)
@@ -676,7 +685,13 @@ def assign(r, obj, f, request, creating):
             v = f.j(n)
             setattr(obj, n, v if v is not None else (fld.default() if callable(fld.default) else {}))
         else:
-            setattr(obj, n, f.s(n)[:fld.max_length] if getattr(fld, 'max_length', None) else f.s(n))
+            # v1.106.16 (QA 2/16) the same text rules as the other apps: a text longer than the field is refused (it was cut off without
+            # a word), e-mail, phone, TRN, IBAN and Emirates ID fields are checked
+            from zeo.appkit.engine import _text_of, AppError as _AE
+            try:
+                setattr(obj, n, _text_of(fld, n, f.s(n), getattr(obj, n, None)))
+            except _AE as e:
+                raise S.HSEError(e.message, n)
     # required fields
     for n in r.form:
         fm = fmeta(r, n)

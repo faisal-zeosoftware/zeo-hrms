@@ -49,8 +49,10 @@ def intra_state(doc):
 
 
 def gst_split(doc, t, amount, cgst_account):
-    """[(account, amount, head)]: CGST + SGST within the state (the odd paisa on CGST), IGST between states"""
-    if intra_state(doc):
+    """[(account, amount, head)]: CGST + SGST within the state (the odd paisa on CGST), IGST between states.
+    v1.106.13: without the company's GST state (Settings › Accounting) the code says it – IN-GST18 within the state, IN-IGST18 between states"""
+    intra = intra_state(doc) if S.settings().gst_state else 'IGST' not in (getattr(t, 'code', '') or '').upper()
+    if intra:
         half = r2(amount / 2)
         return [(cgst_account, amount - half, 'CGST'), (t.sgst_account or cgst_account, half, 'SGST')]
     return [(t.igst_account or cgst_account, amount, 'IGST')]

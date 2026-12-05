@@ -28,9 +28,13 @@ def _num(v):
 def _on(key):
     try:
         from ZeoApps.services import is_active
-        return bool(is_active(key))
+        if not is_active(key):
+            return False
     except Exception:   # noqa: BLE001
         return False
+    # v1.106.16 (QA 8/16 on 1.106.15): an app not in the licence / plan – its orders were listed in the Inbox (number, supplier, total)
+    from ZeoLicence.middleware import app_closed
+    return not app_closed(key)
 
 
 def _req(user):

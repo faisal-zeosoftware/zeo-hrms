@@ -17,6 +17,6 @@ def asset_schedule_escalation(approval, level_rule):
 
     if total_seconds > 0 and level_rule.escalate_to:
         schema_name = connection.schema_name
-        asset_escalate_approval_task.apply_async((approval.id, schema_name), countdown=total_seconds)
+        __import__('zeo.enqueue', fromlist=['enqueue']).enqueue(asset_escalate_approval_task, (approval.id, schema_name), countdown=total_seconds, what='asset escalation')   # v1.106.18 Redis down: no 20 s wait / error
         print(f"🕒 Escalation task scheduled for approval {approval.id} after {total_seconds} seconds.")
 

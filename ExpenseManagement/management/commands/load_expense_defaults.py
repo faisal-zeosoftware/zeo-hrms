@@ -13,6 +13,15 @@ from decimal import Decimal as D
 from django.core.management.base import BaseCommand
 from django_tenants.utils import get_tenant_model, schema_context
 
+
+def _company_currency():
+    """v1.106.13 (QA 11) the company's currency (the default policy was in AED in every country)"""
+    try:
+        from CountryPack.services import company_currency_code
+        return company_currency_code() or 'AED'
+    except Exception:   # noqa: BLE001
+        return 'AED'
+
 def _default_roles():
     """v1.88.0 (#203): a company with no approval by default gets "No approval" (["none"]); else the reporting manager and branch HR"""
     try:
@@ -65,7 +74,7 @@ def load(stdout=None):
     pol = ExpensePolicy.objects.filter(is_default=True).first()
     if pol is None and not ExpensePolicy.objects.filter(name='Standard expense policy').exists():
         pol = ExpensePolicy.objects.create(name='Standard expense policy', is_default=True, mileage_rate=D('0.50'), per_diem_rate=D('150'),
-                                           currency='AED', approval_roles=_default_roles(),
+                                           currency=_company_currency(), approval_roles=_default_roles(),
                                            description='Default policy – change the rates and limits to the company rules.')
         for code, (pe, pd, pr, act) in LIMITS.items():
             ExpensePolicyLimit.objects.create(policy=pol, category=cats[code], per_expense_limit=pe, per_day_limit=pd,

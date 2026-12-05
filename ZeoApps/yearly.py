@@ -78,7 +78,8 @@ def set_on(on, user=None):
     v = dict(o.value or {})
     if bool(v.get('on')) != bool(on):
         v.update({'on': bool(on), 'since': date.today().isoformat(), 'by': getattr(user, 'pk', None), 'auto': False})
-        CompanyOption.objects.filter(pk=o.pk).update(value=v)
+        from django.utils import timezone as _tz   # v1.106.16 (QA 1, B15-06) update() skips auto_now: the screen showed the first time, not the last change
+        CompanyOption.objects.filter(pk=o.pk).update(value=v, changed_at=_tz.now())
     return state()
 
 
@@ -96,17 +97,41 @@ def _fy_start():
 
 def year_of(on=None):
     """The financial year of a date, named by the calendar year it starts in (2026 for 1 Apr 2026 – 31 Mar 2027)."""
-    on = on or date.today()
-    if isinstance(on, str):
-        on = date.fromisoformat(on[:10])
-    if isinstance(on, datetime):
-        on = on.date()
+    # v1.106.15 fix (QA 16 retest): a document without a date takes the COMPANY's day (zeo.tz.today), not the server's UTC day –
+    # an order made at 01:30 on 1 January in Dubai (21:30 UTC on 31 December) is numbered in the new year. A date-time is read in the
+    # company's zone, and a date that cannot be read falls back to the company's day instead of dropping the yearly number.
+    try:
+        if isinstance(on, str):
+            on = date.fromisoformat(on[:10])
+        if isinstance(on, datetime):
+            from zeo import tz
+            on = on.astimezone(tz.zone(tz.current_zone_name())).date() if on.tzinfo else on.date()
+    except Exception:
+        on = None
+    if not isinstance(on, date):
+        try:
+            from zeo import tz
+            on = tz.today()
+        except Exception:
+            on = date.today()
     m, d = _fy_start()
     return on.year if (on.month, on.day) >= (m, d) else on.year - 1
 
 
 def seq_kind(kind, on=None):
     """The counter key: `kind` as before, `kind@2026` when numbers restart every year."""
+    suffix = f'@{year_of(on)}'
+    if len(kind) + len(suffix) <= 30:
+        return f'{kind}{suffix}'
+    # v1.106.16 a long series name: shortened with a short fingerprint of the whole name, so two long names that start alike
+    # keep counters of their own (before: cut at 25 characters – they could share one counter and leave gaps in each other)
+    import hashlib
+    tag = hashlib.sha1(kind.encode()).hexdigest()[:6]
+    return f'{kind[:30 - len(suffix) - 7]}~{tag}{suffix}'
+
+
+def legacy_seq_kind(kind, on=None):
+    """The 1.106.15 counter key (cut at 30 characters) – still used by a long series that already counts under it."""
     suffix = f'@{year_of(on)}'
     return f'{kind[:30 - len(suffix)]}{suffix}'
 

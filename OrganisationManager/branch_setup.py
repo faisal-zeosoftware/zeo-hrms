@@ -147,6 +147,11 @@ def copy_setup(new, source=None, user=None):
         done['salary_structures'] = _join(M('PayrollManagement', 'SalaryStructure'), 'branch', source, new)
         done['pay_structures'] = _join(M('PayrollManagement', 'PayStructure'), 'branch', source, new)
         done['document_types'] = _join(M('EmpManagement', 'document_type'), 'branch', source, new)
+        try:   # v1.106.16 (QA 15 ESS): general, document and asset request types – the new branch had none
+            from SelfService.request_defaults import join_branch
+            done['request_types'] = join_branch(new, source)
+        except Exception:   # noqa: BLE001
+            log.exception('request types of the new branch')
     try:   # v1.56.1: the approval chains the source branch did not have (reporting manager)
         from ZeoAdmin.approval_defaults import ensure as _chains
         done['approval_chains'] = _chains([new], user=user)

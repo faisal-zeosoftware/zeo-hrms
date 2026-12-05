@@ -246,14 +246,24 @@ def device_punches(device, rows, ip=''):
     saved later – before it was counted and dropped while the device was told "OK", so it was lost. The punches kept for this device
     are tried again first (their employee or PIN mapping may exist now)."""
     out = {'received': 0, 'saved': 0, 'duplicates': 0, 'unknown_employee': 0, 'kept': 0, 'errors': []}
+    # v1.106.16 (QA 7/16 again) the waiting punches are looked at once every 10 minutes per device (and at once when a PIN mapping or
+    # an employee is saved) – with 400 unknown PINs waiting every push looked up all 400 (2 s for 20 punches); the PIN of each line is
+    # looked up once per push (3000 lines took 26 s, a device gives up waiting and sends the batch again)
     try:
-        out['saved_earlier'] = replay_unmatched(device=device)
+        from django.core.cache import cache
+        flag = f'attplus-replay-{getattr(connection, "schema_name", "")}-{device.pk}'
+        if cache.add(flag, 1, 600) is not False:
+            out['saved_earlier'] = replay_unmatched(device=device)
     except Exception:   # noqa: BLE001
         log.exception('replay of unmatched punches')
     touched = set()
+    pins = {}
     for pin, when, status in rows:
         out['received'] += 1
-        e = employee_for_pin(pin)
+        key = str(pin).strip()
+        if key not in pins:
+            pins[key] = employee_for_pin(pin)
+        e = pins[key]
         try:
             ts = when if isinstance(when, datetime) else datetime.strptime(str(when).strip()[:19], '%Y-%m-%d %H:%M:%S')
         except ValueError:

@@ -14,11 +14,18 @@ D0 = Decimal('0')
 
 
 def _words(v, cur):
-    if cur != 'AED' or v is None:
-        return ''
     try:
-        from PayrollPlus.services import amount_words
-        return amount_words(v, 'en')
+        from PayrollPlus.services import WORD_CURRENCIES, amount_words
+        if v is None or (cur or '').upper() not in WORD_CURRENCIES:   # v1.106.13 (QA 11) every currency ZEO can write, not AED only
+            return ''
+        en = amount_words(v, 'en', cur)
+        try:   # v1.106.16 (QA 11) an Arabic or bilingual print has the amount in Arabic words too
+            from . import proprint as _PP
+            if _PP.PRINT_LANG.get('') in ('ar', 'both'):
+                return en + '\n' + amount_words(v, 'ar', cur)
+        except Exception:   # noqa: BLE001
+            pass
+        return en
     except Exception:   # noqa: BLE001
         return ''
 

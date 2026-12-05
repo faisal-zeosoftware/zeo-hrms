@@ -241,6 +241,14 @@ class Command(BaseCommand):
         os.makedirs(folder)
         t0 = time.time()
         files = []
+        # v1.106.17 (move test) --schema of a company that lives in an own database (Premium): read it from that database. Before
+        # only the main database was read and the backup stopped with "no matching schemas were found" unless --db was given
+        if o['schema'] and not o.get('db'):
+            try:
+                from ZeoCloud import owndb
+                o['db'] = owndb.where_is(o['schema']) or ''
+            except Exception:   # noqa: BLE001 – no ZEO Cloud tables (a plain server): the main database
+                pass
         try:
             for alias, p in databases():
                 name = f'db-{alias}.dump'

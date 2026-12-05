@@ -505,6 +505,11 @@ PAYROLL_CODES = PAYROLL_CODES + [c for c in PAYROLL_CODES_1_73_2 if c not in PAY
 PAYROLL_CODES_1_106_9 = ['view_emp_master', 'view_employeebankdetail', 'view_bankextra', 'view_emp_leave_balance',
                          'view_employee_leave_request', 'view_attendance', 'view_holiday', 'view_holiday_calendar', 'view_assign_holiday']
 PAYROLL_CODES = PAYROLL_CODES + [c for c in PAYROLL_CODES_1_106_9 if c not in PAYROLL_CODES]
+# v1.106.16 (security test): the list-level actions now need the screen's right – the payroll team runs the air-ticket
+# allocation and uploads overtime (a payroll input), so the Payroll Manager group gets those two rights. Existing companies:
+#   python manage.py payroll_manager_rights --apply
+PAYROLL_CODES_1_106_16 = ['view_airticketallocation', 'change_airticketallocation', 'view_employeeovertime', 'add_employeeovertime', 'change_employeeovertime']
+PAYROLL_CODES = PAYROLL_CODES + [c for c in PAYROLL_CODES_1_106_16 if c not in PAYROLL_CODES]
 HR_MANAGER_EXCLUDED_APPS = (   # v1.106.9 the apps the standard "HR Manager" group no longer opens (their own role groups do)
     'ZeoLedger', 'ZeoSales', 'ZeoPurchase', 'ZeoInventory', 'ZeoMasters', 'ZeoPOS', 'ZeoMfg', 'ZeoGarage', 'ZeoJobCost',
     'ZeoProperty', 'ZeoMaintenance', 'ZeoCRM', 'ZeoProjects', 'ZeoHSE',

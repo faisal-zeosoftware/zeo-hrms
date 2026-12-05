@@ -173,6 +173,20 @@ def register_report(app_key, page_slug, reg, value_fn, ftype_fn, field_of, branc
                 except Exception:   # noqa: BLE001
                     pass
         qs = qs.select_related(*dict.fromkeys(fks)) if fks else qs
+        # v1.106.17 (move test) a fixed order: the register's own order, then the record number. Without it the rows came in the
+        # order PostgreSQL keeps them on disk (and records with the same date or status in any order), which changes after an
+        # update, a restore or a move to another database
+        ords = list(qs.query.order_by) or list(qs.model._meta.ordering or [])
+        if not any(str(o).lstrip('-') in ('pk', 'id') for o in ords):
+            qs = qs.order_by(*ords, 'pk')
+        # v1.106.16 (QA 2/16) a text field with a pick list (CRM industry) shows its name, not the stored code ("power" → "Power and utilities")
+        from zeo.appkit.engine import choices_of as _choices_of
+        picks = {}
+        for c, _, _t in out_cols:
+            ch = _choices_of(reg, c, request) if getattr(reg, 'choices_fn', None) else None
+            lf = (getattr(reg, 'cell_label', None) or {}).get(c)
+            if ch is not None or lf:
+                picks[c] = (dict(ch or []), lf)
         for obj in qs.iterator(chunk_size=2000):
             r = {'_url': f'{page_slug}r/{reg.kind}/{obj.pk}', '_m': obj._meta.label, '_id': obj.pk}
             for c, _, t in out_cols:
@@ -190,6 +204,9 @@ def register_report(app_key, page_slug, reg, value_fn, ftype_fn, field_of, branc
                 except Exception:
                     v, lbl = getattr(obj, c, None), None
                 r[c] = lbl if lbl not in (None, '') else _num(v)
+                if c in picks and r[c] not in (None, ''):
+                    pm, lf = picks[c]
+                    r[c] = pm.get(str(r[c])) or (lf(r[c]) if lf else None) or r[c]
             rows.append(r)
         notes = [f'Period on: {field_of(reg.model, dfield).verbose_name}.'] if dfield else []
         return out_cols, rows, {'notes': notes, 'filters': [c for c, _, t in out_cols if t == 'text'][:4]}
@@ -584,7 +601,11 @@ def _property(a):
         f, t = run.date_from, run.date_to
         bills = list(live_bills(run).filter(due_date__lte=t).values('id', 'due_date', 'total'))
         allocs = defaultdict(list)
-        for x in Allocation.objects.filter(bill_id__in=[b['id'] for b in bills], receipt__status='posted').values('bill_id', 'amount', 'receipt__received_on', 'receipt__method'):
+        # v1.106.16 (QA 12, B15-05) what was received against the chosen bills, whatever branch the receipt carries – the bill decides.
+        # Before, a receipt of another branch than its bill was in neither (collected 10,387.39 for the company, 6,022.39 for the branches)
+        from zeo.appkit.engine import unscoped as _uns
+        for x in _uns(lambda: list(Allocation.objects.filter(bill_id__in=[b['id'] for b in bills], receipt__status='posted')
+                                   .values('bill_id', 'amount', 'receipt__received_on', 'receipt__method')))():
             allocs[x['bill_id']].append((x['receipt__received_on'], float(x['amount'] or 0), x['receipt__method']))
         rows = []
         for ms, me in months(f, t):
@@ -1469,6 +1490,8 @@ def projects_reports():
             req = run.request
             if getattr(run, 'branches', None) and len(run.branches) == 1:
                 req._zeo_dash_branch = run.branches[0]
+            req._zeo_report_branches = getattr(run, 'branches', None)   # v1.106.16 (B15-03) the projects of the branches chosen
+            req._zeo_report_strict = getattr(run, 'branch_strict', False)
             res = REP.run(req, key)
             cols = [(c['key'], c['label'], {'number': 'number', 'money': 'number', 'hours': 'number', 'date': 'date', 'datetime': 'date'}.get(c.get('type'), 'text'))
                     for c in res.get('columns', [])]
@@ -1490,6 +1513,40 @@ def projects_reports():
     return out
 
 
+COMPANY_WIDE_REPORTS = ('gl-ratios', 'gl-facilities', 'inv-kpi', 'inv-group-stock', 'crm-campaign-roi', 'mfg-mps', 'mfg-sop', 'mfg-capacity',
+                        'mfg-bom-tree', 'mfg-coproducts', 'mfg-oee', 'mfg-reliability', 'mfg-forecast-accuracy')
+WHOLE_COMPANY_NOTE = ('This report is of the whole company – it is shown when every branch is chosen (the top bar), by a user who sees every '
+                      'branch.')
+
+
+# v1.106.16 (QA 12, B15-07, decision of 4 Dec 2026) records of the whole company with no branch to follow – dunning letters, gift cards,
+# loyalty, vouchers, supplier payment runs, tenders, shipments, foreign-currency entries, Job Costing pay rates … Their reports are for a
+# user who sees every branch: a user limited to some branches gets the note instead of every branch's records. An administrator who picks
+# branches still sees them (with the "branch does not apply" note); the screens are unchanged (the till and the counter need them)
+BRANCH_USER_COMPANY_ONLY = ('sal-dunning', 'sal-giftcard', 'sal-loyaltyacc', 'pur-payrun', 'pur-tender', 'pur-shipment', 'pur-shipments',
+                            'gl-fcentry', 'gl-cashforecast', 'gl-ecl', 'pos-commission', 'pos-member', 'pos-voucher', 'pos-loyalty', 'pos-giftcard',
+                            'pos-ticketevent', 'pos-exceptions', 'pos-royalty', 'jc-empcost', 'jc-labourrate', 'jc-agency')
+
+
+def _every_branch_user(fn):
+    def run_(run, *a, **k):
+        d = run.__dict__   # read without marking the branches as used: the report itself is not by branch (the notice stays)
+        if d.get('branches') is not None and not d.get('branch_strict'):   # a user limited to some branches
+            return [('note', 'Note', 'text')], [{'note': WHOLE_COMPANY_NOTE}], {'notes': [WHOLE_COMPANY_NOTE], 'by_branch': True}
+        return fn(run, *a, **k)
+    run_.__name__ = getattr(fn, '__name__', 'report')
+    return run_
+
+
+def _whole_company(fn):
+    def run_(run, *a, **k):
+        if getattr(run, 'branches', None) is not None:
+            return [('note', 'Note', 'text')], [{'note': WHOLE_COMPANY_NOTE}], {'notes': [WHOLE_COMPANY_NOTE], 'by_branch': True}
+        return fn(run, *a, **k)
+    run_.__name__ = getattr(fn, '__name__', 'report')
+    return run_
+
+
 def all_reports():
     out = {}
     for fn in (kit_reports, hse_reports, projects_reports):
@@ -1497,6 +1554,17 @@ def all_reports():
             out.update(fn())
         except Exception:
             log.exception('add-on reports %s', fn.__name__)
+    # v1.106.16 (QA 12, B15-03) reports of the whole company by nature – plans, structures, ratios, group and campaign figures: with branches
+    # chosen they show the same note as the company-only ledger reports (shown when every branch is chosen, by a user who sees every
+    # branch). Before, they showed the same company figures under every branch – also to a user limited to some branches
+    for k in COMPANY_WIDE_REPORTS:
+        spec = out.get(k)
+        if isinstance(spec, tuple) and len(spec) >= 4 and callable(spec[3]):
+            out[k] = spec[:3] + (_whole_company(spec[3]),) + spec[4:]
+    for k in BRANCH_USER_COMPANY_ONLY:
+        spec = out.get(k)
+        if isinstance(spec, tuple) and len(spec) >= 4 and callable(spec[3]):
+            out[k] = spec[:3] + (_every_branch_user(spec[3]),) + spec[4:]
     # v1.105.1 every report of the apps keeps to the branches of a branch user (most of them read the whole company before)
     try:
         from zeo.appkit.engine import REGISTRY, install_branch_scope, scoped

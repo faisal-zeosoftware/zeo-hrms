@@ -1122,7 +1122,8 @@ def dashboard(request):
     pdc = ib(Payment.objects.filter(status='pdc'))
     vs, ve = S.vat_period(t)
     _, due = S.vat201(vs, ve, branch=bids)
-    drafts = ib(Entry.objects.filter(status='draft')).count() + ib(Document.objects.filter(status='draft')).count()
+    d_entries, d_docs = ib(Entry.objects.filter(status='draft')).count(), ib(Document.objects.filter(status='draft')).count()
+    drafts = d_entries + d_docs
     cur = st.currency
     waiting = len(S.outbox_waiting())
     profit = {'label': tr('Profit this year ({0})', cur), 'value': f'{pl["net"]:,.2f}' if pl else '–', 'link': f'/main-sidebar/report-options/r/gl-profit-loss?from={y.start}&to={t}' if y else None}
@@ -1151,8 +1152,12 @@ def dashboard(request):
                       {'label': tr('Post-dated cheques held'), 'value': pdc.count(), 'link': 'r/payment?status=pdc'},
                       profit,
                       {'label': tr('VAT this period ({0} – {1})', f'{vs:%d/%m}', f'{ve:%d/%m}'), 'value': f'{due:,.2f}', 'link': 'r/vat'},
-                      {'label': tr('Drafts to post'), 'value': drafts, 'link': 'r/entry?status=draft'},
-                      {'label': tr('Journals from other apps waiting'), 'value': waiting, 'link': 'r/journal?kind=outbox'}],
+                      # v1.106.16 (QA 12) the card counted draft entries and draft invoices / bills but opened the entries only (4 on
+                      # the card, an empty list): each kind on its own card, opening what it counts
+                      {'label': tr('Draft entries to post'), 'value': d_entries, 'link': 'r/entry?status=draft'},
+                      {'label': tr('Draft invoices and bills to post'), 'value': d_docs, 'link': 'r/doc?status=draft'},
+                      # v1.106.16 (QA 12) company-wide (the outbox has no branch): a branch picked on the dashboard does not empty its list
+                      {'label': tr('Journals from other apps waiting'), 'value': waiting, 'link': 'r/journal?kind=outbox&branch='}],
             'bars': [{'title': tr('Cash and bank'), 'items': banks, 'money': True}],   # v1.105.3 amounts with two decimals
             'lists': [{'title': tr('Overdue invoices'), 'kind': 'doc', 'rows': [{'id': x.pk, 'title': f'{x.number} {x.partner}', 'sub': f'due {d(x.due_date)}', 'badge': f'{x.balance:,.2f}'}
                                                                          for x in overdue.select_related('partner').order_by('due_date')[:10]]},
@@ -2954,9 +2959,15 @@ def a_fc_send(o, request, f):
     return {'message': f'Sent to {n} recipient(s).'}
 
 
+def fc_check(o, request, old):
+    # v1.106.16 (QA 2/16) 0 periods stopped the screen with a server error; 1 to 120 (120 weeks, months or days)
+    if not o.periods or o.periods < 1 or o.periods > 120:
+        raise AppError('Number of periods: from 1 to 120.', 'periods')
+
+
 R(Reg('cashforecast', CashForecast, 'Cash forecast', 'Cash forecasts', 'Treasury', cols=('name', 'granularity', 'periods', 'scenario', 'buffer', 'email_every', 'is_active'),
       form=('name', 'granularity', 'periods', 'scenario', 'buffer', 'learn_delays', 'shift_holidays', 'email_to', 'email_every', 'is_active'), manage=ACC, view=ALL,
-      search=('name',), filters=('is_active',), title='name', extra=fc_extra, info=('last_sent',), files=False,
+      search=('name',), filters=('is_active',), title='name', extra=fc_extra, info=('last_sent',), files=False, check=fc_check,
       actions=[Act('excel', 'Download Excel', a_fc_excel, lambda o, r: app.any(r, *ALL)),
                Act('keep', 'Keep for accuracy', a_fc_keep, lambda o, r: app.any(r, *ACC)),
                Act('send', 'E-mail now', a_fc_send, lambda o, r: bool(o.email_to) and app.any(r, *ACC))],

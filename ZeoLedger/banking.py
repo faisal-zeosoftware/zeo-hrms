@@ -854,7 +854,7 @@ def fill_slip(slip, upto=None):
     n = qs.update(deposit=slip)
     slip.total = r2(Payment.objects.filter(deposit=slip).aggregate(s=Sum('amount'))['s'] or D0)
     if not slip.number:
-        slip.number = S.next_number('DEP')
+        slip.number = S.next_number('DEP', on=getattr(slip, 'date', None))
     slip.save(update_fields=['total', 'number'])
     return n
 
@@ -934,7 +934,7 @@ def request_topup(j, from_journal, user=None, on=None):
     on = on or timezone.localdate()
     amt = topup_amount(j, on)
     must(amt > 0, f'{j} is at its float ({j.float_amount:,.2f}) – nothing to top up.')
-    return PettyTopUp.objects.create(journal=j, from_journal=from_journal, date=on, amount=amt, requested_by=user, number=S.next_number('PTU'))
+    return PettyTopUp.objects.create(journal=j, from_journal=from_journal, date=on, amount=amt, requested_by=user, number=S.next_number('PTU', on=on))
 
 
 def approve_topup(t, user):
@@ -1006,7 +1006,7 @@ def post_settlement(g, user=None):
           {'account': g.journal.account, 'credit': g.gross, 'description': f'Card sales settled {g.reference}'}]
     if g.vat:
         ls.append({'account': S.account('vat_in'), 'debit': g.vat, 'description': f'VAT on the fees {g.reference}', 'vat_box': '9'})
-    g.number = g.number or S.next_number('STL')
+    g.number = g.number or S.next_number('STL', on=getattr(g, 'date', None))
     g.entry = S.make_entry(g.bank, g.date, ls, narration=f'Card / gateway settlement {g.number}', reference=g.reference, source='bank', user=user)
     g.status = 'posted'
     g.save()

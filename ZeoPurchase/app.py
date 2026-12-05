@@ -6,6 +6,7 @@ from decimal import Decimal
 from django.db.models import F, Q
 
 from zeo.appkit.engine import Act, App, AppError, Reg, d, in_branches, line_map, store_staff, today
+from zeo.appkit.engine import ids_link   # v1.106.16 (QA 12) cards open exactly what they count
 
 from . import services as S
 from .models import ROLES, Bill, Order, OrderLine, PurchaseEvent, PurchaseFile, PurchaseSequence, PurchaseSettings, Quote, Receipt, Request, Return, Rfq, SupplierPrice
@@ -133,7 +134,7 @@ def req_check(o, request, old):
 
 def req_saver(o, request, creating, old):
     if not o.number:
-        o.number = app.next_number('request', 'PR')
+        o.number = app.next_number('request', 'PR', on=o)
     o.save()
     return o
 
@@ -210,7 +211,7 @@ def rfq_check(o, request, old):
 
 def rfq_saver(o, request, creating, old):
     if not o.number:
-        o.number = app.next_number('rfq', 'RFQ')
+        o.number = app.next_number('rfq', 'RFQ', on=o)
     o.save()
     return o
 
@@ -305,7 +306,7 @@ def order_check(o, request, old):
 
 def order_saver(o, request, creating, old):
     if not o.number:
-        o.number = app.next_number('order', 'PO')
+        o.number = app.next_number('order', 'PO', on=o)
     o.save()
     S.totals(o)
     return o
@@ -652,7 +653,7 @@ def dashboard(request):
         k = str(o.supplier)
         by_sup[k] = by_sup.get(k, 0) + float(o.net)
     return {'cards': [{'label': f'Purchases this month ({cur})', 'value': f'{sum(float(o.net) for o in month):,.2f}'},
-                      {'label': 'Requests to handle', 'value': reqs.count(), 'link': 'r/request?status=submitted'},
+                      {'label': 'Requests to handle', 'value': reqs.count(), 'link': 'r/request?status=submitted,approved'},   # v1.106.16 (QA 12) the approved ones are counted too
                       {'label': 'Waiting for approval', 'value': approval.count(), 'tone': 'bad' if approval.exists() else 'ok', 'link': 'r/order?status=approval'},
                       {'label': 'Orders to receive', 'value': to_receive.count(), 'link': 'r/order?status=approved'},
                       {'label': 'Late deliveries', 'value': late.count(), 'tone': 'bad' if late.exists() else 'ok'},
@@ -996,7 +997,7 @@ def a_t_award(o, request, f):
 
 def tender_saver(o, request, creating, old):
     if not o.number:
-        o.number = app.next_number('tender', 'TND')
+        o.number = app.next_number('tender', 'TND', on=o)
     o.save()
     return o
 
@@ -1174,7 +1175,7 @@ R(Reg('asn', Asn, 'Shipping notice', 'Shipping notices', 'Purchase', cols=('orde
 # ---- import shipments
 def sh_saver(o, request, creating, old):
     if not o.number:
-        o.number = app.next_number('shipment', 'SHP')
+        o.number = app.next_number('shipment', 'SHP', on=o)
     o.save()
     return o
 
@@ -1241,7 +1242,7 @@ R(Reg('shipment', Shipment, 'Import shipment', 'Import shipments', 'Purchase',
 # ---- payment runs
 def run_saver(o, request, creating, old):
     if not o.number:
-        o.number = app.next_number('payrun', 'PRN')
+        o.number = app.next_number('payrun', 'PRN', on=o)
     o.save()
     if creating or (old is not None and (old.due_by != o.due_by or old.supplier_id != o.supplier_id)):
         S.propose_run(o)
@@ -1423,7 +1424,7 @@ def po_defaults2(o, request):
 def po_saver2(o, request, creating, old):
     t = o.po_type if o.po_type_id else None
     if creating and t is not None and not o.number:
-        o.number = app.next_number(f'order-{t.code}', t.prefix or t.code)
+        o.number = app.next_number(f'order-{t.code}', t.prefix or t.code, on=o)
     o = _po_saver0(o, request, creating, old)
     if creating and t is not None and t.lines and not o.lines.exists():
         from ZeoMasters.models import Product
@@ -1650,6 +1651,44 @@ app.features += [
     _F2('supplier_portal', 'Invoices from the supplier portal', 'Billing', 'Suppliers upload their invoices in the portal; the buyer checks and turns them '
         'into bills.', regs=('portal_invoice',), in_use=_counts(PortalUpload)),
 ]
+app.features += [   # v1.106.17 (QA 3/16 – scan → Document Center → bill → approval)
+    _F2('invoice_approval', "Bills wait for their invoice's approval", 'Control', 'A supplier invoice in the folder of its bill in the Document Center '
+        '(scanned with Document Capture, or added there) sent for approval holds the bill: no payment run or payment in Accounting until the '
+        'approver approves it, then the bill is released. Returned or rejected: it stays held with the reason.', in_use=lambda: 0),
+]
+DC_HOLD = 'Document Center: '
+
+
+def _invoice_approval(bill_id, event, doc, note=''):
+    """v1.106.17 the bill follows the approval of its invoice in the Document Center (feature invoice_approval)"""
+    from zeo.appkit.features import state as _fstate
+    if not _fstate(app).get('invoice_approval'):
+        return
+    b = Bill.objects.filter(pk=bill_id).first()
+    if b is None or b.kind != 'bill':
+        return
+    ours = b.status == 'hold' and (b.hold_reason or '').startswith(DC_HOLD)
+    if event == 'submitted':
+        if (b.status == 'open' and not (b.total and b.paid and b.paid >= b.total)) or ours:
+            b.status, b.hold_reason = 'hold', f'{DC_HOLD}waiting for the approval of {doc.number}'[:200]
+            b.save(update_fields=['status', 'hold_reason'])
+            app.event('bill', b.pk, f'Held – invoice {doc.number} sent for approval in the Document Center', None)
+    elif event == 'approved':
+        if ours:
+            S.release_bill(b)
+            app.event('bill', b.pk, f'Released – invoice {doc.number} approved in the Document Center', None)
+    elif event in ('returned', 'rejected') and ours:
+        b.hold_reason = f'{DC_HOLD}{doc.number} {event} – {note}'[:200]
+        b.save(update_fields=['hold_reason'])
+        app.event('bill', b.pk, f'Still held – invoice {doc.number} {event}: {note}', None)
+
+
+try:
+    from ZeoDocs.approval_hooks import on_approval as _on_approval
+    _on_approval('k:purchase:bill', _invoice_approval)
+except ImportError:   # noqa: BLE001 – without the Document Center
+    pass
+
 for _f in app.features:
     if _f.key == 'requests':
         _f.settings = tuple(_f.settings) + ('request_approval',)

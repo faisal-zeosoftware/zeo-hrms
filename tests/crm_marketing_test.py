@@ -2,6 +2,8 @@
 
     ZEO_TEST_SCHEMA=<company schema> python manage.py shell < tests/crm_marketing_test.py
 
+v1.106.16: runs in one transaction that is rolled back, so it can be run again and in any order; it activates CRM, switches on its features and installs the data centre pack itself.
+
 The WhatsApp / SMS gateway and the IMAP server are replaced by stand-ins (no message leaves the test). Checks templates and
 sending from records, lead connectors (Meta with verification, Google with its key, LinkedIn, website form), the WhatsApp inbox
 (Meta Cloud and Twilio formats) with replies, telephony (answered and missed calls), the e-mail inbox, segments, campaign sends
@@ -225,7 +227,8 @@ def run():
     IB.refresh_from_db()
     check('inbox read: 2 e-mails taken', '2 e-mail' in IB.last_result and IB.last_uid == 12, (IB.last_result, r.content[:200]))
     ec = Conversation.objects.filter(channel='email', address='omar@falcon.test').first()
-    check('known sender → his conversation, quoted reply cut', ec and ec.contact_id == omar.pk and 'old text' not in ec.messages.first().text, ec and ec.messages.first().text)
+    em = ec and ec.messages.filter(direction='in').last()   # v1.106.16: the incoming e-mail, not our earlier message in the same conversation
+    check('known sender → his conversation, quoted reply cut', em and ec.contact_id == omar.pk and 'old text' not in em.text, em and em.text)
     nl = Lead.objects.filter(email='nadia@newco.test').first()
     check('unknown sender → lead (channel e-mail), subject decoded', nl and nl.channel == 'email' and 'Price for colocation' in nl.requirements, nl and nl.requirements)
 
@@ -280,9 +283,38 @@ def run():
     check('CRM home: unread conversations', any(c['label'] == 'Unread conversations' for c in app.dashboard(dreq)['cards']))
 
 
+def prepare():
+    """v1.106.16: activate CRM, switch on its features and install the data centre pack if this company does not have them yet (inside the rolled-back
+    transaction), so this test no longer needs crm_industry_test.py to have run first."""
+    from django.contrib.auth import get_user_model
+    from zeo.appkit import views as V
+    from ZeoCRM.app import app
+    from ZeoCRM.models import Pipeline
+    user = get_user_model().objects.filter(is_superuser=True).order_by('id').first()
+    rf = APIRequestFactory()
+
+    def post(view, data):
+        req = rf.post(f'/?schema={SCHEMA}', data, format='json')
+        force_authenticate(req, user=user)
+        return view.as_view(app=app)(req)
+
+    if not app.settings().activated_at:
+        post(V.ActivateView, {'industry': 'general'})
+    if not Pipeline.objects.filter(code='DCS').exists():
+        post(V.PackView, {'code': 'data_center'})
+    from zeo.appkit import features as FT
+    if getattr(app, 'features', None):   # every CRM feature on, so the registers this test uses are open
+        FT.save(app, {f.key: True for f in app.features}, user)
+
+
+
 with schema_context(SCHEMA):
+    from django.db import transaction
     try:
-        run()
+        with transaction.atomic():   # v1.106.16: everything is rolled back, so the test can run again in the same company
+            prepare()
+            run()
+            transaction.set_rollback(True)
     except Exception:
         traceback.print_exc()
         RESULTS.append(('crashed', False, ''))

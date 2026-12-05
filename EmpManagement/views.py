@@ -114,7 +114,11 @@ def _emp_prefetch():
         # types (one query per payslip / salary line / document before – ~1,600 of the 2,600 queries of the 48-employee list)
         for deep in ('emp_leave_balance_set__leave_type', 'employee_leave_request_set__leave_type', 'payslips__payroll_run',
                      'payslips__components__component', 'payslips__leave_details__leave_type', 'salary_structures__component',
-                     'emp_documents__custom_field_values', 'emp_documents__document_type', 'emp_family__custom_field_values'):
+                     'emp_documents__custom_field_values', 'emp_documents__document_type', 'emp_family__custom_field_values',
+                     # v1.106.16 (QA 10/16 on 1.106.15): the approvals of each leave request and their users – ~6 queries per leave
+                     # request before (a 15-employee list with 167 requests: 4,620 queries, 3 s)
+                     'employee_leave_request_set__approvals', 'employee_leave_request_set__approvals__approver',
+                     'employee_leave_request_set__approvals__deligate_to', 'generalrequest_set__approvals'):
             if deep.split('__')[0] in names:
                 _EMP_PF.append(deep)
     return _EMP_PF
@@ -151,7 +155,17 @@ class EmpViewSet(viewsets.ModelViewSet):
 
     def list(self, request, *args, **kwargs):
         qs = self.filter_queryset(self.get_queryset())
-        if str(request.query_params.get('full', '')).lower() in ('1', 'true') or qs.count() <= self.LITE_ABOVE:
+        qp = request.query_params
+        yes = lambda k: str(qp.get(k, '')).lower() in ('1', 'true')
+        # v1.106.17 (QA 10/16): ?mine=1 – the signed-in user's own employee record, in full (the employee dashboard read the whole list
+        # to find it: slow, and empty history above 50 employees); ?lite=1 – the light list at any size (screens that only pick or list
+        # employees: a 15-employee company sent every leave request, payslip and document with it)
+        if yes('mine'):
+            own = qs.filter(users=request.user)
+            page = self.paginate_queryset(own)
+            ser = self.get_serializer(page if page is not None else own, many=True)
+            return self.get_paginated_response(ser.data) if page is not None else Response(ser.data)
+        if not yes('lite') and (yes('full') or qs.count() <= self.LITE_ABOVE):
             return super().list(request, *args, **kwargs)
         qs = qs.prefetch_related(None).prefetch_related('custom_field_values', 'bank_details')
         page = self.paginate_queryset(qs)
@@ -3684,8 +3698,10 @@ class UpdateESSUserView(APIView):
 class ESSUserListView(APIView):
     def get(self, request, *args, **kwargs):
         ess_users = limit_by_branch(request, emp_master.objects.filter(is_ess=True), branch_path='emp_branch_id')  # v1.22.0 branch rights
-        serializer = EmpSerializer(ess_users, many=True)
-        return Response(serializer.data, status=status.HTTP_200_OK)
+        from zeo.paging import page_of, respond   # v1.106.17 ?page= / ?page_size= (1,500 employees took 50 s in one answer)
+        rows, h = page_of(request, ess_users.order_by('id'))
+        serializer = EmpSerializer(rows, many=True)
+        return respond(serializer.data, h, status.HTTP_200_OK)
 
 class NotificationSettingsViewSet(BranchAccessMixin,viewsets.ModelViewSet):
     queryset = NotificationSettings.objects.all()
@@ -4801,8 +4817,9 @@ class EscalationRuleViewSet(viewsets.ModelViewSet):
 
         if request_type_id:
             queryset = queryset.filter(request_type_id=request_type_id)
-        if branch_id:
-            queryset = queryset.filter(branch__id=branch_id)
+        if branch_id and str(branch_id).isdigit():
+            # v1.106.16 (security test): the rule has no branch of its own – "?branch=" answered 500 on every call; the branch is the workflow's
+            queryset = queryset.filter(workflow__branch__id=branch_id)
 
         return queryset.distinct()
 

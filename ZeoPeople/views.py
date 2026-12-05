@@ -22,6 +22,7 @@ from zeo.appkit.views import Base, guard
 
 from .app import HR, MANAGE, app, audience, emp_key, is_manager_of, me, points_of, summarise
 from .models import ChatMessage, Conversation, FormSubmission, FormTemplate, Recognition, Review360, Reviewer, SignRequest, Survey, SurveyResponse
+from Translations.i18n import msg as _msg   # v1.106.16 (QA 11) e-mails in English and Arabic
 
 log = logging.getLogger(__name__)
 
@@ -171,7 +172,8 @@ def send_otp(s):
     s.audit = (s.audit or []) + [{'at': now().isoformat(), 'what': 'code sent'}]
     s.save(update_fields=['otp', 'otp_sent_at', 'audit'])
     to = s.signer_email or (s.employee.emp_company_email or s.employee.emp_personal_email or (s.employee.users.email if s.employee.users_id else '') if s.employee_id else '')
-    sent = app.send_mail([to], f'Your code to sign {s.title}', f'Your one-time code is {s.otp}. It is valid for 30 minutes.\n\nIf you did not ask to sign a document, ignore this e-mail.')
+    sent = app.send_mail([to], _msg('Your code to sign {0}', s.title),   # v1.106.16 (QA 11) in English and Arabic
+                         _msg('Your one-time code is {0}. It is valid for 30 minutes.\n\nIf you did not ask to sign a document, ignore this e-mail.', s.otp))
     return to, sent
 
 

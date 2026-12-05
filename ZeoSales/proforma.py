@@ -209,7 +209,7 @@ def check(pf, user=None):
         pf.valid_until = pf.order.valid_until
     _fill(pf)
     if not pf.number:
-        pf.number = S.app().next_number('proforma', 'PI')
+        pf.number = S.app().next_number('proforma', 'PI', on=getattr(pf, 'date', None))
     return pf
 
 

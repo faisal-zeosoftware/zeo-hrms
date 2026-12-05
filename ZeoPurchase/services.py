@@ -361,7 +361,7 @@ def totals(o):
 # ------------------------------------------------------------------ requests and RFQs
 def request_to_rfq(req, suppliers=(), user=None):
     must(req.status == 'approved', 'Approve the request first.')
-    rfq = Rfq.objects.create(number=app().next_number('rfq', 'RFQ'), date=timezone.localdate(), request=req, lines=[{'product': x['product'], 'qty': x['qty']} for x in req.lines or []],
+    rfq = Rfq.objects.create(number=app().next_number('rfq', 'RFQ', on=timezone.localdate()), date=timezone.localdate(), request=req, lines=[{'product': x['product'], 'qty': x['qty']} for x in req.lines or []],
                              reply_by=timezone.localdate() + timedelta(days=7))
     if suppliers:
         rfq.suppliers.set(suppliers)
@@ -489,7 +489,7 @@ def submit(o, user=None):
         must(n >= st.rfq_min_quotes, f'Orders above {st.approve_amount:,.2f} need {st.rfq_min_quotes} supplier quotes (request for quotation) – {n} received.')
     over = _budget_check(o)   # v1.83.1.3 budget control of Accounting (warn: noted on the order; block: refused)
     if not o.number:
-        o.number = app().next_number('order', 'PO')
+        o.number = app().next_number('order', 'PO', on=o)
     if settings().approved_suppliers_only:   # v1.83.3.5 supplier onboarding
         must_supplier_ok(o.supplier)
     if o.kind == 'release':
@@ -1036,7 +1036,7 @@ def do_return(rt, user=None):
         ln.save(update_fields=['returned', 'billed_qty'])
     rt.status = 'done'
     if not rt.number:
-        rt.number = app().next_number('return', 'PRT')
+        rt.number = app().next_number('return', 'PRT', on=rt)
     rt.save()
     return rt
 
@@ -1049,7 +1049,7 @@ def from_reorder(user=None):
     from ZeoInventory import services as IS
     rows = [x for x in IS.suggestions() if x.get('source') != 'transfer' and x.get('order_qty')]
     must(rows, 'Nothing is below its reorder point.')
-    req = Request.objects.create(number=app().next_number('request', 'PR'), date=timezone.localdate(), requested_by=user, source='reorder', status='approved',
+    req = Request.objects.create(number=app().next_number('request', 'PR', on=timezone.localdate()), date=timezone.localdate(), requested_by=user, source='reorder', status='approved',
                                  lines=[{'product': x.get('item_id'), 'qty': str(x['order_qty']), 'note': f'Reorder ({x.get("warehouse", "")})'} for x in rows])
     return req
 
@@ -1264,7 +1264,7 @@ def block_expired(on=None):
 
 def expiring_documents(on, days=30):
     from .models import SupplierDocument
-    return SupplierDocument.objects.filter(expiry__isnull=False, expiry__lte=on + timedelta(days=days)).select_related('profile__partner').order_by('expiry')
+    return SupplierDocument.objects.filter(expiry__isnull=False, expiry__lte=on + timedelta(days=days)).select_related('profile__partner').order_by('expiry', 'pk')
 
 
 # ------------------------------------------------------------------ v1.83.3.5 supplier agreements
@@ -1272,7 +1272,7 @@ def approve_agreement(ag):
     must(ag.status == 'draft', 'Only a draft agreement is approved.')
     must(ag.prices.exists(), 'Add the agreed prices (Supplier prices with the agreement).')
     if not ag.number:
-        ag.number = app().next_number('agreement', 'SA')
+        ag.number = app().next_number('agreement', 'SA', on=ag)
     ag.status = 'active'
     ag.save(update_fields=['number', 'status'])
     return ag
@@ -1405,7 +1405,7 @@ def release(b, qtys, on=None, user=None, expected=None):
     check_release(o)
     o.approved_total = o.total   # the blanket was approved: its releases are too
     o.save(update_fields=['approved_total'])
-    o.number = app().next_number('order', 'PO')
+    o.number = app().next_number('order', 'PO', on=o)
     o.status = 'approved'
     o.save(update_fields=['number', 'status'])
     return o
@@ -1655,9 +1655,25 @@ def import_tax(o, ln):
         cc = country_code_of(o.supplier) if o.supplier_id else ''
     except Exception:   # noqa: BLE001
         cc = (getattr(o.supplier, 'country_code', '') or '').upper()
-    if not cc or cc == 'AE':
+    # v1.106.16 (QA 13 on 1.106.15) "outside the UAE" was "outside the company's country": an Indian company's purchase from an Indian
+    # supplier took IM (imported goods) – a code its books do not have, so since 1.106.14 every such line was refused
+    home = 'AE'
+    try:
+        from ZeoLedger import services as LS
+        home = (getattr(LS.settings(), 'tax_country', '') or 'AE').upper()
+    except Exception:   # noqa: BLE001
+        pass
+    if not cc or cc == home:
         return ''
-    return 'RC' if ln.is_service else 'IM'
+    code = 'RC' if ln.is_service else 'IM'
+    try:
+        from ZeoLedger.models import Tax
+        if not Tax.objects.filter(code=code, is_active=True).exists():
+            t = tax_of(code)
+            return t.code if t is not None else ''
+    except Exception:   # noqa: BLE001
+        pass
+    return code
 
 
 # ------------------------------------------------------------------ v1.83.3.6 import shipments and landed costs
@@ -1690,7 +1706,7 @@ def _landed(sh, kind, charges, on, user=None, estimate=None):
     from ZeoInventory.app import app as iapp
     rec = shipment_receipts(sh)
     must(rec, 'No posted goods receipts on the shipment yet.')
-    lc = LC.objects.create(number=iapp.next_number('landed', 'LC'), date=on, shipment=f'{sh.number} {sh.bl_awb} {sh.container}'.strip()[:120], receipts=rec, kind=kind,
+    lc = LC.objects.create(number=iapp.next_number('landed', 'LC', on=on), date=on, shipment=f'{sh.number} {sh.bl_awb} {sh.container}'.strip()[:120], receipts=rec, kind=kind,
                            estimate=estimate)
     for x in charges:
         LCh.objects.create(landed=lc, charge=x.get('charge') or 'other', amount=Decimal(str(x.get('amount') or 0)), basis=x.get('basis') or 'value',
@@ -1964,6 +1980,7 @@ def grni_tie(on):
 def record_bill_paid(b, amount=None, on=None, user=None):
     must(b.made_in == 'export', 'Record the payment in the accounting the bill is in.' if b.made_in == 'connected' else 'Record the payment in ZEO Accounting.')
     must(b.kind == 'bill', 'Only a bill is paid.')
+    must(b.status not in ('hold', 'disputed'), f'The bill is on hold – release it first ({b.hold_reason}).' if b.hold_reason else 'The bill is on hold – release it first.')   # v1.106.17 (K10)
     left = b.total - b.paid
     must(left > 0, 'This bill is paid already.')
     amt = Decimal(str(amount)) if amount not in (None, '') else left

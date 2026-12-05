@@ -37,7 +37,9 @@ def uom_id(text):
     if not t:
         return None
     U = UOM()
-    u = U.objects.filter(code__iexact=t).first() or U.objects.filter(name__iexact=t).first()
+    # v1.106.16 (QA 2/16) a unit longer than a code (10 characters): matched by its first 10 characters too – a second one made
+    # "duplicate key" and the item was not synced to the item master
+    u = U.objects.filter(code__iexact=t).first() or U.objects.filter(name__iexact=t).first() or U.objects.filter(code__iexact=t[:10]).first()
     if u is None:
         u = U.objects.create(code=t[:10], name=t[:60])
     return u.pk
@@ -159,6 +161,11 @@ def _ext_saved(ext, o, created):
                 if not _empty(v):
                     setattr(it, _att(I, f[1]), v)
             it.name = (it.name or str(o))[:150]
+        elif not _in_use(it):   # v1.106.16 (QA 2/16) an item no record uses any more (its charge type was deleted): the new record's values
+            for f in ext.fields:   # – a charge type made again with the same code got the deleted one's name instead of the name typed
+                v = _to_item(o, f)
+                if not _empty(v):
+                    setattr(it, _att(I, f[1]), _fit(I, f[1], v))
         else:   # an existing item: it keeps its values; empty ones are filled
             for f in ext.fields:
                 v = _to_item(o, f)
@@ -193,6 +200,18 @@ def _ext_saved(ext, o, created):
         ext.model.objects.filter(pk=o.pk).update(**{ext.fk: it})
         push(it)
     refresh_used_in(it)
+
+
+def _in_use(it):
+    """Does any record point at the item (an app record, a sales or purchase line, a stock move …)? Checked live: used_in may still
+    name a record that was deleted."""
+    for rel in it._meta.related_objects:
+        try:   # from the other side (a many-to-many without a reverse name has no accessor on the item)
+            if rel.related_model._default_manager.filter(**{rel.field.name: it.pk}).exists():
+                return True
+        except Exception:   # noqa: BLE001 – when in doubt, the item is in use (it keeps its values)
+            return True
+    return False
 
 
 def match(ext, o):

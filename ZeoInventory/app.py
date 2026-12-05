@@ -6,7 +6,10 @@ from decimal import Decimal
 
 from django.db.models import Max, Q, Sum
 
+from collections import defaultdict
+
 from zeo.appkit.engine import Act, App, AppError, Reg, d, in_branches, line_map, today
+from zeo.appkit.engine import ids_link   # v1.106.16 (QA 12) cards open exactly what they count
 
 from . import services as S
 from .models import (KitComponent, Requisition, RequisitionLine, LotRecord, Attribute, AttributeValue, CategoryAttribute, ConsignmentPrice, ConsignmentSettlement, ItemAttribute, TemplateAxis, Variant, VariantTemplate, CountPlan, ItemLink, LINK_KINDS, PackingRule, Tag, ReorderRule, ACCOUNT_ROLES, CATEGORY_ROLES, PROD_ROLES, SET_ROLES, CategoryAccounts, METHODS, ROLES, AccountSet, Bin, ClosingJV, InvEvent, InvFile, InvSequence, InvSettings, ItemSetting, ItemUnit, LandedCharge, UnitSetting,
@@ -256,7 +259,7 @@ def doc_saver(o, request, creating, old):
         raise AppError('The kind cannot change once lines are added.', 'kind')
     if creating and not o.number:
         op = o.operation if o.operation_id else None
-        o.number = app.next_number(f'op_{op.pk}', op.code) if op is not None and op.code else app.next_number(f'doc_{o.kind}', PREFIX.get(o.kind, 'STK'))
+        o.number = app.next_number(f'op_{op.pk}', op.code, on=o) if op is not None and op.code else app.next_number(f'doc_{o.kind}', PREFIX.get(o.kind, 'STK'), on=o)
     if creating and request is not None and getattr(request.user, 'is_authenticated', False):
         o.created_by = request.user
     o.save()
@@ -632,7 +635,7 @@ def line_check(o, request, old):
 # ------------------------------------------------------------------ landed cost
 def lc_saver(o, request, creating, old):
     if creating and not o.number:
-        o.number = app.next_number('landed', 'LC')
+        o.number = app.next_number('landed', 'LC', on=o)
     o.save()
     return o
 
@@ -870,7 +873,7 @@ def jv_extra(o, request):
 
 def pc_saver(o, request, creating, old):
     if creating and not o.number:
-        o.number = app.next_number('close', 'SPC')
+        o.number = app.next_number('close', 'SPC', on=o)
     o.save()
     return o
 
@@ -931,7 +934,7 @@ def pc_extra(o, request):
 # ------------------------------------------------------------------ reservations
 def res_saver(o, request, creating, old):
     if creating and not o.number:
-        o.number = app.next_number('reservation', 'RSV')
+        o.number = app.next_number('reservation', 'RSV', on=o)
     if o.status == 'active':
         free = S.available(o.product, o.warehouse) + (old.qty if old is not None and old.status == 'active' else 0)
         if o.qty > free:
@@ -1131,7 +1134,7 @@ def ic_extra(o, request):
 
 def arc_saver(o, request, creating, old):
     if creating and not o.number:
-        o.number = app.next_number('archive', 'ARC')
+        o.number = app.next_number('archive', 'ARC', on=o)
     o.created_by = o.created_by or request.user
     o.save()
     return o
@@ -1299,7 +1302,7 @@ def link_check(o, request, old):
 
 def plan_saver(o, request, creating, old):
     if creating and not o.number:
-        o.number = app.next_number('countplan', 'CP')
+        o.number = app.next_number('countplan', 'CP', on=o)
     o.save()
     return o
 
@@ -1453,7 +1456,7 @@ R(Reg('variant', Variant, 'Variant', 'Variants', 'Setup', cols=('template', 'pro
 # ------------------------------------------------------------------ v1.75.0 consignment
 def stl_saver(o, request, creating, old):
     if creating and not o.number:
-        o.number = app.next_number('consignment', 'CST')
+        o.number = app.next_number('consignment', 'CST', on=o)
     if o.status == 'draft':
         rows = S.consign_used(o.partner, o.date_to)
         o.lines, o.total = rows, S.q2(sum((Decimal(str(r['amount'])) for r in rows), Decimal(0)))
@@ -1584,7 +1587,7 @@ def kit_check(o, request, old):
 
 def req_saver(o, request, creating, old):
     if creating and not o.number:
-        o.number = app.next_number('requisition', 'MR')
+        o.number = app.next_number('requisition', 'MR', on=o)
         o.requested_by = request.user if getattr(request.user, 'is_authenticated', False) else None
     o.save()
     return o
@@ -1616,7 +1619,7 @@ def a_req_issue(o, request, f):
     d_ = StockDoc.objects.create(kind='consumption', date=f.dt('date') or today(), warehouse=o.warehouse, operation=op, charge_to=o.charge_to,
                                  reference=f'Requisition {o.number}'[:80], branch_id=o.warehouse.branch_id, reason=op.reason if op is not None else None,
                                  created_by=request.user if getattr(request.user, 'is_authenticated', False) else None)
-    d_.number = app.next_number(f'op_{op.pk}', op.code) if op is not None and op.code else app.next_number('doc_consumption', PREFIX['consumption'])
+    d_.number = app.next_number(f'op_{op.pk}', op.code, on=d_.date) if op is not None and op.code else app.next_number('doc_consumption', PREFIX['consumption'], on=d_.date)
     d_.save(update_fields=['number'])
     for ln in o.lines.select_related('product', 'product__uom'):
         StockDocLine.objects.create(doc=d_, product=ln.product, uom=ln.product.uom, qty=ln.qty, note=ln.note)
@@ -1657,7 +1660,7 @@ def h_post_doc(*, kind, warehouse_id, lines, date=None, partner_id=None, referen
     doc = StockDoc.objects.create(kind=kind, date=date or today(), document_date=date or today(), warehouse_id=warehouse_id, to_warehouse_id=to_warehouse_id,
                                   ship_to=ship_to or '', project_id=project_id or None,   # v1.93.0 (#165)
                                   partner_id=partner_id, reference=reference[:80], origin_app=origin_app[:20], origin_ref=origin_ref[:60], return_of_id=return_of_id,
-                                  number=app.next_number(f'doc_{kind}', PREFIX.get(kind, 'STK')), created_by=user)
+                                  number=app.next_number(f'doc_{kind}', PREFIX.get(kind, 'STK'), on=(date or today())), created_by=user)   # v1.106.16 (K2) numbered by the document date
     doc.branch_id = doc.warehouse.branch_id
     # v1.101.2 the unit costs in the currency of the other app's document (a purchase order in EUR): kept in the company currency at
     # the rate of the day (before: a EUR price was taken as dirhams – a receipt of EUR 50 was valued AED 50)
@@ -1686,14 +1689,14 @@ def h_post_doc(*, kind, warehouse_id, lines, date=None, partner_id=None, referen
 def h_on_hand(*, product_id, warehouse_id=None):
     from ZeoMasters.models import Product
     p = Product.objects.get(pk=product_id)
-    wh = Warehouse.objects.get(pk=warehouse_id) if warehouse_id else None
+    wh = Warehouse.objects.filter(pk=warehouse_id).first() if warehouse_id else None   # v1.106.16 (QA 12) a warehouse outside the branch the report is run for: the item's own figure, not a server error
     return {'on_hand': float(S.on_hand(p, wh)), 'available': float(S.available(p, wh)) if wh else float(S.on_hand(p))}
 
 
 def h_unit_cost(*, product_id, warehouse_id=None):
     from ZeoMasters.models import Product
     p = Product.objects.get(pk=product_id)
-    wh = Warehouse.objects.get(pk=warehouse_id) if warehouse_id else None
+    wh = Warehouse.objects.filter(pk=warehouse_id).first() if warehouse_id else None   # v1.106.16 (QA 12) a warehouse outside the branch the report is run for: the item's own figure, not a server error
     v = S.valuation(group='item', warehouse=wh, product=p)
     return float(v[0]['unit_cost']) if v else float(p.cost_price or 0)
 
@@ -1704,7 +1707,20 @@ app.hooks.update({'post_doc': h_post_doc, 'on_hand': h_on_hand, 'unit_cost': h_u
 # ------------------------------------------------------------------ dashboard, my work, daily
 def dashboard(request):
     st = S.settings()
-    vals = S.valuation(group='item')
+    # v1.106.16 (QA 12) a branch picked on the dashboard (or the top bar's branches): the stock of that branch's warehouses – every
+    # branch showed the whole company's stock (3 branches × 13,525 = 40,575 against a company of 13,525)
+    from zeo.appkit.engine import branch_ids
+    my_wh = set(in_branches(Warehouse.objects.all(), request).values_list('pk', flat=True))
+    limited = bool(getattr(request, '_zeo_dash_branch', None)) or branch_ids(request) is not None
+    if limited:
+        per = defaultdict(lambda: [0.0, 0.0, ''])
+        for r in S.valuation(group='item_warehouse'):
+            if r.get('warehouse_id') in my_wh:
+                p = per[r['item_id']]
+                p[0] += r['qty']; p[1] += r['value']; p[2] = r.get('item', '')
+        vals = [{'item_id': k, 'item': v[2], 'qty': v[0], 'value': round(v[1], 2)} for k, v in per.items() if v[0] or v[1]]
+    else:
+        vals = S.valuation(group='item')
     total = sum(r['value'] for r in vals)
     neg = [r for r in vals if r['qty'] < 0]
     low = []
@@ -1716,18 +1732,21 @@ def dashboard(request):
     drafts = docs.filter(status='draft')
     rec = S.reconciliation()
     diff = sum(abs(r['difference']) for r in rec['rows'])
-    by_wh = S.valuation(group='warehouse')
+    by_wh = [r for r in S.valuation(group='warehouse') if not limited or r.get('warehouse_id') in my_wh]
     return {'cards': [{'label': f'Stock value ({st.currency})', 'value': f'{total:,.2f}'},
                       {'label': 'Items in stock', 'value': len([r for r in vals if r['qty'] > 0])},
-                      {'label': 'Below the reorder point', 'value': len(low), 'tone': 'bad' if low else 'ok', 'link': 'r/item'},
+                      {'label': 'Below the reorder point', 'value': len(low), 'tone': 'bad' if low else 'ok',
+                       'link': 'r/item?ids=' + ','.join(str(x['id']) for x in low) if low else 'r/item'},   # v1.106.16 (QA 12) the items counted
                       {'label': 'Drafts to post', 'value': drafts.count(), 'link': 'r/doc?status=draft'},
                       {'label': 'Negative stock', 'value': len(neg), 'tone': 'bad' if neg else 'ok'},
-                      {'label': 'Lots expiring in 30 days', 'value': len(S.expiring(30)), 'tone': 'bad' if S.expiring(30) else 'ok', 'link': 'r/lot'},
-                      {'label': 'To reorder', 'value': len(S.suggestions()), 'link': 'r/reorder'},
+                      {'label': 'Lots expiring in 30 days', 'value': len(S.expiring(30)), 'tone': 'bad' if S.expiring(30) else 'ok', 'link': ids_link('lot', S.expiring(30))},
+                      {'label': 'To reorder', 'value': len(S.suggestions()), 'link': ids_link('reorder', [x['rule'] for x in S.suggestions()])},
                       {'label': f'Accrued landed cost ({st.currency})', 'value': f'{float(LandedCost.objects.filter(kind="estimate", status="posted").aggregate(s=Sum("total"))["s"] or 0):,.2f}',
                        'link': 'r/landed?kind=estimate&status=posted', 'hint': 'Estimates not settled by the bills yet'},
-                      {'label': 'Stock ↔ GL difference', 'value': f'{diff:,.2f}', 'tone': 'bad' if diff and st.accounting_mode == 'perpetual' else 'ok',
-                       'hint': 'Perpetual' if st.accounting_mode == 'perpetual' else 'Periodic: until the closing stock JV'}],
+                      # v1.106.16 (QA 12) the stock ↔ GL check is of the inventory accounts of the whole company – with a branch picked
+                      # it compared the company's stock with that branch's GL (27,050 "difference" in the branches of a company at 0)
+                      *([] if limited else [{'label': 'Stock ↔ GL difference', 'value': f'{diff:,.2f}', 'tone': 'bad' if diff and st.accounting_mode == 'perpetual' else 'ok',
+                                             'hint': 'Perpetual' if st.accounting_mode == 'perpetual' else 'Periodic: until the closing stock JV'}])],
             'bars': [{'title': 'Stock value by warehouse', 'items': [{'label': r.get('warehouse', ''), 'value': round(r['value'], 2)} for r in by_wh]}],
             'lists': [{'title': 'Operations', 'kind': 'operation', 'rows': ops_board(request)},
                       {'title': 'Below the reorder point', 'kind': 'item', 'rows': low[:10]},

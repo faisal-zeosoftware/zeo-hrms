@@ -174,7 +174,9 @@ def partner_check(o, request, old):
         if not o.name.strip():
             o.name = ' '.join(x for x in (o.first_name, o.middle_name, o.last_name) if x).strip()
         if not (o.first_name or o.last_name) and o.name:
-            o.first_name, o.middle_name, o.last_name = (x[:80] for x in PT.split_name(o.name))
+            f_, m_, l_ = (x[:80] for x in PT.split_name(o.name))
+            o.first_name, o.last_name = f_, l_
+            o.middle_name = o.middle_name or m_   # v1.106.16 (QA 2/16) a middle name typed on the form is kept (the split of the name replaced it)
     else:
         o.first_name = o.middle_name = o.last_name = ''
         o.gender, o.date_of_birth = '', None

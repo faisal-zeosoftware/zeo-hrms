@@ -20,6 +20,7 @@ POST   api/summary/                      the monthly summary e-mail now (adminis
 import logging
 import os
 import re
+import time
 
 from django.db.models import Count, Q, Sum
 from django.utils import timezone
@@ -165,6 +166,7 @@ class AskView(Base):
         if len(ups) != len(ids):
             return Response({'uploads': tr('Not found.')}, status=404)
         lang = 'ar' if has_arabic(q) else self.lang
+        t0, started = time.monotonic(), timezone.now()   # v1.106.17 answer time per question
         if conv is None:
             conv = Conversation.objects.create(user=request.user, title=q[:200], suite=str(request.data.get('suite') or '')[:20])
         for u in ups:
@@ -181,11 +183,16 @@ class AskView(Base):
         except Exception:
             log.exception('Ask ZEO failed')
             a = {'text': tr('Something went wrong while answering. The question is saved – try again or ask it another way.', lang=lang), 'source': 'check', 'intent': 'error'}
-        data = {k: a[k] for k in ('cards', 'links', 'follow', 'figures', 'badges', 'ai_usage', 'cached') if a.get(k)}
+        data = {k: a[k] for k in ('cards', 'links', 'follow', 'figures', 'badges', 'ai_usage', 'cached', 'ai_note') if a.get(k)}
+        ms = int((time.monotonic() - t0) * 1000)
+        data['ms'] = ms
         m = Message.objects.create(conversation=conv, role='assistant', text=a.get('text') or '', intent=a.get('intent') or '', source=a.get('source') or '',
                                    mode=a.get('mode') or 'builtin', language=lang, data=data)
-        if not a.get('usage_logged'):
-            AskUsage.objects.create(user=request.user, feature=a.get('intent') or 'ask', mode=a.get('mode') or 'builtin')
+        row = AskUsage.objects.filter(user=request.user, at__gte=started, message_id__isnull=True).order_by('-id').first() if a.get('usage_logged') else None
+        if row is not None:
+            AskUsage.objects.filter(pk=row.pk).update(message_id=m.pk, duration_ms=ms)
+        else:
+            AskUsage.objects.create(user=request.user, feature=a.get('intent') or 'ask', mode=a.get('mode') or 'builtin', message_id=m.pk, duration_ms=ms)
         conv.save(update_fields=['updated_at'])
         return Response({'conversation': _conv_json(conv), 'message': _msg_json(m)})
 
@@ -355,8 +362,12 @@ class HistoryView(Base):
         rows = []
         for m in qs.order_by('-created_at')[:300]:
             ans = Message.objects.filter(conversation_id=m.conversation_id, role='assistant', created_at__gte=m.created_at).order_by('created_at').first()
+            use = AskUsage.objects.filter(message_id=ans.pk).first() if ans else None   # v1.106.17 time and cost per question
             rows.append({'at': m.created_at.isoformat(), 'user': m.conversation.user.username, 'question': m.text, 'intent': ans.intent if ans else '',
-                         'source': ans.source if ans else '', 'mode': ans.mode if ans else '', 'conversation': m.conversation_id})
+                         'source': ans.source if ans else '', 'mode': ans.mode if ans else '', 'conversation': m.conversation_id,
+                         'ms': use.duration_ms if use else ((ans.data or {}).get('ms') if ans else None),
+                         'ai_calls': use.calls if use else 0, 'tokens_in': use.tokens_in if use else 0, 'tokens_out': use.tokens_out if use else 0,
+                         'cost_usd': str(use.cost_usd) if use else '0', 'note': (ans.data or {}).get('ai_note', '') if ans else ''})
         ch = Change.objects.exclude(state='preview').select_related('user', 'undone_by')
         if not self.c.admin:
             ch = ch.filter(user=request.user)
@@ -374,11 +385,18 @@ class UsageView(Base):
         qs = AskUsage.objects.filter(at__gte=start)
         agg = qs.aggregate(calls=Sum('calls'), tin=Sum('tokens_in'), tout=Sum('tokens_out'), cost=Sum('cost_usd'))
         by = list(qs.values('feature', 'mode').annotate(n=Count('id'), calls=Sum('calls'), cost=Sum('cost_usd')).order_by('-n'))
-        users = list(qs.values('user__username').annotate(n=Count('id')).order_by('-n')[:20])
+        users = list(qs.values('user__username').annotate(n=Count('id'), cost=Sum('cost_usd')).order_by('-n')[:20])
+        from django.db.models import Avg, Max
+        tm = qs.filter(duration_ms__gt=0).aggregate(avg=Avg('duration_ms'), mx=Max('duration_ms'))
+        tm_ai = qs.filter(duration_ms__gt=0, mode='ai').aggregate(avg=Avg('duration_ms'))['avg']
+        tm_b = qs.filter(duration_ms__gt=0).exclude(mode='ai').aggregate(avg=Avg('duration_ms'))['avg']
+        ai_n = qs.filter(mode='ai').count()
         return Response({'since': start.date().isoformat(), 'questions': qs.count(), 'ai_questions': qs.filter(mode='ai').count(),
                          'ai_calls': agg['calls'] or 0, 'tokens_in': agg['tin'] or 0, 'tokens_out': agg['tout'] or 0,
                          'cost_usd': str(round(agg['cost'] or 0, 4)), 'budget_usd': str(self.s.monthly_budget_usd),
-                         'by_feature': [{**x, 'cost': str(x['cost'] or 0)} for x in by], 'by_user': users})
+                         'by_feature': [{**x, 'cost': str(x['cost'] or 0)} for x in by], 'by_user': [{**x, 'cost': str(x['cost'] or 0)} for x in users],
+                         'avg_ms': int(tm['avg'] or 0), 'max_ms': int(tm['mx'] or 0), 'avg_ms_ai': int(tm_ai or 0), 'avg_ms_builtin': int(tm_b or 0),
+                         'cost_per_ai_question_usd': str(round((agg['cost'] or 0) / ai_n, 5)) if ai_n else '0'})
 
 
 SETTINGS_FIELDS = {'enabled': bool, 'may_change_setup': bool, 'employees_may_ask': bool, 'hide_salary': bool, 'mask_names': bool,

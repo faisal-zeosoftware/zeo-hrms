@@ -20,11 +20,12 @@ def labels(src, lang):
 
 
 def kv(rows, cols=2, cls='kv'):
-    """rows: [('Label|تسمية', 'employee.name'), …] → a key / value table with `cols` pairs per line (empty values kept)."""
+    """rows: [('Label|تسمية', 'employee.name'), …] → a key / value table with `cols` pairs per line.
+    v1.106.16 (QA 8/16): an empty value prints "–" (was an empty box: "Labour card no." with nothing beside it); 0 stays 0."""
     out, line = [], []
     for lab, var in rows:
         en, ar = (lab.split('|') + [''])[:2]
-        val = var if var.startswith('{') else '{{ ' + var + ' }}'
+        val = var if var.startswith('{') else '{% if ' + var + ' is None or ' + var + ' == "" %}–{% else %}{{ ' + var + ' }}{% endif %}'
         line.append(f'<th>[[{en}|{ar}]]</th><td>{val}</td>')
         if len(line) == cols:
             out.append('<tr>' + ''.join(line) + '</tr>')

@@ -279,6 +279,12 @@ def pdf_bytes(reg, obj, template='', lang='', request=None):
     if template in ('design', 'builtin'):
         template = ''
     t = template_for(obj, template)
+    try:   # v1.106.16 (QA 11) the language chosen when printing, else the customer's / supplier's print language
+        from ZeoMasters.docout import print_options
+        lang = print_options(obj, '', lang)[1]
+    except Exception:   # noqa: BLE001
+        pass
+    PP.PRINT_LANG.set(lang or '')
     if t in LEGACY:   # the previous layouts stay for the documents that had them
         from .docrows import build_pdf
         return build_pdf(reg, obj, request, print_layout=t, print_lang=lang)
@@ -290,7 +296,7 @@ def pdf_bytes(reg, obj, template='', lang='', request=None):
         if not getattr(s, 'print_words', True):
             d['side'] = [x for x in d.get('side', []) if x[0] != 'Amount in words']
     colour = (getattr(s, 'print_colour', '') or '').strip() if s is not None else ''
-    return PP.render(d, t, accent=colour if len(colour) == 7 and colour.startswith('#') else None)
+    return PP.render(d, t, accent=colour if len(colour) == 7 and colour.startswith('#') else None, lang=lang or '')
 
 
 def response(reg, obj, template='', lang='', request=None):

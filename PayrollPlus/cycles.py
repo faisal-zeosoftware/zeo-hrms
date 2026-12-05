@@ -328,7 +328,7 @@ def calculate(employee_ids, effective_from, component_ids=None, user=None, save=
         _rows = {x.component_id: x for x in ESS.objects.filter(employee=emp, is_active=True, component__in=comps)}
         _H = M('PayrollManagement', 'SalaryRevisionHistory')
         _chg = {h.component_id: h for h in _H.objects.filter(employee=emp, component__in=comps)}
-        _chg = {cid: _sd._changes(r, _chg.get(cid)) for cid, r in _rows.items()}
+        _chg = {cid: (_sd._changes(r, _chg[cid]) if cid in _chg else []) for cid, r in _rows.items()}   # v1.106.17: none = no query
         done = set(ArrearLine.objects.filter(employee_id=emp.pk, status__in=('pending', 'included')).values_list('source_payslip_id', 'component_id'))
         lines = []
         for p in P.objects.filter(employee=emp).exclude(payroll_run_id__in=off_runs).select_related('payroll_run').order_by('payroll_run__year', 'payroll_run__month', 'pk'):

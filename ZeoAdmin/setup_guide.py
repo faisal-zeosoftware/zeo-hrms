@@ -1211,6 +1211,9 @@ def _approver(lv):
 def _chain(wf, levels):
     """The approvers of one chain in words: [level 1, level 2, …]."""
     kind = getattr(wf, 'approval_type', None) if wf is not None else 'multi_approval'
+    # v1.106.16 (QA 15): the standard request types carry a placeholder level ("Auto Level", nobody) – the step showed "Auto level" for a
+    # chain set to the reporting manager
+    levels = [x for x in levels if getattr(x, 'approver', None) is not None or str(getattr(x, 'role', '') or '').strip().lower() != 'auto level']
     if kind == 'no_approval':
         return [tr('No approval')]
     if kind == 'reporting_manager' and not levels:
@@ -1437,7 +1440,7 @@ def s_employees():
         if n and payroll_on() and is_ae():
             import re as _re
             paid_by_bank = E.filter(bank_details__is_active=True).distinct()
-            no_pid = sum(1 for x in paid_by_bank.values_list('person_id', flat=True) if not _re.fullmatch(r'\d{14}', str(x or '').strip()))
+            no_pid = sum(1 for _pk, x in paid_by_bank.values_list('pk', 'person_id') if not _re.fullmatch(r'\d{14}', str(x or '').strip()))   # v1.106.16 (K1) per employee: .distinct() on the ID alone counted all the empty IDs as one
     except Exception:
         log.exception('setup guide: person id')
     s = pp_settings()

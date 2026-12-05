@@ -772,6 +772,14 @@ class CustomModuleView(APIView):
             return Response({'detail': 'Not found.'}, status=404)
         if m.records.exists():
             return Response({'detail': 'The module has records – switch it off (Active) instead of deleting it.'}, status=409)
+        from django.apps import apps as _apps
+        if _apps.is_installed('ZeoDeveloper'):   # v1.106.17 its scripts, buttons, reports, layouts and calculations go with it
+            from ZeoDeveloper.packages import uninstall, PackageError
+            try:
+                uninstall([m.key], request.user, 'UNINSTALL', False)
+            except PackageError as e:
+                return Response({'detail': e.message}, status=e.status)
+            return Response({'deleted': True})
         m.delete()
         return Response({'deleted': True})
 

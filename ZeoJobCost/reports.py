@@ -51,7 +51,7 @@ def jc_reports(a, page):
             sp = S.spent(j)
             cats = {c.pk: c for c in CostCategory.objects.all()}
             pk = {p.pk: p for p in j.packages.all()}
-            for k in sorted(set(rb) | set(sp), key=lambda x: (str(pk.get(x[0], '')), str(cats.get(x[1], '')))):
+            for k in sorted(set(rb) | set(sp), key=lambda x: (str(pk.get(x[0], '')), str(cats.get(x[1], '')), str(x))):   # v1.106.17 a fixed order also for equal names
                 a_, c_ = sp.get(k, (Decimal(0), Decimal(0)))
                 rv = rb.get(k, Decimal(0))
                 rows.append({'job': j.number, 'package': str(pk.get(k[0], '') or ''), 'category': str(cats.get(k[1], '') or ''), 'original': f(orig.get(k)),

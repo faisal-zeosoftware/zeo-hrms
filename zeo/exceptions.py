@@ -11,6 +11,39 @@ def _re_view_method(msg):
     return bool(re.match(r"^\w+\.(get|post|put|patch|delete)\(\) got an unexpected keyword argument", msg))
 
 
+def _tr0(x):
+    try:
+        from Translations.i18n import tr
+        return tr(x)
+    except Exception:   # noqa: BLE001
+        return x
+
+
+def _body_is_object(req):
+    """v1.106.17 the request's JSON body is an object (or there is no JSON body)"""
+    ct = (req.META.get('CONTENT_TYPE') or '').lower()
+    if 'json' not in ct:
+        return True
+    from rest_framework.request import Empty
+    data = getattr(req, '_full_data', Empty)
+    if data is not Empty:   # DRF read it already
+        return isinstance(data, dict) or not data
+    raw = getattr(getattr(req, '_request', req), '_body', None)   # the view read the body itself
+    if raw is None:
+        return True
+    try:
+        import json
+        return not raw.strip() or isinstance(json.loads(raw), dict)
+    except Exception:   # noqa: BLE001 – broken JSON
+        return False
+def _is_rule_error(exc):
+    """v1.106.16 a business rule of a ZEO app (LedgerError, GarageError …): refused with its message, never a server error"""
+    cls = type(exc)
+    mod = getattr(cls, '__module__', '') or ''
+    return (cls.__name__.endswith('Error') and mod.split('.')[0].startswith('Zeo') and isinstance(getattr(exc, 'message', None), str)
+            and bool(exc.message))
+
+
 def custom_exception_handler(exc, context):
     """
     Converts Django ValidationError to DRF ValidationError (JSON instead of HTML).
@@ -24,6 +57,24 @@ def custom_exception_handler(exc, context):
         req = (context or {}).get('request')
         return Response(answer(exc.info, getattr(req, 'user', None)), status=status.HTTP_409_CONFLICT)
 
+    # v1.106.17 (QA 7/16 – every write endpoint sent a JSON list, a number or broken JSON): some 330 endpoints answered 500 "Server
+    # error" ("'list' object has no attribute 'get'", "cannot convert dictionary update sequence …"). When the body is not a JSON
+    # object and the view stumbled on it: 400 that says what to send. An endpoint that takes a list still gets its list.
+    if isinstance(exc, (AttributeError, TypeError, KeyError, ValueError)) and not isinstance(exc, DjangoValidationError):
+        req = (context or {}).get('request')
+        if req is not None and req.method in ('POST', 'PUT', 'PATCH') and not _body_is_object(req):
+            from rest_framework.views import set_rollback
+            set_rollback()
+            return Response({'detail': _tr0('Send the data as a JSON object: {"field": value, …}.'), 'code': 'not_an_object'},
+                            status=status.HTTP_400_BAD_REQUEST)
+    if isinstance(exc, TypeError) and 'missing 1 required positional argument' in str(exc) and _re_view_method(str(exc).replace('missing', 'got an unexpected keyword argument')):
+        # v1.106.17: PATCH / PUT on a list address whose method needs a record id (HSE areas) – 405, not 500
+        return Response({'detail': 'This address does not answer this kind of request.', 'code': 'method_not_allowed'},
+                        status=status.HTTP_405_METHOD_NOT_ALLOWED)
+    if isinstance(exc, TypeError) and "int() argument must be a string, a bytes-like object or a real number, not 'NoneType'" in str(exc):
+        from rest_framework.views import set_rollback   # v1.106.17 the record id missing in the address (…/clearance/ without the employee)
+        set_rollback()
+        return Response({'detail': _tr0('Give the record in the address – its id is missing.'), 'code': 'id_missing'}, status=status.HTTP_400_BAD_REQUEST)
     # v1.106.13 (security test): a filter of the address with a value of the wrong type (?employee=abc, ?branch=') answered
     # 500 "Server error" on some 80 lists – a 400 that says so (the ORM never put the value into SQL: no injection, a crash)
     if isinstance(exc, TypeError) and 'got an unexpected keyword argument' in str(exc) and _re_view_method(str(exc)):
@@ -33,7 +84,7 @@ def custom_exception_handler(exc, context):
     if isinstance(exc, (ValueError, TypeError)) and not isinstance(exc, DjangoValidationError):
         import re as _re
         _m = str(exc)
-        if _re.search(r"invalid literal for int\(\)|could not convert string to float|expected a number but got|is not a valid UUID|"
+        if _re.search(r"invalid literal for int\(\)|(int|float)\(\) argument must be|could not convert string to float|expected a number but got|is not a valid UUID|"
                       r"invalid isoformat|does not match format|Invalid isoformat|must be a real number|Field '\w+' expected", _m):
             from rest_framework.views import set_rollback
             set_rollback()
@@ -101,8 +152,36 @@ def custom_exception_handler(exc, context):
         return Response({'detail': tr('A date does not exist (for example 31/02 or month 13) – choose another date.'), 'code': 'invalid_date'},
                         status=status.HTTP_400_BAD_REQUEST)
 
+    # v1.106.16 (QA 1/16 on 1.106.15): a business rule of one app raised inside another app's action – Accounting's LedgerError
+    # ("BNK Bank is reconciled up to 28/11/2026 – date the entry after it …") from a Garage advance, a Sales or Purchase posting – was not
+    # one of the errors the screen turns into its message, so it answered 500 "Server error". Any such rule error of a ZEO app (a class
+    # named …Error with a message, from a Zeo… module) is now a 400 with its own words and field
+    if _is_rule_error(exc):
+        from rest_framework.views import set_rollback
+        set_rollback()
+        field = getattr(exc, 'field', None)
+        data = {'detail': str(exc.message)}
+        if field:
+            data[field] = [str(exc.message)]
+        return Response(data, status=status.HTTP_400_BAD_REQUEST)
+
     # Call default DRF exception handler
     response = exception_handler(exc, context)
+
+    # v1.106.16 (QA 2/16) an ended session showed the sign-in library's words on the form ("Given token not valid for any token type");
+    # the code stays (the screens renew the session with it), the words are plain and say that nothing typed is lost
+    try:
+        if response is not None and response.status_code == 401 and isinstance(response.data, dict) and \
+                str(response.data.get('code', '')) == 'token_not_valid':
+            try:
+                from Translations.i18n import tr as _t2
+            except Exception:   # noqa: BLE001
+                def _t2(x, *a):
+                    return x
+            response.data = {'detail': _t2('Your session has ended. Sign in again in a new tab, then come back here and save – '
+                                           'what you typed is still on this screen.'), 'code': 'token_not_valid'}
+    except Exception:   # noqa: BLE001
+        pass
 
     # If DRF couldn't handle it
     if response is None:

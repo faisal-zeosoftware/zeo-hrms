@@ -16,6 +16,7 @@
     Adept    /cloud/api/console/…                          customers, plans, app licences, invoices, actions, history
 """
 from zeo.tz import today as _zt_today   # v1.73.16 the user's / company's day, not the server's UTC day
+import json
 import logging
 import re
 from datetime import date, timedelta
@@ -56,12 +57,32 @@ def _num(v):
     return float(v) if v is not None else None
 
 
+LIMIT_LABELS = {'max_employees': 'Employees', 'max_users': 'Users', 'storage_gb': 'Storage (GB)', 'grace_days': 'Grace days',
+                'extra_companies': 'Extra companies'}
+
+
+def _whole(d, key, default=None, label='', low=0):
+    """v1.106.13 (QA 11) a whole number of the console's form, or a 400 message (a word gave a server error)"""
+    v = d.get(key)
+    if v in (None, ''):
+        return default
+    try:
+        n = int(str(v).strip())
+    except (TypeError, ValueError):
+        n = None
+    if n is None or n < low:
+        from rest_framework.exceptions import ValidationError
+        raise ValidationError({'detail': tr('{0}: enter a whole number of {1} or more.', tr(label or key), low), key: tr('Enter a whole number.')})
+    return n
+
+
 def plan_json(p):
     return {'id': p.id, 'code': p.code, 'name': p.name, 'included_companies': p.included_companies, 'max_companies': p.max_companies,
             'extra_companies': p.extra_companies, 'max_employees': p.max_employees, 'max_users': p.max_users, 'storage_gb': p.storage_gb,
             'group_features': p.group_features, 'hosting': p.hosting, 'hosting_label': p.get_hosting_display(),
             'price_year': _num(p.price_year), 'extra_company_price': _num(p.extra_company_price), 'app_price': _num(p.app_price), 'active': p.active,
-            'database_price': _num(p.database_price)}
+            'database_price': _num(p.database_price),
+            'support_included': p.support_included, 'support_sla': p.support_sla}   # v1.106.17
 
 
 # v1.67.3 (apps) HR is an app of its own (free) – a company can be made without it; `needs` = what the app brings with it
@@ -98,6 +119,13 @@ def _odoo_on():
     return configured()
 
 
+def _support_state(acc):
+    """v1.106.17 may the account raise ZEO Books support tickets now, and why not"""
+    from . import support as SP
+    ok, code, text = SP.account_entitlement(acc)
+    return {'allowed': ok, 'code': code, 'reason': tr(text) if text else ''}
+
+
 def account_json(acc, full=False, user=None):
     st = S.status_of(acc)
     out = {'id': acc.id, 'name': acc.name, 'owner_email': acc.owner_email, 'owner_name': acc.owner_name, 'owner_id': acc.owner_id, 'plan': plan_json(acc.plan),
@@ -109,11 +137,14 @@ def account_json(acc, full=False, user=None):
         labels = _db_labels(acc)
         out.update(trn=acc.trn, country=acc.country, notes=acc.notes, allowed_email_domain=acc.allowed_email_domain,
                    trial_companies=acc.trial_companies, trial_one=S._trial_one(acc),   # v1.105.7
+                   support=acc.support, support_state=_support_state(acc),   # v1.106.17
                    extra_companies=acc.extra_companies, max_employees=acc.max_employees, max_users=acc.max_users, storage_gb=acc.storage_gb,
                    default_db=acc.db_alias, databases=databases_json(acc),
                    limits=S.limits(acc), usage=S.usage(acc), apps=S.apps_for(acc),
+                   app_prices={l.app: float(l.price) for l in acc.apps.all() if l.price is not None},   # v1.106.16 (console QA) the price saved on Apps was never shown, and saving the row again wiped it
                    companies=[{'id': l.company_id, 'name': l.company.name, 'schema_name': l.company.schema_name, 'extra': l.extra,
-                               'archived': l.archived, 'inactive': _life_state(l.company.schema_name) == 'inactive',   # v1.67.1 (companies) 'where': 'Own database' if l.db_alias else 'Shared cloud', 'db_alias': l.db_alias,
+                               'archived': l.archived, 'inactive': _life_state(l.company.schema_name) == 'inactive',   # v1.67.1 (companies)
+                               'where': 'Own database' if l.db_alias else 'Shared cloud', 'db_alias': l.db_alias,   # v1.106.16 (console QA) these two were inside the comment above
                                'db_label': labels.get(l.db_alias, l.db_alias),
                                'apps': _apps_of(l.company.schema_name)} for l in S.company_links(acc, include_archived=True)],
                    invoices=[invoice_json(i) for i in acc.invoices.all()[:50]],
@@ -209,6 +240,23 @@ class ConsoleBase(APIView):
             from rest_framework.exceptions import PermissionDenied
             raise PermissionDenied(tr('The control console is for Adept staff only.'))
 
+    def finalize_response(self, request, response, *args, **kwargs):
+        """v1.107.0 the console log: every change made in the console – who, what, when (passwords and files left out)"""
+        response = super().finalize_response(request, response, *args, **kwargs)
+        if request.method in ('POST', 'PUT', 'PATCH', 'DELETE') and getattr(request, 'user', None) is not None and request.user.is_authenticated:
+            try:
+                from .models import ConsoleLog
+                data = request.data if isinstance(getattr(request, 'data', None), dict) else {}
+                safe = {k: (v if isinstance(v, (str, int, float, bool, type(None), list, dict)) else str(v))
+                        for k, v in data.items() if not re.search(r'pass|secret|token|key$|iban|payout|logo', str(k), re.I)}
+                summ = ' · '.join(f'{k}={str(v)[:40]}' for k, v in list(safe.items())[:6])
+                ConsoleLog.objects.create(user=request.user, email=getattr(request.user, 'email', '')[:254], method=request.method,
+                                          path=request.path[:300], status=getattr(response, 'status_code', 0) or 0, summary=summ[:500],
+                                          data=json.loads(json.dumps(safe, default=str)))
+            except Exception:   # noqa: BLE001 – the change itself stands
+                log.exception('console log')
+        return response
+
 
 # ------------------------------------------------------------------ company list (UserManagement.MyCompaniesView adds this)
 def my_companies_extra(request, res):
@@ -257,6 +305,11 @@ def my_companies_extra(request, res):
                                        'status': S.status_of(acc)['status'], 'read_only': False, 'days_left': None,
                                        'group_features': acc.plan.group_features, 'can_create': ok, 'next_is_extra': extra, 'create_note': msg,
                                        'banner': S.banner_of(acc, owner=True), 'databases': _db_choices(acc)})
+    try:   # v1.107.0: a login of an approved partner sees the partner portal link
+        from .models import Partner
+        res['partner'] = Partner.objects.filter(users=u, state='approved').exists()
+    except Exception:
+        res['partner'] = False
     if S.cloud_on() and not u.is_superuser:
         res['can_create'] = False   # in ZEO Cloud a company is created in an account (owner) or by Adept
     if not (res.get('user') or {}).get('name'):   # logins have no name field: the owner name of the account
@@ -268,8 +321,9 @@ def my_companies_extra(request, res):
 
 def _db_choices(acc):
     """v1.26.0: the ready own databases for the database picker on Create company (default first)."""
-    if acc.plan.hosting != 'own':
-        return []
+    from .models import DatabaseServer
+    if acc.plan.hosting != 'own' and not S.trial_db(acc) and not DatabaseServer.objects.filter(account=acc, state='ready').exists():
+        return []   # v1.106.16 a shared plan with databases made in its trial also chooses (the main database stays one of the choices)
     from . import owndb
     labels = _db_labels(acc)
     return [{'key': d.key, 'label': labels.get(d.key, d.name), 'default': d.key == acc.db_alias} for d in owndb.databases_of(acc) if d.state == 'ready']
@@ -430,6 +484,20 @@ class SignupView(APIView):
         acc.contact_name, acc.contact_phone = contact, phone   # v1.67.2 (signup)
         acc.save(update_fields=['owner_name', 'contact_name', 'contact_phone'])
         S.event(acc, 'account', f'Sign-up – contact {contact}, {phone}, {acc.country}', None)
+        src = ''
+        try:   # v1.107.0 Refer & Earn / Partner Program: the code of the link (?ref=) or typed on the form; a registered partner deal wins
+            from . import programs
+            src = programs.attach(acc, str(d.get('ref') or d.get('code') or '')[:30])
+        except Exception:   # noqa: BLE001 – the sign-up goes on; Adept can link the referrer or partner in the console
+            log.exception('referral code')
+        try:   # v1.107.0 alert to Adept
+            from . import alerts
+            alerts.send('signup', f'New sign-up – {company}', f'Company: {company}\nPlan: {plan.name}\nApps: {", ".join(apps)}\n'
+                        f'Owner: {name} <{email}>\nContact: {contact}, {phone}\nCountry: {acc.country}'
+                        + (f'\nSource: {acc.partner.name if acc.partner_id else acc.referrer.name} ({acc.ref_code})' if src else '')
+                        + '\n\nControl console › Customers.')
+        except Exception:   # noqa: BLE001
+            log.exception('sign-up alert')
         from . import approvals as AP
         if AP.approval_on():   # v1.105.6: the console approves first (lead check) – the login and the account wait, no company yet
             acc.state, acc.trial_ends = 'pending', None
@@ -562,6 +630,7 @@ class SubscriptionView(Base):
         out['banner'] = S.banner_of(acc, owner=True)
         out['next_company'] = dict(zip(('ok', 'extra', 'note'), S.check_company_add(acc)))
         out.pop('notes', None)
+        out.pop('app_prices', None)   # v1.106.16 Adept's own price list stays in the console
         return Response(out)
 
 
@@ -636,7 +705,8 @@ class AccountDatabasesView(Base):
             return err
         ok, msg = S.check_database_add(acc)
         return Response({'databases': databases_json(acc, size=True), 'default': acc.db_alias, 'can_add': ok, 'add_note': msg,
-                         'premium': acc.plan.hosting == 'own', 'trial_days': S.DB_TRIAL_DAYS, 'currency': 'AED',
+                         'premium': acc.plan.hosting == 'own' or S.trial_db(acc), 'trial_db': S.trial_db(acc) and acc.plan.hosting != 'own',   # v1.106.16
+                         'trial_days': S.DB_TRIAL_DAYS, 'currency': 'AED',
                          'database_price': _num(acc.plan.database_price), 'admin': S.is_platform_admin(request.user)})
 
     def post(self, request, pk):
@@ -724,8 +794,10 @@ class AccountDatabaseView(Base):
                         return Response({'databases': databases_json(acc), 'default': Account.objects.get(pk=acc.pk).db_alias, 'deleted': True,
                                          'companies': r['companies'], 'file_name': r['file_name'],
                                          'download': f'/cloud/api/deleted-backups/{r["token"]}/' if r['token'] else '',
-                                         'detail': tr('The database {0} was deleted with {1} companies. Its backup is downloading; the server keeps a copy too.',
-                                                      L.db_title(r['server']), len(r['companies']))})
+                                         'detail': (tr('The database {0} was deleted with its company. Its backup is downloading; the server keeps a copy too.', L.db_title(r['server']))
+                                                    if len(r['companies']) == 1 else   # v1.106.16 (console QA) not "1 companies"
+                                                    tr('The database {0} was deleted with {1} companies. Its backup is downloading; the server keeps a copy too.',
+                                                       L.db_title(r['server']), len(r['companies'])))})
                     L.set_db_active(acc, key, a == 'active', by=request.user)
                 except L.LifeError as e:
                     body = {'detail': e.message}
@@ -901,6 +973,9 @@ class ConsoleCustomersView(ConsoleBase):
         email = str(d.get('owner_email') or '').strip().lower()
         if not name or plan is None or not EMAIL.match(email):
             return Response({'detail': tr('Enter the legal name, a valid owner e-mail and the plan.')}, status=400)
+        bad = console_check(d, creating=True)   # v1.106.16 (console QA) checked before the owner's login is made (a refused account left a login behind)
+        if bad:
+            return Response({'detail': bad[1], 'errors': {bad[0]: bad[1]}}, status=400)
         from UserManagement.models import CustomUser
         owner = CustomUser.objects.filter(Q(email__iexact=email) | Q(username__iexact=email)).first()
         invited = False
@@ -909,7 +984,7 @@ class ConsoleCustomersView(ConsoleBase):
             owner = CustomUser.objects.create_user(username=email, password=secrets.token_urlsafe(16), email=email, must_change_password=True)
             invited = True
         start = _d(d.get('start')) if d.get('start_mode') == 'paid' else None
-        acc = S.create_account(name, email, plan, by=request.user, owner=owner, trial_days=int(d.get('trial_days') or 14), trn=d.get('trn') or '',
+        acc = S.create_account(name, email, plan, by=request.user, owner=owner, trial_days=_whole(d, 'trial_days', 14, 'Trial days', 1), trn=d.get('trn') or '',
                                country=d.get('country') or 'United Arab Emirates', apps=d.get('apps') or [],
                                limits={k: d.get(k) for k in ('max_employees', 'max_users', 'storage_gb')}, start=start)
         if d.get('owner_name'):
@@ -926,6 +1001,47 @@ class ConsoleCustomersView(ConsoleBase):
         return Response(out, status=201)
 
 
+
+# v1.106.16 (console QA) the console's account fields checked before anything is saved: numbers, the e-mail domain, the TRN, the plan
+_CONSOLE_NUM = {'max_employees': 'Employees', 'max_users': 'Users', 'storage_gb': 'Storage (GB)', 'grace_days': 'Grace period (days)',
+                'extra_companies': 'Extra companies paid'}
+
+
+def console_check(d, creating=False):
+    """None when the values are fine, else (field, message)."""
+    import re as _re
+    if 'name' in d and not ' '.join(str(d.get('name') or '').split()):
+        return 'name', tr('Enter the legal name.')
+    for f, lab in _CONSOLE_NUM.items():
+        v = d.get(f)
+        if v in (None, ''):
+            continue
+        try:
+            n = int(str(v).strip())
+            if str(n) != str(v).strip().lstrip('+') or n < 0:
+                raise ValueError
+        except (TypeError, ValueError):
+            return f, tr('{0}: enter a whole number, 0 or more.', tr(lab))
+        if n > 1000000:
+            return f, tr('{0}: the number is too large.', tr(lab))
+    dom = str(d.get('allowed_email_domain') or '').strip().lstrip('@').lower()
+    if dom and not _re.fullmatch(r'(?=.{3,253}$)([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}', dom):
+        return 'allowed_email_domain', tr('Only company e-mails: enter a domain such as company.ae.')
+    trn = _re.sub(r'[\s-]', '', str(d.get('trn') or ''))
+    if trn and (not _re.fullmatch(r'[A-Za-z0-9./]+', trn) or not _re.search(r'\d', trn) or (trn.isdigit() and len(trn) != 15)):
+        return 'trn', tr('TRN: a UAE TRN has 15 digits (a foreign tax number may have letters).')
+    if 'plan' in d:
+        p = Plan.objects.filter(code=str(d.get('plan') or '')).first()
+        if p is not None and p.hosting == 'enterprise':
+            return 'plan', tr('Enterprise runs on the client\'s own servers – it is not a ZEO Cloud plan. Issue a licence in Console › Enterprise.')
+    if creating and d.get('start_mode') == 'paid':
+        s = _d(d.get('start'))
+        if s is None:
+            return 'start', tr('Renews on: enter the renewal date of the paid account.')
+        if s < _zt_today():
+            return 'start', tr('Renews on: the date is in the past.')
+    return None
+
 def _invite(user, acc):
     """E-mail the new owner how to set a password (the reset-password flow of the sign-in page)."""
     try:
@@ -940,7 +1056,8 @@ def _invite(user, acc):
 class ConsoleCustomerView(ConsoleBase):
     FIELDS = ('name', 'trn', 'country', 'notes', 'grace_days', 'extra_companies', 'max_employees', 'max_users', 'storage_gb', 'allowed_email_domain',
               'contact_name', 'contact_phone',   # v1.67.2 (signup)
-              'trial_companies')   # v1.105.7 several companies during the trial: '' console default / many / one
+              'trial_companies',   # v1.105.7 several companies during the trial: '' console default / many / one
+              'support')   # v1.106.17 support tickets: '' follow the plan / allow / block
 
     def get(self, request, pk):
         acc = Account.objects.select_related('plan').filter(pk=pk).first()
@@ -954,6 +1071,9 @@ class ConsoleCustomerView(ConsoleBase):
             return Response({'detail': tr('Not found.')}, status=404)
         d = request.data
         changes = []
+        bad = console_check(d)   # v1.106.16 (console QA) numbers, domain, TRN and plan checked with a plain message
+        if bad:
+            return Response({'detail': bad[1], 'errors': {bad[0]: bad[1]}}, status=400)
         if d.get('contact_phone'):   # v1.67.2 (signup) the same check as the sign-up
             from EmployeeProfile.validators import clean_contact_phone
             from Core.models import cntry_mstr
@@ -967,9 +1087,9 @@ class ConsoleCustomerView(ConsoleBase):
             if f in d:
                 v = d[f]
                 if f in ('max_employees', 'max_users', 'storage_gb'):
-                    v = int(v) if v not in (None, '') else None
+                    v = _whole(d, f, None, LIMIT_LABELS[f])
                 elif f in ('grace_days', 'extra_companies'):
-                    v = int(v or 0)
+                    v = _whole(d, f, 0, LIMIT_LABELS[f])
                 if getattr(acc, f) != v:
                     changes.append(f'{f}: {getattr(acc, f)} → {v}')
                     setattr(acc, f, v)
@@ -1008,7 +1128,7 @@ class ConsoleActionView(ConsoleBase):
         elif a == 'reactivate':
             acc.state = 'active'
             if not acc.renews_on or acc.renews_on < _zt_today():
-                acc.renews_on = _zt_today() + timedelta(days=int(request.data.get('days') or 30))
+                acc.renews_on = _zt_today() + timedelta(days=_whole(request.data, 'days', 30, 'Days', 1))
             text = f'Reactivated until {acc.renews_on}'
         elif a == 'cancel':
             acc.state = 'cancelled'
@@ -1016,10 +1136,10 @@ class ConsoleActionView(ConsoleBase):
         elif a == 'extend':
             to = _d(request.data.get('until'))
             if acc.state == 'trial':
-                acc.trial_ends = to or (acc.trial_ends or _zt_today()) + timedelta(days=int(request.data.get('days') or 14))
+                acc.trial_ends = to or (acc.trial_ends or _zt_today()) + timedelta(days=_whole(request.data, 'days', 14, 'Days', 1))
                 text = f'Trial extended to {acc.trial_ends}'
             else:
-                acc.renews_on = to or (acc.renews_on or _zt_today()) + timedelta(days=int(request.data.get('days') or 30))
+                acc.renews_on = to or (acc.renews_on or _zt_today()) + timedelta(days=_whole(request.data, 'days', 30, 'Days', 1))
                 text = f'Renewal extended to {acc.renews_on}'
         elif a == 'activate':   # trial → active without an invoice (Adept's decision)
             acc.state = 'active'
@@ -1044,15 +1164,37 @@ class ConsoleAppsView(ConsoleBase):
         app = d.get('app')
         if app not in APP_KEYS:
             return Response({'detail': tr('Unknown app.')}, status=400)
+        # v1.106.16 (console QA) whole numbers and a price of 0 or more, with a plain message (a letter answered 500)
+        for f, lab in (('companies', 'Companies'), ('users', 'Users')):
+            v = d.get(f)
+            if v not in (None, '') and not (str(v).strip().isdigit() and int(str(v).strip()) >= 1):
+                return Response({'detail': tr('{0}: enter a whole number, 1 or more (empty = no limit).', tr(lab)), 'errors': {f: 'number'}}, status=400)
+        if d.get('price') not in (None, ''):
+            try:
+                if float(d['price']) < 0:
+                    raise ValueError
+            except (TypeError, ValueError):
+                return Response({'detail': tr('Price: enter an amount, 0 or more.'), 'errors': {'price': 'number'}}, status=400)
+        if d.get('valid_until') not in (None, '') and _d(d.get('valid_until')) is None:
+            return Response({'detail': tr('Valid until: enter a date.'), 'errors': {'valid_until': 'date'}}, status=400)
         lic = AppLicence.objects.filter(account=acc, app=app).first() or AppLicence(account=acc, app=app)
         lic.licensed = bool(d.get('licensed', True))
         lic.trial = bool(d.get('trial', False))
-        lic.companies = int(d['companies']) if d.get('companies') not in (None, '') else None
-        lic.users = int(d['users']) if d.get('users') not in (None, '') else None
+        lic.companies = _whole(d, 'companies', None, 'Companies', 1)
+        lic.users = _whole(d, 'users', None, 'Users', 1)
         lic.valid_until = _d(d.get('valid_until'))
         if lic.trial and not lic.valid_until:
-            lic.valid_until = _zt_today() + timedelta(days=int(d.get('trial_days') or 30))
+            lic.valid_until = _zt_today() + timedelta(days=_whole(d, 'trial_days', 30, 'Trial days', 1))
         lic.price = d.get('price') if d.get('price') not in (None, '') else None
+        if lic.price is not None:   # v1.106.13 (QA 11) a word in the price gave a server error
+            from decimal import Decimal, InvalidOperation
+            try:
+                lic.price = Decimal(str(lic.price).replace(',', '').strip())
+                bad = lic.price < 0 or not lic.price.is_finite()
+            except (InvalidOperation, ValueError):
+                bad = True
+            if bad:
+                return Response({'detail': tr('Price: enter an amount of 0 or more.'), 'price': tr('Enter an amount.')}, status=400)
         lic.save()
         S.event(acc, 'app', f'{S.APP_TITLES.get(app, app)}: ' + ('not licensed' if not lic.licensed else
                 ('trial until ' + str(lic.valid_until) if lic.trial else 'licensed') + (f', {lic.companies} companies' if lic.companies else ', all companies')
@@ -1072,8 +1214,28 @@ class ConsoleInvoicesView(ConsoleBase):
             num = f'ZEO-{acc.pk}-{acc.invoices.count() + 1:03d}'
         if not num:
             return Response({'detail': tr('Enter the invoice number (from Odoo).')}, status=400)
-        inv = Invoice.objects.create(account=acc, number=num[:40], amount=d.get('amount') or 0, currency=(d.get('currency') or 'AED')[:3],
-                                     period_from=_d(d.get('period_from')), period_to=_d(d.get('period_to')), odoo_ref=str(d.get('odoo_ref') or '')[:60],
+        # v1.106.16 (console QA) amount, currency, period and a number used twice checked with a plain message
+        def no(field, text):
+            return Response({'detail': text, 'errors': {field: text}}, status=400)
+        try:
+            from decimal import Decimal, InvalidOperation
+            amount = Decimal(str(d.get('amount') if d.get('amount') not in (None, '') else '0'))
+            if amount < 0 or amount > Decimal('9999999999'):
+                raise InvalidOperation
+        except (InvalidOperation, ValueError, TypeError):
+            return no('amount', tr('Amount: enter an amount, 0 or more.'))
+        cur = str(d.get('currency') or 'AED').strip().upper()
+        if not re.fullmatch(r'[A-Z]{3}', cur):
+            return no('currency', tr('Currency: enter the 3-letter code, e.g. AED.'))
+        p_from, p_to = _d(d.get('period_from')), _d(d.get('period_to'))
+        if d.get('period_from') and p_from is None or d.get('period_to') and p_to is None:
+            return no('period_to', tr('Period: enter the dates.'))
+        if p_from and p_to and p_to < p_from:
+            return no('period_to', tr('Period to: the end is before the start.'))
+        if Invoice.objects.filter(number__iexact=num[:40]).exists():
+            return no('number', tr('Invoice {0} is already in the console.', num[:40]))
+        inv = Invoice.objects.create(account=acc, number=num[:40], amount=amount, currency=cur,
+                                     period_from=p_from, period_to=p_to, odoo_ref=str(d.get('odoo_ref') or '')[:60],
                                      note=str(d.get('note') or '')[:255])
         S.event(acc, 'invoice', f'Invoice {inv.number} added ({inv.amount} {inv.currency})', request.user)
         if d.get('paid'):
@@ -1183,13 +1345,40 @@ class ConsolePlansView(ConsoleBase):
         p = Plan.objects.filter(code=d.get('code')).first()
         if p is None:
             return Response({'detail': tr('Not found.')}, status=404)
+        # v1.106.16 (console QA) whole numbers / amounts of 0 or more, at least 1 included company and not more than the cap – a plain message
+        labels = {'included_companies': ('Included companies', 1, True), 'max_companies': ('Company cap', 1, True), 'max_employees': ('Employees', 0, True),
+                  'max_users': ('Users', 0, True), 'storage_gb': ('Storage GB', 0, True), 'price_year': ('Price / year', 0, False),
+                  'extra_company_price': ('Extra company', 0, False), 'app_price': ('App / company', 0, False), 'database_price': ('Extra database / year', 0, False)}
+        vals = {}
+        for f, (lab, low, whole) in labels.items():
+            if f not in d or d[f] in ('', None):
+                continue
+            try:
+                from decimal import Decimal
+                x = Decimal(str(d[f]).strip())
+                if x < low or (whole and x != int(x)) or x > 10 ** 9:
+                    raise ValueError
+                vals[f] = int(x) if whole else x
+            except Exception:   # noqa: BLE001
+                need = (tr('a whole number, {0} or more', low) if whole else tr('an amount, 0 or more'))
+                return Response({'detail': tr('{0}: enter {1}.', tr(lab), need), 'errors': {f: need}}, status=400)
+        if 'included_companies' in d and d['included_companies'] in ('', None):
+            return Response({'detail': tr('Included companies: enter a whole number, 1 or more.')}, status=400)
+        inc = vals.get('included_companies', p.included_companies)
+        cap = vals['max_companies'] if 'max_companies' in vals else (None if 'max_companies' in d else p.max_companies)
+        if cap is not None and inc is not None and inc > cap:
+            return Response({'detail': tr('Included companies ({0}) cannot be more than the company cap ({1}).', inc, cap)}, status=400)
+        if 'name' in d and not str(d.get('name') or '').strip():
+            return Response({'detail': tr('Enter the plan name.')}, status=400)
         for f in ('name', 'included_companies', 'max_companies', 'max_employees', 'max_users', 'storage_gb', 'price_year', 'extra_company_price', 'app_price', 'database_price'):
             if f in d:
-                v = d[f]
+                v = vals.get(f, d[f]) if f != 'name' else str(d[f]).strip()[:60]
                 setattr(p, f, None if v in ('', None) else v)
-        for f in ('extra_companies', 'group_features', 'active'):
+        for f in ('extra_companies', 'group_features', 'active', 'support_included'):   # v1.106.17 support_included
             if f in d:
                 setattr(p, f, bool(d[f]))
+        if 'support_sla' in d:   # v1.106.17 SLA policy name in the support company
+            p.support_sla = str(d.get('support_sla') or '').strip()[:100]
         p.save()
         return Response({'plans': [plan_json(x) for x in Plan.objects.all()]})
 
@@ -1203,8 +1392,14 @@ def move_json(j):
             'keep_until': _iso(j.keep_until), 'error': j.error, 'log': j.log,
             'started_at': j.started_at.isoformat() if j.started_at else None,
             'finished_at': j.finished_at.isoformat() if j.finished_at else None,
-            'by': j.created_by.username if j.created_by else '', 'can_back': j.state == 'done' and bool(j.company_id),
+            'by': j.created_by.username if j.created_by else '', 'can_back': j.state == 'done' and bool(j.company_id) and _still_there(j),
             **_move_progress(j)}
+
+
+def _still_there(j):
+    """v1.106.16 (console QA) Move back only on the company's last move: a company moved again since would be sent to a place it left two moves ago."""
+    now = AccountCompany.objects.filter(company_id=j.company_id).values_list('db_alias', flat=True).first()
+    return (now or '') == (j.target or '')
 
 
 def _move_progress(j):
@@ -1259,7 +1454,10 @@ class ConsoleDatabasesView(ConsoleBase):
         with connections['control'].cursor() as cur:
             cur.execute('SELECT pg_database_size(current_database())')
             main_mb = round(cur.fetchone()[0] / 1024 / 1024, 1)
-        shared = AccountCompany.objects.filter(db_alias='').count()
+        # v1.106.16 (console QA) every company in the main database – the companies without an account live there too (they were not counted)
+        from UserManagement.models import company as _Co
+        elsewhere = AccountCompany.objects.exclude(db_alias='').values('company_id')
+        shared = _Co.objects.exclude(schema_name='public').exclude(schema_name__startswith='zeo_template').exclude(pk__in=elsewhere).count()
         return Response({'main': {'name': main, 'size_mb': main_mb, 'companies': shared},
                          'databases': [server_json(s, size=True) for s in DatabaseServer.objects.select_related('account')]})
 
@@ -1298,6 +1496,57 @@ class ConsoleMovesView(ConsoleBase):
         return Response(move_json(job), status=202)
 
 
+class ConsoleImportView(ConsoleBase):
+    """v1.106.18 – POST (multipart: file, to = shared / own / <own database key>, schema, name, check) – bring a company exported
+    from an on-premise ZEO server (zeo_export_company) into this customer's account. check=1: what would happen, nothing changed.
+    Otherwise the import runs in the background: 202 {job}; GET api/console/imports/<job>/ for its progress."""
+    def post(self, request, pk):
+        import os
+        import tempfile
+        from . import onprem
+        acc = Account.objects.select_related('plan').filter(pk=pk).first()
+        if acc is None:
+            return Response({'detail': tr('Not found.')}, status=404)
+        up = request.FILES.get('file')
+        if up is None:
+            return Response({'detail': tr('Choose the export file (.zeoc) made with zeo_export_company on the on-premise server.')}, status=400)
+        folder = os.path.join(getattr(settings, 'ZEO_IMPORT_DIR', '') or tempfile.gettempdir(), 'zeo-imports')
+        os.makedirs(folder, mode=0o700, exist_ok=True)
+        fd, path = tempfile.mkstemp(suffix='.zeoc', dir=folder)
+        with os.fdopen(fd, 'wb') as fh:
+            for chunk in up.chunks():
+                fh.write(chunk)
+        to = str(request.data.get('to') or 'shared')
+        schema = str(request.data.get('schema') or '').strip() or None
+        name = ' '.join(str(request.data.get('name') or '').split())[:100] or None
+        check = str(request.data.get('check') or '') in ('1', 'true', 'yes')
+        if check:
+            try:
+                return Response(onprem.check_export(path, acc))
+            except onprem.ImportError_ as e:
+                return Response({'detail': tr(str(e))}, status=400)
+            finally:
+                try:
+                    os.remove(path)
+                except OSError:
+                    pass
+        if to == 'own' and acc.plan.hosting != 'own':
+            os.remove(path)
+            return Response({'detail': tr('Own databases are part of Premium – change the plan first.')}, status=409)
+        job = onprem.start_import(path, acc, to=to, schema=schema, name=name, by=request.user)
+        S.event(acc, 'company', 'Import of an on-premise company started', request.user, job=job)
+        return Response({'job': job}, status=202)
+
+
+class ConsoleImportJobView(ConsoleBase):
+    def get(self, request, job):
+        from . import onprem
+        st = onprem.job_status(job)
+        if st is None:
+            return Response({'detail': tr('Not found.')}, status=404)
+        return Response(st)
+
+
 class ConsoleMoveView(ConsoleBase):
     """GET – one move (progress); POST {back: true} – roll it back (the company returns with its current data)."""
     def get(self, request, pk):
@@ -1322,6 +1571,17 @@ class ConsoleMoveView(ConsoleBase):
         return Response(move_json(new), status=202)
 
 
+def plan_overuse(acc, plan):
+    """v1.106.17: what the account uses above the plan's users, employees and storage (an account's own limit stays as it is)"""
+    u = S.usage(acc, fresh=True)
+    out = []
+    for key, used, label in (('max_users', u['users'], 'users'), ('max_employees', u['employees'], 'employees'), ('storage_gb', u['storage_gb'], 'GB of storage')):
+        lim = getattr(acc, key) if getattr(acc, key) is not None else getattr(plan, key)
+        if lim is not None and used > lim:
+            out.append(tr('{0} {1} – the plan allows {2}', used, tr(label), lim))
+    return out
+
+
 class ConsoleChangePlanView(ConsoleBase):
     """POST {plan} – any plan change; to or from Premium moves every company (own database ↔ shared cloud)."""
     def post(self, request, pk):
@@ -1340,6 +1600,11 @@ class ConsoleChangePlanView(ConsoleBase):
         from .models import MoveJob
         if MoveJob.objects.filter(account=acc, state__in=('waiting', 'running')).exists():
             return Response({'detail': tr('A move is still running for this account.')}, status=409)
+        over = plan_overuse(acc, p)   # v1.106.17 (QA 11/16): a plan below what the account uses – said and confirmed, not silent
+        if over and str(request.data.get('confirm_over') or '').lower() not in ('1', 'true', 'yes'):
+            return Response({'detail': tr('{0} allows less than {1} uses now: {2}. New users and employees will be refused until the account is within the plan. Change the plan anyway?',
+                                          p.name, acc.name, '; '.join(over)),
+                             'over': over, 'confirm_over': True}, status=409)
         old = acc.plan
         where = [bool(l.db_alias) for l in links]
         to_own = p.hosting == 'own' and (not acc.db_alias or not all(where))
@@ -1356,7 +1621,8 @@ class ConsoleChangePlanView(ConsoleBase):
             acc.plan = old
             acc.save(update_fields=['plan'])
             return Response({'detail': tr('The own database could not be created: {0}', str(e)[:200])}, status=500)
-        S.event(acc, 'plan', f'Plan {old.name} → {p.name}' + (f'; {len(moving)} companies moving to ' + ('the own database' if to_own else 'the shared cloud') if moving else ''), request.user)
+        S.event(acc, 'plan', f'Plan {old.name} → {p.name}' + (f'; {len(moving)} companies moving to ' + ('the own database' if to_own else 'the shared cloud') if moving else '')
+                + (f'; over the plan: {"; ".join(over)}' if over else ''), request.user)
         cache.delete(f'zeo:cloud:usage:{acc.pk}')
         out = account_json(acc, full=True)
         out['moving'] = moving

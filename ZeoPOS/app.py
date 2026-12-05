@@ -7,6 +7,7 @@ from django.db.models import Count, Sum
 from django.utils import timezone
 
 from zeo.appkit.engine import Act, App, AppError, Reg, d, today
+from zeo.appkit.engine import ids_link   # v1.106.16 (QA 12) cards open exactly what they count
 
 from . import services as S
 from .models import (ROLES, CashMove, Cashier, Combo, CommissionRun, Driver, Feedback, Floor, GiftCard, KitchenTicket, LoyaltyMember, LoyaltyTier,
@@ -149,7 +150,7 @@ def a_request_stock(o, request, f):
     lines = S.replenish_lines(o)
     if not lines:
         return {'message': 'Nothing is below the reorder level.'}
-    r = Replenish.objects.create(store=o, date=today(), lines=lines, number=app.next_number('replenish', 'RQ'), created_by=request.user)
+    r = Replenish.objects.create(store=o, date=today(), lines=lines, number=app.next_number('replenish', 'RQ', on=today()), created_by=request.user)
     return {'message': f'Request {r.number} with {len(lines)} items made – send it to Inventory.', 'open': f'r/replenish/{r.pk}'}
 
 
@@ -410,7 +411,7 @@ def a_rq_send(o, request, f):
         from ZeoInventory.models import Requisition, RequisitionLine
         from ZeoInventory.app import app as inv_app
         with transaction.atomic():   # v1.106.11 (field check): the requisition was made without its date and "for" – it always failed
-            rq = Requisition.objects.create(number=inv_app.next_number('requisition', 'MR'), date=timezone.localdate(), warehouse_id=st.warehouse_id,
+            rq = Requisition.objects.create(number=inv_app.next_number('requisition', 'MR', on=timezone.localdate()), date=timezone.localdate(), warehouse_id=st.warehouse_id,
                                             charge_to=f'POS replenishment {o.number} – {st}'[:120], requested_by=request.user if request.user.is_authenticated else None,
                                             branch_id=getattr(st, 'branch_id', None) or getattr(st.warehouse, 'branch_id', None),
                                             note=f'POS replenishment {o.number} ({st})')
@@ -435,14 +436,14 @@ def a_waste(o, request, f):
 
 def wastage_defaults(o, request):
     if not o.number:
-        o.number = app.next_number('wastage', 'WS')
+        o.number = app.next_number('wastage', 'WS', on=o)
     o.date = o.date or today()
     o.created_by = o.created_by or request.user
 
 
 def cr_defaults(o, request):
     if not o.number:
-        o.number = app.next_number('commission', 'CM')
+        o.number = app.next_number('commission', 'CM', on=o)
     if not o.month:
         o.month = (today().replace(day=1) - timedelta(days=1)).replace(day=1)
     o.month = o.month.replace(day=1)
@@ -703,7 +704,7 @@ def dashboard(request):
                       {'label': 'Returns today', 'value': sales.filter(kind='return').count(), 'link': 'r/sale?kind=return'},
                       {'label': 'Open shifts', 'value': opens.count(), 'link': 'r/shift?status=open'},
                       {'label': 'Shifts to post', 'value': closed.count(), 'tone': 'bad' if closed.exists() else 'ok', 'link': 'r/shift?status=closed'},
-                      {'label': 'Registers not synced', 'value': len(stale), 'tone': 'bad' if stale else 'ok', 'link': 'r/register'},
+                      {'label': 'Registers not synced', 'value': len(stale), 'tone': 'bad' if stale else 'ok', 'link': ids_link('register', stale)},
                       {'label': f'Sales this month ({cur})', 'value': f'{float(month.aggregate(v=Sum("total"))["v"] or 0):,.2f}'},
                       {'label': 'Voids and no-sales today', 'value': audit.filter(model__in=('audit.void', 'audit.no_sale', 'audit.void_line')).count(),
                        'link': 'audit'}],
@@ -742,7 +743,7 @@ app.dashboard, app.my_work, app.daily = dashboard, my_work, _daily
 # ------------------------------------------------------------------ v1.98.0 phase 5 registers
 def reservation_defaults(o, request):
     if not o.number:
-        o.number = app.next_number('reservation', 'RSV')
+        o.number = app.next_number('reservation', 'RSV', on=o)
     if not o.store_id:
         o.store = Store.objects.filter(is_active=True).first()
 
@@ -789,7 +790,7 @@ from .models import DisplaySlide, PosAlert, RepairOrder, Ticket, TicketEvent, Wa
 
 def repair_defaults(o, request):
     if not o.number:
-        o.number = app.next_number('repair', 'REP')
+        o.number = app.next_number('repair', 'REP', on=o)
     if not o.store_id:
         o.store = Store.objects.filter(is_active=True).first()
     if not o.promised_on:

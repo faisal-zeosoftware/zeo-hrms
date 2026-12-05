@@ -124,6 +124,9 @@ NOT_MONEY = re.compile(r'(days?|hours?|\(h\)|\(min\)|minutes|%|rate|count|employ
 PCT = re.compile(r'(%|percent|turnover|annualised|emiratisation|share)', re.I)
 HOURS = re.compile(r'(hours|\(h\)|hours worked|ot hours)', re.I)
 AVG_LABEL = re.compile(r'(overall|average|\bavg\b|per head|per employee|per hire|rate\b)', re.I)
+# v1.106.16 (QA 12) an amount whose label has "rate" in it is still summed: "At today's rate (AED)" of the foreign-currency ageing showed
+# the AVERAGE customer (705.25) as its total instead of 2,115.75; "Piece rate and incentive" (an amount paid) the same
+MONEY_RATE = re.compile(r"(\bat\b[^%]*\brate\b|\brate and\b|\([A-Z]{3}\))")
 ISO_TS = re.compile(r'^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}')
 HMS = re.compile(r'^\d{2}:\d{2}:\d{2}(\.\d+)?$')
 USERISH = re.compile(r'^[a-z][a-z0-9]*_[a-z0-9_.]+$')
@@ -280,7 +283,9 @@ def present(key, columns, rows, totals, request=None, has_employee=None):
         k = c['key']
         if c['type'] != 'number':
             continue
-        if k in avg or (k in totals and AVG_LABEL.search(c.get('label') or '')):
+        _lab = c.get('label') or ''
+        _hit = [m.group(0).lower() for m in AVG_LABEL.finditer(_lab)]
+        if k in avg or (k in totals and _hit and not (set(_hit) == {'rate'} and MONEY_RATE.search(_lab))):
             nums = [r.get(k) for r in rows if isinstance(r.get(k), (int, float)) and not isinstance(r.get(k), bool)]
             if k == 'per_head' and totals.get('employees') and 'cost' in totals:   # cost per employee of the whole report
                 totals[k] = round(totals['cost'] / totals['employees'], 2)

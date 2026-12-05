@@ -43,8 +43,12 @@ class DatabaseDownMiddleware:
     """first in MIDDLEWARE: any request that meets a lost database connection gets the 503 above"""
     def __init__(self, get_response):
         self.get_response = get_response
+        from . import callbudget   # v1.106.17 every call to another system has a limit; on a screen one budget for all
+        callbudget.install()
 
     def __call__(self, request):
+        from . import callbudget
+        callbudget.begin()
         try:
             return self.get_response(request)
         except DOWN as exc:
@@ -57,12 +61,33 @@ class DatabaseDownMiddleware:
             except Exception:   # noqa: BLE001
                 pass
             return down_response(request)
+        finally:
+            callbudget.end()
 
     def process_exception(self, request, exc):
         if is_down(exc):
             log.error('database unavailable: %s', str(exc).splitlines()[0][:200])
             return down_response(request)
+        from django.core.exceptions import RequestDataTooBig, TooManyFieldsSent
+        if isinstance(exc, (RequestDataTooBig, TooManyFieldsSent)):
+            return too_big_response(request)
         return None
+
+
+def too_big_response(request):
+    """v1.106.16 (QA 7/16 again) a request larger than the server takes answered Django's HTML "Bad Request (400)" page – an API
+    client could not tell why. Now 413 with the limit, in JSON (plain text for a time clock)."""
+    from django.conf import settings
+    mb = round((getattr(settings, 'DATA_UPLOAD_MAX_MEMORY_SIZE', None) or 2621440) / 1048576, 1)
+    msg = f'The request is larger than ZEO takes in one call ({mb} MB) – send fewer lines or records per call.'
+    try:
+        from Translations.i18n import tr
+        msg = tr('The request is larger than ZEO takes in one call ({0} MB) – send fewer lines or records per call.', mb)
+    except Exception:   # noqa: BLE001
+        pass
+    if request.path.startswith('/iclock/'):
+        return HttpResponse('Too large – send fewer records', content_type='text/plain', status=413)
+    return JsonResponse({'detail': msg, 'error': msg, 'code': 'too_large'}, status=413)
 
 
 # v1.106.14 merge: QA 10/16 (performance and recovery) made the same guard – its names

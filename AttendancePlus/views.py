@@ -854,6 +854,19 @@ def _plain(text, code=200):
     return HttpResponse(text, content_type='text/plain', status=code)
 
 
+def _device_tz_hours(device):
+    """v1.106.16 (QA 7/16 again) the hours from UTC of the device's branch (else the company) – the handshake always said 4, so a
+    device of a company in Saudi Arabia, Qatar, Bahrain or Kuwait (UTC+3) set its clock one hour wrong. Half hours as 5.5 (India)."""
+    try:
+        from datetime import datetime
+        from zeo.tz import branch_zone_name, zone
+        off = datetime.now(zone(branch_zone_name(getattr(device, 'branch_id', None)) or 'Asia/Dubai')).utcoffset()
+        h = off.total_seconds() / 3600 if off is not None else 4
+        return int(h) if float(h).is_integer() else h
+    except Exception:   # noqa: BLE001
+        return 4
+
+
 class ADMSView(TokenView):
     parser_classes = []
 
@@ -874,7 +887,7 @@ class ADMSCData(ADMSView):
         return _plain('\n'.join([
             f'GET OPTION FROM: {d.serial_number}', f'ATTLOGStamp={stamp}', 'OPERLOGStamp=9999', 'ATTPHOTOStamp=None',
             'ErrorDelay=30', 'Delay=10', 'TransTimes=00:00;14:05', 'TransInterval=1', 'TransFlag=TransData AttLog',
-            'TimeZone=4', 'Realtime=1', 'Encrypt=None', '']))
+            f'TimeZone={_device_tz_hours(d)}', 'Realtime=1', 'Encrypt=None', '']))
 
     def post(self, request):
         d = self._device(request)

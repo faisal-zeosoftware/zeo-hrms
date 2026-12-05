@@ -18,6 +18,38 @@ def add_company_to_superusers(sender, instance, created, **kwargs):
 from django_tenants.signals import post_schema_sync
 from django_tenants.utils import schema_context
 
+# v1.106.16 (QA 8/16): the e-mails a new company sends. The old texts went to the approver as "Your general request has been created."
+# and to the employee without the request number, the employee or the reason of a rejection. `zeo_fix_1_107_1_mail --apply` gives existing
+# companies (and the company template) these texts where the old ones were never changed.
+OLD_SUBJECT = {'general request': 'General', 'document request': 'Document', 'resignation request': 'Resignation', 'leave request': 'Leave',
+               'asset request': 'Asset', 'loan request': 'Loan', 'salary advance request': 'Advance Salary', 'air ticket request': 'Airticket',
+               'late in / early out request': 'Lateinearlyout'}
+OLD_BODY_WORD = {'salary advance request': 'advance salary', 'air ticket request': 'airticket', 'late in / early out request': 'lateinearlyout'}
+
+
+def old_mail_texts(label, t_type):
+    """The texts shipped before 1.106.16 (to find the templates nobody changed)."""
+    word = OLD_BODY_WORD.get(label, label.replace(' request', ''))
+    state = "created" if "created" in t_type else "approved" if "approved" in t_type else "rejected"
+    return {'subject': f'{OLD_SUBJECT[label]} Request - {t_type.replace("_", " ").title()}',
+            'body': f'Dear {{{{ recipient_name }}}},\n\nYour {word} request has been {state}.\n\nRegards,\nManagement'}
+
+
+def default_mail_texts(label, t_type):
+    """created → the approver (also the next level and an escalation); approved / rejected → the employee."""
+    cap = label[0].upper() + label[1:]
+    lines = '{{ message }}\n\nRequest: ' + cap + ' {{ doc_number }} – {{ request_type }}\nEmployee: {{ employee_name }} ({{ emp_code }})\nReason: {{ reason }}'
+    if 'created' in t_type:
+        return {'subject': cap + ' {{ doc_number }} of {{ employee_name }} – waiting for your approval',
+                'body': 'Dear {{ recipient_name }},\n\n' + lines + '\n\nPlease open ZEO to approve or reject it.\n\nRegards,\nZEO'}
+    if 'approved' in t_type:
+        return {'subject': 'Your ' + label + ' {{ doc_number }} is approved',
+                'body': 'Dear {{ recipient_name }},\n\n' + lines + '\n\nRegards,\nZEO'}
+    return {'subject': 'Your ' + label + ' {{ doc_number }} is rejected',
+            'body': 'Dear {{ recipient_name }},\n\n' + lines + '\nReason for the rejection: {{ rejection_reason }}\n\n'
+                    'You can correct the request and send it again.\n\nRegards,\nZEO'}
+
+
 def create_default_email_templates(sender, tenant, **kwargs):
     from EmpManagement.models import EmailTemplate, DocExpEmailTemplate, DocRequestEmailTemplate, ResignationEmailTemplate
     from calendars.models import LvEmailTemplate,LatinEarlyoutEmailTemplate
@@ -38,10 +70,7 @@ def create_default_email_templates(sender, tenant, **kwargs):
                     break
                 email_template, created = EmailTemplate.objects.get_or_create(
                     template_type=t_type,
-                    defaults={
-                        'subject': f'General Request - {t_type.replace("_", " ").title()}',
-                        'body': f'Dear {{{{ recipient_name }}}},\n\nYour general request has been {"created" if "created" in t_type else "approved" if "approved" in t_type else "rejected"}.\n\nRegards,\nManagement'
-                    }
+                    defaults=default_mail_texts('general request', t_type)
                 )
                 email_template.branch.add(branch)
             
@@ -64,10 +93,7 @@ def create_default_email_templates(sender, tenant, **kwargs):
                     break
                 email_template, created = DocRequestEmailTemplate.objects.get_or_create(
                     template_type=t_type,
-                    defaults={
-                        'subject': f'Document Request - {t_type.replace("_", " ").title()}', 
-                        'body': f'Dear {{{{ recipient_name }}}},\n\nYour document request has been {"created" if "created" in t_type else "approved" if "approved" in t_type else "rejected"}.\n\nRegards,\nManagement'
-                    }
+                    defaults=default_mail_texts('document request', t_type)
                 )
                 email_template.branch.add(branch)
 
@@ -77,10 +103,7 @@ def create_default_email_templates(sender, tenant, **kwargs):
                     break
                 email_template, created =ResignationEmailTemplate.objects.get_or_create(
                     template_type=t_type,
-                    defaults={
-                        'subject': f'Resignation Request - {t_type.replace("_", " ").title()}', 
-                        'body': f'Dear {{{{ recipient_name }}}},\n\nYour resignation request has been {"created" if "created" in t_type else "approved" if "approved" in t_type else "rejected"}.\n\nRegards,\nManagement'
-                    }
+                    defaults=default_mail_texts('resignation request', t_type)
                 )
                 email_template.branch.add(branch)
 
@@ -90,10 +113,7 @@ def create_default_email_templates(sender, tenant, **kwargs):
                     break
                 email_template, created = LvEmailTemplate.objects.get_or_create(
                     template_type=t_type,
-                    defaults={
-                        'subject': f'Leave Request - {t_type.replace("_", " ").title()}', 
-                        'body': f'Dear {{{{ recipient_name }}}},\n\nYour leave request has been {"created" if "created" in t_type else "approved" if "approved" in t_type else "rejected"}.\n\nRegards,\nManagement'
-                    }
+                    defaults=default_mail_texts('leave request', t_type)
                 )
                 email_template.branch.add(branch)
 
@@ -101,10 +121,7 @@ def create_default_email_templates(sender, tenant, **kwargs):
             for t_type in ['asset_created', 'asset_approved', 'asset_rejected']:
                 email_template, created = AssetEmailTemplate.objects.get_or_create(
                     template_type=t_type,
-                    defaults={
-                        'subject': f'Asset Request - {t_type.replace("_", " ").title()}', 
-                        'body': f'Dear {{{{ recipient_name }}}},\n\nYour asset request has been {"created" if "created" in t_type else "approved" if "approved" in t_type else "rejected"}.\n\nRegards,\nManagement'
-                    }
+                    defaults=default_mail_texts('asset request', t_type)
                 )
                 email_template.branch.add(branch)
 
@@ -114,10 +131,7 @@ def create_default_email_templates(sender, tenant, **kwargs):
                     break
                 email_template, created = LoanEmailTemplate.objects.get_or_create(
                     template_type=t_type,
-                    defaults={
-                        'subject': f'Loan Request - {t_type.replace("_", " ").title()}', 
-                        'body': f'Dear {{{{ recipient_name }}}},\n\nYour loan request has been {"created" if "created" in t_type else "approved" if "approved" in t_type else "rejected"}.\n\nRegards,\nManagement'
-                    }
+                    defaults=default_mail_texts('loan request', t_type)
                 )
                 email_template.branch.add(branch)
 
@@ -127,10 +141,7 @@ def create_default_email_templates(sender, tenant, **kwargs):
                     break
                 email_template, created = AdvanceSalaryEmailTemplate.objects.get_or_create(
                     template_type=t_type,
-                    defaults={
-                        'subject': f'Advance Salary Request - {t_type.replace("_", " ").title()}', 
-                        'body': f'Dear {{{{ recipient_name }}}},\n\nYour advance salary request has been {"created" if "created" in t_type else "approved" if "approved" in t_type else "rejected"}.\n\nRegards,\nManagement'
-                    }
+                    defaults=default_mail_texts('salary advance request', t_type)
                 )
                 email_template.branch.add(branch)
             #AirticketEmailTemplate
@@ -139,10 +150,7 @@ def create_default_email_templates(sender, tenant, **kwargs):
                     break
                 email_template, created = AirticketEmailTemplate.objects.get_or_create(
                     template_type=t_type,
-                    defaults={
-                        'subject': f'Airticket Request - {t_type.replace("_", " ").title()}', 
-                        'body': f'Dear {{{{ recipient_name }}}},\n\nYour airticket request has been {"created" if "created" in t_type else "approved" if "approved" in t_type else "rejected"}.\n\nRegards,\nManagement'
-                    }
+                    defaults=default_mail_texts('air ticket request', t_type)
                 )
                 email_template.branch.add(branch)
             #LateinearlyoutEmailTemplate
@@ -151,10 +159,7 @@ def create_default_email_templates(sender, tenant, **kwargs):
                     break
                 email_template, created = LatinEarlyoutEmailTemplate.objects.get_or_create(
                     template_type=t_type,
-                    defaults={
-                        'subject': f'Lateinearlyout Request - {t_type.replace("_", " ").title()}', 
-                        'body': f'Dear {{{{ recipient_name }}}},\n\nYour lateinearlyout request has been {"created" if "created" in t_type else "approved" if "approved" in t_type else "rejected"}.\n\nRegards,\nManagement'
-                    }
+                    defaults=default_mail_texts('late in / early out request', t_type)
                 )
                 email_template.branch.add(branch)
 post_save.connect(add_company_to_superusers, sender=company)

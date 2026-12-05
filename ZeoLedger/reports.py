@@ -431,7 +431,7 @@ def ledger_reports(a, page):
 
     def budget(run):
         rows = []
-        for b in Budget.objects.select_related('account', 'cost_centre', 'year'):
+        for b in Budget.objects.select_related('account', 'cost_centre', 'year').order_by('year', 'account__code', 'pk'):
             if not (b.year.start <= run.date_to and b.year.end >= run.date_from):
                 continue
             if not _budget_in_branch(b, br(run)):   # v1.79.3: a branch is chosen – the budgets of its cost centres
@@ -603,7 +603,7 @@ def ledger_reports(a, page):
             on = run.date_to
             kinds = ('invoice', 'debit') if sale else ('bill', 'credit')
             rows = []
-            qs = Document.objects.filter(kind__in=kinds, status__in=('posted', 'part_paid')).select_related('partner', 'payment_term').order_by('due_date', 'date')
+            qs = Document.objects.filter(kind__in=kinds, status__in=('posted', 'part_paid')).select_related('partner', 'payment_term').order_by('due_date', 'date', 'pk')   # v1.106.18 a fixed order
             b = S.branch_ids(br(run))
             if b is not None:
                 qs = qs.filter(S.branch_in(b))

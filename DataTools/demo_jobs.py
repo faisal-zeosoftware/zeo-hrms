@@ -642,7 +642,13 @@ def _pay_split():
     return out
 
 
-SELF_ONLY = re.compile(r'/do/ack/?$')   # "I received it" (PPE …): only the employee's own login may do it
+SELF_ONLY = re.compile(r'/do/ack/?$')
+# v1.106.16 actions that need a feature of another app: {endpoint pattern: (app slug, feature key)}
+ACTION_FEATURES = {r'^/zeo-assets/api/r/asset/[^/]+/do/post_books/?$': ('zeo-ledger', 'asset_gl')}   # "I received it" (PPE …): only the employee's own login may do it
+
+
+# v1.106.16 (QA) actions allowed by a feature of another app: {action: (app label, feature key)}
+FEATURE_ACTIONS = {'post_books': ('ZeoLedger', 'asset_gl')}
 
 
 def _sample_rows(schema, data):
@@ -658,9 +664,14 @@ def _sample_rows(schema, data):
         kit_apps()   # every kit app imported into the registry
         with schema_context(schema):
             hidden = {a.slug: FT.hidden_regs(a) for a in REGISTRY.values() if getattr(a, 'features', None)}
+            # v1.106.16 (QA): an action that a feature of ANOTHER app allows – Assets › "Post to the books" needs Accounting's
+            # "Fixed assets in the books" (asset_gl), off in a new company: its rows were refused ('"Post to the books" is not possible now.')
+            by_label = {a.label: a for a in REGISTRY.values()}
+            off_actions = {act for act, (label, key) in FEATURE_ACTIONS.items()
+                           if label in by_label and not FT.on(by_label[label], key)}
     except Exception:   # noqa: BLE001 – the features cannot be read: nothing left out, the screens decide
         log.exception('features of %s (sample data)', schema)
-        hidden = {}
+        hidden, off_actions = {}, set()
     rx = re.compile(r'^/([\w-]+)/api/r/([\w-]+)/')
     gone, left = set(), 0
 
@@ -670,6 +681,8 @@ def _sample_rows(schema, data):
         if m and m.group(2).replace('-', '_') in {x.replace('-', '_') for x in hidden.get(m.group(1), ())}:
             return True
         if SELF_ONLY.search(ep.split('?')[0]) and row.get('@as'):
+            return True
+        if any(ep.split('?')[0].endswith(f'/do/{act}/') for act in off_actions):
             return True
         txt = json.dumps(row, default=str)
         return any('{ref:' + r + '}' in txt for r in gone)
@@ -966,6 +979,34 @@ def _sample_mark(**kw):
     return v
 
 
+_KEEP = ('address_line1', 'address_line2', 'city', 'pincode', 'state_id', 'logo', 'timezone', 'financial_year', 'currency_id')
+
+
+def _company_details(schema, restore=None):
+    """v1.106.16 the company's own details before the sample data ({field: value}, filled ones only); with restore= they are
+    written back (the sample workbook's "Company details" sheet put a sample address over the one typed on Create company)"""
+    try:
+        from django.db import connection as _c
+        from UserManagement.models import company as Company
+        _c.set_schema_to_public()
+        comp = Company.objects.filter(schema_name=schema).first()
+        if comp is None:
+            return {}
+        if restore is None:
+            out = {f: getattr(comp, f) for f in _KEEP if hasattr(comp, f) and getattr(comp, f) not in (None, '')}
+            if 'logo' in out:
+                out['logo'] = out['logo'].name or ''
+            return {f: v for f, v in out.items() if v not in (None, '')}
+        cur = lambda f: (getattr(comp, f).name or '') if f == 'logo' else getattr(comp, f)   # noqa: E731
+        ch = [f for f, v in restore.items() if cur(f) != v]
+        if ch:
+            Company.objects.filter(pk=comp.pk).update(**{f: restore[f] for f in ch})
+        return restore
+    except Exception:   # noqa: BLE001 – the sample data stays; only the details are not kept
+        log.exception('company details of %s', schema)
+        return {}
+
+
 def fill_sample(schema, user=None, level='simple', sub='', progress=None):
     """v1.106.5 (user request 30 Nov: sample data when a database is created, for trial accounts too) – the sample records of the
     company's own business loaded into the NEW COMPANY ITSELF (Simple: about 10 employees, last month and this month; Full: about 20,
@@ -1039,11 +1080,13 @@ def fill_sample(schema, user=None, level='simple', sub='', progress=None):
         with os.fdopen(fd, 'wb') as fh:
             fh.write(raw)
         sod = _sod_pause(schema)   # v1.106.9 the loader prepares AND approves the sample runs (no logins) – segregation of duties waits
+        kept = _company_details(schema)   # v1.106.16 what the user typed on Create company (address, city, P.O. box …) is not replaced
         try:
             tot, failed = load(schema, path, user, on_fraction=lambda f, sh, mo='': step(0.15 + 0.85 * f, f'{sh} {mo}'.strip()),
                                skip=tuple(skip))
         finally:
             _sod_restore(schema, sod)
+            _company_details(schema, restore=kept)
             try:
                 os.unlink(path)
             except OSError:

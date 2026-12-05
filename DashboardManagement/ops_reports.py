@@ -107,7 +107,8 @@ def r_expiry_all(run):
         days = d['days'] if d['days'] is not None else ''
         rows.append({**emp_cols(e), 'source': d['source'], 'document': d['type'], 'number': d['number'], 'expiry': d['expiry'],
                      'days_left': days, 'status': bucket(days), '_m': d['_m'], '_id': d['_id']})
-    rows.sort(key=lambda r: (r['days_left'] == '', r['days_left'] if r['days_left'] != '' else 0))
+    # v1.106.17 equal days: by employee, document and number (a fixed order, also after a restore or a move)
+    rows.sort(key=lambda r: (r['days_left'] == '', r['days_left'] if r['days_left'] != '' else 0, r['employee'], str(r['document']), str(r['number'])))
     return EMP_COLS + [('source', 'Source', 'text'), ('document', 'Document', 'text'), ('number', 'Number', 'text'), ('expiry', 'Expiry', 'date'),
                        ('days_left', 'Days left', 'number'), ('status', 'Expiry', 'text')], rows, {'filters': ['status', 'document', 'branch', 'department']}
 

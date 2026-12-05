@@ -537,7 +537,10 @@ def contact_for(p):
     if c is None:
         c = Contact.objects.create(number=app.next_number('contact', 'CON'), name=p.get('name') or 'Customer', email=p.get('email') or '',
                                    phone=p.get('phone') or '', contact_type=p.get('type') or 'tenant', property_party_id=p.get('party_id'),
-                                   partner_id=p.get('partner_id'))
+                                   partner_id=p.get('partner_id'),
+                                   # v1.106.16 (QA 2/16) the tenant's type and company: the new contact's defaults (a person, no company)
+                                   # went to the business partner and back to the tenant – a company tenant became a person without its company
+                                   kind=p.get('kind') if p.get('kind') in ('person', 'company') else 'person', company_name=(p.get('company') or '')[:150])
         app.event('contact', c.pk, 'Created from Property', None)
     elif p.get('party_id') and not c.property_party_id:
         c.property_party_id = p['party_id']
@@ -668,7 +671,8 @@ def dashboard(request):
     act_sum = sum(float(a) for x, a in att if x.measure == 'won_value')
     return {
         'cards': [
-            {'label': 'Open leads', 'value': new_leads.count(), 'link': 'r/lead?open=1', 'hint': f'{new_leads.filter(rating="hot").count()} hot'},
+            {'label': 'Open leads', 'value': new_leads.count(), 'link': 'r/lead?status=new,working,qualified,nurture',   # v1.106.16 (QA 12) the leads counted
+             'hint': f'{new_leads.filter(rating="hot").count()} hot'},
             {'label': f'Weighted pipeline ({cur})', 'value': f'{weighted:,.0f}', 'hint': 'value × stage probability'},
             {'label': 'Quotations to approve', 'value': approvals.count(), 'tone': 'bad' if approvals.exists() else 'ok', 'link': 'r/quotation?status=approval'},
             {'label': 'Target attainment', 'value': f'{(100 * act_sum / tgt_sum):.0f}%' if tgt_sum else '–', 'hint': f'{cur} {act_sum:,.0f} of {tgt_sum:,.0f}' if tgt_sum else 'no active won-value target', 'link': 'r/target'},
@@ -678,7 +682,7 @@ def dashboard(request):
             {'label': 'Lost in period', 'value': month.filter(status='lost').count(), 'link': 'r/opportunity?status=lost' + pq},
             {'label': 'New in period', 'value': opps.filter(created_at__date__gte=frm, created_at__date__lte=to).count(),
              'link': f'r/opportunity?date_field=created_at&from={frm}&to={to}'},
-            {'label': 'Late first contact', 'value': late.count(), 'tone': 'bad' if late.exists() else 'ok', 'link': 'r/opportunity?status=open'},
+            {'label': 'Late first contact', 'value': late.count(), 'tone': 'bad' if late.exists() else 'ok', 'link': 'r/opportunity?status=open&late=first_contact'},
             {'label': 'Activities to do', 'value': acts.count(), 'link': 'r/activity?status=open'},
             *([{'label': 'Viewings next 7 days', 'value': views.count(), 'link': 'r/viewing?status=scheduled'}] if _feat_on('property') else []),   # v1.106.5
         ],

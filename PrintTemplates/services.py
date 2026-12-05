@@ -248,7 +248,13 @@ def document(t_or_dict, ctx):
     from django.utils.html import escape
     html = (f'<!doctype html><html lang="{"ar" if lang == "ar" else "en"}" dir="{"rtl" if lang == "ar" else "ltr"}"><head><meta charset="utf-8">'
             f'<title>{escape(title)}</title></head><body>{body}</body></html>')
-    return html, pcss + '\n' + css
+    return html, pcss + '\n' + WRAP_CSS + '\n' + css
+
+
+# v1.106.16 (QA 8/16): a long value without spaces (a serial number list, a reference, a link) pushed the table past the edge of the
+# page and cut the amounts ("9,876,543." – the rest off the paper). Long words now break inside their cell; a design can still set
+# its own rule (this one comes first).
+WRAP_CSS = 'body, td, th, p, div, span, li { overflow-wrap: anywhere; }'
 
 
 def pdf(t_or_dict, ctx):
@@ -279,6 +285,10 @@ def render(doc_type, obj, request=None, lang=None, template=None, branch_id=None
     t = template or default_for(doc_type, branch_id, lang)
     if t is None:
         return None
+    if lang in ('ar', 'bi') and (t.language or 'en') == 'en' and template is None:
+        # v1.106.16 (QA 11) Arabic asked for and the company has only an English design: printed with every label in English and Arabic
+        # (the design is not changed – only this print)
+        t.language = 'bi'
     return pdf(t, context_for(doc_type, t, obj, request))
 
 

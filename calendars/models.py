@@ -62,6 +62,17 @@ def _zt_fl(level, employee):
     return level._zt_who
 
 
+
+def _lt_name(e):
+    """v1.106.16 (QA 8/16): the employee's full name in a late in / early out notice (was the first name only)."""
+    return f"{getattr(e, 'emp_first_name', '') or ''} {getattr(e, 'emp_last_name', '') or ''}".strip() if e is not None else ''
+
+
+def _lt_no(r):
+    """v1.106.16 (QA 8/16): " (Document No: …)" of a late in / early out request – its notices had no number."""
+    n = getattr(r, 'document_number', None)
+    return f' (Document No: {n})' if n else ''
+
 class weekend_calendar(models.Model):
     DAY_TYPE_CHOICES = [
         ('leave', 'Leave'),
@@ -928,7 +939,7 @@ class LvApprovalNotify(models.Model):
                     context['request_type'] = getattr(lt, 'name', None) or str(lt)
                 context['recipient_name'] = _person_name(self.recipient_user, self.recipient_employee if self.recipient_user is None else None) or recipient_name
                 from zeo import mailtemplate as _mt   # v1.106.13 (security test) the restricted engine
-                subject = _mt.render(email_template.subject, context).replace('\n', ' ').strip()
+                subject = ' '.join(_mt.render(email_template.subject, context).replace('\n', ' ').split())   # v1.106.16 (QA 8/16)
                 html_message = _mt.render(email_template.body, context)
                 plain_message = strip_tags(html_message)
 
@@ -1089,7 +1100,7 @@ class CompensatoryLeaveRequest(models.Model):
             )
             notification.send_email_notification('request_rejected', {
                 'request_type': 'Compensatory Leave',
-                'rejection_reason': 'Reason for rejection...',
+                'rejection_reason': next((x.rejection_reason or x.note for x in self.approvals.filter(status=LeaveApproval.REJECTED).order_by('-id')[:1]), '') or '',   # v1.106.16 (QA 8/16): was the words "Reason for rejection..."
                 'work_date': self.work_date,
                 'employee_name': self.employee.emp_first_name,
                 'emp_gender': self.employee.emp_gender,
@@ -1943,6 +1954,7 @@ class LeaveApproval(models.Model):
                 recipient_user=self.leave_request.created_by,
                 message=(f"Your LeaveRequest {self.leave_request.leave_type}"
                         f"(Document No: {self.leave_request.document_number}) has been Rejected."
+                        + (f" Reason: {self.rejection_reason or self.note}" if (self.rejection_reason or self.note) else '')   # v1.106.16 (QA 8/16)
                     ),
             )
             from EmpManagement.utils import push_bell   # v1.73.19 (item 11): the employee's bell inbox (top bar, phone) too
@@ -1970,6 +1982,7 @@ class LeaveApproval(models.Model):
                     recipient_employee=self.leave_request.employee,
                     message=(f"Your LeaveRequest {self.leave_request.leave_type}"
                         f"(Document No: {self.leave_request.document_number}) has been Rejected."
+                        + (f" Reason: {self.rejection_reason or self.note}" if (self.rejection_reason or self.note) else '')   # v1.106.16 (QA 8/16)
                     ),
                 )
                 notification.send_email_notification('request_rejected', {
@@ -1999,7 +2012,7 @@ class LeaveApproval(models.Model):
             )
             notification.send_email_notification('request_rejected', {
                 'request_type': 'Compensatory Leave',
-                'rejection_reason': self.rejection_reason.reason_text if self.rejection_reason else "No reason provided",
+                'rejection_reason': (getattr(self.rejection_reason, 'reason_text', None) or str(self.rejection_reason)) if self.rejection_reason else (self.note or "No reason provided"),   # v1.106.16 (QA 8/16): a text field – .reason_text raised
                 'emp_gender': self.compensatory_request.employee.emp_gender,
                 'emp_date_of_birth': self.compensatory_request.employee.emp_date_of_birth,
                 'emp_personal_email': self.compensatory_request.employee.emp_personal_email,
@@ -3439,7 +3452,7 @@ class LateinEarlyoutRequest(models.Model):
 
             send_notification_email(
                 employee=self.employee,
-                message=f"Your LateinEarlyoutRequest {self.request_type} has been Rejected.",
+                message=f"Your LateinEarlyoutRequest {self.request_type}{_lt_no(self)} has been Rejected.",
                 template_type="request_rejected",
                 context={
                     **get_employee_context(self.employee),
@@ -3461,7 +3474,7 @@ class LateinEarlyoutRequest(models.Model):
             self.save()
             send_notification_email(
             employee=self.employee,
-            message=f"Your LateinEarlyoutRequest {self.request_type} has been AutoApproved.",
+            message=f"Your LateinEarlyoutRequest {self.request_type}{_lt_no(self)} has been AutoApproved.",
             template_type="request_approved",
             context={
                 **get_employee_context(self.employee),
@@ -3484,7 +3497,7 @@ class LateinEarlyoutRequest(models.Model):
                 self.save()
                 send_notification_email(
                 employee=self.employee,
-                message=f"Your LateinEarlyout Request {self.request_type} has been Approved by ReportingManager.",
+                message=f"Your late in / early out request {self.request_type}{_lt_no(self)} has been approved.",   # v1.106.16 (QA 8/16): with its number
                 template_type="request_approved",
                 context={
                     **get_employee_context(self.employee),
@@ -3532,7 +3545,7 @@ class LateinEarlyoutRequest(models.Model):
             send_notification_email(
                 user=_ap,
                 employee=None,
-                message=f"A late in / early out request {self.request_type} of {self.employee.emp_first_name} is waiting for your approval.",   # v1.73.19 (item 11)
+                message=f"A late in / early out request {self.request_type} of {_lt_name(self.employee)}{_lt_no(self)} is waiting for your approval.",   # v1.106.16 (QA 8/16): full name and number   # v1.73.19 (item 11)
                 template_type="request_created",
                 context={
                     **get_employee_context(self.employee),
@@ -3549,7 +3562,7 @@ class LateinEarlyoutRequest(models.Model):
 
             send_notification_email(
                 employee=self.employee,
-                message=f"Your LateinEarlyout Request {self.request_type} has been fully Approved.",
+                message=f"Your late in / early out request {self.request_type}{_lt_no(self)} has been fully approved.",   # v1.106.16 (QA 8/16): with its number
                 template_type="request_approved",
                 context={
                     **get_employee_context(self.employee),
@@ -3639,7 +3652,7 @@ class LateinEarlyoutApproval(models.Model):
 
         send_notification_email(
             employee=request.employee,
-            message=f"Your LateinEarlyoutRequest {self.lateinearlyout_request.request_type} has been Rejected.",
+            message=f"Your LateinEarlyoutRequest {self.lateinearlyout_request.request_type}{_lt_no(self.lateinearlyout_request)} has been Rejected.",
             template_type="request_rejected",
             context={
                 **get_employee_context(request.employee),
@@ -3687,7 +3700,7 @@ def create_initial_approval(sender, instance, created, **kwargs):
             instance.save(update_fields=["status"])
             send_notification_email(
                 employee=instance.employee,
-                message=f"Your LateinEarlyoutRequest {instance.request_type} has been AutoApproved.",
+                message=f"Your LateinEarlyoutRequest {instance.request_type}{_lt_no(instance)} has been AutoApproved.",
                 template_type="request_approved",
                 context={
                     **get_employee_context(instance.employee),
@@ -3718,7 +3731,7 @@ def create_initial_approval(sender, instance, created, **kwargs):
             send_notification_email(
                 user=manager,
                 employee=None,
-                message=f"A late in / early out request {instance.request_type} of {instance.employee.emp_first_name} is waiting for your approval.",   # v1.73.19 (item 11)
+                message=f"A late in / early out request {instance.request_type} of {_lt_name(instance.employee)}{_lt_no(instance)} is waiting for your approval.",   # v1.106.16 (QA 8/16): full name and number   # v1.73.19 (item 11)
                 template_type="request_created",
                 context={
                     **get_employee_context(instance.employee),
@@ -3745,7 +3758,7 @@ def create_initial_approval(sender, instance, created, **kwargs):
         send_notification_email(
             user=_zt_fl(first_level, instance.employee),
             employee=None,
-            message=f"A late in / early out request {instance.request_type} of {instance.employee.emp_first_name} is waiting for your approval.",   # v1.73.19 (item 11)
+            message=f"A late in / early out request {instance.request_type} of {_lt_name(instance.employee)}{_lt_no(instance)} is waiting for your approval.",   # v1.106.16 (QA 8/16): full name and number   # v1.73.19 (item 11)
             template_type="request_created",
             context={
                 **get_employee_context(instance.employee),

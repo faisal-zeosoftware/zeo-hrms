@@ -134,6 +134,8 @@ class SettingsView(_Admin):
         return Response(serialize(AISettings.get()))
 
     def patch(self, request):
+        from .service import clear_pause
+        clear_pause()   # v1.106.17
         d = request.data if isinstance(request.data, dict) else {}
         bad = sorted(set(d) - FIELDS)
         if bad:

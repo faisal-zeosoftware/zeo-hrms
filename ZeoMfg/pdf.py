@@ -39,7 +39,8 @@ def _title(P, text):
     from reportlab.lib.units import mm
     from reportlab.platypus import Spacer
     from ZeoProperty.pdf import BLUE
-    return [Spacer(1, 3 * mm), P(text, 10.5, True, BLUE), Spacer(1, 1.5 * mm)]
+    from ZeoProperty.pdf import _bi   # v1.106.16 (QA 11) with its Arabic in an Arabic or bilingual print
+    return [Spacer(1, 3 * mm), P(_bi(text), 10.5, True, BLUE), Spacer(1, 1.5 * mm)]
 
 
 def _box(P, text, tone='#fff7e6', border='#e9c46a'):
@@ -57,7 +58,8 @@ def _sign_row(P, labels):
     from reportlab.lib.units import mm
     from reportlab.platypus import Spacer, Table, TableStyle
     w = 178 / len(labels)
-    t = Table([[[P(x, 8.5, True), Spacer(1, 12 * mm), P('Name / signature / date', 7.5, color='#5b6170')] for x in labels]], colWidths=[w * mm] * len(labels))
+    from ZeoProperty.pdf import _bi   # v1.106.16 (QA 11)
+    t = Table([[[P(_bi(x), 8.5, True), Spacer(1, 12 * mm), P(_bi('Name / signature / date', ' / '), 7.5, color='#5b6170')] for x in labels]], colWidths=[w * mm] * len(labels))
     t.setStyle(TableStyle([('LINEABOVE', (0, 0), (-1, 0), 0.4, colors.HexColor('#c9cfdd')), ('VALIGN', (0, 0), (-1, -1), 'TOP')]))
     return [Spacer(1, 8 * mm), t]
 
@@ -302,7 +304,14 @@ class MfgPdfView(Base):
             G.log_view(obj, request.user, 'printed')
         if kind not in BUILDERS or kind == 'order':   # v1.101.3 the production order and every other transaction in the print templates
             from zeo.appkit import printing
-            return printing.response(r, obj, request.GET.get('layout', ''), request=request)
-        resp = HttpResponse(build(kind, obj), content_type='application/pdf')
+            return printing.response(r, obj, request.GET.get('layout', ''), request.GET.get('lang', ''), request=request)   # v1.106.16 the language
+        from ZeoProperty import pdf as _PPDF   # v1.106.16 (QA 11) the language chosen when printing (the shared letterhead, tables and labels)
+        lg = request.GET.get('lang', '') or ''
+        tok = _PPDF._LANG.set(lg if lg in ('ar', 'both') else '')
+        try:
+            data = build(kind, obj)
+        finally:
+            _PPDF._LANG.reset(tok)
+        resp = HttpResponse(data, content_type='application/pdf')
         resp['Content-Disposition'] = f'inline; filename="{getattr(obj, "number", "") or getattr(obj, "code", "") or kind}.pdf"'
         return resp

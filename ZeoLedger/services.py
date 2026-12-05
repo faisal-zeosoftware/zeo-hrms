@@ -177,11 +177,47 @@ def balance_on(doc, on):
     return r2(min(doc.balance + back, doc.total))
 
 
-def open_instalments(doc, on=None):
+_BAD_PAY = ('reversed', 'bounced', 'cancelled', 'draft')
+
+
+def balances_on(docs, on):
+    """v1.106.16 (QA 10/16): balance_on() of many documents with a few queries – the ageing of a past day called it once per document
+    (2 queries and ~12 ms each: a two-year customer ageing took 28 s). The same rules as balance_on(), the same results."""
+    docs = list(docs)
+    if on is None or on >= timezone.localdate():
+        return {d.pk: d.balance for d in docs}
+    ids = [d.pk for d in docs]
+    back = defaultdict(lambda: D0)
+    for doc_id, da, a, disc in (Allocation.objects.filter(doc_id__in=ids, payment__date__gt=on).exclude(payment__status__in=_BAD_PAY)
+                                .values_list('doc_id', 'doc_amount', 'amount', 'discount')):
+        back[doc_id] += (da or a) + (disc or D0)
+    inv = [d.pk for d in docs if d.kind in ('invoice', 'bill')]
+    notes = list(Document.objects.filter(original_id__in=inv, date__gt=on).exclude(status__in=('draft', 'cancelled'))
+                 .only('id', 'original_id', 'total', 'balance')) if inv else []
+    late = [d for d in docs if d.kind not in ('invoice', 'bill') and d.original_id and d.original is not None and d.original.date > on]
+    paid = defaultdict(lambda: D0)   # what receipts / payments (any date) settled on these notes
+    nids = [n.pk for n in notes] + [d.pk for d in late]
+    if nids:
+        for doc_id, da, a, disc in (Allocation.objects.filter(doc_id__in=nids).exclude(payment__status__in=_BAD_PAY)
+                                    .values_list('doc_id', 'doc_amount', 'amount', 'discount')):
+            paid[doc_id] += (da or a) + (disc or D0)
+    for n in notes:
+        back[n.original_id] += max(r2(n.total - n.balance - paid[n.pk]), D0)
+    for d in late:
+        back[d.pk] += max(r2(d.total - d.balance - paid[d.pk]), D0)
+    out = {}
+    for d in docs:
+        b = back[d.pk]
+        out[d.pk] = r2(max(d.balance + b, d.total)) if (d.total or 0) < 0 else r2(min(d.balance + b, d.total))
+    return out
+
+
+def open_instalments(doc, on=None, bal=None):
     """[{due, open (document currency), label, seq}] – a document without a schedule is one instalment at its due date
-    v1.106.11 on: as at the end of that day (balance_on)"""
+    v1.106.11 on: as at the end of that day (balance_on); v1.106.16 bal: that balance worked out already (balances_on)"""
     from ZeoMasters import terms as T
-    bal = balance_on(doc, on) if on is not None else doc.balance
+    if bal is None:
+        bal = balance_on(doc, on) if on is not None else doc.balance
     if doc.schedule and (doc.total or 0) > 0:
         return T.open_instalments(doc.schedule, doc.total, bal)
     # v1.106.13 (QA 12, B12-02): a document with a negative total (e.g. a claim whose deductions were more than the work) is one open
@@ -529,10 +565,12 @@ def balance(acc, date_to=None, date_from=None, **kw):
 
 def trial_balance(date_from, date_to, **kw):
     """per account: opening (before date_from; income / expense from the start of the year), movement, closing"""
-    y = fiscal_year_of(date_from)
+    # v1.106.17 a report only reads: a year without a financial year is not opened by looking at it (the start of the year from the set-up)
+    y = fiscal_year_of(date_from, make=False)
+    ystart = y.start if y else year_start_of(date_from)
     rows = []
     op = {r['account']: r for r in lines(None, date_from - timedelta(days=1), **kw).values('account').annotate(d=Sum('debit'), c=Sum('credit'))}
-    op_pl = {r['account']: r for r in lines(y.start, date_from - timedelta(days=1), **kw).values('account').annotate(d=Sum('debit'), c=Sum('credit'))} if y else {}
+    op_pl = {r['account']: r for r in lines(ystart, date_from - timedelta(days=1), **kw).values('account').annotate(d=Sum('debit'), c=Sum('credit'))}
     mv = {r['account']: r for r in lines(date_from, date_to, **kw).values('account').annotate(d=Sum('debit'), c=Sum('credit'))}
     for a in GLAccount.objects.filter(is_heading=False).order_by('code'):
         src = op_pl if a.type in ('income', 'expense') else op
@@ -545,8 +583,8 @@ def trial_balance(date_from, date_to, **kw):
             rows.append({'id': a.pk, 'code': a.code, 'name': a.name, 'type': a.type, 'group': a.group, 'opening': opening, 'debit': md, 'credit': mc,
                          'closing': closing})
     # earlier years' profit not yet closed into retained earnings
-    if y:
-        prior = lines(None, y.start - timedelta(days=1), **kw).filter(account__type__in=('income', 'expense')).aggregate(d=Sum('debit'), c=Sum('credit'))
+    if ystart:
+        prior = lines(None, ystart - timedelta(days=1), **kw).filter(account__type__in=('income', 'expense')).aggregate(d=Sum('debit'), c=Sum('credit'))
         pr = r2((prior['d'] or 0) - (prior['c'] or 0))
         if pr:
             rows.append({'id': None, 'code': '', 'name': 'Profit of earlier years not closed', 'type': 'equity', 'group': 'retained', 'opening': pr,
@@ -575,7 +613,7 @@ def profit_and_loss(date_from, date_to, **kw):
 
 
 def balance_sheet(on, **kw):
-    y = fiscal_year_of(on)
+    y = fiscal_year_of(on, make=False)   # v1.106.17 reading the balance sheet of a past date does not open that year
     rows = []
     sums = defaultdict(lambda: D0)
     for r in lines(None, on, **kw).filter(account__type__in=('asset', 'liability', 'equity')).values('account_id', 'account__code', 'account__name', 'account__group',
@@ -825,6 +863,14 @@ def post_payment(p, user=None):
     must(p.journal.account_id or p.contra_account_id, f'{p.journal} has no bank / cash account.')   # v1.83.1 netting / write-off: against an account
     from . import banking as BK   # v1.83.2.1 dual release, cheque numbers, vouchers against the general ledger, bank charges
     BK.check_release(p)
+    if p.kind == 'payment':   # v1.106.17 (K10): a bill held or disputed in Purchase is not paid – before, only the payment run skipped it
+        try:
+            from django.apps import apps as _apps
+            _held = list(_apps.get_model('ZeoPurchase', 'Bill').objects.filter(doc_id__in=p.allocations.values('doc_id'), status__in=('hold', 'disputed'))
+                         .values_list('doc_number', 'hold_reason'))
+        except LookupError:
+            _held = []
+        must(not _held, 'On hold in Purchase – release it first: ' + '; '.join(f'{n} ({r})' if r else n for n, r in _held))
     BK.assign_cheque(p)
     cur = (p.currency or p.journal.currency or '').upper()
     rate = Decimal(p.rate) if p.rate else fx(cur, p.date)
@@ -1142,8 +1188,10 @@ def ageing(on, sale=True, buckets=(30, 60, 90, 120), branch=None):
     names = {}
     # v1.106.11 a past day: also the documents paid since then, with what was open on them that day (balance_on)
     sts = ('posted', 'part_paid') if on is None or on >= timezone.localdate() else ('posted', 'part_paid', 'paid')
-    for doc in Document.objects.filter(kind__in=kinds, status__in=sts, date__lte=on).filter(_branch_q(branch)).select_related('partner'):
-        for ins in open_instalments(doc, on):   # v1.89.0 (#198) each instalment in the bucket of its own due date
+    docs = list(Document.objects.filter(kind__in=kinds, status__in=sts, date__lte=on).filter(_branch_q(branch)).select_related('partner', 'original'))
+    bals = balances_on(docs, on)   # v1.106.16 (QA 10/16) all at once (was 2 queries per document)
+    for doc in docs:
+        for ins in open_instalments(doc, on, bal=bals[doc.pk]):   # v1.89.0 (#198) each instalment in the bucket of its own due date
             amt = r2(ins['open'] * (doc.rate or 1)) * doc_sign(doc)
             days = (on - ins['due']).days
             b = 'current' if days <= 0 else next((f'{lo + 1}-{hi}' for lo, hi in zip((0,) + tuple(buckets), buckets) if days <= hi), f'over {buckets[-1]}')
@@ -1905,7 +1953,7 @@ def open_items(on, sale=True, branch=None, partner=None, include_pdc=True, in_cu
         docs = docs.filter(partner_id=partner)
         pays = pays.filter(Q(partner_id=partner) | Q(allocations__doc__partner_id=partner)).distinct()
     docs = list(docs.select_related('partner', 'original'))
-    pays = list(pays.select_related('partner', 'clear_entry'))
+    pays = list(pays.select_related('partner', 'clear_entry', 'journal').prefetch_related('allocations'))   # v1.106.16 (QA 10/16): journal and allocations with the list (two queries per payment before)
     held = {p.pk for p in pays if _held_pdc(p, on)}
     counted = {p.pk for p in pays if p.pk not in held and _counted(p, on)}
     alloc = defaultdict(lambda: D0)

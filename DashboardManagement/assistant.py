@@ -563,7 +563,7 @@ def named_month(q, t):
 WORDS = {   # words → report key (checked in order)
     'wps': 'wps', 'sif': 'wps', 'gratuity': 'gratuity', 'liability': 'leave-liability', 'loan': 'loans', 'advance': 'advances',
     'air ticket': 'air-tickets', 'ticket': 'air-tickets', 'payslip': 'payroll-register', 'net pay': 'payroll-register', 'payroll': 'payroll-register',
-    'salary revision': 'salary-revisions', 'increment': 'salary-revisions', 'salary': 'salary', 'overtime': 'overtime', 'late': 'late-early', 'early': 'late-early',
+    'salary revision': 'salary-revisions', 'increment': 'salary-revisions', 'salary': 'salary', 'salaries': 'salary', 'wages': 'salary', 'wage': 'salary', 'overtime': 'overtime', 'late': 'late-early', 'early': 'late-early',
     'absent': 'attendance-summary', 'attendance': 'attendance-summary', 'present': 'attendance-summary', 'balance': 'leave-balance',
     'approval': 'leave-approvals', 'leave': 'leave', 'vacation': 'leave', 'document': 'documents', 'passport': 'documents', 'visa': 'documents',
     'emirates id': 'documents', 'expir': 'documents', 'probation': 'probation', 'confirmation': 'probation', 'birthday': 'birthdays', 'anniversar': 'birthdays',

@@ -314,6 +314,12 @@ class PayrollRunBranch(models.Model):
     def __str__(self):
         return f"{self.payroll_run_id} - {self.branch.branch_name} - {self.document_number}"
 def _payroll_currency():
+    """v1.106.17 (QA 10/16): read once inside a payroll run."""
+    from .perf import memo
+    return memo('v10617-currency', _payroll_currency_read)
+
+
+def _payroll_currency_read():
     """v1.67.10 (regression): the currency of a payslip is the company's (the currency set on the company, else the currency
     of the company's country). It was the currency of the employee's own country – an Indian employee of a UAE company
     got "Amounts in INR" / "INR 9,385.17" on the payslip (the amount in words said dirhams) and INR in the registers."""

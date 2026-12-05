@@ -41,6 +41,11 @@ class LifeError(Exception):
         self.message, self.status, self.extra = message, status, extra
 
 
+def _n_co(n):
+    """v1.106.16 (console QA) "1 company", not "1 companies", in the history texts."""
+    return f'{n} company' if n == 1 else f'{n} companies'
+
+
 def tr(text, *args):
     from .services import tr as _tr
     return _tr(text, *args)
@@ -541,7 +546,7 @@ def restore_company(comp_or_schema, by='server administrator'):
     _hist(life, 'restored', by, '', name=comp.name, users=n)
     life.save()
     forget()
-    _event(comp, 'company', f'Company restored – {comp.name} ({n} users linked again)', by if getattr(by, 'pk', None) else None)
+    _event(comp, 'company', f'Company restored – {comp.name} ({n} user{"" if n == 1 else "s"} linked again)', by if getattr(by, 'pk', None) else None)   # v1.106.16 not "1 users"
     try:
         from .services import forget as cforget
         cforget(comp.schema_name)
@@ -731,7 +736,7 @@ def set_db_active(account, key, active, by=None):
     srv.save(update_fields=['inactive'])
     forget()
     event(account, 'database', f'Database {db_title(srv)} made {"active" if active else "inactive"} '
-                               f'({len(db_companies(key))} companies {"open again" if active else "closed"})', _by(by))
+                               f'({_n_co(len(db_companies(key)))} {"open again" if active else "closed"})', _by(by))
     for c in db_companies(key):
         try:
             from .services import forget as cforget
@@ -773,7 +778,7 @@ def delete_database(account, key, by, typed):
     dbrouting.forget()
     owndb.forget_db(key)
     forget()
-    event(account, 'database', f'Database deleted – {db_title(srv)} with {len(comps)} companies '
+    event(account, 'database', f'Database deleted – {db_title(srv)} with {_n_co(len(comps))} '
                                f'(deleted after {KEEP_DAYS} days; backup {os.path.basename(folder) if folder else "none"})', _by(by))
     try:
         from django.core.cache import cache
@@ -812,7 +817,7 @@ def restore_database(key, by='server administrator'):
         except LifeError as e:
             log.warning('restore %s: %s', life.schema_name, e.message)
     if srv.account:
-        event(srv.account, 'database', f'Database restored – {db_title(srv)} ({len(restored)} companies)', by if getattr(by, 'pk', None) else None)
+        event(srv.account, 'database', f'Database restored – {db_title(srv)} ({_n_co(len(restored))})', by if getattr(by, 'pk', None) else None)
     return {'server': srv, 'companies': restored}
 
 

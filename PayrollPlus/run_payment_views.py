@@ -32,6 +32,8 @@ MARK = {'change_payrollrun', 'add_wps', 'change_wps', 'pay_exitsettlement'}
 KIND_NAMES = {'header': 'Header', 'detail': 'Detail (one per employee)', 'trailer': 'Trailer / control'}
 
 
+from .bankfiles import _ccur   # noqa: E402  v1.106.13 the company currency
+
 class _R(_B):
     def run(self, pk):
         r = M('PayrollManagement', 'PayrollRun').objects.filter(pk=pk).first()
@@ -145,7 +147,7 @@ class RunPaymentFileView(_R):
             name, content, mime, prev, checks, lay = RP.payment_file(run, method, ls, prof, layout=layout, branch_name=bname, method_name=mname, nums=nums, kind=kind)
             out.update(file_name=name, mime=mime, preview_lines=prev[:300], checks=checks, layout_name=tr(lay['name']),
                        state='company' if not lay.get('builtin') else ('to_confirm' if lay.get('code') == 'generic_csv' else 'base'),
-                       summary={'employees': len(ls), 'total': f"{sum(float(l['amount']) for l in ls):.2f}", 'currency': 'AED'})
+                       summary={'employees': len(ls), 'total': f"{sum(float(l['amount']) for l in ls):.2f}", 'currency': _ccur()})
             if method == 'bank_transfer' and (lay.get('code') == 'generic_csv'):
                 out['note'] = tr(RP.TRANSFER_TBC)
         if not preview:
@@ -370,7 +372,7 @@ class PaymentLayoutPreviewView(_R):
                 ls = [l for l in all_l if l['state'] == 'ready']
                 note = tr('No employee is paid by this method in the run – the preview uses all employees of the run as an example.')
             fname, _c, _m, prev, checks, _l = RP.payment_file(run, method, ls, None, layout=lay, method_name=tr(lay.get('name') or ''))
-            summ = {'employees': len(ls), 'total': f"{sum(float(l['amount']) for l in ls):.2f}", 'currency': 'AED'}
+            summ = {'employees': len(ls), 'total': f"{sum(float(l['amount']) for l in ls):.2f}", 'currency': _ccur()}
             warn = []
         return Response({'file_name': fname, 'preview_lines': prev[:60], 'lines': len(prev), 'checks': checks, 'summary': summ, 'note': note, 'warnings': warn})
 

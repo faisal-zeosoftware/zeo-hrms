@@ -47,8 +47,50 @@ def _owner(user):
     return U.objects.filter(is_superuser=True).order_by('pk').first() if U is not None else None
 
 
+# v1.106.16 (QA 15 ESS): request types belong to the branches that existed when they were made (the setup guide makes them at its
+# Approvals step). A branch added later had no general, document or asset request type – its employees could not make those requests.
+_KINDS = (('EmpManagement', 'RequestType', 'EmpManagement', 'ApprovalWorkflow', 'request_type'),
+          ('EmpManagement', 'DocRequestType', 'EmpManagement', 'DocumentApprovalWorkflow', 'request_type'),
+          ('OrganisationManager', 'AssetType', 'OrganisationManager', 'AssetApprovalWorkflow', 'asset_type'))
+
+
+def join_branch(new, source=None, kinds=_KINDS):
+    """The branch `new` gets the request types of `source` (default: the first branch that has some) and their approval chains."""
+    n = 0
+    for ta, tm, wa, wm, fk in kinds:
+        T, W = _m(ta, tm), _m(wa, wm)
+        if T is None or T.objects.filter(branch=new).exists():
+            continue
+        src = source
+        if src is None or not T.objects.filter(branch=src).exists():
+            B = _m('OrganisationManager', 'brnch_mstr')
+            src = next((b for b in B.objects.exclude(pk=new.pk).order_by('pk') if T.objects.filter(branch=b).exists()), None) if B else None
+        if src is None:
+            continue
+        with transaction.atomic():
+            for t in T.objects.filter(branch=src).distinct():
+                t.branch.add(new)
+                n += 1
+                if W is not None:
+                    for w in W.objects.filter(**{fk: t}, branch=src).distinct():
+                        w.branch.add(new)
+    return n
+
+
+def _cover_branches():
+    """Every branch without a request type of a kind joins those of the first branch (repairs companies with a branch added later)."""
+    try:
+        for b in _branches():
+            join_branch(b)
+    except Exception:   # noqa: BLE001
+        import logging
+        logging.getLogger(__name__).exception('request types of a later branch')
+
+
 def ensure_general_types(user=None):
     T, W, L = _m('EmpManagement', 'RequestType'), _m('EmpManagement', 'ApprovalWorkflow'), _m('EmpManagement', 'ApprovalLevel')
+    if T is not None and T.objects.exists():
+        _cover_branches()
     if T is None or T.objects.exists():
         return []
     owner = _owner(user)
@@ -69,6 +111,8 @@ def ensure_general_types(user=None):
 
 def ensure_document_types(user=None):
     T, W, L = _m('EmpManagement', 'DocRequestType'), _m('EmpManagement', 'DocumentApprovalWorkflow'), _m('EmpManagement', 'DocumentApprovalLevel')
+    if T is not None and T.objects.exists():
+        _cover_branches()
     if T is None or T.objects.exists():
         return []
     made, brs = [], _branches()
@@ -86,6 +130,8 @@ def ensure_document_types(user=None):
 
 def ensure_asset_types(user=None):
     T, W = _m('OrganisationManager', 'AssetType'), _m('OrganisationManager', 'AssetApprovalWorkflow')
+    if T is not None and T.objects.exists():
+        _cover_branches()
     if T is None or T.objects.exists():
         return []
     made, brs = [], _branches()

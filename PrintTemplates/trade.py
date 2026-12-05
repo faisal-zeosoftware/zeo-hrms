@@ -427,9 +427,18 @@ table.tr-vt { table-layout: fixed; } td.tr-amt { width: 45%; vertical-align: mid
 # ------------------------------------------------------------------ the data of a record
 def _f(v):
     try:
-        return f'{Decimal(str(v or 0)):,.2f}'
+        return f'{Decimal(str(v or 0)):,.{_dp()}f}'
     except Exception:   # noqa: BLE001
         return str(v or '')
+
+
+def _dp():
+    """v1.106.16 (QA 4/16 – prints): the company's money decimals (3 for KWD, OMR, BHD); the print showed 2 where the screen shows 3"""
+    try:
+        from zeo.money import places
+        return max(2, places())
+    except Exception:   # noqa: BLE001
+        return 2
 
 
 def _q(v):
@@ -813,7 +822,12 @@ def design_pdf(reg, obj, request=None, print_layout=None, print_lang=None):
         if t is None:
             return None
         from .services import pdf
-        return pdf(t, ctx(doc_type, obj, t.language or 'en'))
+        # v1.106.16 (QA 11) Arabic or both chosen, and the company has only an English design: the design is printed with every label in
+        # English and Arabic (before: in English) – a design made in Arabic or bilingual is used as it is
+        use = t.language or 'en'
+        if lang in ('ar', 'bi') and use == 'en':
+            use = 'bi'
+        return pdf(t, ctx(doc_type, obj, use))
     except Exception:   # noqa: BLE001 – a broken design never stops a document from printing: the built-in layout is printed
         log.exception('print design of %s', getattr(obj, 'pk', ''))
         return None

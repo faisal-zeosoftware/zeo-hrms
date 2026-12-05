@@ -170,7 +170,7 @@ def order_check(o, request, old):
 
 def order_saver(o, request, creating, old):
     if not o.quote_number:
-        o.quote_number = app.next_number('quote', 'SQ')
+        o.quote_number = app.next_number('quote', 'SQ', on=o.date)   # v1.106.16 (K2) numbered by the document date
     o.save()
     S.totals(o)
     return o
@@ -442,6 +442,9 @@ def line_check(o, request, old):
         raise AppError('A confirmed order is not changed.')
     if not o.product_id and not o.description:
         raise AppError('Choose the item or describe the line.', 'product')
+    # v1.106.17 (QA 4/16): an item row needs a quantity above 0, as in Purchase – a free item is quantity 1 at price 0 or 100 % discount
+    if getattr(o, 'row_type', 'item') == 'item' and (o.qty is None or Decimal(str(o.qty)) <= 0):
+        raise AppError('Enter the quantity.', 'qty')
     if old is not None and (old.qty != o.qty or old.product_id != o.product_id):
         if old.price == o.price:
             o.price = 0
@@ -724,7 +727,7 @@ def cr_check(o, request, old):
         o.kind, o.status = 'limit', 'pending'
         o.requested_by = request.user
         if not o.number:
-            o.number = app.next_number('credit', 'CR')
+            o.number = app.next_number('credit', 'CR', on=o)
     if o.kind == 'limit':
         if o.requested_limit is None and o.temp_limit is None and o.review_date is None and o.grace_days is None:
             raise AppError('Enter the new credit limit, a temporary limit, the review date or the grace days.', 'requested_limit')
@@ -825,7 +828,7 @@ def dashboard(request):
     sales_m = sum(float(o.net) for o in month) - back_net
     margin_m = sum(float(o.margin) for o in month) - back_net + back_cost
     return {'cards': [{'label': f'Sales this month ({cur})', 'value': f'{sales_m:,.2f}', 'hint': 'after returns' if back_net else None},
-                      {'label': 'Open quotations', 'value': quotes.count(), 'link': 'r/order?status=quote'},
+                      {'label': 'Open quotations', 'value': quotes.count(), 'link': 'r/order?status=quote,sent'},   # v1.106.16 (QA 12) the sent ones are counted too
                       {'label': f'Quotations value ({cur})', 'value': f'{sum(float(o.net) for o in quotes):,.2f}'},
                       {'label': 'Orders to deliver', 'value': to_deliver.count(), 'link': 'r/order?status=confirmed'},
                       {'label': 'To invoice', 'value': len(to_invoice), 'tone': 'bad' if to_invoice else 'ok'},

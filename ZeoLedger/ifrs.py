@@ -118,7 +118,7 @@ def post_opening(batch, user=None):
                    'description': 'Difference of the old trial balance'})
     from .models import Journal
     j = Journal.objects.filter(kind='opening').first() or _gj()
-    batch.number = batch.number or S.next_number('OPN')
+    batch.number = batch.number or S.next_number('OPN', on=getattr(batch, 'date', None))
     e = S.make_entry(j, batch.date, ls, narration=f'Opening balances {batch.number}' + (f' from {batch.source}' if batch.source else ''), reference=batch.number,
                      source='opening', user=user, manager=True)
     batch.entry, batch.status = e, 'posted'
@@ -201,7 +201,7 @@ def start_lease(lease, user=None):
     must(lease.status == 'draft', 'The lease is already started.')
     lease_check(lease)
     lease.liability = present_value(lease)
-    lease.number = lease.number or S.next_number('LSE')
+    lease.number = lease.number or S.next_number('LSE', on=getattr(lease, 'date', None))
     rou = r2(lease.liability + Decimal(lease.direct_costs or 0))
     ls = [{'account': lease.rou_account, 'debit': rou, 'branch': lease.branch, 'dims': dict(lease.dims or {})},
           {'account': lease.liability_account, 'credit': lease.liability, 'partner': lease.lessor, 'branch': lease.branch}]

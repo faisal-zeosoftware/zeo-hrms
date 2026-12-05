@@ -78,6 +78,17 @@ class DatabaseWrapper(TenantWrapper):
         self._zeo_switch()
         return super()._cursor(name)
 
+    def savepoint_rollback(self, sid):
+        # v1.106.16 (QA 10/16): with TENANT_LIMIT_SET_CALLS the company's `SET search_path` is sent once per connection, not before
+        # every query (a quarter of a payroll run's time went into repeating it). PostgreSQL undoes a SET when the transaction or the
+        # savepoint that sent it is rolled back: django_tenants forgets it on rollback(); here it is forgotten on a savepoint
+        # rollback too, so the next query sends it again instead of running in the schema the database went back to.
+        # cleared after the ROLLBACK TO SAVEPOINT: running it opens a cursor, which would send the SET again before the rollback undoes it
+        try:
+            return super().savepoint_rollback(sid)
+        finally:
+            self.search_path_set_schemas = None
+
     @property
     def zeo_database(self):
         """Where the next query goes: 'control' or an own database key."""

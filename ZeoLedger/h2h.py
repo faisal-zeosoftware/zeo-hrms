@@ -66,7 +66,9 @@ class _Session:
         if ch.protocol != 'sftp':
             raise H2HError('Only SFTP is supported for host-to-host.')
         try:
-            self.t = p.Transport((ch.host, int(ch.port or 22)))
+            import socket   # v1.106.17 (QA 7/16) the connection itself had no limit: a bank server that did not answer held ZEO
+            from zeo.callbudget import cap
+            self.t = p.Transport(socket.create_connection((ch.host, int(ch.port or 22)), timeout=cap(30, 30)))
             self.t.banner_timeout = self.t.auth_timeout = 30
             self.t.start_client(timeout=30)
             fp = fingerprint(self.t.get_remote_server_key())

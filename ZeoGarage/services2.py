@@ -241,7 +241,7 @@ def take_advance(job, amount, journal_id=None, method='card', reference='', user
     must(job.status not in ('delivered', 'cancelled'), 'An advance is taken on an open job.')
     amount = r2(amount)
     must(amount > 0, 'Enter the amount.', 'amount')
-    a = Advance.objects.create(number=S.app().next_number('advance', 'ADV'), job=job, date=on or today(), amount=amount, method=method or 'card',
+    a = Advance.objects.create(number=S.app().next_number('advance', 'ADV', on=on or today()), job=job, date=on or today(), amount=amount, method=method or 'card',
                                journal_id=journal_id, reference=(reference or '')[:60], status='received')
     if ledger_on():
         LS, Document, Journal, Payment = _ledger()
@@ -299,7 +299,7 @@ def report_payment(job, amount, reference):
     must((reference or '').strip(), 'Enter the payment reference of your bank or card.', 'reference')
     amount = r2(amount or S.balance(job) or job.customer_share or job.total)
     must(amount > 0, 'Enter the amount paid.', 'amount')
-    a = Advance.objects.create(number=S.app().next_number('advance', 'ADV'), job=job, date=today(), amount=amount, method='online', reference=reference[:60], status='reported')
+    a = Advance.objects.create(number=S.app().next_number('advance', 'ADV', on=today()), job=job, date=today(), amount=amount, method='online', reference=reference[:60], status='reported')
     try:
         S.app().tell(S.app().users_with_role('gar_manager'), f'Online payment to confirm: {a.number}', f'{job.customer} paid {amount} for {job.number} – ref. {reference}',
                      'advance', a.pk, a.number, f'/main-sidebar/zeo-garage/r/advance/{a.pk}', summary=f'Confirm {a.number}')
@@ -399,7 +399,7 @@ def make_claim(job, claim_from, user=None):
     must(claim_from, 'Choose the manufacturer or supplier to claim from.', 'claim_from')
     lab = sum((ln.net for ln in lines if ln.kind == 'labour'), D0)
     par = sum((ln.net for ln in lines if ln.kind != 'labour'), D0)
-    return WarrantyClaim.objects.create(number=S.app().next_number('warranty', 'WC'), job=job, claim_from_id=claim_from, date=today(), lines=_snap(lines),
+    return WarrantyClaim.objects.create(number=S.app().next_number('warranty', 'WC', on=today()), job=job, claim_from_id=claim_from, date=today(), lines=_snap(lines),
                                         labour=r2(lab), parts=r2(par), claimed=r2(lab + par))
 
 
@@ -741,7 +741,7 @@ def book_online(name, phone, plate, emirate, code, car, job_type, day, slot, con
     if v is None:
         v = Vehicle.objects.create(plate=plate_n, plate_code=(code or '').upper()[:6], plate_emirate=emirate or 'DXB', customer=p, notes=(car or '')[:200],
                                    number=S.app().next_number('vehicle', 'VH'))
-    a = Appointment.objects.create(number=S.app().next_number('appointment', 'AP'), date=day, time=datetime.strptime(slot, '%H:%M').time(), customer=p,
+    a = Appointment.objects.create(number=S.app().next_number('appointment', 'AP', on=day), date=day, time=datetime.strptime(slot, '%H:%M').time(), customer=p,
                                    phone=phone.strip()[:30], vehicle=v, vehicle_text=(car or '')[:120], job_type=job_type or 'service', concern=(concern or '')[:2000],
                                    source='online', status='requested')
     message_x(None, 'booking', vehicle=v)

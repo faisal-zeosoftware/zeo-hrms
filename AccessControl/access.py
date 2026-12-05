@@ -41,6 +41,7 @@ PUBLIC_PATHS = (
     '/users/sign-in-link/',   # v1.56.0 choose the password from the e-mail link (setup guide)
     '/users/activate/', '/users/first-check/',   # v1.62.0 activation without e-mail, the default password's extra check
     '/cloud/api/signup/', '/cloud/api/jobs/',   # v1.23.0 ZEO Cloud sign-up (before a login exists)
+    '/cloud/api/refer/', '/cloud/api/partners/apply/',   # v1.107.0 become a referrer, apply as a partner (before a login exists)
     '/mobile/api/info/', '/mobile/api/unlock/',
     '/zeo-apps/dms/s/',   # v1.70.1 Document Center: an external share link (its own token, expiry and revoke)
     '/zeo-apps/dms/p/', '/zeo-apps/dms/sign/',   # v1.73.9 Document Center: the upload link and the signing link (their own token and expiry)
@@ -398,6 +399,12 @@ def _names_self(request, model, user):
     return False
 
 
+STD_ACTIONS = {'create', 'update', 'partial_update', 'destroy', 'list', 'retrieve', 'metadata', None}
+# v1.106.16 list-level actions an employee uses on its own records (each checks the employee itself)
+SELF_SERVICE_LIST_ACTIONS = {'check_in', 'check_out', 'punch', 'enroll_face', 'recheck_location', 'create_eos_by_employee', 'generate',
+                             'check', 'read_receipt', 'submit'}
+
+
 class ZeoAccess(permissions.BasePermission):
     message = 'You do not have permission to do this.'
 
@@ -437,7 +444,9 @@ class ZeoAccess(permissions.BasePermission):
             if request.method in permissions.SAFE_METHODS:
                 return True
             if request.method == 'POST' and not getattr(view, 'detail', False):
-                return user.is_superuser
+                # v1.106.16: a ZEO Cloud account owner creates a company for the account with the full form (the view checks the
+                # owner, the plan's company limit and the licences – UserManagement.views._cloud_account_check)
+                return user.is_superuser or _cloud_account_owner(request, user)
             return True  # object check: admin of that company
         if not schema:
             return True
@@ -488,6 +497,16 @@ class ZeoAccess(permissions.BasePermission):
         if name in SELF_RECORD_DENY and getattr(view, 'action', None) in ('create', 'update', 'partial_update', 'destroy'):
             # v1.73.1 (ESS test B1) own clock-in / out stays (its own actions); the record itself only with the HR right
             self.message = tr('Attendance comes from your punches. To change a day, use Request correction on My attendance.')
+            return False
+        _act = getattr(view, 'action', None)
+        if (_act and _act not in STD_ACTIONS and not getattr(view, 'detail', False)
+                and _act not in SELF_SERVICE_LIST_ACTIONS and _act not in set(getattr(view, 'self_service_actions', None) or ())):
+            # v1.106.16 (security test on 1.106.15): a list-level action of a screen with employee records (bulk upload of
+            # employees, salary structures, leave openings, bank details, documents; "trigger air-ticket allocation"; bulk
+            # payslip confirm / approve; load sample workflows) fell through to the self-service rule below – a login with no
+            # rights ran it. It now needs the screen's right; only the self-service actions (punch, clock in / out, own face,
+            # location re-check, expense check, own end of service, submit for approval) stay open, with their own checks.
+            self.message = tr('You do not have permission to {0} {1}.', verb, model._meta.verbose_name)
             return False
         ep = emp_path(model)
         if ep is not None or user_fields(model):
@@ -1097,3 +1116,18 @@ def _zeo_is_admin(user):
     except ImportError:
         from tenant_users.tenants.models import UserTenantPermissions
         return UserTenantPermissions.objects.filter(profile=user, is_superuser=True).exists()
+
+
+def _cloud_account_owner(request, user):
+    """v1.106.16 the POST names a ZEO Cloud account this login owns (ZEO Cloud on)"""
+    try:
+        from ZeoCloud.services import cloud_on
+        if not cloud_on():
+            return False
+        acc = request.data.get('account') if hasattr(request, 'data') else None
+        if acc in (None, '') or not str(acc).isdigit():
+            return False
+        from ZeoCloud.models import Account
+        return Account.objects.filter(pk=int(acc), owner_id=user.pk).exists()
+    except Exception:   # noqa: BLE001 – refused when it cannot be checked
+        return False

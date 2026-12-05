@@ -144,7 +144,12 @@ def send_mail(to, subject, body, reply_to=None, attachments=()):
                 sender = cfg.email_host_user
         except Exception:
             conn = None
-        msg = EmailMessage(subject=subject[:200], body=body, from_email=sender, to=to, connection=conn,
+        try:   # v1.106.16 (QA 11) in English and in the company's other language (Arabic)
+            from Translations.i18n import bilingual
+            subject, body = bilingual(subject, subject=True), bilingual(body)
+        except Exception:   # noqa: BLE001
+            pass
+        msg = EmailMessage(subject=str(subject)[:200], body=str(body), from_email=sender, to=to, connection=conn,
                            reply_to=[reply_to] if reply_to else None)
         for name, content, mime in attachments or ():
             msg.attach(name, content, mime)

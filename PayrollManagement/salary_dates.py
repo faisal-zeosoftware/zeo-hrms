@@ -183,7 +183,8 @@ def period_rows(employee, start, end, rows=None):
     out = []
     for r in rows:
         r = copy.copy(r)   # never saved: the stored row keeps its amount
-        ch = _changes(r, hist.get(r.component_id))
+        h = hist.get(r.component_id)   # v1.106.17 (QA 10/16): no history = no changes (was asked again, once per row)
+        ch = _changes(r, h) if h is not None else []
         vf, vu = getattr(r, 'valid_from', None), getattr(r, 'valid_until', None)
         if (vu and vu < a) or (vf and vf > b and not ch):
             continue

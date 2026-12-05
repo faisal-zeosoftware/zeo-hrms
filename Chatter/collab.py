@@ -421,7 +421,7 @@ def check_mailbox():
         return 'off'
     n = 0
     try:
-        box = imaplib.IMAP4_SSL(ms.imap_host, ms.imap_port) if ms.imap_ssl else imaplib.IMAP4(ms.imap_host, ms.imap_port)
+        box = imaplib.IMAP4_SSL(ms.imap_host, ms.imap_port, timeout=30) if ms.imap_ssl else imaplib.IMAP4(ms.imap_host, ms.imap_port, timeout=30)   # v1.106.17 a limit
         box.login(ms.imap_user, get_password(ms))
         box.select(ms.folder or 'INBOX')
         _, data = box.search(None, 'UNSEEN')

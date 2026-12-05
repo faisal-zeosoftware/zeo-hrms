@@ -2,6 +2,8 @@
 
     ZEO_TEST_SCHEMA=<company schema> python manage.py shell < tests/crm_industry_test.py
 
+v1.106.16: runs in one transaction that is rolled back, so it can be run again and in any order; it switches on the CRM features itself.
+
 Activates CRM (if needed), installs the data centre, IT and logistics packs, then checks: industry choices, the fields on the
 form metadata with their "when", list columns and filters, create / change / history / required fields, stage rules on Move and
 Won, lead → opportunity → quotation → sales order carry-over, revision, Excel export, filter by a field, duplicate, mass change,
@@ -173,7 +175,7 @@ def run():
     from ZeoMasters.models import Product
     p = Product.objects.filter(is_active=True).first()
     if p is None:   # a new company has no products yet: the quotation needs a line before it can be accepted
-        p = Product.objects.create(code='RACKT1', name='Rack (test)', sale_price=3500)
+        p = Product.objects.create(code='RACKT1', number='RACKT1', name='Rack (test)', sale_price=3500)
     if p is not None:
         call(V.RegisterDetailView, 'patch', '/', {'items': [{'product': p.pk, 'description': 'Rack', 'qty': 14, 'unit_price': 3500}]}, kind='quotation', pk=Q.pk)
     r = call(V.RegisterActionView, 'post', '/', {}, kind='quotation', pk=Q.pk, action='revise')
@@ -263,9 +265,24 @@ def run():
     check('a used field code cannot be renamed', r.status_code == 400, r.content[:200])
 
 
+def prepare():
+    """v1.106.16: switch on every CRM feature (inside the rolled-back transaction), so the test runs in any company with CRM."""
+    from django.contrib.auth import get_user_model
+    from zeo.appkit import features as FT
+    from ZeoCRM.app import app
+    user = get_user_model().objects.filter(is_superuser=True).order_by('id').first()
+    if getattr(app, 'features', None):
+        FT.save(app, {f.key: True for f in app.features}, user)
+
+
+
 with schema_context(SCHEMA):
+    from django.db import transaction
     try:
-        run()
+        with transaction.atomic():   # v1.106.16: everything is rolled back, so the test can run again in the same company
+            prepare()
+            run()
+            transaction.set_rollback(True)
     except Exception:
         traceback.print_exc()
         RESULTS.append(('crashed', False, ''))

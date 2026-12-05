@@ -51,18 +51,30 @@ def internal():
 
 
 class ZeoUserThrottle(UserRateThrottle):
-    def allow_request(self, request, view):
-        if internal():
-            return True
-        return super().allow_request(request, view)
-
     def get_ident(self, request):
         return _ip(request)
 
     def get_cache_key(self, request, view):
+        key = getattr(request, '_zeo_api_key', None) or getattr(getattr(request, '_request', None), '_zeo_api_key', None)
+        if key:
+            # v1.106.16 (QA 7/16 again) each API key has its own count: a time clock or an ERP sending through a key made for the
+            # administrator used up the administrator's own 600 a minute (the person got 429 in ZEO), and two keys of one user shared
+            # one limit. ZEO_RATE_API_KEY (default: the user rate).
+            from django.db import connection
+            return self.cache_format % {'scope': 'apikey', 'ident': f'{getattr(connection, "schema_name", "")}-{key}'}
         uid = _uid(request)
         ident = uid if uid is not None else self.get_ident(request)
         return self.cache_format % {'scope': self.scope, 'ident': ident}
+
+    def allow_request(self, request, view):   # internal() calls, and the API key rate
+        if internal():
+            return True
+        key = getattr(request, '_zeo_api_key', None) or getattr(getattr(request, '_request', None), '_zeo_api_key', None)
+        if key:
+            import os
+            self.rate = os.environ.get('ZEO_RATE_API_KEY') or self.get_rate()
+            self.num_requests, self.duration = self.parse_rate(self.rate)
+        return super(ZeoUserThrottle, self).allow_request(request, view)
 
 
 class ZeoAnonThrottle(AnonRateThrottle):

@@ -41,7 +41,16 @@ def _projects(run):
     from ProjectManagement.models import Project
     qs = Project.objects.all()
     if run.branches is not None:
-        qs = qs.filter(Q(branches__in=run.branches) | Q(branches__isnull=True)).distinct()
+        if getattr(run, 'branch_strict', False):
+            # v1.106.16 (QA 12, B15-03) branches picked by a user who sees every branch: a project without a branch is under "No branch"
+            # only (as everywhere since 1.106.9) – before, it was in every branch and Project profitability came to 4 × the company
+            ids = [b for b in run.branches if b]
+            q = Q(branches__in=ids) if ids else Q(pk__in=[])
+            if 0 in run.branches:
+                q |= Q(branches__isnull=True)
+            qs = qs.filter(q).distinct()
+        else:
+            qs = qs.filter(Q(branches__in=run.branches) | Q(branches__isnull=True)).distinct()
     return qs.order_by('title')
 
 

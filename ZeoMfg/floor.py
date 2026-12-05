@@ -339,7 +339,7 @@ def _cut(w, offs):
     return max(parts, key=lambda p: p[1] - p[0])
 
 
-def off_hours(wc, d1, d2, holidays=True):
+def off_hours(wc, d1, d2, holidays=True, memo=None):
     """working hours lost to time off (and the public holidays) between two dates.
     v1.106.9: the time off and the holidays are read once for the period (they were read, with the settings, for every day: the
     Work centre calendar and Capacity planning reports took 10–22 s over six months) – the same result as trim_window day by day"""
@@ -348,9 +348,19 @@ def off_hours(wc, d1, d2, holidays=True):
         return lost
     a = timezone.make_aware(DT.combine(d1, TM.min))
     b = timezone.make_aware(DT.combine(d2 + timedelta(days=2), TM.min))   # a 3-shift day runs into the next one
-    offs = [(x.start, x.end) for x in WorkCentreTimeOff.objects.filter(work_centre=wc, start__lt=b, end__gt=a)]
+    if memo is not None and memo.get('span') and memo['span'][0] <= d1 and d2 <= memo['span'][1]:   # v1.106.16 (QA 10/16) the time off and the holidays read once for the report's span
+        to = memo.setdefault('timeoff', {})
+        if wc.pk not in to:
+            to[wc.pk] = [(x.start, x.end) for x in WorkCentreTimeOff.objects.filter(work_centre=wc)]
+        offs = [(s_, e_) for s_, e_ in to[wc.pk] if s_ < b and e_ > a]
+        if 'holidays' not in memo:
+            memo['holidays'] = _holidays(memo['span'][0], memo['span'][1] + timedelta(days=1))
+        hols = {d for d in memo['holidays'] if d1 <= d <= d2 + timedelta(days=1)}
+    else:
+        offs = [(x.start, x.end) for x in WorkCentreTimeOff.objects.filter(work_centre=wc, start__lt=b, end__gt=a)]
+        hols = None
     if wc.use_holidays and holidays:
-        for d in _holidays(d1, d2 + timedelta(days=1)):
+        for d in (hols if hols is not None else _holidays(d1, d2 + timedelta(days=1))):
             s = timezone.make_aware(DT.combine(d, TM.min))
             offs.append((s, s + timedelta(days=1)))
     offs.sort()

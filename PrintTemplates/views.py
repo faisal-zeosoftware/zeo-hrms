@@ -250,6 +250,8 @@ class ResetView(Base):
 
 
 def _record(doc_type, c, rid):
+    if not _AD.app_active(doc_type):   # v1.106.16 (QA 8/16 on 1.106.15): no record of an app that is off or not in the licence / plan
+        return None
     qs = C.queryset(doc_type, c)
     return qs.filter(pk=rid).first() if qs is not None and rid else None
 
@@ -298,6 +300,8 @@ class RecordsView(Base):
         dt = request.query_params.get('doc_type')
         if dt not in C.BY_KEY:
             return bad('Choose a document type.')
+        if not _AD.app_active(dt):   # v1.106.16 (QA 8/16 on 1.106.15): the records of an app not in the licence / plan were listed
+            return Response([])
         return Response(C.records(dt, self.c, (request.query_params.get('q') or '').strip()))
 
 
@@ -452,6 +456,9 @@ class PrintView(Base):
     def get(self, request, doc_type, pk):
         if doc_type not in C.BY_KEY:
             raise Http404
+        why = _AD.app_closed(doc_type)
+        if why:   # v1.106.16 (QA 8/16 on 1.106.15): a purchase order printed while Purchase was not in the licence / plan
+            return bad(why, 423)
         obj = _record(doc_type, self.c, pk)
         if obj is None:
             return bad('The document does not exist or you may not print it.', 404)

@@ -2,6 +2,8 @@
 
     ZEO_TEST_SCHEMA=<company schema> python manage.py shell < tests/crm_ai_test.py
 
+v1.106.16: runs in one transaction that is rolled back, so it can be run again and in any order; it activates CRM, switches on its features and installs the data centre pack itself.
+
 Builds a small history (closed leads and deals, accepted quotations, lost reasons, a campaign), then checks the 16 AI features
 with the built-in engine, the review step (Accept / Dismiss), the daily AI job, the 5 AI reports, the CRM home, the external
 engine through AISettings (with a stand-in provider) and the CRM setup switch.
@@ -239,7 +241,10 @@ def run():
     A.campaign_tips()
     check('campaign optimisation tip', AISuggestion.objects.filter(kind='campaign', campaign=camp).exists())
     rows, team = A.coaching()
-    check('sales coaching per agent', rows and 'tips' in rows[0], rows[:1])
+    if emp is None:   # v1.106.16: coaching is per salesperson – a company without employees has none to coach
+        check('sales coaching per agent – skipped, no employee in this company', True)
+    else:
+        check('sales coaching per agent', rows and 'tips' in rows[0], rows[:1])
 
     # ---------------------------------------------------------------- reports and home
     from DashboardManagement.reports import ReportView
@@ -275,9 +280,38 @@ def run():
     s.save()
 
 
+def prepare():
+    """v1.106.16: activate CRM, switch on its features and install the data centre pack if this company does not have them yet (inside the rolled-back
+    transaction), so this test no longer needs crm_industry_test.py to have run first."""
+    from django.contrib.auth import get_user_model
+    from zeo.appkit import views as V
+    from ZeoCRM.app import app
+    from ZeoCRM.models import Pipeline
+    user = get_user_model().objects.filter(is_superuser=True).order_by('id').first()
+    rf = APIRequestFactory()
+
+    def post(view, data):
+        req = rf.post(f'/?schema={SCHEMA}', data, format='json')
+        force_authenticate(req, user=user)
+        return view.as_view(app=app)(req)
+
+    if not app.settings().activated_at:
+        post(V.ActivateView, {'industry': 'general'})
+    if not Pipeline.objects.filter(code='DCS').exists():
+        post(V.PackView, {'code': 'data_center'})
+    from zeo.appkit import features as FT
+    if getattr(app, 'features', None):   # every CRM feature on, so the registers this test uses are open
+        FT.save(app, {f.key: True for f in app.features}, user)
+
+
+
 with schema_context(SCHEMA):
+    from django.db import transaction
     try:
-        run()
+        with transaction.atomic():   # v1.106.16: everything is rolled back, so the test can run again in the same company
+            prepare()
+            run()
+            transaction.set_rollback(True)
     except Exception:
         traceback.print_exc()
         RESULTS.append(('crashed', False, ''))

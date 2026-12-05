@@ -788,10 +788,10 @@ def dashboard(request):
     if hr(request) or app.any(request, *VIEW):
         cases = app.regs['case'].scope(request).filter(status__in=OPEN_CASE + ('appeal',))
         late = cases.filter(status='show_cause', response_due__lt=t, response_received__isnull=True).count()
-        cards.append({'label': 'Open cases', 'value': cases.count(), 'link': 'r/case?open=1'})
-        cards.append({'label': 'Show-cause replies overdue', 'value': late, 'tone': 'bad' if late else 'ok', 'link': 'r/case?status=show_cause'})
+        cards.append({'label': 'Open cases', 'value': cases.count(), 'link': 'r/case?status=' + ','.join(OPEN_CASE + ('appeal',))})   # v1.106.16 (QA 12) what it counts
+        cards.append({'label': 'Show-cause replies overdue', 'value': late, 'tone': 'bad' if late else 'ok', 'link': 'r/case?status=show_cause&late=response_due'})
         exits = app.regs['exit_interview'].scope(request)
-        cards.append({'label': 'Exit interviews waiting', 'value': exits.filter(status__in=('planned', 'sent')).count(), 'link': 'r/exit_interview?open=1'})
+        cards.append({'label': 'Exit interviews waiting', 'value': exits.filter(status__in=('planned', 'sent')).count(), 'link': 'r/exit_interview?status=planned,sent'})
         labels = dict(ExitInterview._meta.get_field('reason').choices)
         reasons = exits.exclude(reason='').values('reason').annotate(n=Count('id')).order_by('-n')
         bars.append({'title': 'Reasons for leaving', 'items': [{'label': labels.get(r['reason'], r['reason']), 'value': r['n']} for r in reasons]})
@@ -801,9 +801,9 @@ def dashboard(request):
         pros = app.regs['pro'].scope(request).exclude(status__in=('completed', 'cancelled', 'rejected'))
         late = pros.filter(expected_date__lt=t).count()
         cards.append({'label': 'Open PRO services', 'value': pros.count(), 'link': 'r/pro?open=1'})
-        cards.append({'label': 'PRO services late', 'value': late, 'tone': 'bad' if late else 'ok', 'link': 'r/pro?open=1'})
+        cards.append({'label': 'PRO services late', 'value': late, 'tone': 'bad' if late else 'ok', 'link': 'r/pro?open=1&late=expected_date'})
         ren = app.regs['renewal'].scope(request).filter(status__in=('due', 'in_progress', 'submitted'))
-        cards.append({'label': 'Renewals in progress', 'value': ren.count(), 'link': 'r/renewal?open=1'})
+        cards.append({'label': 'Renewals in progress', 'value': ren.count(), 'link': 'r/renewal?status=due,in_progress,submitted'})
         cards.append({'label': 'Handovers to sign', 'value': app.regs['handover'].scope(request).filter(status='sent').count(), 'link': 'r/handover?status=sent'})
         svc = dict(CAT.service_choices())
         bars.append({'title': 'Open PRO services by type', 'items': [{'label': svc.get(x['service'], x['service']), 'value': x['n']}

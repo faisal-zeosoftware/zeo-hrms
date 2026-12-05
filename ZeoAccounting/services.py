@@ -73,7 +73,16 @@ ZEO_BASIC, ZEO_PENSION, ZEO_EMPLOYER = '6000', '2330', '6190'
 
 
 def zeo_books():
-    """ZEO Accounting keeps the books: its chart is there and no Odoo / Zoho Books connection is set."""
+    """ZEO Accounting keeps the books: its chart is there and no Odoo / Zoho Books connection is set.
+    v1.106.17 (QA 10/16): asked once inside a payroll run."""
+    try:
+        from PayrollManagement.perf import memo
+    except ImportError:
+        return _zeo_books()
+    return memo('v10617-zeo-books', _zeo_books)
+
+
+def _zeo_books():
     try:
         return bool(ledger_chart()) and settings().connector not in ('odoo', 'zoho')
     except Exception:   # noqa: BLE001

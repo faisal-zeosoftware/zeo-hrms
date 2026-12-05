@@ -626,6 +626,12 @@ def certificate_html(cert):
     try:
         from django.db import connection
         company = getattr(connection.tenant, 'name', '') or ''
+        if not company:   # v1.106.17: the company of the schema (the request's tenant has no name)
+            try:
+                from SelfService.letters import company_name as _cn
+                company = _cn()
+            except Exception:   # noqa: BLE001
+                company = ''
     except Exception:
         pass
     exp = f"<p class='m'>Valid until {cert.expiry_date:%d/%m/%Y}</p>" if cert.expiry_date else ''
@@ -663,6 +669,12 @@ def certificate_pdf(cert):
     try:
         from django.db import connection
         company = getattr(connection.tenant, 'name', '') or ''
+        if not company:   # v1.106.17: the company of the schema (the request's tenant has no name)
+            try:
+                from SelfService.letters import company_name as _cn
+                company = _cn()
+            except Exception:   # noqa: BLE001
+                company = ''
     except Exception:
         pass
     c.setFillColor(HexColor('#666666'))

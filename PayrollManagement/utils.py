@@ -58,7 +58,8 @@ def get_gratuity_variables(
             _branch = getattr(employee, 'emp_branch_id_id', None)
             if not _cp.uses_uae_gratuity(_branch):
                 g = _cp.gratuity_breakdown(years_of_service, basic_salary, gratuity_type, _branch,
-                                           daily=(daily_wage if _cp.uae_version_daily(_branch) else None))
+                                           daily=(daily_wage if _cp.uae_version_daily(_branch) else None),
+                                           fixed_term=_fixed_term(employee))   # v1.106.17 India fixed-term: from 1 year
                 _q = lambda v: Decimal(str(v or 0))
                 liability = _q(g['amount'])
                 return {
@@ -533,7 +534,7 @@ def schedule_escalation(approval, level_rule):
 
     if total_seconds > 0 and level_rule.escalate_to:
         schema_name = connection.schema_name
-        advance_salary_escalate_approval_task.apply_async((approval.id, schema_name), countdown=total_seconds)
+        __import__('zeo.enqueue', fromlist=['enqueue']).enqueue(advance_salary_escalate_approval_task, (approval.id, schema_name), countdown=total_seconds, what='advance escalation')   # v1.106.18
         print(f"🕒 Escalation task scheduled for approval {approval.id} after {total_seconds} seconds.")
 def loan_schedule_escalation(approval, level_rule):
     from .tasks import loan_escalate_approval_task
@@ -551,7 +552,7 @@ def loan_schedule_escalation(approval, level_rule):
 
     if total_seconds > 0 and level_rule.escalate_to:
         schema_name = connection.schema_name
-        loan_escalate_approval_task.apply_async((approval.id, schema_name), countdown=total_seconds)
+        __import__('zeo.enqueue', fromlist=['enqueue']).enqueue(loan_escalate_approval_task, (approval.id, schema_name), countdown=total_seconds, what='loan escalation')   # v1.106.18
         print(f"🕒 Escalation task scheduled for approval {approval.id} after {total_seconds} seconds.")
 def airticket_schedule_escalation(approval, level_rule):
     from .tasks import airticket_escalate_approval_task
@@ -569,7 +570,7 @@ def airticket_schedule_escalation(approval, level_rule):
 
     if total_seconds > 0 and level_rule.escalate_to:
         schema_name = connection.schema_name
-        airticket_escalate_approval_task.apply_async((approval.id, schema_name), countdown=total_seconds)
+        __import__('zeo.enqueue', fromlist=['enqueue']).enqueue(airticket_escalate_approval_task, (approval.id, schema_name), countdown=total_seconds, what='air ticket escalation')   # v1.106.18
         print(f"🕒 Escalation task scheduled for approval {approval.id} after {total_seconds} seconds.")
 
 def get_ot_rate(employee, ot_type):
@@ -895,3 +896,12 @@ def get_employee_benefit_liability(employee, as_of_date):
     })
 
     return result
+
+
+def _fixed_term(employee):
+    """v1.106.17: a fixed-term (Limited) contract on Employee › Identity – the same test as the final settlement (PayrollPlus.country170)"""
+    try:
+        from PayrollPlus.country170 import is_fixed_term
+        return bool(is_fixed_term(employee))
+    except Exception:   # noqa: BLE001
+        return False

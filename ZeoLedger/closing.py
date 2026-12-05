@@ -237,7 +237,7 @@ def post_schedule(s, upto, user=None):
     must(s.status == 'active', f'{s} is {s.get_status_display().lower()}.')
     schedule_check(s)
     if not s.number:
-        s.number = S.next_number('SCH')
+        s.number = S.next_number('SCH', on=getattr(s, 'date', None))
     done = {x['month'] for x in (s.posted or [])}
     made = []
     for me, amt in schedule_plan(s):
@@ -516,7 +516,7 @@ def post_netting(n, user=None):
     must(n.amount <= ap + Decimal('0.005'), f'{n.supplier} is owed {ap:,.2f} – the netting cannot be more.', 'amount')
     clr = role_account('netting', '1995', 'Netting clearing (customer against supplier)', 'current_asset', 'مقاصة الذمم المدينة والدائنة')
     j = _settlement_journal()
-    n.number = n.number or S.next_number('NET')
+    n.number = n.number or S.next_number('NET', on=getattr(n, 'date', None))
     rc = Payment.objects.create(kind='receipt', partner=n.customer, date=n.date, journal=j, method='netting', amount=n.amount, contra_account=clr,
                                 reference=n.number, created_by=user)
     S.auto_allocate(rc)
@@ -582,7 +582,7 @@ def post_writeoff(w, user=None, approver=None):
         w.approved_by = approver
     d = w.doc
     acc = writeoff_account(w)
-    w.number = w.number or S.next_number('WO')
+    w.number = w.number or S.next_number('WO', on=getattr(w, 'date', None))
     p = Payment.objects.create(kind='receipt' if d.sale else 'payment', partner=d.partner, date=w.date, journal=_settlement_journal(), method='writeoff',
                                amount=w.amount, currency=d.currency, rate=d.rate, contra_account=acc, reference=w.number, notes=w.reason, created_by=user)
     from .models import Allocation

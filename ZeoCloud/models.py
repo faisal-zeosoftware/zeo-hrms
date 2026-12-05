@@ -14,6 +14,7 @@ APP_KEYS = ['payroll', 'projects', 'crm', 'property', 'maintenance', 'assets', '
             'garage', 'pos', 'jobcosting']      # paid apps (v1.105.6: + Garage, POS, Job Costing)
 INDUSTRY_APPS = ['property', 'garage', 'hse']   # v1.105.6: shown together as "Industry apps"
 FREE_APPS = ['hrms', 'documents']                                                # HR: free with any app; v1.105.6 Documents free too
+SUPPORT_CHOICES = [('', 'Follow the plan'), ('allow', 'Always allow'), ('block', 'Block')]   # v1.106.17
 HOSTING = [('shared', 'Shared cloud'), ('own', 'Own database'), ('enterprise', 'Own servers')]
 
 
@@ -35,6 +36,10 @@ class Plan(models.Model):
     database_price = models.DecimalField(max_digits=12, decimal_places=2, null=True, blank=True,
                                          help_text='v1.26.0 Premium: price per year of each extra own database (no limit; 14-day trial each)')
     active = models.BooleanField(default=True, help_text='Offered on the sign-up page')
+    # v1.106.17 ZEO Books support: the plan's customers may raise support tickets to Adept, with this SLA (name of an SLA policy
+    # of the support company's Projects app; empty = the Projects app's default)
+    support_included = models.BooleanField(default=True, help_text='Customers on this plan may raise support tickets')
+    support_sla = models.CharField(max_length=100, blank=True, default='', help_text='SLA policy name in the support company; empty = default')
 
     class Meta:
         ordering = ['order', 'id']
@@ -69,9 +74,19 @@ class Account(models.Model):
     allowed_email_domain = models.CharField(max_length=120, blank=True, default='', help_text='Only e-mails ending in this domain for new users')
     hosting = models.CharField(max_length=12, choices=HOSTING, default='shared')
     db_alias = models.CharField(max_length=60, blank=True, default='', help_text='Own database (Premium); empty = shared')
+    # v1.106.17 ZEO Books support: '' follow the plan, 'allow' always, 'block' never; the account's customer in the support company
+    support = models.CharField(max_length=6, blank=True, default='', choices=SUPPORT_CHOICES)
+    support_customer_id = models.PositiveIntegerField(null=True, blank=True, help_text='Customer of the account in the support company\'s Projects app')
     notes = models.TextField(blank=True, default='')
     created_at = models.DateTimeField(auto_now_add=True)
     created_by = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, blank=True, on_delete=models.SET_NULL, related_name='+')
+    # v1.107.0: console overrides ({"trial_all_apps": true|false, "trial_databases": true|false}; absent = the console's Settings)
+    console_flags = models.JSONField(default=dict, blank=True)
+    # v1.107.0 Refer & Earn / Partner Program: where the customer came from (one source per customer)
+    referrer = models.ForeignKey('Referrer', null=True, blank=True, on_delete=models.SET_NULL, related_name='accounts')
+    partner = models.ForeignKey('Partner', null=True, blank=True, on_delete=models.SET_NULL, related_name='accounts')
+    ref_code = models.CharField(max_length=30, blank=True, default='', help_text='The referral or partner code given at the sign-up')
+    ref_at = models.DateTimeField(null=True, blank=True)
 
     class Meta:
         ordering = ['name']
@@ -610,6 +625,22 @@ class CloudSettings(models.Model):
     copy_trial_days = models.PositiveSmallIntegerField('days a copy of a licensed database works', default=14)
     # v1.105.7: off (default) – a trial account may create several companies and databases, as before 1.105.6
     trial_one_company = models.BooleanField('a trial account has one company (database) only', default=False)
+    # v1.107.0 console: trial rules (a customer's console_flags may override), alerts to Adept, the referral and partner programs
+    trial_all_apps = models.BooleanField('during the trial every app can be used', default=True)
+    trial_databases = models.BooleanField('during the trial own databases can be added (any plan)', default=True)
+    alert_email = models.CharField('alert e-mails to Adept', max_length=300, blank=True, default='',
+                                   help_text='Comma separated; empty = the enquiry e-mail, then ZEO_CLOUD_ADMIN_EMAIL')
+    alerts = models.JSONField(default=dict, blank=True, help_text='{"signup": true, "job_failed": true, "trial_ending": true, "invoice_due": true}')
+    program = models.JSONField(default=dict, blank=True, help_text='Refer & Earn and Partner Program rates (programs.DEFAULTS)')
+    # v1.106.17 ZEO Books support tickets: customers raise tickets from Help & support; they arrive in the Projects app of
+    # the support company (Adept's own company, by schema name)
+    support_enabled = models.BooleanField('customers can raise support tickets', default=False)
+    support_schema = models.CharField('support company (schema)', max_length=63, blank=True, default='')
+    support_trial = models.BooleanField('trial accounts may raise tickets', default=True)
+    support_grace_days = models.PositiveSmallIntegerField('days after the renewal date tickets are still allowed', default=15)
+    support_admins_only = models.BooleanField('only company administrators and the users they choose', default=True)
+    support_email = models.CharField('support e-mail shown to customers', max_length=150, blank=True, default='info@adept-sol.com')
+    support_phone = models.CharField('support phone shown to customers', max_length=40, blank=True, default='+971 55 890 9733')
     updated_at = models.DateTimeField(auto_now=True)
     updated_by = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, blank=True, on_delete=models.SET_NULL, related_name='+')
 
@@ -642,3 +673,158 @@ class CreationRequest(models.Model):
 
     def __str__(self):
         return f'{self.get_kind_display()} – {self.account}'
+
+
+# ------------------------------------------------------------------ v1.107.0 console: failed jobs, the console log
+class FailedJob(models.Model):
+    """A sign-up or a company creation that failed – kept for the console (the job itself lives in the cache for 12 hours)."""
+    STATES = [('open', 'Open'), ('retried', 'Retried'), ('dismissed', 'Dismissed')]
+    job = models.CharField(max_length=40, blank=True, default='')
+    kind = models.CharField(max_length=20, default='company', help_text='signup, company (cloud form), company_full (full form)')
+    account = models.ForeignKey(Account, null=True, blank=True, on_delete=models.SET_NULL, related_name='failed_jobs')
+    name = models.CharField(max_length=200, blank=True, default='')
+    schema = models.CharField(max_length=63, blank=True, default='')
+    step = models.CharField(max_length=120, blank=True, default='')
+    error = models.TextField(blank=True, default='')
+    req = models.JSONField(default=dict, blank=True, help_text='What was asked, to retry it (no passwords, no files)')
+    user = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, blank=True, on_delete=models.SET_NULL, related_name='+')
+    at = models.DateTimeField(auto_now_add=True)
+    state = models.CharField(max_length=10, choices=STATES, default='open')
+    retried_job = models.CharField(max_length=40, blank=True, default='')
+    handled_by = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, blank=True, on_delete=models.SET_NULL, related_name='+')
+    handled_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        ordering = ['-at']
+
+
+class ConsoleLog(models.Model):
+    """Every change made in the control console (who, what, when) – read-only in the console."""
+    at = models.DateTimeField(auto_now_add=True, db_index=True)
+    user = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, blank=True, on_delete=models.SET_NULL, related_name='+')
+    email = models.CharField(max_length=254, blank=True, default='')
+    method = models.CharField(max_length=8)
+    path = models.CharField(max_length=300)
+    status = models.PositiveSmallIntegerField(default=0)
+    summary = models.CharField(max_length=500, blank=True, default='')
+    data = models.JSONField(default=dict, blank=True)
+
+    class Meta:
+        ordering = ['-at']
+
+
+# ------------------------------------------------------------------ v1.107.0 Refer & Earn and the Partner Program (SOP 4 Dec 2026)
+class Referrer(models.Model):
+    name = models.CharField(max_length=150)
+    email = models.EmailField()
+    mobile = models.CharField(max_length=30, blank=True, default='')
+    company = models.CharField(max_length=150, blank=True, default='')
+    code = models.CharField(max_length=30, unique=True)
+    payout_details = models.TextField(blank=True, default='', help_text='Bank name, account holder and IBAN – or "credit on my ZEO invoice"')
+    vat_trn = models.CharField(max_length=20, blank=True, default='')
+    user = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, blank=True, on_delete=models.SET_NULL, related_name='+')
+    active = models.BooleanField(default=True)
+    accepted_terms_at = models.DateTimeField(null=True, blank=True)
+    notes = models.TextField(blank=True, default='')
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ['name']
+
+    def __str__(self):
+        return f'{self.name} ({self.code})'
+
+
+class Partner(models.Model):
+    TIERS = [('registered', 'Registered'), ('silver', 'Silver'), ('gold', 'Gold')]
+    STATES = [('applied', 'Applied'), ('approved', 'Approved'), ('declined', 'Declined'), ('ended', 'Ended')]
+    WAYS = [('referral', 'Referral'), ('resell', 'Resell'), ('both', 'Both')]
+    name = models.CharField(max_length=150)
+    trade_licence = models.CharField(max_length=60, blank=True, default='')
+    licence_expiry = models.DateField(null=True, blank=True)
+    vat_trn = models.CharField(max_length=20, blank=True, default='')
+    contact_name = models.CharField(max_length=150, blank=True, default='')
+    email = models.EmailField()
+    mobile = models.CharField(max_length=30, blank=True, default='')
+    areas = models.CharField(max_length=300, blank=True, default='', help_text='Emirates / countries covered')
+    segments = models.CharField(max_length=300, blank=True, default='')
+    consultants = models.PositiveSmallIntegerField(default=0)
+    expected_customers = models.PositiveSmallIntegerField(default=0)
+    way = models.CharField(max_length=10, choices=WAYS, default='referral')
+    references = models.TextField(blank=True, default='')
+    tier = models.CharField(max_length=12, choices=TIERS, default='registered')
+    state = models.CharField(max_length=10, choices=STATES, default='applied')
+    code = models.CharField(max_length=30, unique=True)
+    certified = models.BooleanField(default=False)
+    certified_on = models.DateField(null=True, blank=True)
+    users = models.ManyToManyField(settings.AUTH_USER_MODEL, blank=True, related_name='zeo_partners')
+    payout_details = models.TextField(blank=True, default='')
+    notes = models.TextField(blank=True, default='')
+    created_at = models.DateTimeField(auto_now_add=True)
+    approved_at = models.DateTimeField(null=True, blank=True)
+    approved_by = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, blank=True, on_delete=models.SET_NULL, related_name='+')
+    tier_reviewed_on = models.DateField(null=True, blank=True)
+
+    class Meta:
+        ordering = ['name']
+
+    def __str__(self):
+        return f'{self.name} ({self.code})'
+
+
+class DealRegistration(models.Model):
+    STATES = [('waiting', 'Waiting'), ('confirmed', 'Confirmed'), ('declined', 'Declined'), ('expired', 'Expired'), ('won', 'Won')]
+    partner = models.ForeignKey(Partner, on_delete=models.CASCADE, related_name='deals')
+    company_name = models.CharField(max_length=200)
+    domain = models.CharField(max_length=120, blank=True, default='', help_text='E-mail domain of the prospect, e.g. company.ae')
+    trade_licence = models.CharField(max_length=60, blank=True, default='')
+    contact_name = models.CharField(max_length=150, blank=True, default='')
+    email = models.EmailField(blank=True, default='')
+    phone = models.CharField(max_length=30, blank=True, default='')
+    apps = models.JSONField(default=list, blank=True)
+    plan = models.CharField(max_length=20, blank=True, default='')
+    state = models.CharField(max_length=10, choices=STATES, default='waiting')
+    expires = models.DateField(null=True, blank=True)
+    account = models.ForeignKey(Account, null=True, blank=True, on_delete=models.SET_NULL, related_name='deals')
+    note = models.TextField(blank=True, default='')
+    created_at = models.DateTimeField(auto_now_add=True)
+    decided_at = models.DateTimeField(null=True, blank=True)
+    decided_by = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, blank=True, on_delete=models.SET_NULL, related_name='+')
+
+    class Meta:
+        ordering = ['-created_at']
+
+
+class Earning(models.Model):
+    """One line of a payout statement: a referral reward or a partner margin on a paid invoice (or its clawback)."""
+    KINDS = [('referral', 'Referral reward'), ('first_year', 'Partner margin – first year'), ('renewal', 'Partner margin – renewal'),
+             ('clawback', 'Clawback')]
+    STATES = [('waiting', 'Waiting (30 days)'), ('ready', 'Ready to pay'), ('paid', 'Paid'), ('cancelled', 'Cancelled')]
+    referrer = models.ForeignKey(Referrer, null=True, blank=True, on_delete=models.PROTECT, related_name='earnings')
+    partner = models.ForeignKey(Partner, null=True, blank=True, on_delete=models.PROTECT, related_name='earnings')
+    account = models.ForeignKey(Account, on_delete=models.PROTECT, related_name='earnings')
+    invoice = models.ForeignKey(Invoice, null=True, blank=True, on_delete=models.PROTECT, related_name='earnings')
+    kind = models.CharField(max_length=12, choices=KINDS)
+    base = models.DecimalField(max_digits=12, decimal_places=2, default=0, help_text='Paid amount before VAT')
+    rate = models.DecimalField(max_digits=5, decimal_places=2, default=0)
+    amount = models.DecimalField(max_digits=12, decimal_places=2, default=0)
+    currency = models.CharField(max_length=3, default='AED')
+    state = models.CharField(max_length=10, choices=STATES, default='waiting')
+    ready_on = models.DateField(null=True, blank=True)
+    paid_on = models.DateField(null=True, blank=True)
+    pay_ref = models.CharField(max_length=80, blank=True, default='')
+    note = models.CharField(max_length=300, blank=True, default='')
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ['-created_at']
+
+class SupportUser(models.Model):
+    """v1.106.17 a user a company administrator allowed to raise ZEO Books support tickets for the company (administrators always may)."""
+    company = models.ForeignKey('UserManagement.company', on_delete=models.CASCADE, related_name='+')
+    user = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name='+')
+    by = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, blank=True, on_delete=models.SET_NULL, related_name='+')
+    added_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        unique_together = [('company', 'user')]

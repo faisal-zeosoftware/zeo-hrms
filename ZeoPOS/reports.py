@@ -70,7 +70,7 @@ def pos_reports(a, page):
 
     def loyalty(run):
         rows = [{'card': m.card_no, 'customer': str(m.customer), 'tier': str(m.tier or ''), 'points': m.points, 'spend': float(m.spend_12m)}
-                for m in LoyaltyMember.objects.filter(is_active=True).select_related('customer', 'tier').order_by('-spend_12m')[:2000]]
+                for m in LoyaltyMember.objects.filter(is_active=True).select_related('customer', 'tier').order_by('-spend_12m', 'pk')[:2000]]
         return ([('card', 'Card', 'text'), ('customer', 'Customer', 'text'), ('tier', 'Tier', 'text'), ('points', 'Points', 'number'), ('spend', 'Spend 12 months', 'number')],
                 rows, {'filters': ['tier']})
 

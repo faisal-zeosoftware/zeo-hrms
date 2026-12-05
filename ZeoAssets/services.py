@@ -353,12 +353,14 @@ def month_end(d):
     return d.replace(day=calendar.monthrange(d.year, d.month)[1])
 
 
-def months_between(a, b, daily):
-    """Months from a to b (both included)."""
+def months_between(a, b, daily, exact=False):
+    """Months from a to b (both included). exact: by days not rounded (v1.106.17 – the amount is worked out on the exact months; the
+    months shown on the run stay at 2 decimals: 10 days of a 36-month life on 12,000 is 109.53, not 110.00 from 0.33 months)."""
     if b < a:
         return ZERO
     if daily:
-        return (Decimal((b - a).days + 1) / Decimal('30.4375')).quantize(Decimal('0.01'), rounding='ROUND_HALF_UP')
+        m = Decimal((b - a).days + 1) / Decimal('30.4375')
+        return m if exact else m.quantize(Decimal('0.01'), rounding='ROUND_HALF_UP')
     return Decimal((b.year - a.year) * 12 + b.month - a.month + 1)
 
 
@@ -418,12 +420,12 @@ def depreciation_for(card, frm, to, s, daily=None, detail=None):
         return used, opening, amount, opening - amount
     conv_daily = s.convention == 'daily'
     daily = conv_daily if daily is None else daily   # by days for a part of a month (up to a disposal date); the life used so far as the runs count it
-    months = months_between(a, to, daily)
-    used_before = months_between(start, a - timedelta(days=1), conv_daily) if a > start else ZERO
+    months = months_between(a, to, daily, exact=True)
+    used_before = months_between(start, a - timedelta(days=1), conv_daily, exact=True) if a > start else ZERO
     left_life = Decimal(card.life_months) - used_before
     if left_life <= 0:   # past its life: what is left above the residual value goes now
         amount = money(opening - residual)
-        return months, opening, amount, opening - amount
+        return months.quantize(Decimal('0.01'), rounding='ROUND_HALF_UP'), opening, amount, opening - amount
     take = min(months, left_life)
     if card.method == 'straight_line':
         amount = (opening - residual) * take / left_life
@@ -437,7 +439,7 @@ def depreciation_for(card, frm, to, s, daily=None, detail=None):
         if take >= left_life:
             amount = opening - residual
     amount = money(min(max(amount, ZERO), opening - residual))
-    return take, opening, amount, opening - amount
+    return take.quantize(Decimal('0.01'), rounding='ROUND_HALF_UP'), opening, amount, opening - amount
 
 
 # ------------------------------------------------------------------ v1.105.6 the accounts of a category (standard chart)

@@ -292,7 +292,7 @@ R(Reg('qteam', QualityTeam, 'Quality team', 'Quality teams', 'Quality', cols=('c
 def qa_defaults(o, request):
     o.date = o.date or today()
     if not o.number:
-        o.number = app.next_number('qalert', 'QA')
+        o.number = app.next_number('qalert', 'QA', on=getattr(o, 'date', None))
     if not o.raised_by:
         o.raised_by = str(request.user)[:120]
 

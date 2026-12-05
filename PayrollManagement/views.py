@@ -467,7 +467,9 @@ class PayslipViewSet(viewsets.ModelViewSet):
         # Trigger celery task immediately if requested
         if send_email:
             schema_name = connection.schema_name
-            send_payslip_email_task.delay(payslip.id, schema_name)
+            # v1.106.18 Redis down: sent from this server instead of a server error after 20 s
+            __import__('zeo.enqueue', fromlist=['enqueue']).enqueue(send_payslip_email_task, (payslip.id, schema_name), what='payslip e-mail',
+                                                                   fallback=lambda: send_payslip_email_task.run(payslip.id, schema_name))
 
         message = "PDF uploaded."
         if send_email:
@@ -612,7 +614,9 @@ class PayrollRunViewSet(viewsets.ModelViewSet):
         if str(instance.status or '').lower() == 'paid':
             from rest_framework.exceptions import ValidationError as _DRFValidationError
             raise _DRFValidationError({'detail': 'This payroll run is paid and closed. It cannot be deleted.'})
-        super().perform_destroy(instance)
+        from .signals import _v10617_buffered
+        with _v10617_buffered():   # v1.106.17 (QA 10/16): the history of the deleted payslips and lines in one insert
+            super().perform_destroy(instance)
 
     def _resolve_document_number(self, branch):
         try:
@@ -1985,7 +1989,7 @@ class AirTicketAllocationViewSet(viewsets.ModelViewSet):
     def trigger_auto_allocation(self, request):
         # Trigger automatic allocation task
         try:
-            accrue_air_tickets.delay()
+            __import__('zeo.enqueue', fromlist=['enqueue']).enqueue(accrue_air_tickets, (), what='air ticket accrual', fallback=lambda: accrue_air_tickets.run())   # v1.106.18
             logger.info("Automatic air ticket allocation task triggered")
             return Response({"message": "Automatic allocation task triggered"}, status=status.HTTP_202_ACCEPTED)
         except Exception as e:
@@ -2533,6 +2537,11 @@ class CalculateLeaveEncashmentAPIView(APIView):
         except emp_master.DoesNotExist:
             return Response({"error": "Employee not found."}, status=status.HTTP_404_NOT_FOUND)
         check_branch(request, employee_id=employee.pk)  # v1.22.0 branch rights
+        from AccessControl.access import ctx as _ctx   # v1.106.16 (security test): a self-service employee read the encashment
+        _c = _ctx(request)                            # (days and amount from the salary) of any colleague of the branch
+        if not _c.admin and not any(q.startswith(('PayrollManagement.', 'calendars.', 'PayrollPlus.')) for q in _c.qcodes) \
+                and not (_c.emp and _c.emp.pk == employee.pk):
+            return Response({"error": "You can only see your own leave encashment."}, status=status.HTTP_403_FORBIDDEN)
 
         from calendars.models import leave_type, emp_leave_balance
         try:

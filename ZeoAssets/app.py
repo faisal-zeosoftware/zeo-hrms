@@ -12,6 +12,7 @@ from django.db import transaction
 from django.db.models import Count, Q, Sum
 
 from zeo.appkit.engine import Act, App, AppError, Reg, call, d, emp_name, in_branches, link_label, linked, now, today, user_name
+from zeo.appkit.engine import ids_link   # v1.106.16 (QA 12) cards open exactly what they count
 
 from . import services as SV
 from .models import (CONDITION, ROLES, ActivityType, SlaRule, AssetCard, AssetEventLog, AssetFileStore, AssetSequence, AssetSettings, Audit, AuditLine, CapitalCost,
@@ -107,6 +108,15 @@ def card_check(o, request, old):
         raise AppError('Depreciation cannot start before the purchase date.', 'depreciation_start')
     if Decimal(o.accumulated or 0) > Decimal(o.purchase_cost or 0) + Decimal(getattr(o, 'value_adjust', 0) or 0):
         raise AppError('The accumulated depreciation is more than the cost.', 'accumulated')
+    # v1.106.16 (QA 13 on 1.106.15) "Depreciated up to" (the opening of an asset brought in) was kept on a day still to come (10/03/2027):
+    # the next run started after it, so the asset was not depreciated for months, and the register showed depreciation not yet due
+    if o.depreciated_to:
+        from django.utils import timezone as _tz
+        if o.depreciated_to > _tz.localdate():
+            raise AppError('"Depreciated up to" cannot be a day still to come – it is the last day of the depreciation already in the books.',
+                           'depreciated_to')
+        if o.purchase_date and o.depreciated_to < o.purchase_date:
+            raise AppError('"Depreciated up to" cannot be before the purchase date.', 'depreciated_to')
     if o.ownership == 'leased' and not o.lessor:
         raise AppError('Enter the lessor of a leased asset.', 'lessor')
     if old is not None and (old.accumulated != o.accumulated or old.depreciated_to != o.depreciated_to) \
@@ -993,10 +1003,10 @@ def dashboard(request):
     fin = app.is_admin(request) or app.any(request, *FIN)
     out_cards = [{'label': 'Assets', 'value': live.count(), 'link': 'r/asset'},
                  {'label': 'Checked out', 'value': by_status.get('assigned', 0), 'link': 'r/asset?status=assigned'},
-                 {'label': 'Overdue returns', 'value': overdue.count(), 'tone': 'bad' if overdue.exists() else 'ok', 'link': 'r/asset?status=assigned'},
+                 {'label': 'Overdue returns', 'value': overdue.count(), 'tone': 'bad' if overdue.exists() else 'ok', 'link': ids_link('asset', overdue)},
                  {'label': 'Under maintenance', 'value': by_status.get('maintenance', 0), 'link': 'r/asset?status=maintenance'},
                  {'label': 'Lost / stolen', 'value': by_status.get('lost', 0), 'tone': 'bad' if by_status.get('lost') else '', 'link': 'r/asset?status=lost'},
-                 {'label': 'Counts in progress', 'value': in_branches(Audit.objects.all(), request).filter(status__in=('counting', 'review')).count(), 'link': 'r/audit?open=1'}]
+                 {'label': 'Counts in progress', 'value': in_branches(Audit.objects.all(), request).filter(status__in=('counting', 'review')).count(), 'link': 'r/audit?status=counting,review'}]   # v1.106.16 (QA 12) the counts it counts (open=1 listed the planned ones too)
     if fin:
         # v1.106.9 (test 11, F8): the same figures as the fixed-asset schedule (capitalised categories; cost after revaluations and
         # impairments, accumulated depreciation of the posted runs) – before, the stored book value of every card, which disagreed with it
@@ -1016,7 +1026,7 @@ def dashboard(request):
         except Exception:   # noqa: BLE001
             nbv = live.aggregate(c=Sum('purchase_cost'), b=Sum('book_value'))
             nb, nc = float(nbv['b'] or 0), float(nbv['c'] or 0)
-        out_cards.append({'label': f'Net book value ({cur()})', 'value': f'{nb:,.0f}', 'hint': f'cost {nc:,.0f}',
+        out_cards.append({'label': f'Net book value ({cur()})', 'value': f'{nb:,.2f}', 'hint': f'cost {nc:,.2f}',   # v1.106.16 (QA 12) to the fils, as the schedule it opens
                           'link': f'/main-sidebar/report-options/r/ast-schedule?from={t.replace(month=1, day=1)}&to={t}'})
         out_cards.append({'label': 'Under construction', 'value': by_status.get('cwip', 0), 'link': 'r/asset?status=cwip'})
     reqs = requests_pending()

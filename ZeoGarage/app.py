@@ -7,6 +7,7 @@ from decimal import Decimal
 from django.db.models import Count, Q, Sum
 
 from zeo.appkit.engine import Act, App, AppError, Reg, d, in_branches, today
+from zeo.appkit.engine import ids_link   # v1.106.16 (QA 12) cards open exactly what they count
 
 from . import services as S
 from .models import (OPEN, ROLES, Appointment, Bay, Brand, CarModel, Checklist, FaultCode, FleetContract, GarageEvent, GarageFile, GarageSequence,
@@ -100,7 +101,7 @@ app.provide('garage.jobs', lambda: Job.objects.all(), lambda x: f'{x.number} {x.
 # ------------------------------------------------------------------ vehicles
 def vehicle_defaults(o, request):
     if not o.number:
-        o.number = app.next_number('vehicle', 'VH')
+        o.number = app.next_number('vehicle', 'VH', on=o)
     if o.model_id and not o.brand_id:
         o.brand_id = o.model.brand_id
 
@@ -114,6 +115,11 @@ def vehicle_check(o, request, old):
         raise AppError(f'{o.plate_emirate} {o.plate_code} {o.plate} is registered already ({dup.number}, {dup.customer}).', 'plate')
     if o.vin:
         o.vin = o.vin.upper().replace(' ', '')
+        # v1.106.16 (QA 2/16) Arabic letters, emoji, quotes and tags were saved as a VIN; a VIN (or an older chassis number) has
+        # Latin letters and digits only (a dash allowed in old chassis numbers)
+        import re as _re
+        if not _re.fullmatch(r'[A-Z0-9-]+', o.vin):
+            raise AppError('A VIN has Latin letters and digits only.', 'vin')
         if len(o.vin) not in (17,) and o.year and o.year >= 1981:
             raise AppError('A VIN has 17 letters and digits.', 'vin')
         dupv = Vehicle.objects.filter(vin=o.vin).exclude(pk=o.pk).first()
@@ -153,7 +159,7 @@ def a_check_in(o, request, f):
 # ------------------------------------------------------------------ appointments
 def appt_defaults(o, request):
     if not o.number:
-        o.number = app.next_number('appointment', 'AP')
+        o.number = app.next_number('appointment', 'AP', on=o)
     if not o.date:
         o.date = today()
     if o.vehicle_id and not o.customer_id:
@@ -219,7 +225,7 @@ def job_check(o, request, old):
 
 def job_saver(o, request, creating, old):
     if not o.number:
-        o.number = app.next_number('job', 'JC')
+        o.number = app.next_number('job', 'JC', on=o)
     if creating and not o.checked_in_at:
         from django.utils import timezone
         o.checked_in_at = timezone.now()
@@ -651,7 +657,7 @@ def dashboard(request):
     clocks = TimeLog.objects.filter(status='running').select_related('job__vehicle', 'technician__employee')
     lbl = dict(Job._meta.get_field('status').choices)
     return {'cards': [{'label': 'Vehicles in the workshop', 'value': open_.count(), 'link': 'r/job'},
-                      {'label': 'Appointments today', 'value': appts.count(), 'link': 'r/appointment?status=confirmed'},
+                      {'label': 'Appointments today', 'value': appts.count(), 'link': ids_link('appointment', appts)},
                       {'label': 'Waiting for approval', 'value': by.get('approval', 0), 'tone': 'bad' if by.get('approval') else 'ok', 'link': 'r/job?status=approval'},
                       {'label': 'Waiting for parts', 'value': by.get('parts', 0), 'tone': 'bad' if by.get('parts') else 'ok', 'link': 'r/job?status=parts'},
                       {'label': 'Ready for pickup', 'value': by.get('ready', 0), 'link': 'r/job?status=ready'},

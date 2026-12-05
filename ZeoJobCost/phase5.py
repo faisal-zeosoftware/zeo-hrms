@@ -508,6 +508,12 @@ S.EXTRA_SOURCES.append(_booking_rows)
 
 
 def a_bk_used(o, request, f):
+    # v1.106.16 (QA after 1.106.15) a booking of a crane until 09/03/2027 was marked used in December: its 2,600 hours to come were job
+    # cost at once (dated on its first day) – the job showed 102 million of cost on 4 million of contracts. Used once the time is over
+    from django.utils import timezone as _tz
+    if o.end and o.end > _tz.now():
+        raise AppError(f'The booking runs until {_tz.localtime(o.end):%d/%m/%Y %H:%M} – mark it used when it is over (its hours become job cost), '
+                       f'or change its end to the time it was really used.', 'end')
     o.status = 'used'
     o.save(update_fields=['status'])
     S.rebuild(o.job)

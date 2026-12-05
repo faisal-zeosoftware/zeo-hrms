@@ -53,7 +53,8 @@ def fill(text, ctx):
 
 
 def money(v, cur=''):
-    s = f'{float(v or 0):,.2f}'
+    from zeo.money import fmt   # v1.106.16 the company's decimals
+    s = fmt(v or 0)
     return f'{cur} {s}'.strip()
 
 

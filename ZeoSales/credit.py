@@ -140,7 +140,7 @@ def request(o, chk, stage, user=None, reason=''):
         req.requested_by = user
     new = req.pk is None
     if not req.number:
-        req.number = app.next_number('credit', 'CR')
+        req.number = app.next_number('credit', 'CR', on=getattr(req, 'date', None))
     req.save()
     if new:
         app.event('order', o.pk, f'Credit approval asked ({req.number}): {req.problems}', user)

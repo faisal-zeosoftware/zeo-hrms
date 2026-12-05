@@ -135,6 +135,8 @@ class AskUsage(models.Model):
     tokens_out = models.PositiveIntegerField(default=0)
     cached = models.BooleanField(default=False)
     cost_usd = models.DecimalField(max_digits=10, decimal_places=5, default=0)
+    message_id = models.IntegerField(null=True, blank=True, db_index=True, help_text='v1.106.17 the answer this row is for')
+    duration_ms = models.PositiveIntegerField(default=0, help_text='v1.106.17 time from the question to the answer')
 
     class Meta:
         ordering = ['-at', '-id']

@@ -14,6 +14,7 @@ from decimal import Decimal
 from django.db.models import Q, Sum
 
 from zeo.appkit.engine import Act, AppError, Reg, add_months, call, d, emp_name, in_branches, linked, today, user_name
+from zeo.appkit.engine import ids_link   # v1.106.16 (QA 12) cards open exactly what they count
 
 from . import app as A
 from .app import (ALL_STAFF, DEALS, FIN, LEASING, MGR, PAGE, SALES, VIEW, ZERO, active_lease, app, charge, cur, make_bill, money, post_receipt,
@@ -1858,12 +1859,12 @@ def dashboard2(request):
     esc = in_branches(Bill.objects.all(), request).filter(status__in=('issued', 'part_paid'), escalated_on__isnull=False)
     docs = in_branches(Document.objects.all(), request).filter(status__in=('expiring', 'expired'))
     out['cards'] += [{'label': 'Listings published', 'value': in_branches(Listing.objects.all(), request).filter(status='published').count(), 'link': 'r/listing?status=published'},
-                     {'label': 'Documents expiring / expired', 'value': docs.count(), 'tone': 'warn' if docs.exists() else 'ok', 'link': 'r/document?status=expiring'},
-                     {'label': 'Waiting list', 'value': in_branches(WaitingList.objects.all(), request).filter(status__in=('waiting', 'offered')).count(), 'link': 'r/waiting?status=waiting'}]
+                     {'label': 'Documents expiring / expired', 'value': docs.count(), 'tone': 'warn' if docs.exists() else 'ok', 'link': 'r/document?status=expiring,expired'},
+                     {'label': 'Waiting list', 'value': in_branches(WaitingList.objects.all(), request).filter(status__in=('waiting', 'offered')).count(), 'link': 'r/waiting?status=waiting,offered'}]
     if show_money:
-        out['cards'] += [{'label': 'Escalated collections', 'value': esc.count(), 'tone': 'bad' if esc.exists() else 'ok', 'link': 'r/bill?status=issued'},
+        out['cards'] += [{'label': 'Escalated collections', 'value': esc.count(), 'tone': 'bad' if esc.exists() else 'ok', 'link': ids_link('bill', esc)},
                          {'label': 'Refunds to pay', 'value': in_branches(Refund.objects.all(), request).filter(status='approved').count(), 'link': 'r/refund?status=approved'},
-                         {'label': 'Unusual meter readings', 'value': in_branches(MeterReading.objects.all(), request).filter(unusual=True, status='read').count(), 'link': 'r/reading?unusual=true'}]
+                         {'label': 'Unusual meter readings', 'value': in_branches(MeterReading.objects.all(), request).filter(unusual=True, status='read').count(), 'link': ids_link('reading', in_branches(MeterReading.objects.all(), request).filter(unusual=True, status='read'))}]
     waiting = []
     for kind, qs, lbl in (('reservation', Reservation.objects.filter(status='pending'), 'Reservation'), ('lease', Lease.objects.filter(status='draft', approval='requested'), 'Lease'),
                           ('sale', SaleContract.objects.filter(status='approval'), 'Sale'), ('moveout', MoveOut.objects.filter(status='approval'), 'Move-out deductions'),

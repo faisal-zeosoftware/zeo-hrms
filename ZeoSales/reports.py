@@ -64,7 +64,8 @@ def sales_reports(a, page):
             return ([(key, label, 'text'), ('orders', 'Orders', 'number'), ('sales', 'Sales', 'number'), ('returns', 'Returns', 'number'),
                      ('net', 'Net sales', 'number'), ('cost', 'Cost', 'number'), ('margin', 'Margin', 'number'), ('margin_pct', 'Margin %', 'number')], rows,
                     {'no_totals': ('margin_pct',), 'notes': ['Net sales = orders confirmed in the period less the goods returned in the period (credit notes); '
-                                                             'cost less the cost of the goods put back into stock – the same figures as the P&L.']})
+                                                             'cost less the cost of the goods put back into stock. The P&L shows the same figures once '
+                                                             'the orders are invoiced – an order confirmed but not invoiced yet is here and not in the P&L.']})
         return fn
 
     def by_item(run):
@@ -88,14 +89,23 @@ def sales_reports(a, page):
     def by_ship_to(run):   # v1.89.0 (#196)
         from ZeoMasters.models import EMIRATES
         em = dict(EMIRATES)
-        agg = defaultdict(lambda: {'orders': 0, 'net': Decimal(0)})
-        for o in orders(run).select_related('ship_to_addr'):
+        agg = defaultdict(lambda: {'orders': 0, 'sales': Decimal(0), 'returns': Decimal(0)})
+
+        def key(o):
             site = (o.ship_to_addr.label if o.ship_to_addr_id else (o.ship_to_address or '').splitlines()[0] if o.ship_to_address else '') or '–'
-            k = (em.get(o.ship_to_emirate or o.emirate, o.ship_to_emirate or o.emirate or '–'), o.ship_to_city or '–', site)
+            return (em.get(o.ship_to_emirate or o.emirate, o.ship_to_emirate or o.emirate or '–'), o.ship_to_city or '–', site)
+        for o in orders(run).select_related('ship_to_addr'):
+            k = key(o)
             agg[k]['orders'] += 1
-            agg[k]['net'] += o.net
-        rows = [{'emirate': k[0], 'city': k[1], 'site': k[2], 'orders': v['orders'], 'net': f(v['net'])} for k, v in sorted(agg.items())]
-        return ([('emirate', 'Emirate', 'text'), ('city', 'City', 'text'), ('site', 'Ship to', 'text'), ('orders', 'Orders', 'number'), ('net', 'Sales (net)', 'number')],
+            agg[k]['sales'] += o.net
+        # v1.106.16 (QA 12) less the goods returned in the period, as Sales by customer / item / month: "Sales (net)" here was before the
+        # returns – 187,632 against 174,471 net sales in the other four reports of the same two years
+        for x in returned(run):
+            agg[key(x['order'])]['returns'] += x['net']
+        rows = [{'emirate': k[0], 'city': k[1], 'site': k[2], 'orders': v['orders'], 'sales': f(v['sales']), 'returns': f(v['returns']),
+                 'net': f(v['sales'] - v['returns'])} for k, v in sorted(agg.items())]
+        return ([('emirate', 'Emirate', 'text'), ('city', 'City', 'text'), ('site', 'Ship to', 'text'), ('orders', 'Orders', 'number'),
+                 ('sales', 'Sales', 'number'), ('returns', 'Returns', 'number'), ('net', 'Net sales', 'number')],
                 rows, {'filters': ['emirate', 'city']})
 
     def backorders(run):

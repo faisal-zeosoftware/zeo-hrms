@@ -416,7 +416,14 @@ class CompanyViewSet(viewsets.ModelViewSet):
             from DataTools.demo_views import may_make, start_from
             if not may_make(request):
                 return Response({'detail': 'Only administrators can make demo data.', 'demo_level': ['Only administrators can make demo data.']}, status=403)
-        job, schema = start(dict(serializer.validated_data), keys, user, run_now=sync, copy=plan)
+        account = None
+        if request.data.get('account') not in (None, ''):   # v1.106.16 the full form for a ZEO Cloud account owner
+            account, refused = _cloud_account_check(request, keys, serializer.validated_data.get('name') or '')
+            if refused is not None:
+                return refused
+            if account.get('pending') is not None:
+                return Response(account['pending'], status=202)
+        job, schema = start(dict(serializer.validated_data), keys, user, run_now=sync, copy=plan, account=account)
         if str(request.data.get('demo_level') or '').strip().lower() not in ('', 'none', 'no'):
             try:
                 from DataTools.demo_views import start_from
@@ -934,7 +941,8 @@ class ESSSendResetPasswordOTP(APIView):
         user.is_2fa_verified = False
         user.save(update_fields=['otp', 'otp_created_at', 'is_2fa_verified'])
         try:
-            EmailMessage("Password Reset OTP", f"Your OTP for resetting password is: {otp}", to=[email]).send()
+            from Translations.i18n import bilingual as _bi, msg as _m   # v1.106.16 (QA 11) in English and Arabic
+            EmailMessage(_bi(_m('Password reset code'), subject=True), _bi(_m('Your code to reset the password is: {0}', otp)), to=[email]).send()
         except Exception:
             import logging
             logging.getLogger(__name__).exception('self-service reset code e-mail')
@@ -1287,3 +1295,50 @@ class MyTimezoneView(APIView):
         ZT.forget()
         ZT.activate(ZT.user_zone_name(request.user))
         return Response(self._out(request.user))
+
+
+def _cloud_account_check(request, keys, name):
+    """v1.106.16 Create company (full form) for a ZEO Cloud account: the same checks as /cloud/api/accounts/<id>/companies/ –
+    the owner (or Adept), the plan's company limit, a licence place for every app, the name, the console approval.
+    Returns ({'id', 'extra', 'db'[, 'pending']}, None) or (None, Response)."""
+    from ZeoCloud import services as S
+    from ZeoCloud.models import Account
+    from ZeoCloud.views import SIGNUP_KEYS, _pick_db, _sample
+    from Translations.i18n import tr as _tr
+    if not S.cloud_on():
+        return None, Response({'detail': _tr('ZEO Cloud is not on on this server.')}, status=400)
+    try:
+        acc = Account.objects.select_related('plan').get(pk=int(request.data.get('account')))
+    except (Account.DoesNotExist, TypeError, ValueError):
+        return None, Response({'detail': _tr('Not found.')}, status=404)
+    admin = S.is_platform_admin(request.user)
+    if acc.owner_id != request.user.pk and not admin:
+        return None, Response({'detail': _tr('Only the account owner can create companies.')}, status=403)
+    ok, extra, msg = S.check_company_add(acc, admin=admin)
+    if not ok:
+        return None, Response({'detail': msg}, status=409)
+    from ZeoCloud.lifecycle import name_clash
+    if name_clash(name, user=request.user if acc.owner_id == request.user.pk else None, account=acc) is not None:
+        return None, Response({'detail': _tr('A company with this name exists already.'), 'name': [_tr('A company with this name exists already.')]}, status=400)
+    apps = [a for a in keys if a in SIGNUP_KEYS]
+    if not apps:
+        return None, Response({'detail': _tr('Select at least one app.')}, status=400)
+    for a in apps:
+        ok2, m2 = S.can_activate(acc, a, None)
+        if not ok2:
+            return None, Response({'detail': m2}, status=409)
+    if extra and not admin and acc.extra_companies < len([l for l in S.company_links(acc) if l.extra]) + 1:
+        acc.extra_companies = len([l for l in S.company_links(acc) if l.extra]) + 1   # the owner accepted the extra charge
+        acc.save(update_fields=['extra_companies'])
+        S.event(acc, 'extra', f'Extra company accepted by the owner – {name}', request.user)
+    db, bad = _pick_db(acc, request.data.get('db'))
+    if bad:
+        return None, bad
+    from ZeoCloud import approvals as AP
+    if AP.approval_on() and not admin:   # v1.105.6: the console approves every new company (the form's details are kept in the request)
+        if AP.pending(acc, 'company').filter(payload__name__iexact=name).exists():
+            return None, Response({'detail': _tr('This company is already waiting for approval.')}, status=409)
+        r = AP.make_request(acc, 'company', {'name': name, 'industry': str(request.data.get('industry_type') or 'OTH')[:10], 'apps': apps,
+                                             'country_id': request.data.get('country'), 'db': db, 'sample': _sample(request.data)}, request.user)
+        return {'pending': {'pending': True, 'request': r.pk, 'message': _tr('Your request is sent to Adept for approval. You will get an e-mail when the company is ready.')}}, None
+    return {'id': acc.pk, 'extra': bool(extra), 'db': db}, None

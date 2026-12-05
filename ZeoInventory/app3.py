@@ -279,7 +279,7 @@ def cu_check(o, request, old):
 
 def cu_saver(o, request, creating, old):
     if not o.number:
-        o.number = app.next_number('cusage', 'CU')
+        o.number = app.next_number('cusage', 'CU', on=getattr(o, 'date', None))
     o.save()
     return o
 
@@ -358,7 +358,7 @@ def h_on_hand3(*, product_id, warehouse_id=None):
     from django.db.models import Sum as _Sum
     from .models import StockMove
     p = Product.objects.get(pk=product_id)
-    wh = Warehouse.objects.get(pk=warehouse_id) if warehouse_id else None
+    wh = Warehouse.objects.filter(pk=warehouse_id).first() if warehouse_id else None   # v1.106.16 (QA 12) a warehouse outside the branch the report is run for: the item's own figure, not a server error
     qs = StockMove.objects.filter(product=p, bin__kind__in=('quarantine', 'damaged'))
     if wh is not None:
         qs = qs.filter(warehouse=wh)

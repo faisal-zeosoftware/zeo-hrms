@@ -516,6 +516,9 @@ class StockMove(models.Model):
 
 
 class StockValue(models.Model):
+    # v1.106.16 (QA 12) the value of a branch's stock: its warehouse's branch (the warehouse is optional, so the general rule – required links
+    # only – left the values of every branch in a branch's report: Stock movement and Group stock showed the company's value under each branch)
+    BRANCH_LINK = 'warehouse__branch'
     """One cost amount on the inventory side (+ raises stock value) with its valuation date – never changed."""
     move = models.ForeignKey(StockMove, null=True, blank=True, on_delete=models.PROTECT, related_name='values')
     doc = models.ForeignKey(StockDoc, null=True, blank=True, on_delete=models.PROTECT, related_name='values')
@@ -542,6 +545,9 @@ class StockValue(models.Model):
 
 class CostLayer(models.Model):
     """One inflow: FIFO / LIFO / lot / serial costs come from here; average and standard items keep them for ageing."""
+    # v1.106.16 (QA 10/16): worked out again by every cost run – not a user's change, so no change-history line per row (a period close
+    # wrote one history row and a savepoint for each cost application it rebuilt: 40 % of a 31 s close; 63,661 history rows in a demo company)
+    zeo_track = False
     product = models.ForeignKey(PRODUCT, on_delete=models.CASCADE, related_name='+')
     costing_key = models.CharField(max_length=60, db_index=True)
     move = models.OneToOneField(StockMove, on_delete=models.CASCADE, related_name='layer')
@@ -558,6 +564,9 @@ class CostLayer(models.Model):
 
 class CostApplication(models.Model):
     """Which outflow used which inflow (Business Central item application)."""
+    # v1.106.16 (QA 10/16): worked out again by every cost run – not a user's change, so no change-history line per row (a period close
+    # wrote one history row and a savepoint for each cost application it rebuilt: 40 % of a 31 s close; 63,661 history rows in a demo company)
+    zeo_track = False
     out_move = models.ForeignKey(StockMove, on_delete=models.CASCADE, related_name='applications')
     layer = models.ForeignKey(CostLayer, on_delete=models.CASCADE, related_name='applications')
     qty = models.DecimalField(**QTY)

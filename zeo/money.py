@@ -25,3 +25,12 @@ def quantum():
 
 def rmoney(x):
     return Decimal(x or 0).quantize(quantum(), rounding=ROUND_HALF_UP)
+
+
+def fmt(x):
+    """v1.106.16 (QA 4/16 – prints) an amount as printed: thousands separators and the company's decimals (at least 2) – the prints
+    showed 2 decimals where the screen, the database and the export have 3 (KWD, OMR, BHD)."""
+    try:
+        return f'{Decimal(str(x or 0)):,.{max(2, places())}f}'
+    except Exception:   # noqa: BLE001
+        return str(x or '')

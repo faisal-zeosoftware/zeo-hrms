@@ -213,8 +213,10 @@ def record_folder(key, obj, create=True):
 
 def sync_provider(key):
     """make the missing record folders of an app (when its root folder is opened)"""
+    if not provider_active(key):   # v1.106.17 (K6): first – it loads the app registers' folders; the model was looked up before them,
+        return 0                   # so a server process that had not loaded them yet never made the missing record folders
     Model = _model(key)
-    if Model is None or not provider_active(key):
+    if Model is None:
         return 0
     have = set(Mo.DocFolder.objects.filter(provider=key, kind='record').values_list('record_id', flat=True))
     root = provider_root(key) or ensure_roots().get(key)
@@ -557,7 +559,38 @@ def read_text(fileobj, name):
         if ext == '.docx':
             import docx
             d = docx.Document(io.BytesIO(data))
-            return '\n'.join(p.text for p in d.paragraphs)[:200000]
+            parts = [p.text for p in d.paragraphs]
+            for t in d.tables:   # v1.106.17 (QA 14 documents): the text in Word tables was not searchable
+                for row in t.rows:
+                    parts.append(' | '.join(c.text for c in row.cells))
+            return '\n'.join(parts)[:200000]
+        if ext in ('.xlsx', '.xlsm'):   # v1.106.17: Excel files were not searchable ("Helmet" in a PPE list found nothing)
+            import openpyxl
+            wb = openpyxl.load_workbook(io.BytesIO(data), read_only=True, data_only=True)
+            out, n = [], 0
+            try:
+                for ws in wb.worksheets:
+                    out.append(str(ws.title))
+                    for row in ws.iter_rows(values_only=True):
+                        vals = [str(v) for v in row if v not in (None, '')]
+                        if vals:
+                            out.append(' | '.join(vals))
+                            n += 1
+                        if n >= 20000:
+                            break
+            finally:
+                wb.close()
+            return '\n'.join(out)[:200000]
+        if ext == '.pptx':   # v1.106.17: the text of the slides (no extra library: the slides are XML in the zip)
+            import zipfile
+            from xml.etree import ElementTree as ET
+            z = zipfile.ZipFile(io.BytesIO(data))
+            names = sorted((x for x in z.namelist() if re.match(r'ppt/slides/slide\d+\.xml$', x)), key=lambda x: int(re.findall(r'\d+', x)[-1]))
+            out = []
+            for x in names[:500]:
+                root = ET.fromstring(z.read(x))
+                out.append(' '.join(t.text for t in root.iter('{http://schemas.openxmlformats.org/drawingml/2006/main}t') if t.text))
+            return '\n'.join(out)[:200000]
         if ext in ('.txt', '.csv', '.md', '.json', '.xml', '.log'):
             for enc in ('utf-8', 'cp1256', 'latin-1'):
                 try:
@@ -954,6 +987,9 @@ def submit(who, doc, note=''):
         doc.save(update_fields=['status'])
     log_act(who, 'submitted', f'{v.label}' + (f' – {note}' if note else ''), document=doc)
     _tell_pending(doc, v, 0)
+    if doc.status in ('pending_approval', 'under_review'):
+        from . import approval_hooks as _hk   # v1.106.17 a bill waits for its invoice's approval
+        _hk.fire(doc, 'submitted', note)
     return v
 
 
@@ -972,11 +1008,22 @@ def withdraw(who, doc):
     log_act(who, 'withdrawn', v.label, document=doc)
 
 
+def _uname(uid):
+    u = M('UserManagement', 'CustomUser').objects.filter(pk=uid).first() if uid else None
+    return ((u.get_full_name() if hasattr(u, 'get_full_name') else '') or u.username or u.email) if u else f'#{uid}'
+
+
 def decide(who, approval, decision, comment=''):
     v = approval.version
     doc = v.document
     if approval.approver_id != who.uid and not who.dms_admin:
         raise Refused(tr('This step is not yours.'), 403)
+    on_behalf = approval.approver_id != who.uid
+    if on_behalf:   # v1.106.17 (K5): an administrator decides for an absent approver – never on a document they wrote, own or sent for
+        # approval (the QA test: the clerk who submitted a supplier invoice approved it in the finance manager's place)
+        submitter = Mo.Activity.objects.filter(document=doc, action='submitted').order_by('-pk').values_list('user_id', flat=True).first()
+        if who.uid in {v.author_id, doc.owner_id, doc.created_by_id, submitter} - {None}:
+            raise Refused(tr('You sent this document for approval – the approver decides it, not you.'), 403)
     if approval.decision != 'pending':
         raise Refused(tr('This step is already decided or not open yet.'), 409)
     if decision not in ('approved', 'rejected', 'returned'):
@@ -985,6 +1032,8 @@ def decide(who, approval, decision, comment=''):
         raise Refused(tr('Give the reason.'), problems={'comment': tr('Required.')})
     now = timezone.now()
     with transaction.atomic():
+        if on_behalf:
+            comment = f"{comment} [{en('decided by {0} for {1}', _uname(who.uid), _uname(approval.approver_id))}]".strip()
         approval.decision, approval.comment, approval.decided_at = decision, (comment or '')[:4000], now
         approval.save(update_fields=['decision', 'comment', 'decided_at'])
         same = v.approvals.filter(stage=approval.stage)
@@ -999,6 +1048,8 @@ def decide(who, approval, decision, comment=''):
             log_act(who, decision, f'{v.label} – {approval.stage_name}: {comment}', document=doc)
             _close_todos(doc)
             _tell_author(doc, v, en('{0} {1} was {2}: {3}', doc.number, v.label, decision, comment))
+            from . import approval_hooks as _hk
+            _hk.fire(doc, decision, comment)
             return
         done = (approval.mode == 'any') or not same.filter(decision='pending').exists()
         if done:
@@ -1021,6 +1072,8 @@ def decide(who, approval, decision, comment=''):
                 doc.status = 'approved'
                 doc.save(update_fields=['status'])
                 _tell_author(doc, v, en('{0} {1} is approved – it can be published.', doc.number, v.label))
+                from . import approval_hooks as _hk
+                _hk.fire(doc, 'approved', comment)
     log_act(who, 'approved' if approval.kind == 'approve' else 'reviewed', f'{v.label} – {approval.stage_name}' + (f': {comment}' if comment else ''), document=doc)
     _close_todos(doc, who.uid)
 

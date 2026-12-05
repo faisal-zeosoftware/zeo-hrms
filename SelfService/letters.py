@@ -117,12 +117,30 @@ NEEDS = {
 def ensure_templates():
     """Create the default templates once (HR edits them in Self-service settings → Letter templates)."""
     # v1.67.26: a letter type added later (increment, general) gets its default template too – a type HR already has is left alone
+    # v1.106.16 (QA 8/16): the defaults were made only while the company had no letter template at all – a company whose HR made
+    # one salary certificate first never got the NOC, experience, salary transfer … templates ("no template" for those letters).
+    # Each default is now made once (CompanyOption 'letter_templates_seeded'); one HR deletes is not made again.
     have = set(LetterTemplate.objects.values_list('letter_type', 'language'))
-    first = not have
+    try:
+        from ZeoApps.models import CompanyOption
+        opt = CompanyOption.objects.filter(key='letter_templates_seeded').first()
+        seeded = set((opt.value or {}).get('pairs') or []) if opt else set()
+    except Exception:   # noqa: BLE001
+        CompanyOption, seeded = None, set()
+    made = []
     for lang, src, sig in (('en', EN, 'Human Resources'), ('ar', AR, 'الموارد البشرية')):
         for t, (title, body, sal) in src.items():
-            if (t, lang) not in have and (first or t in ('increment', 'general')):
+            k = f'{t}:{lang}'
+            if (t, lang) not in have and k not in seeded:
                 LetterTemplate.objects.create(letter_type=t, language=lang, branch_id=None, title=title, body=body, show_salary=sal, signatory_title=sig)
+                made.append(k)
+            elif (t, lang) in have and k not in seeded:
+                made.append(k)
+    if made and CompanyOption is not None:
+        try:
+            CompanyOption.objects.update_or_create(key='letter_templates_seeded', defaults={'value': {'pairs': sorted(seeded | set(made))}})
+        except Exception:   # noqa: BLE001
+            pass
 
 
 def template_for(letter_type, language, branch_id):
@@ -221,7 +239,10 @@ def company_name():
 def fill(text, vals):
     # v1.106.9 {{name}} (the usual mail-merge way – also in the sample letter template) as well as {name}: before, {{employee_name}}
     # became "{Heba Abdelrahman}"
-    return re.sub(r'\{\{\s*(\w+)\s*\}\}|\{(\w+)\}', lambda m: str(vals.get(m.group(1) or m.group(2), m.group(0))), text or '')
+    # v1.106.16 (QA 8/16): a merge field of the list with no value here (the increment figures outside a compensation cycle) prints
+    # as nothing, not as "{old_basic}"; a name that is not a merge field stays as typed (templates with one cannot be saved)
+    known = {k for k, _ in PLACEHOLDERS}
+    return re.sub(r'\{\{\s*(\w+)\s*\}\}|\{(\w+)\}', lambda m: str(vals.get(m.group(1) or m.group(2), '' if (m.group(1) or m.group(2)) in known else m.group(0))), text or '')
 
 
 # ------------------------------------------------------------------------------------------------ PDF

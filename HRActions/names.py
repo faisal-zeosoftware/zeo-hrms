@@ -43,7 +43,12 @@ def user_names(ids, with_code=True):
 def user_name(uid, with_code=True):
     if uid in (None, ''):
         return ''
-    return user_names([uid], with_code).get(int(uid), '')
+    try:   # v1.106.16 (QA 10/16): the same approvers repeat on every row of a list – read each name once per request
+        from zeo import reqcache
+        return reqcache.get('user-name', (str(uid), bool(with_code)), lambda: user_names([uid], with_code).get(int(uid), ''),
+                            models=('EmpManagement.emp_master', 'UserManagement.CustomUser'))
+    except ImportError:
+        return user_names([uid], with_code).get(int(uid), '')
 
 
 def user_obj_name(u, with_code=True):

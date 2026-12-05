@@ -22,7 +22,30 @@ class AppSettingsBase(models.Model):
 
     @classmethod
     def get(cls):
-        return cls.objects.order_by('id').first() or cls.objects.create()
+        # v1.106.16 (QA 10/16): the settings row is read once per request – the receivables open items read it once per document
+        # (base_currency(): 9,812 reads, 13 s for 12,000 invoices). A copy is handed out, so a caller that changes it without saving
+        # changes nothing for the next one; a save of the settings clears it (zeo.reqcache watches the model).
+        def _load():
+            obj = cls.objects.order_by('id').first()
+            if obj is not None:
+                return obj
+            kw = {}
+            if any(f.name == 'currency' for f in cls._meta.fields):   # v1.106.13 (QA 11) the company's currency, not AED in every country
+                try:
+                    from CountryPack.services import company_currency_code
+                    cur = company_currency_code()
+                    if cur:
+                        kw['currency'] = cur
+                except Exception:   # noqa: BLE001
+                    pass
+            return cls.objects.create(**kw)
+        try:
+            import copy
+            from zeo import reqcache
+        except ImportError:
+            return _load()
+        obj = reqcache.get('app-settings', cls._meta.label, _load, models=(cls._meta.label,), outside=False)   # v1.107.1 inside a request only
+        return copy.deepcopy(obj)
 
 
 class SequenceBase(models.Model):

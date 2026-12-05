@@ -67,8 +67,21 @@ def src(obj):
     return {'_m': obj._meta.label, '_id': obj.pk} if obj is not None else {}
 
 
+# v1.106.16 (QA 12) reports that answer "Choose at most 3 months" for a longer period: a drill-down into them for a longer period is not
+# offered (it opened an error) – the figure stays, without the link
+DAY_LIMITED = {'attendance': 92, 'attendance-summary': 92, 'missing-punch': 92, 'late-arrivals': 92, 'early-departures': 92, 'absence': 92}
+
+
 def drill(report, f=None, **period):
     """Drill from a total / count to the rows of another report, filtered (v1.8.1)."""
+    lim = DAY_LIMITED.get(report)
+    if lim and period.get('from') and period.get('to'):
+        try:
+            a, b = (x if isinstance(x, date) else date.fromisoformat(str(x)[:10]) for x in (period['from'], period['to']))
+            if (b - a).days > lim:
+                return None
+        except (TypeError, ValueError):
+            pass
     d = {'report': report, 'f': {k: v for k, v in (f or {}).items() if v not in (None, '')}}
     d.update({k: str(v) for k, v in period.items() if v})
     return d
@@ -247,6 +260,9 @@ class Run:
         Emp = M('EmpManagement', 'emp_master')
         qs = Emp.objects.select_related('emp_branch_id', 'emp_dept_id', 'emp_desgntn_id', 'emp_ctgry_id', 'emp_nationality',
                                         'emp_reporting_manager')
+        # v1.106.17 (move test) employee code order: without it the rows came in the order PostgreSQL keeps them on disk, which
+        # changes after an update, a restore or a move to another database (the same rows, in another order)
+        qs = qs.order_by('emp_code', 'id')
         if self.branches is not None:
             qs = _in_locs(qs.filter(emp_branch_id__in=self.branches))   # v1.106.9 and the user's locations
         # v1.73.24: ?visa_branch=1,2 – employees whose visa branch (Employee › Visa location; the working branch when none) is one of them
@@ -485,7 +501,7 @@ def r_documents(run):
 def r_leave(run):
     rows = []
     qs = M('calendars', 'employee_leave_request').objects.filter(run.emp_q()).filter(
-        Q(start_date__lte=run.date_to) & Q(end_date__gte=run.date_from)).select_related('employee__emp_branch_id', 'employee__emp_dept_id', 'employee__emp_desgntn_id', 'employee__emp_ctgry_id', 'leave_type')
+        Q(start_date__lte=run.date_to) & Q(end_date__gte=run.date_from)).select_related('employee__emp_branch_id', 'employee__emp_dept_id', 'employee__emp_desgntn_id', 'employee__emp_ctgry_id', 'leave_type').order_by('start_date', 'pk')   # v1.106.17 a fixed order
     for l in qs:
         rows.append({**emp_cols(l.employee), 'number': l.document_number or '', 'type': str(l.leave_type or ''), 'from': l.start_date, 'to': l.end_date,
                      'applied': l.applied_days or l.number_of_days, 'approved': l.approved_days or 0, 'status': nice(l.status),
@@ -502,7 +518,7 @@ def r_leave_approvals(run):
     qs = M('calendars', 'LeaveApproval').objects.filter(leave_request__isnull=False, leave_request__employee__in=run.all_employees.values('id')).filter(
         Q(leave_request__start_date__lte=run.date_to) & Q(leave_request__end_date__gte=run.date_from)).select_related(
         'leave_request__employee__emp_branch_id', 'leave_request__employee__emp_dept_id', 'leave_request__employee__emp_desgntn_id',
-        'leave_request__employee__emp_ctgry_id', 'leave_request__leave_type', 'approver')
+        'leave_request__employee__emp_ctgry_id', 'leave_request__leave_type', 'approver').order_by('leave_request__start_date', 'leave_request_id', 'level', 'pk')   # v1.106.17
     for a in qs:
         l = a.leave_request
         waited = (run.today - a.created_at).days if a.created_at and (a.status or '').lower() == 'pending' else ''
@@ -568,6 +584,14 @@ def r_leave_balance(run):
                         m.setdefault(l.leave_type_id, l)
                     lines_of[b.employee_id] = m
                 line = lines_of[b.employee_id].get(b.leave_type_id)
+                if line is None:
+                    # v1.106.16 (QA 12) a balance kept on another branch's copy of a policy type – the employee moved branch, or was
+                    # credited before the move: the line of the same type in the employee's branch. Before, Annual, Sick and Casual
+                    # leave of such an employee were left off the report (4 of 9 employees of a sample company: 1,077.5 days in the
+                    # ledger, 636.5 on the report)
+                    from LeavePolicy.engine import twin_type
+                    tw = twin_type(b.leave_type_id, b.employee.emp_branch_id_id)
+                    line = lines_of[b.employee_id].get(tw) if tw else None
             if p is not None and line is None:
                 continue          # not a leave type of the employee's policy
             if line is not None and line.accrual in ('per_event', 'none'):
@@ -591,8 +615,11 @@ def r_leave_balance(run):
                                               **{'from': year_start, 'to': run.today.replace(month=12, day=31)}),
                                'pending': drill('leave', {'employee': full_name(b.employee), 'type': str(b.leave_type), 'status': 'Pending'},
                                                 **{'from': '2000-01-01', 'to': '2099-12-31'}),
-                               **{c: drill('leave-statement', {'employee': full_name(b.employee), 'type': str(b.leave_type)},
-                                           **{'from': year_start, 'to': run.today.replace(month=12, day=31)}) for c in ('earned', 'encashed', 'balance')}}})
+                               # v1.106.16 (QA 12) "Earned" and "Encashed" open only their own entries of the statement – they opened the whole
+                               # statement (opening balance 12 + earned 2.5 under a figure of 2.5); "Balance" still opens every entry
+                               **{c: drill('leave-statement', {'employee': full_name(b.employee), 'type': str(b.leave_type), **({'entry': e} if e else {})},
+                                           **{'from': year_start, 'to': run.today.replace(month=12, day=31)})
+                                  for c, e in (('earned', 'Earned|Yearly reset'), ('encashed', 'Encashed'), ('balance', ''))}}})
     return EMP_COLS + [('policy', 'Leave policy', 'text'), ('type', 'Leave type', 'text'), ('per_year', 'Days a year now', 'number'),
                        ('service_year', 'Service year', 'number'), ('earned', 'Earned this year', 'number'),
                        ('taken', 'Taken this year', 'number'), ('encashed', 'Encashed this year', 'number'), ('balance', 'Balance', 'number'),
@@ -664,6 +691,10 @@ def r_leave_liability(run):
         except LookupError:   # leave policies not installed
             pass
     rows = []
+    # v1.106.16 (QA 12) the balance opens the employee's ANNUAL leave in Leave balance – it opened every leave type (Sick 90, Casual 6 …
+    # under a figure of 13.5)
+    ann_names = '|'.join(sorted(set(M('calendars', 'leave_type').objects.filter(
+        leave_category__in=__import__('LeavePolicy.categories', fromlist=['x']).keys_like('annual')).values_list('name', flat=True))))
     for e in emps:
         # v1.18.0: basic ÷ 30 a day – the basis of the leave pay in the final settlement and of leave encashment (was × 12 ÷ 365)
         daily = basic.get(e.id, 0) / 30
@@ -671,7 +702,7 @@ def r_leave_liability(run):
         rows.append({**emp_cols(e), 'balance': round(bal.get(e.id, 0), 2), 'basic': money(basic.get(e.id, 0)), 'daily': round(daily, 2),
                      'liability': round(daily * bal.get(e.id, 0), 2), 'gross': money(gross.get(e.id, 0)), 'daily_gross': round(daily_g, 2),
                      'liability_gross': round(daily_g * bal.get(e.id, 0), 2), **src(e),
-                     '_cell': {'balance': drill('leave-balance', {'employee': full_name(e)}), 'basic': drill('salary', {'employee': full_name(e)}),
+                     '_cell': {'balance': drill('leave-balance', {'employee': full_name(e), 'type': ann_names}), 'basic': drill('salary', {'employee': full_name(e)}),
                                'gross': drill('salary', {'employee': full_name(e)})}})
     return EMP_COLS + [('balance', 'Annual leave balance (days)', 'number'), ('basic', 'Monthly basic (AED)', 'number'),
                        ('daily', 'Daily basic (AED)', 'number'), ('liability', 'Leave liability – basic (AED)', 'number'),
@@ -931,11 +962,20 @@ def gratuity_uae(years, basic):
     return round(days, 2), round(min(amount, basic * 24), 2)
 
 
+def _fixed_term(e):
+    """v1.106.17: India fixed-term (Employee › Identity: Limited) – gratuity from 1 year, as the final settlement"""
+    try:
+        from PayrollPlus.country170 import is_fixed_term
+        return bool(is_fixed_term(e))
+    except Exception:   # noqa: BLE001
+        return False
+
+
 def gratuity_for(e, years, basic, wage=None):
     """v1.14.0: (days, amount) by the country rule set of the employee's branch (CountryPack); UAE = gratuity_uae, unchanged."""
     try:
         from CountryPack.services import gratuity_breakdown
-        g = gratuity_breakdown(years, basic, 'termination', getattr(e, 'emp_branch_id_id', None), wage_monthly=wage)
+        g = gratuity_breakdown(years, basic, 'termination', getattr(e, 'emp_branch_id_id', None), wage_monthly=wage, fixed_term=_fixed_term(e))
         return g['days'], g['amount']
     except Exception:  # pragma: no cover - without the app: UAE labour law as before
         return gratuity_uae(years, basic)
@@ -1110,7 +1150,7 @@ def r_assets(run):
 def r_asset_transactions(run):
     rows = []
     for a in M('OrganisationManager', 'AssetAllocation').objects.filter(run.emp_q()).select_related(
-            'asset', 'employee__emp_branch_id', 'employee__emp_dept_id', 'employee__emp_desgntn_id', 'employee__emp_ctgry_id'):
+            'asset', 'employee__emp_branch_id', 'employee__emp_dept_id', 'employee__emp_desgntn_id', 'employee__emp_ctgry_id').order_by('assigned_date', 'pk'):   # v1.106.17
         rows.append({**emp_cols(a.employee), 'asset': str(a.asset), 'serial': a.asset.serial_number or '', 'assigned': a.assigned_date, 'returned': a.returned_date or '',
                      'days': ((a.returned_date or run.today) - a.assigned_date).days if a.assigned_date else '', 'condition': nice(a.return_condition or ''),
                      'state': 'Returned' if a.returned_date else 'With employee', **src(a), '_cell': {'asset': src(a.asset), 'serial': src(a.asset)}})
@@ -1455,8 +1495,28 @@ def _late_early(run, early):
     from .services import ShiftResolver, minutes_early, minutes_late
     att = list(_att_rows(run, Q(check_in_time__isnull=False)))
     res = ShiftResolver({a.employee_id for a in att}, run.date_from, run.date_to)
+    # v1.106.16 (QA 12) a day the attendance rules have worked out (AttendancePlus: the employee's own shift, grace minutes, rules) is late /
+    # early as they decided – this report used its own 09:00–18:00 when no shift was found and listed 711 early departures in 3 months
+    # where "Late arrivals and early departures" (the rules' result) had 65 for the same people and days
+    days = {}
+    try:
+        AD = M('AttendancePlus', 'AttendanceDay')
+        for d_ in AD.objects.filter(employee_id__in={a.employee_id for a in att}, date__gte=run.date_from, date__lte=run.date_to):
+            days[(d_.employee_id, d_.date)] = d_
+    except LookupError:
+        pass
+    from zeo.appkit.engine import local as _local
     rows = []
     for a in att:
+        d_ = days.get((a.employee_id, a.date))
+        if d_ is not None and (d_.shift_start or d_.shift_end):
+            m = (d_.early_minutes if d_.is_early else 0) if early else (d_.late_minutes if d_.is_late else 0)
+            if not m:
+                continue
+            pt = d_.shift_end if early else d_.shift_start
+            rows.append({**emp_cols(a.employee), 'date': a.date, 'shift': d_.shift_name or '', 'planned': _local(pt).strftime('%H:%M') if pt else '',
+                         'punch': a.check_out_time if early else a.check_in_time, 'minutes': m, 'hours': round(m / 60, 2), **src(a)})
+            continue
         sh = res.shift(a.employee_id, a.date, a)
         m = minutes_early(a, sh) if early else minutes_late(a, sh)
         if not m:
@@ -1664,7 +1724,7 @@ def employer_cost(p, struct_basic=0.0):
         from CountryPack import services as CP
         br = p.employee.emp_branch_id_id
         if not _ec_memo(('uae_grat', br), lambda: CP.uses_uae_gratuity(br)):
-            g = CP.gratuity_breakdown(yrs, basic, 'termination', br)
+            g = CP.gratuity_breakdown(yrs, basic, 'termination', br, fixed_term=_fixed_term(p.employee))   # v1.106.17
             gratuity = g['daily'] * g['per_year_days'] / 12
         uae_pension = _ec_memo('is_ae', CP.is_ae)
     except Exception:
@@ -2423,6 +2483,9 @@ class ReportView(APIView):
         columns = [{'key': k, 'label': l, 'type': t} for k, l, t in cols]
         totals = {}
         for k, l, t in cols:
+            # v1.106.16 (QA 12) a sequence / position number is never added up (the shop-floor steps totalled their step numbers)
+            if k in ('seq', 'sequence', 'sort_order', 'position', 'line_no', 'step_no'):
+                continue
             if t == 'number' and k not in skip and not re.search(r'(%|days left|days open|days waiting|days in period|working days|days worked|notice|instalments left|\bage\b|level|years\b|rating|score|service|daily|balance after|limit)', l, re.I):
                 vals = [r.get(k) for r in rows if isinstance(r.get(k), (int, float)) and not isinstance(r.get(k), bool)]
                 if vals:

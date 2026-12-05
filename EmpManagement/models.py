@@ -38,6 +38,7 @@ logger = logging.getLogger((__name__))
 from .utils import send_notification_email,get_employee_context,schedule_escalation
 from .utils import approver_msg as _approver_msg   # v1.73.21 (item 3)
 from django.db import transaction
+from Translations.i18n import msg as _msg   # v1.106.16 (QA 11) e-mails in English and Arabic
 
 
 
@@ -263,10 +264,11 @@ class emp_master(models.Model):
                             from django.core.mail import send_mail
                             from zeo.mailguard import essential as _essential
                             with _essential():   # v1.79.5 sent even when the company e-mails are off
-                              send_mail('Your ZEO Books login',
-                                      f'Dear {self.emp_first_name},\n\nYour self-service login was created.\nUser name: {user.username}\n'
-                                      f'Temporary password: {password}\n\nYou will be asked to choose your own password at the first login.',
-                                      None, [email], fail_silently=True)
+                              from Translations.i18n import bilingual as _bi, msg as _m   # v1.106.16 (QA 11) in English and Arabic
+                              send_mail(_bi(_m('Your ZEO Books login'), subject=True),
+                                        _bi(_m('Dear {0},\n\nYour self-service login was created.\nUser name: {1}\nTemporary password: {2}\n\n'
+                                               'You will be asked to choose your own password at the first login.', self.emp_first_name, user.username, password)),
+                                        None, [email], fail_silently=True)
                     except Exception:
                         logger.exception('welcome e-mail failed')
             except _KeepLinked:
@@ -2063,8 +2065,8 @@ class DocumentRequest(models.Model):
                 branch=self.branch,
                 title="Request Created",
                 notification_type="document",
-                message=(f"Your document request {self.request_type} "
-                        f"(Document No: {self.document_number}) is  waiting for you Approval."
+                message=(f"A document request {self.request_type} of {_emp_name(self.employee)} "   # v1.106.16 (QA 8/16): to the approver
+                        f"(Document No: {self.document_number}) is waiting for your approval."
                     ),
                 template_type="request_created",
                 context={
@@ -2603,7 +2605,7 @@ class EmployeeResignation(models.Model):
                             branch=self.branch,
                             title="Request Created",
                             notification_type="resignation",
-                            message=(f"Resignation request {self.termination_type} of {self.employee} "
+                            message=(f"A resignation request of {_emp_name(self.employee)} "   # v1.106.16 (QA 8/16): was "resignation of E-ALI"
                                     f"(Document No: {self.document_number}) is waiting for your approval."),
                             template_type="resignation_created",
                             context={
@@ -2903,3 +2905,55 @@ class EndOfService(models.Model):
 
     def __str__(self):
         return f"EOS for {self.resignation} - {self.gratuity_amount} AED"
+
+
+# v1.106.16 (QA 8/16): every HR request notice is stored readable – "Your leave request Unpaid Leave (Document No: ZEO-LEA-4) has been
+# rejected." instead of "Your LeaveRequest Unpaid Leave(Document No: ZEO-LEA-4) has been Rejected." (the bell, the phone and the e-mail's
+# {{ message }}), whichever of the nine chains made it and however it was made.
+_NOTICE_MODELS = {'OrganisationManager.AssetNotification', 'EmpManagement.RequestNotification', 'EmpManagement.DocRequestNotification',
+                  'EmpManagement.ResignationRequestNotification', 'calendars.LvApprovalNotify', 'calendars.LateinEarlyRequestNotification',
+                  'PayrollManagement.LoanNotification', 'PayrollManagement.AdvanceSalaryNotification', 'PayrollManagement.AirticketNotification'}
+
+
+@receiver(pre_save)
+def _readable_notice(sender, instance, **kwargs):
+    if sender._meta.label not in _NOTICE_MODELS or not getattr(instance, 'message', None):
+        return
+    try:
+        from .utils import readable_message
+        instance.message = readable_message(instance.message)[:255]
+    except Exception:   # noqa: BLE001
+        pass
+
+
+# v1.106.16 (QA 8/16): the merge fields of the HR request e-mails. A name the e-mails do not fill ("{{ employe_name }}", a typo) was
+# saved without a word and printed as nothing ("Dear ,"). Saving such a template is refused, with the names that can be used.
+MAIL_FIELDS = {'amount_requested', 'asset_type', 'date', 'doc_expiry_date', 'doc_issued_date', 'doc_number', 'document_date', 'document_number',
+               'document_type', 'documents', 'emi_amount', 'emp_branch_name', 'emp_code', 'emp_company_email', 'emp_date_of_birth',
+               'emp_department_name', 'emp_designation_name', 'emp_first_name', 'emp_gender', 'emp_joined_date', 'emp_last_name',
+               'emp_personal_email', 'employee', 'employee_name', 'end_date', 'expiry_date', 'last_working_date', 'leave_type', 'loan_type',
+               'location', 'message', 'note', 'notes', 'notice_period', 'number_of_days', 'reason', 'reason_for_leaving', 'recipient_name',
+               'rejection_reason', 'remaining_balance', 'remarks', 'repayment_period', 'request', 'request_date', 'request_type',
+               'requested_amount', 'requested_asset', 'resigned_on', 'start_date', 'status', 'termination_type', 'work_date'}
+_MAIL_TEMPLATE_MODELS = {'EmpManagement.EmailTemplate', 'EmpManagement.DocRequestEmailTemplate', 'EmpManagement.ResignationEmailTemplate',
+                         'calendars.LvEmailTemplate', 'calendars.LatinEarlyoutEmailTemplate', 'OrganisationManager.AssetEmailTemplate',
+                         'PayrollManagement.LoanEmailTemplate', 'PayrollManagement.AdvanceSalaryEmailTemplate', 'PayrollManagement.AirticketEmailTemplate'}
+
+
+def unknown_mail_fields(*texts):
+    import re as _re
+    names = set()
+    for t in texts:
+        names |= set(_re.findall(r'\{\{\s*([A-Za-z_][\w.]*)\s*(?:\|[^}]*)?\}\}', t or ''))
+    return sorted(n for n in names if n.split('.')[0] not in MAIL_FIELDS)
+
+
+@receiver(pre_save)
+def _check_mail_fields(sender, instance, **kwargs):
+    if sender._meta.label not in _MAIL_TEMPLATE_MODELS:
+        return
+    bad = unknown_mail_fields(getattr(instance, 'subject', ''), getattr(instance, 'body', ''))
+    if bad:
+        from django.core.exceptions import ValidationError as _VE
+        raise _VE({'body': [f"Unknown merge fields: {', '.join('{{ ' + b + ' }}' for b in bad)}. "
+                            f"Use: {', '.join('{{ ' + f + ' }}' for f in sorted(MAIL_FIELDS))}."]})

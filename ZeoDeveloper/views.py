@@ -805,6 +805,21 @@ class ImportPreviewView(Base):
         return Response({'items': preview(_pkg(request))})
 
 
+class UninstallView(Base):
+    """v1.106.17 – GET ?modules=a,b: what an uninstall removes; POST {modules, confirm: "UNINSTALL", records: true}: remove them."""
+    @guarded
+    def get(self, request):
+        from .packages import uninstall_plan
+        return Response(uninstall_plan([k for k in (request.query_params.get('modules') or '').split(',') if k]))
+
+    @guarded
+    def post(self, request):
+        from .packages import uninstall
+        d = request.data or {}
+        mods = d.get('modules') or []
+        return Response({'uninstalled': uninstall(mods if isinstance(mods, list) else [mods], request.user, d.get('confirm'), bool(d.get('records')))})
+
+
 class ImportView(Base):
     @guarded
     def post(self, request):

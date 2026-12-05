@@ -154,6 +154,42 @@ def users_for(key):
     return sorted(ids)
 
 
+def shared_refs(key, schema):
+    """v1.106.17 (move test) – {(shared table, column): ids} the company's rows point to: every foreign key from the company's
+    tables into the shared tables of the main database (users – also former users no longer in the company –, roles …).
+    The own database needs those rows before the company's data is restored there, or the restore stops on the first
+    foreign key (a record still assigned to a user who has left the company)."""
+    if not SAFE.match(schema):
+        return {}
+    out = {}
+    with conn(key).cursor() as cur:
+        cur.execute("""SELECT ct.relname, a.attname, cf.relname, af.attname
+                         FROM pg_constraint c
+                         JOIN pg_class ct ON ct.oid = c.conrelid JOIN pg_namespace nt ON nt.oid = ct.relnamespace
+                         JOIN pg_class cf ON cf.oid = c.confrelid JOIN pg_namespace nf ON nf.oid = cf.relnamespace
+                         JOIN pg_attribute a ON a.attrelid = c.conrelid AND a.attnum = c.conkey[1]
+                         JOIN pg_attribute af ON af.attrelid = c.confrelid AND af.attnum = c.confkey[1]
+                        WHERE c.contype = 'f' AND array_length(c.conkey, 1) = 1 AND nt.nspname = %s AND nf.nspname = 'public'""", [schema])
+        fks = cur.fetchall()
+        for table, col, ref, refcol in fks:
+            cur.execute(f'SELECT DISTINCT "{col}" FROM "{schema}"."{table}" WHERE "{col}" IS NOT NULL')
+            ids = {r[0] for r in cur.fetchall()}
+            if ids:
+                out.setdefault((ref, refcol), set()).update(ids)
+    return out
+
+
+def copy_shared_refs(src, dst, schema):
+    """Copy into dst the shared rows the company in src points to (see shared_refs). Returns {table: rows}."""
+    done = {}
+    full = set(_replica_tables(initial=True))
+    for (table, col), ids in sorted(shared_refs(src, schema).items()):
+        if table in full:   # copied whole already (masters, content types)
+            continue
+        done[table] = done.get(table, 0) + _copy_rows(conn(CONTROL), conn(dst), table, f'WHERE "{col}" = ANY(%s)', [sorted(ids)])
+    return done
+
+
 def sync_shared(key, users=True, initial=False, progress=None):
     """Bring the copies of the shared rows in an own database up to date. Returns {table: rows}.
     progress(i, n): v1.62.1 – called after each table (the % of a database job)."""
@@ -338,7 +374,9 @@ def create_own_db(account, by=None, note='', new=False, label='', progress=None)
         dbrouting.forget()
         P.begin('shared', 'Countries, currencies, users and the other shared rows')
         sync_shared(key, initial=True, progress=lambda i, n: P.sub(i / max(n, 1), ('{0} of {1} tables', [i, n])))
-        if not account.db_alias or not new:   # the first database is the default one
+        # the first database is the default one – v1.106.16: not for a shared plan trying databases in its free trial (the main database
+        # stays the default and the hosting stays shared; Create company asks where the company goes)
+        if (not account.db_alias or not new) and (account.plan.hosting == 'own' or not new):
             account.hosting, account.db_alias = 'own', key
             account.save(update_fields=['hosting', 'db_alias'])
         S.event(account, 'database', f'Own database {srv.name} created' + (f' – {srv.label}' if new and srv.label else '')
@@ -616,7 +654,7 @@ def _run_duplicate_db(job, account_id, source_key, label, by_id, neutralize, P=N
             P.set(companies=rows)
         failed = [r for r in rows if r['state'] != 'done']
         P.begin('finish', 'Noting the copy in the history')
-        S.event(account, 'database', f'Database copied – {srv.label} ({len(rows) - len(failed)} of {len(rows)} companies)', by=by, job=job)
+        S.event(account, 'database', f'Database copied – {srv.label} ({len(rows) - len(failed)} of {len(rows)} compan{"y" if len(rows) == 1 else "ies"})', by=by, job=job)
         from django.core.cache import cache
         cache.delete(f'zeo:cloud:usage:{account.pk}')
         P.finish('done', failed=len(failed), companies=rows)
@@ -770,6 +808,8 @@ def run_move(job_id, settle=None, own_thread=True, progress=None):
             ids |= set(CustomUser.objects.using(CONTROL).filter(tenants=link.company_id).values_list('id', flat=True))
             if ids:
                 _copy_rows(conn(CONTROL), conn(dst), 'UserManagement_customuser', 'WHERE id = ANY(%s)', [sorted(ids)])
+            # v1.106.17 every shared row the company's data points to – also users who have left the company and roles
+            copy_shared_refs(src, dst, schema)
 
         _say(job, 'Copying the data')
         P.begin('copy', 'Copying every table and row (pg_dump / pg_restore)')
@@ -858,6 +898,9 @@ def move_back(job, by=None, settle=None, run_now=False):
         raise MoveError('Only a finished move can be moved back.')
     if not job.company:
         raise MoveError('The company no longer exists.')
+    from .models import AccountCompany as _AC   # v1.106.16 (console QA) only the company's last move can be moved back
+    if (_AC.objects.filter(company_id=job.company_id).values_list('db_alias', flat=True).first() or '') != (job.target or ''):
+        raise MoveError('The company has moved again since this move – move it from where it is now.')
     new = start_move(job.company, job.source, by=by, settle=settle, run_now=run_now, account=job.account)
     if new.state in ('waiting', 'running', 'done'):
         job.state = 'rolled_back'
@@ -907,30 +950,41 @@ def drop_retired(today=None):
             srv.save(update_fields=['retired_on'])
         if today <= srv.retired_on + timedelta(days=RETIRED_DAYS):
             continue
+        if (srv.note or '').startswith('KEEP'):   # v1.107.0 the console's "Keep" – left on the disk until Adept releases it
+            continue
         if MoveJob.objects.filter(source=srv.key, keep_until__gte=today).exclude(old_copy='').exists():
             continue
-        try:
-            from .lifecycle import purge_company
-            from .models import CompanyLife
-            for life in CompanyLife.objects.filter(state='deleted', company__cloud__db_alias=srv.key).select_related('company'):
-                purge_company(life, today)
-        except Exception:
-            log.exception('remove the companies of retired database %s', srv.name)
-            continue
-        if AccountCompany.objects.filter(db_alias=srv.key).exists():
-            continue
-        try:
-            if srv.key in connections.settings:
-                connections[srv.key].close()
-            with conn(CONTROL).cursor() as cur:
-                cur.execute('SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = %s AND pid <> pg_backend_pid()', [srv.name])
-                cur.execute(f'DROP DATABASE IF EXISTS "{srv.name}"')
-            MoveJob.objects.filter(source=srv.key).exclude(old_copy='').update(old_copy='')
-            srv.delete()
+        if drop_one(srv, today) is True:
             out.append(srv.name)
-        except Exception:
-            log.exception('drop retired database %s', srv.name)
     return out
+
+
+def drop_one(srv, today=None):
+    """v1.107.0 (from drop_retired) the companies deleted with the database are removed, then the database is dropped and forgotten.
+    True when dropped; otherwise the reason in words (companies still in it, an error)."""
+    today = today or _zt_today()
+    try:
+        from .lifecycle import purge_company
+        from .models import CompanyLife
+        for life in CompanyLife.objects.filter(state='deleted', company__cloud__db_alias=srv.key).select_related('company'):
+            purge_company(life, today)
+    except Exception as e:
+        log.exception('remove the companies of retired database %s', srv.name)
+        return f'the companies deleted with it could not be removed: {e}'[:300]
+    if AccountCompany.objects.filter(db_alias=srv.key).exists():
+        return 'companies are still in this database'
+    try:
+        if srv.key in connections.settings:
+            connections[srv.key].close()
+        with conn(CONTROL).cursor() as cur:
+            cur.execute('SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = %s AND pid <> pg_backend_pid()', [srv.name])
+            cur.execute(f'DROP DATABASE IF EXISTS "{srv.name}"')
+        MoveJob.objects.filter(source=srv.key).exclude(old_copy='').update(old_copy='')
+        srv.delete()
+        return True
+    except Exception as e:
+        log.exception('drop retired database %s', srv.name)
+        return str(e)[:300]
 
 
 # ---------------------------------------------------------------- plan changes

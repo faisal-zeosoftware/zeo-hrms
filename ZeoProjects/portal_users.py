@@ -7,6 +7,7 @@ from django.core.cache import cache
 from django.db import connection, transaction
 
 from . import services as S
+from Translations.i18n import msg as _msg   # v1.106.16 (QA 11) e-mails in English and Arabic
 
 
 def _password():
@@ -56,11 +57,10 @@ def invite(contact, schema, reset=False):
                 user.tenants.add(tenant)
         UserTenantPermissions.objects.get_or_create(profile=user, defaults={'is_superuser': False, 'is_staff': False})
     cache.delete(cache_key(schema, user.pk))
-    S.send_mail([email], 'Your customer portal login',
-                f'Dear {contact.name},\n\nYou can now follow your support tickets, contracts and projects in our customer portal.\n\n'
-                f'Address: {S.settings().portal_url or "the portal address given by your account manager"}\n'
-                f'Company code: {schema}\nUser name: {user.username}\nPassword: {password}\n\n'
-                'Please keep this password safe.\n')
+    S.send_mail([email], _msg('Your customer portal login'),   # v1.106.16 (QA 11) in English and Arabic
+                _msg('Dear {0},\n\nYou can now follow your support tickets, contracts and projects in our customer portal.\n\n'
+                     'Address: {1}\nCompany code: {2}\nUser name: {3}\nPassword: {4}\n\nPlease keep this password safe.\n',
+                     contact.name, S.settings().portal_url or '-', schema, user.username, password))
     return user.username, password
 
 

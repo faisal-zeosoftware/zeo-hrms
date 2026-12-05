@@ -7,6 +7,7 @@ from django.db import transaction
 from django.db.models import Count, F, Q, Sum
 
 from zeo.appkit.engine import Act, AppError, Reg, d, emp_name, in_branches, linked, now, user_name
+from zeo.appkit.engine import ids_link   # v1.106.16 (QA 12) cards open exactly what they count
 
 from . import maint as MT
 from . import services as SV
@@ -406,8 +407,10 @@ for key, model, label, plural, cols, form in (
          ('code', 'name', 'kind', 'checklist', 'hours', 'out_of_service', 'is_active')),
         ('sla', SlaRule, 'SLA rule', 'SLA rules', ('code', 'priority', 'response_hours', 'resolve_hours', 'escalate_hours', 'is_active'),
          ('code', 'priority', 'response_hours', 'resolve_hours', 'escalate_hours', 'is_active'))):
-    R(Reg(key, model, label, plural, 'Setup', cols=cols + ('review_status',), form=form, manage=PLAN + DESK, view=R2_STAFF, search=('code',),
-          filters=('is_active', 'review_status'), title='code', review=True, deletable=True, files=False))
+    # v1.106.16 (QA 2/16) an activity type is found by its name too (the search only knew the code) and shows its name as the title
+    nm = 'name' if 'name' in form else None
+    R(Reg(key, model, label, plural, 'Setup', cols=cols + ('review_status',), form=form, manage=PLAN + DESK, view=R2_STAFF, search=('code',) + ((nm,) if nm else ()),
+          filters=('is_active', 'review_status'), title=nm or 'code', **({'subtitle': 'code'} if nm else {}), review=True, deletable=True, files=False))
 
 
 # ================================================================== spare parts
@@ -578,9 +581,9 @@ def dashboard(request):
     late_t = tickets.filter(resolve_due__lt=now())
     parts = in_branches(Part.objects.filter(is_active=True, min_qty__gt=0, on_hand__lte=F('min_qty')), request)
     out['cards'] += [{'label': 'Open work orders', 'value': open_wo.count(), 'link': 'r/work_order?open=1'},
-                     {'label': 'Work orders overdue', 'value': overdue_wo.count(), 'tone': 'bad' if overdue_wo.exists() else 'ok', 'link': 'r/work_order?open=1'},
+                     {'label': 'Work orders overdue', 'value': overdue_wo.count(), 'tone': 'bad' if overdue_wo.exists() else 'ok', 'link': ids_link('work_order', overdue_wo)},
                      {'label': 'Open tickets', 'value': tickets.count(), 'link': 'r/ticket?open=1', 'hint': f'{late_t.count()} past SLA'},
-                     {'label': 'Parts below minimum', 'value': parts.count(), 'tone': 'bad' if parts.exists() else '', 'link': 'r/part'}]
+                     {'label': 'Parts below minimum', 'value': parts.count(), 'tone': 'bad' if parts.exists() else '', 'link': ids_link('part', parts)}]
     out['lists'] = [{'title': 'Tickets past SLA', 'kind': 'ticket', 'rows': [{'id': x.pk, 'title': f'{x.number} {x.subject}', 'sub': str(x.card or ''), 'badge': x.get_priority_display()}
                                                                           for x in late_t.order_by('resolve_due')[:8]]},
                     {'title': 'Maintenance due in 14 days', 'kind': 'work_order',

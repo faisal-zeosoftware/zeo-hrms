@@ -201,3 +201,26 @@ def for_reader(text, user=None, employee=None):
         return for_lang(text, lang_for_user(user))
     except Exception:
         return str(text)
+
+
+def bilingual(text, subject=False):
+    """v1.106.16 (QA 11) an e-mail to someone whose language ZEO cannot know (a tenant, a customer, a signer): the English text, then the
+    same text in each language the company uses (Arabic in the Gulf). The subject is "English | العربية"; the body has the English,
+    a line, and the translation. A text without a translation is sent as it is."""
+    if not text or not isinstance(text, str):
+        return text
+    en = str(text)
+    out = []
+    for l in active_languages():
+        try:
+            x = for_lang(text, l['code'])
+        except Exception:   # noqa: BLE001
+            x = None
+        if x and x != en and x not in out:
+            out.append(x)
+    if not out:
+        return en
+    if subject:
+        return ' | '.join([en] + out)
+    return '\n\n'.join([en] + ['————————\n' + x for x in out])
+

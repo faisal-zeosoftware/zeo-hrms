@@ -1,0 +1,7 @@
+{"at": "2026-12-05T03:35:31", "ref": "ERR-DCFEAD36", "where": "paramiko.transport:1786", "kind": "ERROR", "message": "Socket exception: Connection reset by peer (104)", "company": "public", "path": "", "user": null}
+{"at": "2026-12-05T03:35:33", "ref": "ERR-DCFEAD36", "where": "paramiko.transport:1786", "kind": "ERROR", "message": "Socket exception: Connection reset by peer (104)", "company": "public", "path": "", "user": null}
+{"at": "2026-12-05T03:49:10", "ref": "ERR-90089A0E", "where": "zeo/appkit/engine.py:851", "kind": "ValueError", "message": "Enter the exchange rate of USD", "company": "ztr_hr", "path": "", "user": null}
+{"at": "2026-12-05T03:51:35", "ref": "ERR-E5828B5A", "where": "ZeoLicence/middleware.py:105", "kind": "RuntimeError", "message": "db down", "company": "public", "path": "", "user": null}
+{"at": "2026-12-05T03:51:35", "ref": "ERR-E5828B5A", "where": "ZeoLicence/middleware.py:105", "kind": "RuntimeError", "message": "db down", "company": "public", "path": "", "user": null}
+{"at": "2026-12-05T03:51:35", "ref": "ERR-1D6C5E68", "where": "ZeoCloud/middleware.py:82", "kind": "RuntimeError", "message": "db down", "company": "qa_licence_test", "path": "", "user": null}
+{"at": "2026-12-05T03:51:36", "ref": "ERR-FAC82979", "where": "ZeoApps/yearly.py:62", "kind": "RuntimeError", "message": "db down", "company": "zt1069_br", "path": "", "user": null}

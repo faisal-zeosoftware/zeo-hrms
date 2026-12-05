@@ -106,7 +106,7 @@ def tail9(p):
 
 
 # ------------------------------------------------------------------ sending
-def send_email(to, subject, text, html_body=None, reply_to=None):
+def send_email(to, subject, text, html_body=None, reply_to=None, unsubscribe_url=''):
     """(ok, result). The company's e-mail settings (Settings › E-mail), like every ZEO e-mail."""
     to = [x for x in dict.fromkeys(t.strip() for t in ([to] if isinstance(to, str) else to or []) if t and '@' in t)]
     if not to:
@@ -127,8 +127,10 @@ def send_email(to, subject, text, html_body=None, reply_to=None):
         s = CTX['app'].settings()
         if s.sender_name and '<' not in sender:
             sender = email.utils.formataddr((s.sender_name, sender))
+        # v1.106.15 fix (QA 15 retest): one-click unsubscribe headers (RFC 8058) – Gmail and Yahoo put bulk mail without them in spam
+        hdr = {'List-Unsubscribe': f'<{unsubscribe_url}>', 'List-Unsubscribe-Post': 'List-Unsubscribe=One-Click'} if unsubscribe_url else None
         m = EmailMultiAlternatives(subject=(subject or '')[:200], body=text, from_email=sender, to=to, connection=conn,
-                                   reply_to=[reply_to or s.reply_to] if (reply_to or s.reply_to) else None)
+                                   reply_to=[reply_to or s.reply_to] if (reply_to or s.reply_to) else None, headers=hdr)
         if html_body:
             m.attach_alternative(html_body, 'text/html')
         m.send(fail_silently=False)
@@ -721,7 +723,7 @@ def process(send, limit=500):
         if '{unsubscribe}' not in body:
             text = text.rstrip() + '\n\n' + (s.marketing_footer or '') + ('\n' + ctx['unsubscribe'] if ctx['unsubscribe'] else '')
         if send.channel == 'email':
-            ok, res = send_email([r.to], render(subject, ctx), text, _html(text, r))
+            ok, res = send_email([r.to], render(subject, ctx), text, _html(text, r), unsubscribe_url=unsub)
         else:
             ok, res = send_text(r.to, text, send.channel)
         r.status, r.error, r.sent_at = ('sent' if ok else 'failed'), ('' if ok else str(res)[:200]), now() if ok else None

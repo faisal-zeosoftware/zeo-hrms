@@ -141,6 +141,17 @@ class Command(BaseCommand):
         # of an existing company off. New company: default hrms,projects as before; existing company: apps only when --apps is given.
         if o.get('apps') is None and is_new:
             o['apps'] = 'hrms,projects'
+        # v1.106.16 (QA 1, B15-01): an app name that is not one of the apps is refused before anything is made – before, it was skipped
+        # in silence ("--apps all" made a company with HR only, "--apps payrol" one without Payroll). "all" = every app
+        if o.get('apps'):
+            from ZeoApps import services as _AS
+            _keys = [k.strip().lower() for k in o['apps'].split(',') if k.strip()]
+            if 'all' in _keys:
+                _keys = list(_AS.KEYS)
+            _bad = [k for k in _keys if k not in _AS.BY_KEY]
+            if _bad:
+                raise CommandError(f'Unknown app(s): {", ".join(_bad)}. The apps are: {", ".join(_AS.KEYS)} – or "all".')
+            o['apps'] = ','.join(_keys)
         if t is None:
             t = company(name=o['company'], schema_name=o.get('schema') or None, country=country, currency=currency, timezone=o['timezone'],
                         industry_type=(o.get('industry') or '').upper() or None)

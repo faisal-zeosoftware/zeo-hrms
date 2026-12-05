@@ -135,7 +135,7 @@ def check_mailbox():
         return {'skipped': 'mailbox off'}
     out = {'new': 0, 'reply': 0, 'skipped': 0, 'failed': 0}
     try:
-        box = imaplib.IMAP4_SSL(s.mailbox_host, s.mailbox_port or 993) if s.mailbox_ssl else imaplib.IMAP4(s.mailbox_host, s.mailbox_port or 143)
+        box = imaplib.IMAP4_SSL(s.mailbox_host, s.mailbox_port or 993, timeout=30) if s.mailbox_ssl else imaplib.IMAP4(s.mailbox_host, s.mailbox_port or 143, timeout=30)   # v1.106.17
         box.login(s.mailbox_user, s.mailbox_password)
         box.select(s.mailbox_folder or 'INBOX')
         typ, data = box.search(None, 'UNSEEN')

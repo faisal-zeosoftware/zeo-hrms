@@ -10,6 +10,7 @@
   documents' text, citing their numbers – only snippets the user may open are sent, ID numbers hidden.
 """
 from zeo.tz import today as _zt_today   # v1.73.16 the user's / company's day, not the server's UTC day
+import io
 import logging
 import re
 from collections import Counter
@@ -142,6 +143,18 @@ def ocr_version(v, force=False):
         if not v.text_source:
             Mo.Version.objects.filter(pk=v.pk).update(text_source='text')
         return 'text'
+    if v.file and (v.file_name or '').lower().endswith(('.xlsx', '.xlsm', '.docx', '.pptx')):
+        # v1.106.17 (QA 14 documents): Excel and PowerPoint files (and Word tables) uploaded before 1.106.17 were kept without text
+        try:
+            from .services import read_text
+            with v.file.open('rb') as fh:
+                t = (read_text(io.BytesIO(fh.read()), v.file_name) or '').strip()[:200000]
+        except Exception:   # noqa: BLE001
+            t = ''
+        if t:
+            Mo.Version.objects.filter(pk=v.pk).update(text=t, text_source='text', ocr_at=timezone.now())
+            v.text, v.text_source = t, 'text'
+            return 'text'
     if not v.file or not readable(v):
         Mo.Version.objects.filter(pk=v.pk).update(text_source='none')
         return 'none'
@@ -179,7 +192,10 @@ def after_version(v):
 
 
 def pending():
-    return Mo.Version.objects.filter(text_source='', document__deleted_at__isnull=True).exclude(file='')
+    # v1.106.17: Office files kept without text before 1.106.17 ("none") are read again once
+    office = Q(text_source='none', text='') & (Q(file_name__iendswith='.xlsx') | Q(file_name__iendswith='.xlsm') |
+                                               Q(file_name__iendswith='.pptx') | Q(file_name__iendswith='.docx'))
+    return Mo.Version.objects.filter(Q(text_source='') | office, document__deleted_at__isnull=True).exclude(file='')
 
 
 def run_pending(limit=100):

@@ -92,9 +92,9 @@ def settlement_pdf(case, request=None):
     return render_print('final_settlement', case, request, lang)
 
 
-def handover_pdf(o):
-    return render_print('asset_handover', o)
+def handover_pdf(o, lang=None):
+    return render_print('asset_handover', o, lang=lang)   # v1.106.16 (QA 11) in the language chosen / the employee's
 
 
-def warning_pdf(o):
-    return render_print('warning_letter', o)
+def warning_pdf(o, lang=None):
+    return render_print('warning_letter', o, lang=lang)

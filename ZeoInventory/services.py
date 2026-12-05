@@ -1042,7 +1042,8 @@ def reverse(doc, user=None, on=None):
     rev = StockDoc.objects.create(branch_id=doc.branch_id, number=f'{doc.number}-R', kind=doc.kind, date=on, document_date=doc.document_date,
                                   warehouse=doc.warehouse, to_warehouse=doc.to_warehouse, partner=doc.partner, reason=doc.reason,
                                   reference=f'Reversal of {doc.number}', status='posted', reversal_of=doc,
-                                  created_by=user if (user and getattr(user, 'is_authenticated', False)) else None, posted_at=timezone.now())
+                                  created_by=user if (user and getattr(user, 'is_authenticated', False)) else None, posted_at=timezone.now(),
+                                  posted_by=user if (user and getattr(user, 'is_authenticated', False)) else None)   # v1.106.16 who reversed it
     olds = list(StockMove.objects.filter(doc=doc).order_by('seq'))
     for m in olds:
         if m.qty > 0 and on_hand(m.product, m.warehouse, lot=m.lot or None, serial=m.serial or None) < m.qty and neg_policy(m.product, m.warehouse, st) == 'block':
@@ -2158,7 +2159,7 @@ def propose_closing(period_end):
     jv.total_change = q2(sum((Decimal(str(x['change'])) for x in lines), Z))
     if not jv.number:
         from .app import app
-        jv.number = app.next_number('closing', 'CSJ')
+        jv.number = app.next_number('closing', 'CSJ', on=getattr(jv, 'date', None))
     jv.save()
     return jv
 
@@ -2357,7 +2358,7 @@ def replenish(rule, user=None):
     op = OperationType.objects.filter(warehouse=doc.warehouse, kind=doc.kind, is_active=True).order_by('sequence', 'id').first()
     if op is not None:
         doc.operation = op
-    doc.number = app.next_number(f'op_{op.pk}', op.code) if op is not None and op.code else app.next_number(f'doc_{doc.kind}', PREFIX.get(doc.kind, 'STK'))
+    doc.number = app.next_number(f'op_{op.pk}', op.code, on=doc.date) if op is not None and op.code else app.next_number(f'doc_{doc.kind}', PREFIX.get(doc.kind, 'STK'), on=doc.date)
     doc.save(update_fields=['number', 'operation'])
     StockDocLine.objects.create(doc=doc, product=rule.product, uom=rule.product.uom, qty=sug['order_qty'], factor=1, base_qty=sug['order_qty'],
                                 unit_cost=rule.product.purchase_price or rule.product.cost_price or None,
@@ -2608,7 +2609,7 @@ def count_start(plan, user=None):
     op = OperationType.objects.filter(warehouse=wh, kind='count', is_active=True).first()
     doc = StockDoc.objects.create(kind='count', date=plan.date, warehouse=wh, operation=op, reference=f'Count {plan.number} {plan.name}'[:80], branch_id=wh.branch_id,
                                   created_by=user if (user and getattr(user, 'is_authenticated', False)) else None)
-    doc.number = app.next_number(f'op_{op.pk}', op.code) if op is not None and op.code else app.next_number('doc_count', PREFIX['count'])
+    doc.number = app.next_number(f'op_{op.pk}', op.code, on=doc.date) if op is not None and op.code else app.next_number('doc_count', PREFIX['count'], on=doc.date)
     doc.save(update_fields=['number'])
     P = apps.get_model('ZeoMasters', 'Product')
     prods = {p.pk: p for p in P.objects.filter(pk__in={r['product_id'] for r in rows}).select_related('uom')}
@@ -3072,7 +3073,7 @@ def _arrival(doc, kind, qtys, on, user=None, reason=None, note=''):
                                 shipment_of=doc, reason=reason, reference=f'{"Arrival" if kind == "transfer" else "Short on arrival"} of {doc.number}'[:80],
                                 branch_id=doc.to_warehouse.branch_id if kind == 'transfer' else transit.branch_id, note=note,
                                 created_by=user if (user and getattr(user, 'is_authenticated', False)) else None)
-    a.number = app.next_number(f'doc_{kind}', PREFIX.get(kind, 'STK'))
+    a.number = app.next_number(f'doc_{kind}', PREFIX.get(kind, 'STK'), on=on)   # v1.106.16 (K2) numbered by the document date
     a.save(update_fields=['number'])
     n = 0
     for ln in doc.lines.select_related('product', 'product__uom'):
@@ -3294,7 +3295,7 @@ def _rma(doc, user=None):
         d = StockDoc.objects.create(kind=kind, date=doc.date, document_date=doc.date, warehouse=doc.warehouse, to_warehouse=to, return_of=None,
                                     reason=Reason.objects.filter(kind='scrap', is_active=True).first() if kind == 'scrap' else None,
                                     reference=f'Return inspection of {doc.number}'[:80], branch_id=doc.branch_id)
-        d.number = app.next_number(f'doc_{kind}', PREFIX.get(kind, 'STK'))
+        d.number = app.next_number(f'doc_{kind}', PREFIX.get(kind, 'STK'), on=doc.date)   # v1.106.16 (K2) numbered by the document date
         d.save(update_fields=['number'])
         for ln in lines:
             StockDocLine.objects.create(doc=d, product=ln.product, uom=ln.uom, qty=ln.qty, lot=ln.lot, serial=ln.serial, expiry=ln.expiry,

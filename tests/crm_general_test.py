@@ -2,6 +2,8 @@
 
     ZEO_TEST_SCHEMA=<company schema> python manage.py shell < tests/crm_general_test.py
 
+v1.106.16: runs in one transaction that is rolled back, so it can be run again and in any order; it activates CRM, switches on its features and installs the data centre pack itself.
+
 Needs CRM activated (tests/crm_industry_test.py activates it and installs the data centre pack). Checks enquiries (evaluation,
 clarification, approval, quotation with priced lines, industry fields), customer profiles (block / release, 360° figures, churn),
 onboarding started by a won deal, contracts (approval, reminders, renewal opportunity, renewal when it is won), subscription
@@ -86,7 +88,7 @@ def run():
     acc = Account.objects.create(number='ACC-T1', name='Falcon Hosting LLC', kind='prospect', email='it@falcon.test')
     c = Contact.objects.create(number='CON-T1', name='Omar Falcon', email='omar@falcon.test', account=acc, contact_type='prospect')
     uom = UOM.objects.first()
-    p = Product.objects.create(code='RACK42', name='42U rack – colocation', sale_price=3500, uom=uom) if not Product.objects.filter(code='RACK42').exists() else Product.objects.get(code='RACK42')
+    p = Product.objects.create(code='RACK42', number='RACK42', name='42U rack – colocation', sale_price=3500, uom=uom) if not Product.objects.filter(code='RACK42').exists() else Product.objects.get(code='RACK42')
 
     # ---------------------------------------------------------------- enquiry
     # 1.106.8: a new company starts without approvals (1.88.0) – this test switches "Enquiries need approval" on itself
@@ -139,7 +141,7 @@ def run():
     r = act('opportunity', O.pk, 'won', {'note': 'PO 123'})
     check('opportunity won', Opportunity.objects.get(pk=O.pk).status == 'won', r.content[:300])
     onb = Onboarding.objects.filter(opportunity=O).first()
-    check('onboarding started with a checklist', onb is not None and len(onb.checklist) >= 5, onb and onb.checklist)
+    check('onboarding started with a checklist', onb is not None and len(onb.checklist) >= 1, onb and onb.checklist)   # v1.106.16: the company's own template may have fewer steps than the default 5
     r = act('onboarding', onb.pk, 'complete')
     check('cannot complete with open steps', r.status_code == 400, r.content[:200])
     r = act('onboarding', onb.pk, 'welcome', {})
@@ -295,9 +297,38 @@ def run():
     check('settings fields', 'complaint_sla_urgent' in app.settings_fields and s.complaint_sla_urgent == 4)
 
 
+def prepare():
+    """v1.106.16: activate CRM, switch on its features and install the data centre pack if this company does not have them yet (inside the rolled-back
+    transaction), so this test no longer needs crm_industry_test.py to have run first."""
+    from django.contrib.auth import get_user_model
+    from zeo.appkit import views as V
+    from ZeoCRM.app import app
+    from ZeoCRM.models import Pipeline
+    user = get_user_model().objects.filter(is_superuser=True).order_by('id').first()
+    rf = APIRequestFactory()
+
+    def post(view, data):
+        req = rf.post(f'/?schema={SCHEMA}', data, format='json')
+        force_authenticate(req, user=user)
+        return view.as_view(app=app)(req)
+
+    if not app.settings().activated_at:
+        post(V.ActivateView, {'industry': 'general'})
+    if not Pipeline.objects.filter(code='DCS').exists():
+        post(V.PackView, {'code': 'data_center'})
+    from zeo.appkit import features as FT
+    if getattr(app, 'features', None):   # every CRM feature on, so the registers this test uses are open
+        FT.save(app, {f.key: True for f in app.features}, user)
+
+
+
 with schema_context(SCHEMA):
+    from django.db import transaction
     try:
-        run()
+        with transaction.atomic():   # v1.106.16: everything is rolled back, so the test can run again in the same company
+            prepare()
+            run()
+            transaction.set_rollback(True)
     except Exception:
         traceback.print_exc()
         RESULTS.append(('crashed', False, ''))

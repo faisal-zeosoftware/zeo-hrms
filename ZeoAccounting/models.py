@@ -88,7 +88,15 @@ class AccountingSettings(models.Model):
 
     @classmethod
     def get(cls):
-        return cls.objects.order_by('id').first() or cls.objects.create()
+        obj = cls.objects.order_by('id').first()
+        if obj is not None:
+            return obj
+        try:   # v1.106.13 (QA 11) the company's currency, not AED in every country
+            from CountryPack.services import company_currency_code
+            cur = company_currency_code()
+        except Exception:   # noqa: BLE001
+            cur = ''
+        return cls.objects.create(**({'currency': cur} if cur else {}))
 
 
 MAP_KIND = (('component', 'Salary component'), ('payable', 'Payable (net salary, settlement)'), ('provision', 'Provision (gratuity, leave salary)'),

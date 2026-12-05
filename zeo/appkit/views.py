@@ -11,7 +11,7 @@ from rest_framework.response import Response
 from rest_framework.views import APIView
 
 from . import packs as P
-from .engine import (DYN, clean_note, dyn_defs, dyn_map, dyn_meta, dyn_raw, dyn_show)  # noqa: E402  v1.67.27
+from .engine import (DYN, check_stamp, clean_note, dyn_defs, dyn_map, dyn_meta, dyn_raw, dyn_show)  # noqa: E402  v1.67.27
 from .engine import (REGISTRY, AppError, CompanyMember, In, action_ok, locked_again, d, detail, field_of, fmeta, form_defaults, guard, jsonable, link_options,
                      need, other_app, ser, save, tables, user_name)
 
@@ -338,6 +338,11 @@ class LinksView(Base):
 class DashboardView(Base):
     @guard
     def get(self, request):
+        # v1.106.17 (QA 7/16 – every endpoint as a self-service employee): any member of the company read an app's home figures through
+        # the API (Accounting: cash and bank, customers owe, profit, VAT; Purchase, Sales …) although they could open none of its
+        # registers. The dashboard is for those who can open at least one register of the app (or set it up).
+        if not (any(r.can_open(request) for r in self.app.regs.values()) or can_setup(self.app, request)):
+            return Response({'detail': 'You have no access to this app.'}, status=403)
         # v1.22.0: the period (?from=&to=) and the Branch picked on the dashboard
         b = request.query_params.get('branch')
         if b and str(b).isdigit():
@@ -360,6 +365,39 @@ class DashboardView(Base):
                     lk = c_.get('link') if isinstance(c_, dict) else None
                     if isinstance(lk, str) and lk.startswith('r/'):
                         c_['link'] = lk + ('&' if '?' in lk else '?') + 'branch_only=1'
+        if isinstance(out, dict):
+            hidden = set()
+            try:   # v1.106.16 (QA 12) a card of a switched-off feature opened "… the feature is switched off" (Lots, Reorder, Landed costs,
+                # Purchase requests on a new company): the card is left out with its feature
+                from . import features as FT
+                hidden = set(FT.hidden_regs(self.app)) if getattr(self.app, 'features', None) else set()
+            except Exception:   # noqa: BLE001
+                hidden = set()
+            cards = []
+            for c_ in out.get('cards') or []:
+                lk = c_.get('link') if isinstance(c_, dict) else None
+                if isinstance(lk, str) and lk.startswith('r/') and lk[2:].split('?')[0].split('/')[0] in hidden:
+                    continue
+                if pick and pick > 0 and isinstance(lk, str):
+                    # v1.106.16 (QA 12) the card of one branch opens that branch's records / report – it opened the whole company
+                    if lk.startswith('r/') and 'branch=' not in lk:
+                        c_['link'] = lk + ('&' if '?' in lk else '?') + f'branch={pick}'
+                    elif '/report-options/r/' in lk and 'branch=' not in lk:
+                        c_['link'] = lk + ('&' if '?' in lk else '?') + f'branch={pick}'
+                cards.append(c_)
+            if 'cards' in out:
+                out['cards'] = cards
+            try:   # v1.106.16 (QA 12) the company's currency in the captions, as on the reports and the CEO dashboard – a Kuwait company's
+                # dashboards said "Cash and bank (AED)", "Profit this year (AED)" while its reports said KWD
+                from CountryPack.services import swap_currency
+                for grp in ('cards', 'bars', 'lists'):
+                    for it in out.get(grp) or []:
+                        if isinstance(it, dict):
+                            for k_ in ('label', 'hint', 'title'):
+                                if isinstance(it.get(k_), str):
+                                    it[k_] = swap_currency(it[k_])
+            except Exception:   # noqa: BLE001 – a caption is never worth a failed dashboard
+                pass
         out['period'] = {'from': frm, 'to': to}
         return Response(jsonable(out))
 
@@ -525,6 +563,27 @@ def filtered(r, request):
     if q.get('overdue') == '1' and 'due_date' in {f.name for f in r.model._meta.fields}:   # v1.106.9 (F2) Overdue invoices card
         from django.utils import timezone as _tz
         qs = qs.filter(due_date__lt=_tz.localdate())
+    if q.get('ids'):   # v1.106.16 (QA 12) a dashboard figure worked out in code (below the reorder point …) opens exactly its records
+        _ids = [int(x) for x in str(q['ids']).split(',') if x.strip().isdigit()][:1000]
+        qs = qs.filter(pk__in=_ids)
+    if q.get('late'):   # v1.106.16 (QA 12) a dashboard card of late records opens exactly those: ?late=<date field> (before now / today)
+        _flds = {f.name: f for f in r.model._meta.fields}
+        from django.utils import timezone as _tz
+
+        def _past(name):
+            f = _flds.get(name)
+            if f is None or not isinstance(f, (M.DateField, M.DateTimeField)):
+                return None
+            return Q(**{f'{name}__lt': _tz.now() if isinstance(f, M.DateTimeField) else _tz.localdate()})
+        lt = q['late']
+        if lt == 'first_contact' and _past('first_contact_due') is not None and 'first_contacted_at' in _flds:
+            qs = qs.filter(_past('first_contact_due'), first_contacted_at__isnull=True)
+        elif lt == 'ticket' and _past('resolve_due') is not None and _past('response_due') is not None and 'first_response_at' in _flds:
+            qs = qs.filter(_past('resolve_due') | (Q(first_response_at__isnull=True) & _past('response_due')))
+        elif lt == 'response_due' and _past('response_due') is not None and 'response_received' in _flds:
+            qs = qs.filter(_past('response_due'), response_received__isnull=True)
+        elif _past(lt) is not None:
+            qs = qs.filter(_past(lt))
     if q.get('open') == '1' and hasattr(r.model, 'status'):
         qs = qs.exclude(status__in=('closed', 'cancelled', 'archived', 'lost', 'expired', 'terminated', 'completed', 'rejected', 'paid', 'void'))
     if q.get('review') and hasattr(r.model, 'review_status'):
@@ -619,6 +678,7 @@ class RegisterDetailView(Base):
             raise Http404
         if not r.can_edit(obj, request):
             raise AppError('This record can no longer be changed here – use its actions.' if r.manages(request) else 'You cannot change this record.', status=403)
+        check_stamp(r, obj, request)   # v1.106.16 (QA 2/16) changed in another tab since the form was opened: 409, not saved over
         obj = save(r, obj, In(request), request, False)
         return Response(detail(r, r.model.objects.get(pk=obj.pk), request))
 
@@ -631,7 +691,13 @@ class RegisterDetailView(Base):
         obj = r.scope(request).filter(pk=pk).first()
         if obj is None:
             raise Http404
-        need(r.can_delete(request), 'This record cannot be deleted – cancel or archive it instead.' if not getattr(r, 'deletable', False) else 'You cannot delete these records.')
+        if not getattr(r, 'deletable', False):
+            # v1.106.16 (QA 5/16 – deleting a master record used in transactions): say WHY – see _not_deleted()
+            n_, msg_, extra_ = _not_deleted(r, obj)
+            if n_:
+                return Response({'detail': msg_, **extra_}, status=status.HTTP_409_CONFLICT)
+            need(False, msg_)
+        need(r.can_delete(request), 'You cannot delete these records.')
         # v1.67.9 (screens) item 17: the same "in use" answer as every other screen (409, where it is used, Make inactive)
         from DataTools.usage import active_field, usage, used_message
         # v1.105.3 (accounting test): a draft invoice, entry, payment or statement with its own lines was refused as "in use – it is used in
@@ -813,6 +879,7 @@ class OptionsView(Base):
             if r is None or not r.can_open(request):
                 raise Http404
             qs, lbl, search = r.scope(request), (lambda x: str(x)), tuple(r.search or ())
+            qs = _only_active(qs, q)
             if q.get('parent'):
                 fk, _, pid = q['parent'].partition(':')
                 if pid.isdigit() and fk in {f.name for f in qs.model._meta.fields}:
@@ -827,7 +894,7 @@ class OptionsView(Base):
             return Response([{'id': x.pk, 'label': lbl(x)} for x in qs[:limit]])
         qs_fn, lbl, search = self.app.options[name]
         from .engine import in_branches
-        qs = in_branches(qs_fn(), request)   # v1.22.0
+        qs = _only_active(in_branches(qs_fn(), request), q)   # v1.22.0; v1.106.16 active records only
         if q.get('parent'):   # e.g. quotes of one work order: parent=work_order:12
             fk, _, pid = q['parent'].partition(':')
             if pid.isdigit() and fk in {f.name for f in qs.model._meta.fields}:
@@ -840,6 +907,20 @@ class OptionsView(Base):
         if ids:
             qs = qs.model.objects.filter(pk__in=ids)
         return Response([{'id': x.pk, 'label': lbl(x)} for x in qs[:limit]])
+
+
+def _only_active(qs, q):
+    """v1.106.16 (QA 2/16) a drop-down offers active records only: Inventory offered inactive item categories and locations. The
+    values a form already holds are still named (?ids=…, read directly); ?all=1 lists every record (e.g. a filter of old records)."""
+    if str(q.get('all') or '') in ('1', 'true'):
+        return qs
+    try:
+        names = {f.name for f in qs.model._meta.fields}
+        if 'is_active' in names:
+            return qs.filter(is_active=True)
+    except Exception:   # noqa: BLE001
+        pass
+    return qs
 
 
 class RegisterExportView(Base):
@@ -858,8 +939,10 @@ class RegisterExportView(Base):
         qs = filtered(r, request)
         n = qs.count()
         if n > self.INLINE:
+            # v1.106.17 (QA 10/16): waits 3 s (was 15) – a longer export goes to the background at once instead of holding one of the
+            # server's web workers; the screen downloads the file when it is ready, as before
             from DataTools.request_jobs import get_in_background
-            bg = get_in_background(request, str(r.plural), wait=0 if n > 50000 else 15, page=f'{self.app.page}r/{r.kind}',
+            bg = get_in_background(request, str(r.plural), wait=0 if n > 50000 else 3, page=f'{self.app.page}r/{r.kind}',
                                    detail='The list is long – the Excel file is written in the background.')
             if bg is not None:
                 return bg
@@ -1120,8 +1203,10 @@ class RegisterBulkView(Base):
                             raise AppError('This record cannot be changed.')
                         save(r, obj, In(_Data({fld_name: d.get('value')})), request, False)
                     else:
+                        if not getattr(r, 'deletable', False):   # v1.106.16 the same reason as one by one
+                            raise AppError(_not_deleted(r, obj)[1], status=409)
                         if not r.can_delete(request):
-                            raise AppError('These records cannot be deleted – cancel or archive them instead.')
+                            raise AppError('You cannot delete these records.')
                         from DataTools.usage import usage, used_message   # v1.67.9 (screens) item 17
                         n_, k_ = usage(obj)
                         if n_:
@@ -1138,3 +1223,47 @@ class RegisterBulkView(Base):
             except Exception as e:   # noqa: BLE001 – one row never stops the others
                 failed.append({'id': i, 'error': str(e)[:200]})
         return Response({'done': done, 'failed': failed})
+
+
+def _plural(word):
+    """v1.106.16 'signatorys' → 'signatories' (Django's default plural of a model name)."""
+    w = str(word)
+    return w[:-2] + 'ies' if len(w) > 3 and w.endswith('ys') and w[-3] not in 'aeiou' else w
+
+
+def _not_deleted(r, obj):
+    """v1.106.16 (QA 5/16 – deleting a master record used in transactions): why a record of a register that never deletes
+    stays. Returns (times used, message, extra answer fields): a customer, item, account or warehouse used in transactions gets
+    "in use – it is used in … (n)" (409), one nothing uses is told to be made inactive (before: one generic "cancel or archive it
+    instead" for everything, without the reason)."""
+    from DataTools.usage import active_field as _af, usage_counts as _uc, used_counts_answer as _answer
+    counts = {}
+    try:
+        counts = {_plural(k): v for k, v in dict(_uc(obj)).items()}
+    except Exception:   # noqa: BLE001
+        pass
+    for rel in obj._meta.related_objects:   # the transactions of the business apps (journal lines, orders, stock moves …)
+        rm = rel.related_model
+        if rel.field is None or rm is type(obj) or rm._meta.auto_created:
+            continue
+        try:
+            c = rm._base_manager.filter(**{rel.field.name: obj}).count()
+        except Exception:   # noqa: BLE001
+            continue
+        if c:
+            k = _plural(rm._meta.verbose_name_plural)
+            counts[k] = max(counts.get(k, 0), c)
+    af = _af(r.model)
+    st = next((f for f in r.model._meta.concrete_fields if f.name == 'status'), None)
+    blocks = bool(st and {c for c, _ in (st.choices or ())} & {'blocked', 'inactive', 'archived'})
+    if counts:
+        ans = _answer(str(obj), counts, bool(af) or blocks)
+        data = dict(ans.data)
+        data['active_field'] = af
+        return sum(counts.values()), data.pop('detail'), data
+    what = str(r.model._meta.verbose_name_plural or 'These records')
+    what = _plural(what[:1].upper() + what[1:])
+    if af or blocks:
+        return 0, (f'{what} are not deleted – make “{obj}” inactive{" (Blocked)" if blocks and not af else ""} instead '
+                   f'(it stays in the history).'), {}
+    return 0, 'This record cannot be deleted – cancel or archive it instead.', {}

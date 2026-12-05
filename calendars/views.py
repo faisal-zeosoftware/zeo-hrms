@@ -363,6 +363,12 @@ class LeaveRequestviewset(viewsets.ModelViewSet):
     queryset = employee_leave_request.objects.all()
     serializer_class = LeaveRequestSerializer
     permission_classes = [EmployeeLeaveRequestPermission]
+    def get_serializer_context(self):   # v1.106.17 (QA 10/16) ?lite=1 – the list without the approvers' conflict notes
+        ctx = super().get_serializer_context()
+        if self.action == 'list' and str(self.request.query_params.get('lite', '')).lower() in ('1', 'true'):
+            ctx['conflicts'] = False
+        return ctx
+
     def get_queryset(self):
         # Filter queryset based on user access
         if self.request.user.is_ess or getattr(self.request, '_lv_own_only', False):   # v1.67.22: own requests of a back-office employee too
@@ -3883,6 +3889,8 @@ class EmployeeAttendanceSummaryAPIView(APIView):
 
         # You can apply filters here if needed (e.g., by branch, department, etc.)
         all_employees = limit_by_branch(request, emp_master.objects.all(), branch_path='emp_branch_id')  # v1.22.0 branch rights
+        from zeo.paging import page_of, respond   # v1.106.17 ?page= / ?page_size= (1,500 employees took 69 s in one answer)
+        all_employees, _page_headers = page_of(request, all_employees.order_by('id'))
 
         # for employee in all_employees:
         #     summary_data = get_attendance_summary(employee, start_date, end_date)
@@ -3908,7 +3916,7 @@ class EmployeeAttendanceSummaryAPIView(APIView):
                 "employee_name": f"{employee.emp_first_name}",
                 "attendance_summary": serializer.data
             })
-        return Response(summaries)
+        return respond(summaries, _page_headers)
 
 class MonthwiseAccrualSimulationView(APIView):
     def get(self, request, format=None):
@@ -4096,7 +4104,7 @@ class LateinEarlyoutRequestViewset(viewsets.ModelViewSet):
                 )
             except DocumentNumbering.DoesNotExist:
                 raise NotFound(
-                    f"No document numbering configuration found for branch {branch_id} and lateinearly request."
+                    f"No document numbering configuration found for branch {branch_id} and late in / early out request."
                 )
 
             current_date = _zt_today()

@@ -453,8 +453,33 @@ def save_partner(p, saved=False):
     return p
 
 
+def _ext_hits(p):
+    """v1.106.17 (QA 10/16): the apps (EXTS) that have a record of this partner – one query for all 24 instead of one each, and
+    push() and refresh_used_in() each asked once per app for every partner saved (an import of 1,000 contacts: ~50,000 queries).
+    Only plain managers are counted this way; another manager is asked through the ORM as before."""
+    from django.db import connection, models as _m
+    hits, parts, args, idx = set(), [], [], {}
+    for i, ext in enumerate(EXTS):
+        m = ext.model
+        if type(m.objects) is not _m.Manager:
+            if m.objects.filter(**{ext.fk + '_id': p.pk}).exists():
+                hits.add(i)
+            continue
+        qn = connection.ops.quote_name
+        parts.append(f'(SELECT {i} AS i FROM {qn(m._meta.db_table)} WHERE {qn(m._meta.get_field(ext.fk).column)} = %s LIMIT 1)')
+        args.append(p.pk)
+    if parts:
+        with connection.cursor() as c:
+            c.execute(' UNION ALL '.join(parts), args)
+            hits.update(r[0] for r in c.fetchall())
+    return hits
+
+
 def push(p):
-    for ext in EXTS:
+    hits = _ext_hits(p)
+    for i, ext in enumerate(EXTS):
+        if i not in hits:
+            continue
         m = ext.model
         qs = m.objects.filter(**{ext.fk + '_id': p.pk})
         if not qs.exists():
@@ -473,7 +498,10 @@ def push(p):
 def refresh_used_in(p):
     P = Partner()
     rows, titles, app_roles = [], [], []
-    for ext in EXTS:
+    hits = _ext_hits(p)   # v1.106.17 (QA 10/16) one query for the apps that use the partner
+    for i, ext in enumerate(EXTS):
+        if i not in hits:
+            continue
         qs = ext.model.objects.filter(**{ext.fk + '_id': p.pk})
         if ext.ref:   # a reference: one summary row (e.g. "Asset Management · Spare parts – 12")
             n = qs.count()

@@ -28,6 +28,7 @@ from django.db.models import Count, Q, Sum
 from django.db.models.signals import post_save, pre_save
 
 from zeo.appkit.engine import Act, AppError, Reg, add_months, d, emp_name, linked, now, today, user_name
+from zeo.appkit.engine import ids_link   # v1.106.16 (QA 12) cards open exactly what they count
 
 from .models import (CONTRACT_KINDS, Activity, Commission, CommissionPlan, Complaint, Contact, Contract, CRMDocument, CustomerProfile, CustomerSite,
                      Enquiry, Lead, LostReason, Onboarding, OnboardingTemplate, Opportunity, Pipeline, Quotation, QuotationTemplate, SalesOrder, SalesTarget,
@@ -573,7 +574,7 @@ def reports(a):
                      'status': p.get_status_display(), 'ltv': float(p.lifetime_value), 'deals': p.won_count, 'open': float(p.open_value),
                      'score': p.relationship_score, 'satisfaction': float(p.satisfaction) if p.satisfaction is not None else None,
                      'churn': p.get_churn_risk_display(), 'why': p.churn_reason, 'last': d(p.last_won_at or p.last_activity_at),
-                     '_url': f'{page}r/customer_profile/{p.pk}'} for p in qs.order_by(*order)[:2000]]
+                     '_url': f'{page}r/customer_profile/{p.pk}'} for p in qs.order_by(*order, 'pk')[:2000]]
             return [('customer', 'Customer', 'text'), ('manager', 'Account manager', 'text'), ('category', 'Category', 'text'), ('segment', 'Segment', 'text'),
                     ('status', 'Status', 'text'), ('ltv', 'Lifetime value', 'number'), ('deals', 'Won deals', 'number'), ('open', 'Open pipeline', 'number'),
                     ('score', 'Relationship score', 'number'), ('satisfaction', 'Satisfaction (1–5)', 'number'), ('churn', 'Churn risk', 'text'),
@@ -659,7 +660,7 @@ def reports(a):
     def contracts_exp(run):
         t = today()
         rows = []
-        for c in scope('contract', run).filter(status='active', end__isnull=False, end__lte=t + timedelta(days=120)).select_related('account', 'owner').order_by('end'):
+        for c in scope('contract', run).filter(status='active', end__isnull=False, end__lte=t + timedelta(days=120)).select_related('account', 'owner').order_by('end', 'pk'):
             rows.append({'number': c.number, 'customer': c.account.name, 'type': c.get_kind_display(), 'value': float(c.value), 'end': d(c.end), 'days': (c.end - t).days,
                          'auto': 'Yes' if c.auto_renew else 'No', 'renewal': c.renewal_opportunity.number if c.renewal_opportunity_id else '', 'manager': emp_name(c.owner),
                          '_url': f'{page}r/contract/{c.pk}'})
@@ -1527,15 +1528,16 @@ def setup(app, MANAGE, VIEW, can_work, PAGE, SALES):
             ctr = regs['contract'].scope(request)
             enq = regs['enquiry'].scope(request)
             out['cards'] = list(out.get('cards') or []) + [
-                {'label': 'Open complaints', 'value': cmp_.exclude(status__in=('resolved', 'closed', 'cancelled')).count(), 'link': 'r/complaint?open=1',
+                {'label': 'Open complaints', 'value': cmp_.exclude(status__in=('resolved', 'closed', 'cancelled')).count(),
+                 'link': ids_link('complaint', cmp_.exclude(status__in=('resolved', 'closed', 'cancelled'))),
                  'hint': f'{cmp_.filter(sla_breached=True).exclude(status__in=("resolved", "closed", "cancelled")).count()} past SLA',
                  'tone': 'bad' if cmp_.filter(sla_breached=True).exclude(status__in=('resolved', 'closed', 'cancelled')).exists() else 'ok'},
-                {'label': 'Enquiries to evaluate / approve', 'value': enq.filter(status__in=('evaluation', 'approval', 'clarification')).count(), 'link': 'r/enquiry'},
+                {'label': 'Enquiries to evaluate / approve', 'value': enq.filter(status__in=('evaluation', 'approval', 'clarification')).count(), 'link': 'r/enquiry?status=evaluation,approval,clarification'},   # v1.106.16 (QA 12) the enquiries counted
                 {'label': 'Contracts ending in 60 days', 'value': ctr.filter(status='active', end__isnull=False, end__lte=t + timedelta(days=60)).count(), 'link': 'r/contract?status=active'},
-                {'label': 'Onboardings open', 'value': regs['onboarding'].scope(request).filter(status__in=('open', 'in_progress')).count(), 'link': 'r/onboarding'},
+                {'label': 'Onboardings open', 'value': regs['onboarding'].scope(request).filter(status__in=('open', 'in_progress')).count(), 'link': 'r/onboarding?status=open,in_progress'},
                 {'label': 'Customers at churn risk', 'value': CustomerProfile.objects.filter(churn_risk='high').count(), 'link': 'r/customer_profile?churn_risk=high',
                  'tone': 'bad' if CustomerProfile.objects.filter(churn_risk='high').exists() else 'ok'},
-                {'label': 'Overdue follow-ups', 'value': regs['activity'].scope(request).filter(status='open', due_at__lt=now()).count(), 'link': 'r/activity?status=open'},
+                {'label': 'Overdue follow-ups', 'value': regs['activity'].scope(request).filter(status='open', due_at__lt=now()).count(), 'link': 'r/activity?status=open&late=due_at'},
             ]
             out['lists'] = list(out.get('lists') or []) + [
                 {'title': 'Complaints past SLA', 'kind': 'complaint',

@@ -289,7 +289,11 @@ def add(B, spec, level, today, ctx, rows, months, br, br_of):
         if not getattr(B, 'only', None) or 'accounting' in B.only:
             mo0 = f'{months[0][0]}-{months[0][1]:02d}'
             d0 = f'{mo0}-01'
+            # v1.106.16 "Post to the books" is offered only with Accounting › Features › "Fixed assets in the books" on – it is off in a new
+            # company, so every row was refused ("not possible now") in the industries with Assets: the feature first
             B.nsheet('Assets – in the books', 'action', '', 'monthly', MA,
+                     [{'@month': mo0, '@date': d0, '@method': 'PATCH', '@endpoint': '/zeo-ledger/api/features/', '@body': {'asset_gl': True},
+                       '@note': 'Accounting › Features: fixed assets in the books'}] +
                      [{'@month': mo0, '@date': d0, '@endpoint': '/zeo-assets/api/r/asset/{ref:AST' + str(k) + '}/do/post_books/',
                        '@body': {'date': d0, 'account': '3900'}, '@note': f'{nm}: the cost in the books (opening balance)'} for k, (nm, _c, _v) in enumerate(items)],
                      'Assets › Post to the books: the cost of the asset register against the opening balances', 'Assets', 'Assets')

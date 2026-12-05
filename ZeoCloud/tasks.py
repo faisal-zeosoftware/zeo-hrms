@@ -43,6 +43,12 @@ def run_daily(today=None):
             send_mail(msg[0], msg[1], None, [acc.owner_email], fail_silently=True)
             event(acc, 'reminder', f'E-mail to the owner: {msg[0]}')
             sent += 1
+    try:   # v1.107.0 alerts to Adept (trials ending, invoices due) and the program earnings past their refund window
+        from . import alerts, programs
+        alerts.daily(d)
+        programs.refresh()
+    except Exception:
+        log.exception('console alerts / program earnings')
     # v1.24.0: old copies of moved companies are removed after 7 days; shared rows refreshed in own databases
     # v1.67.1 (companies): a removed / deleted own database is dropped 30 days after it was removed (drop_retired)
     try:

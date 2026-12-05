@@ -20,6 +20,9 @@ log = logging.getLogger(__name__)
 OPEN = ('/users/', '/core/', '/cloud/', '/language/', '/admin', '/static', '/media', '/zeo-apps/', '/mobile/', '/group/', '/licence/',
         '/recruitment/api/careers/')   # v1.57.0 public careers page: a visitor signed in to another company is not refused
 SAFE = ('GET', 'HEAD', 'OPTIONS')
+# v1.106.15 fix (QA 15 retest): the opens, clicks and unsubscribe links of marketing e-mails – a recipient can always unsubscribe,
+# whatever the company's licence (also by the one-click POST of the List-Unsubscribe header)
+PUBLIC_APP_PAGES = ('/zeo-crm/api/m/',)
 READONLY_OK = re.compile(r'notif|/language/api/me|assistant|/export|/report|/views/api', re.I)
 from ZeoLicence.middleware import app_of   # noqa: E402  v1.106.13 one list of app URLs (APP_PREFIX)
 
@@ -37,6 +40,15 @@ def _user(request):
         return None
 
 
+
+def _safe_tr(text):
+    """v1.106.16 the message in the user's language when it can be read; the English text when the database or cache is down"""
+    try:
+        from Translations.i18n import tr
+        return tr(text)
+    except Exception:   # noqa: BLE001
+        return text
+
 class CloudMiddleware:
     def __init__(self, get_response):
         self.get_response = get_response
@@ -47,9 +59,9 @@ class CloudMiddleware:
             on = cloud_on()
         except Exception:
             log.exception('cloud check: cloud_on')
-            return _json({'detail': 'The subscription could not be checked. Please try again in a minute.', 'cloud': 'error'}, 503)
+            return _json({'detail': _safe_tr('The subscription could not be checked. Please try again in a minute.'), 'cloud': 'error'}, 503)
         dms = request.path.startswith('/zeo-apps/dms/')   # v1.106.13 Documents is a licensed app under the open /zeo-apps/
-        if not on or request.method == 'OPTIONS' or (request.path.startswith(OPEN) and not dms):
+        if not on or request.method == 'OPTIONS' or request.path.startswith(PUBLIC_APP_PAGES) or (request.path.startswith(OPEN) and not dms):
             return self.get_response(request)
         schema = getattr(connection, 'schema_name', 'public')
         if not schema or schema == 'public':
@@ -59,7 +71,7 @@ class CloudMiddleware:
         except Exception:
             log.exception('cloud check')
             # v1.106.13 fail closed: who may use the company and the subscription could not be checked
-            blocked = _json({'detail': 'The subscription could not be checked. Please try again in a minute.', 'cloud': 'error'}, 503)
+            blocked = _json({'detail': _safe_tr('The subscription could not be checked. Please try again in a minute.'), 'cloud': 'error'}, 503)
         return blocked or self.get_response(request)
 
     def check(self, request, schema):
@@ -95,7 +107,7 @@ class CloudMiddleware:
             s = app_licence_state(acc, app)
             from .services import APP_TITLES
             if s == 'none':   # v1.106.13 not in the plan: cannot be opened (reading refused too)
-                return _json({'detail': tr('{0} is not in your plan.', APP_TITLES.get(app, app)), 'cloud': 'app'}, 423)
+                return _json({'detail': tr('{0} is not in your plan.', tr(APP_TITLES.get(app, app))), 'cloud': 'app'}, 423)
             if s == 'expired' and unsafe:   # licence ended: read-only, the company keeps access to its data
-                return _json({'detail': tr('{0} is read-only: its licence ended.', APP_TITLES.get(app, app)), 'cloud': 'app'}, 423)
+                return _json({'detail': tr('{0} is read-only: its licence ended.', tr(APP_TITLES.get(app, app))), 'cloud': 'app'}, 423)
         return None

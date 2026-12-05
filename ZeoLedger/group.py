@@ -481,7 +481,7 @@ def post_revaluation(rv, user=None):
     word = 'Impairment' if rv.kind == 'impairment' else 'Revaluation'
     for ln in lines_:
         ln.setdefault('description', f'{word} {card.code} to {rv.new_value:,.2f}')
-    rv.number = rv.number or S.next_number('REV')
+    rv.number = rv.number or S.next_number('REV', on=getattr(rv, 'date', None))
     rv.card_label, rv.book_value = str(card)[:150], nbv
     rv.save()
     e = S.make_entry(general_journal(), rv.date, lines_, narration=f'{word} {rv.number} {card}', reference=rv.number, source='assets',
@@ -721,7 +721,7 @@ def post_charge(ch, user=None):
     me = my_schema()
     must(link.schema != me, 'Choose another company of the group.')
     must(user_in(user, link.schema), f'You do not work in {link.name} – the charge cannot be posted there.')
-    ch.number = ch.number or S.next_number('ICC')
+    ch.number = ch.number or S.next_number('ICC', on=getattr(ch, 'date', None))
     here_cur = S.base_currency()
     with schema_context(link.schema):
         back = IcLink.objects.filter(schema=me, is_active=True).first()
@@ -852,11 +852,38 @@ def _rates(group_cur, cur, d0, d1):
     return closing, avg
 
 
-def member_balances(schema, d0, d1):
-    """{group code: (type, balance-sheet balance at d1 or income/expense movement d0–d1, Dr−Cr, intercompany)} of one company; its currency"""
+def group_partner_ids(others):
+    """v1.106.16 (QA 16/16) the customers / suppliers of this company that stand for the other companies of the group (`others`, schemas):
+    Accounting › Inter-company companies and Inventory › Setup › Group companies"""
+    ids = set()
+    others = [o for o in others if o]
+    if not others:
+        return ids
+    ids |= set(IcLink.objects.filter(schema__in=others, partner__isnull=False).values_list('partner_id', flat=True))
+    IC = djapps.get_model('ZeoInventory', 'InterCompany') if djapps.is_installed('ZeoInventory') else None
+    if IC is not None:
+        try:
+            with transaction.atomic():
+                ids |= set(IC.objects.filter(other_schema__in=others).values_list('partner_id', flat=True))
+        except Exception:   # noqa: BLE001 – Inventory tables not in this company
+            pass
+    return ids
+
+
+def _with_group_partner(ids):
+    """the lines booked against one of those customers / suppliers (the line's own partner, else the entry's)"""
+    return Q(partner_id__in=ids) | Q(partner__isnull=True, entry__partner_id__in=ids)
+
+
+def member_balances(schema, d0, d1, others=()):
+    """{group code: (type, balance-sheet balance at d1 or income/expense movement d0–d1, Dr−Cr, intercompany, group part)} of one company;
+    its currency. v1.106.16 (QA 16/16) group part: of an account that is not an inter-company account, what was booked against the
+    customer / supplier of another company of the group (`others`) – the receivable / payable of a group sale or purchase and its income
+    / expense. It is eliminated on consolidation like an inter-company account. Bank, cash and VAT are never part of it."""
     with schema_context(schema):
         cur = S.base_currency()
-        out = defaultdict(lambda: [None, D0, False])
+        out = defaultdict(lambda: [None, D0, False, D0])
+        gp = group_partner_ids(others)
         # v1.106.0 the year-end entries of the period itself (and the reversals of a reopened year) are left out: a closed year is consolidated
         # as before its closing – income and expenses in the profit and loss, not already moved into retained earnings
         ye = Q(entry__journal__kind='closing', date__gte=d0, date__lte=d1)
@@ -871,6 +898,12 @@ def member_balances(schema, d0, d1):
                 o[0] = r['account__type']
                 o[1] += r2((r['d'] or 0) - (r['c'] or 0))
                 o[2] = o[2] or r['account__intercompany']
+            if gp:   # v1.106.16 the group part: receivable / payable control accounts, income and expenses – not bank, cash, VAT or the rest
+                part = (qs.filter(_with_group_partner(gp)).filter(account__intercompany=False)
+                        .filter(Q(account__control__in=('receivable', 'payable')) | Q(account__type__in=('income', 'expense')))
+                        .exclude(account__group__in=('tax', 'cash', 'bank')))
+                for r in part.values('account__code', 'account__group_code').annotate(d=Sum('debit'), c=Sum('credit')):
+                    out[r['account__group_code'] or r['account__code']][3] += r2((r['d'] or 0) - (r['c'] or 0))
         pr = r2((prior['d'] or 0) - (prior['c'] or 0))
         if pr:
             ret = S.account('retained')
@@ -923,7 +956,7 @@ def _consolidate(g, d0, d1, user, gcur, eq_mode):
     for m in members:
         sc = m['schema'].strip()
         must(user_in(user, sc), f'You do not work in {m.get("name") or sc} – it cannot be consolidated by you.')
-        cur, bal = member_balances(sc, d0, d1)
+        cur, bal = member_balances(sc, d0, d1, others=[str(x.get('schema') or '').strip() for x in members if str(x.get('schema') or '').strip() != sc])
         closing, avg = _rates(gcur, cur, d0, d1)
         label = m.get('name') or company_name(sc)
         cols.append((sc, label, cur, closing, avg))
@@ -951,7 +984,7 @@ def _consolidate(g, d0, d1, user, gcur, eq_mode):
             if missing:
                 notes.append(f'{label}: no {cur} rate on or before {min(missing):%d/%m/%Y} – those equity postings at the closing rate.')
         tr_total = D0
-        for code, (typ, amt, ic) in bal.items():
+        for code, (typ, amt, ic, grp) in bal.items():
             if not amt:
                 continue
             rate = avg if typ in ('income', 'expense') else closing
@@ -960,6 +993,8 @@ def _consolidate(g, d0, d1, user, gcur, eq_mode):
             tr_total += t
             if ic:
                 elim[code] -= t
+            elif grp:   # v1.106.16 (QA 16/16) a group sale / purchase on an ordinary account: its group part is eliminated too
+                elim[code] -= r2(grp * rate)
         cta -= tr_total   # translation difference of this company: the translated trial balance no longer adds up to 0
         cta_by[sc] = -r2(tr_total)
         # v1.94.0 (#230) a company owned less than 100 %: the outside shareholders' part of its equity and profit is the non-controlling interest

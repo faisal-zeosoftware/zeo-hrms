@@ -195,14 +195,23 @@ def limits(acc):
     return {'companies_included': p.included_companies, 'companies_cap': allowed, 'companies_paid': allowed_now,
             'extra_allowed': p.extra_companies, 'employees': acc.limit('max_employees'), 'users': acc.limit('max_users'),
             'storage_gb': acc.limit('storage_gb'), 'group_features': p.group_features,
-            'own_databases': p.hosting == 'own', 'database_price': float(p.database_price) if p.database_price is not None else None}   # v1.26.0
+            'own_databases': p.hosting == 'own' or trial_db(acc), 'database_price': float(p.database_price) if p.database_price is not None else None}   # v1.26.0
 
 
 # ------------------------------------------------------------------ app licences
 def licence(acc, app):
-    if app == 'hrms':
-        return {'app': 'hrms', 'state': 'included', 'licensed': True}
+    if app in ('hrms', 'documents'):   # v1.106.15 fix (QA 16 retest): Documents is free (FREE_APPS) – no licence row needed
+        return {'app': app, 'state': 'included', 'licensed': True}
     lic = acc.apps.filter(app=app).first()
+    if (lic is None or not lic.licensed) and getattr(acc, 'state', '') in ('trial', 'pending') and trial_rule(acc, 'trial_all_apps'):
+        # v1.106.16: during the free trial every app can be tried, in any company of the account (until the trial ends) – before, only
+        # the apps chosen at the sign-up, so a second company could not have an app the first one did not
+        d = _zt_today()
+        end = getattr(acc, 'trial_ends', None)
+        if end and d > end:
+            return {'app': app, 'state': 'expired', 'licensed': False, 'valid_until': end.isoformat()}
+        return {'app': app, 'state': 'trial', 'licensed': True, 'companies': None, 'users': None,
+                'valid_until': end.isoformat() if end else None, 'days_left': (end - d).days if end else None}
     if lic is None or not lic.licensed:
         return {'app': app, 'state': 'none', 'licensed': False}
     d = _zt_today()
@@ -233,7 +242,9 @@ def can_activate(acc, app, schema):
     """(ok, message) – an app may be switched on in a company if the account has a free licence place for it."""
     if app in ('hrms', 'documents'):   # v1.105.6: Documents is free like HR
         return True, ''
-    if acc.state in ('trial', 'pending') and not app_active_in(schema, app):   # v1.105.6: a trial has the apps chosen at the start only
+    # v1.106.16: during the trial every app can be tried – v1.107.0 unless the console's "Trial: every app" is off (for all, or this customer):
+    # then the v1.105.6 rule – a trial has the apps chosen at the start only
+    if acc.state in ('trial', 'pending') and not trial_rule(acc, 'trial_all_apps') and not app_active_in(schema, app):
         from . import approvals as _ap
         if app not in _ap.trial_apps(acc):
             return False, tr(_ap.TRIAL_APPS, APP_TITLES.get(app, app))
@@ -307,9 +318,27 @@ def check_database_add(acc):
         return False, tr(TRIAL_DB)
     if st['read_only']:
         return False, tr('The subscription is read-only – no new databases can be created.')
-    if acc.plan.hosting != 'own':
+    if acc.plan.hosting != 'own' and not trial_db(acc):
         return False, tr('Own databases are part of Premium – ask Adept to change the plan.')
     return True, ''
+
+
+def trial_db(acc):
+    """v1.106.16: during the free trial an account of any plan may create own databases (like Create company), unless the console
+    allows one company per trial; after the trial they follow the plan (Premium) and their own 14-day trial / subscription."""
+    return getattr(acc, 'state', '') in ('trial', 'pending') and not _trial_one(acc) and trial_rule(acc, 'trial_databases')
+
+
+def trial_rule(acc, key):
+    """v1.107.0 the console's trial switch `key` (trial_all_apps | trial_databases): the customer's own setting, else the console's"""
+    v = (getattr(acc, 'console_flags', None) or {}).get(key)
+    if v is not None:
+        return bool(v)
+    try:
+        from .approvals import conf
+        return bool(getattr(conf(), key, True))
+    except Exception:   # noqa: BLE001 – before the migration: on, as in 1.106.16
+        return True
 
 
 DB_TRIAL_DAYS = 14
@@ -480,6 +509,24 @@ def copy_template(P, schema):
     if not template_ready():
         return False
     from ZeoApps.job_progress import CopyLockRoom, clone_watched
+    # v1.106.16 (QA 1/16 regression) a company copied while the template was being made again for a new version (the first sample data
+    # after an update) failed half-way ("could not open relation with OID …", "query string argument of EXECUTE is null"): a copy now
+    # holds the template's lock shared – the rebuild (DataTools.demo_jobs._ensure_template, exclusive) waits for the copies and they wait
+    # for it, then find the new template
+    with connection.cursor() as cur:
+        cur.execute("SELECT pg_advisory_lock_shared(hashtext('zeo_template_prepare'))")
+    try:
+        _TPL_OK['at'] = 0.0
+        if not template_ready():
+            return False
+        return _copy_template_locked(P, schema, CopyLockRoom, clone_watched)
+    finally:
+        connection.set_schema_to_public()
+        with connection.cursor() as cur:
+            cur.execute("SELECT pg_advisory_unlock_shared(hashtext('zeo_template_prepare'))")
+
+
+def _copy_template_locked(P, schema, CopyLockRoom, clone_watched):
     P.begin('create', 'Copying the ready company template')
     try:
         clone_watched(P, TEMPLATE, schema, 'Copying the ready company template')
@@ -598,6 +645,16 @@ def _make_company(job, acc_id, name, schema, industry, apps, user_id, extra, cou
     except Exception as e:
         log.exception('cloud company')
         P.finish('failed', error=str(e)[:300])
+        try:   # v1.107.0 kept for the console (Failed jobs, Retry) and Adept is told
+            from . import alerts
+            _acc = Account.objects.filter(pk=acc_id).first()
+            _first = _acc is not None and not AccountCompany.objects.filter(account=_acc).exclude(company__schema_name=schema).exists()
+            alerts.job_failed('signup' if _first else 'company', e, job=job, account=_acc, name=name, schema=schema,
+                              step=str((cache.get(JOB.format(job)) or {}).get('step') or ''),
+                              req={'account': acc_id, 'name': name, 'industry': industry, 'apps': list(apps or []), 'country_id': country_id,
+                                   'extra': extra, 'db': db, 'sample': sample}, user=CustomUser.objects.filter(pk=user_id).first())
+        except Exception:   # noqa: BLE001
+            log.exception('failed job record')
         try:
             from UserManagement.models import company as Company
             from django_tenants.utils import schema_exists
@@ -674,11 +731,22 @@ def mark_paid(inv, by=None):
     if acc.state == 'active' and not acc.renews_on:
         acc.renews_on = _zt_today() + timedelta(days=365)
         changed.append('renews_on')
+    elif acc.state == 'active' and not inv.period_to and acc.renews_on < _zt_today():
+        # v1.106.13 (QA 11) a renewal invoice without its period, paid after the renewal date: the account stayed read-only. The year
+        # continues from the renewal date (today when that is more than a year ago).
+        nxt = acc.renews_on + timedelta(days=365)
+        acc.renews_on = nxt if nxt >= _zt_today() else _zt_today() + timedelta(days=365)
+        changed.append('renews_on')
     if changed:
         acc.save(update_fields=list(set(changed)))
     # trial app licences become normal licences once paid
     acc.apps.filter(trial=True).update(trial=False, valid_until=acc.renews_on)
     event(acc, 'invoice', f'Invoice {inv.number} marked as paid', by, invoice=inv.pk)
+    try:   # v1.107.0 Refer & Earn / Partner Program: the reward or the margin of this invoice
+        from . import programs
+        programs.on_invoice_paid(inv, by)
+    except Exception:   # noqa: BLE001
+        log.exception('program earnings')
     return acc
 
 

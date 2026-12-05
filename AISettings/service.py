@@ -46,6 +46,14 @@ FEATURE_FIELDS = {'ask': 'use_ask', 'documents': 'use_documents', 'tickets': 'us
 TIMEOUT = 90
 
 
+def timeout_s():
+    """v1.106.17 seconds ZEO waits for the AI provider (ZEO_AI_TIMEOUT in .env, 10–240, default 90)."""
+    try:
+        return max(10, min(240, int(float(_env('ZEO_AI_TIMEOUT', TIMEOUT)))))
+    except (TypeError, ValueError):
+        return TIMEOUT
+
+
 class ExternalUnavailable(RuntimeError):
     """The external AI may not or could not be used – the caller answers in the built-in mode."""
 
@@ -252,9 +260,31 @@ def _build(cfg, system, messages, tools, max_tokens):
     return json.dumps(body).encode(), headers
 
 
+def http_message(code, detail=''):
+    """v1.106.17 a clear message for each provider error: wrong key, expired key, quota / credit used up, rate limit, provider down."""
+    from Translations.i18n import tr
+    d = str(detail or '').lower()
+    if code == 401:
+        if 'expire' in d:
+            return tr('The API key has expired (401). Create a new key at the AI provider and enter it in Settings › AI settings.')
+        return tr('The AI provider did not accept the API key (401). Check the key.')
+    if code == 403:
+        return tr('The AI provider refused the request (403). Check the key and its rights.')
+    if code == 404:
+        return tr('The AI provider does not know this address or model (404). Check the API address and model.')
+    if code in (402, 429) and any(w in d for w in ('quota', 'credit', 'billing', 'balance', 'payment')):
+        return tr('The AI account has no credit or its quota is used up ({0}). Add credit at the AI provider.', code)
+    if code == 429:
+        return tr('The AI provider is busy or your quota is used up (429). Try again later.')
+    if code in (500, 502, 503, 504, 529):
+        return tr('The AI provider is down or overloaded ({0}). Try again in a few minutes.', code)
+    return tr('The AI provider answered with error {0}.', code)
+
+
 def _post(cfg, data, headers):
     req = urllib.request.Request(cfg['url'], data=data, method='POST', headers=headers)
-    with urllib.request.urlopen(req, timeout=TIMEOUT) as r:
+    from zeo.callbudget import long_call   # v1.106.17 the person asked the AI and waits for its answer: its own limit, not the 15 s budget
+    with long_call(), urllib.request.urlopen(req, timeout=timeout_s()) as r:   # QA 14: the timeout set in .env (ZEO_AI_TIMEOUT)
         return r.read()
 
 
@@ -283,15 +313,26 @@ def _send(request, feature, cfg, system, messages, tools, max_tokens):
             detail = ''
         log.warning('external AI %s answered %s: %s', cfg['provider'], e.code, detail)
         _log(request, feature, cfg, True, False, f'http {e.code}', len(data), len(detail), ms())
-        raise ExternalUnavailable({401: tr('The AI provider did not accept the API key (401). Check the key.'),
-                                   403: tr('The AI provider refused the request (403). Check the key and its rights.'),
-                                   404: tr('The AI provider does not know this address or model (404). Check the API address and model.'),
-                                   429: tr('The AI provider is busy or your quota is used up (429). Try again later.')}.get(
-            e.code, tr('The AI provider answered with error {0}.', e.code)))
-    except (urllib.error.URLError, socket.timeout, TimeoutError, OSError) as e:
+        err = ExternalUnavailable(http_message(e.code, detail))
+        err.outage = e.code in (500, 502, 503, 504, 529)
+        raise err
+    except (socket.timeout, TimeoutError) as e:
+        log.warning('external AI %s too slow: %s', cfg['provider'], e)
+        _log(request, feature, cfg, True, False, 'timeout', len(data), 0, ms())
+        err = ExternalUnavailable(tr('The AI provider did not answer within {0} seconds. It may be busy – try again in a few minutes.', timeout_s()))
+        err.outage = True
+        raise err
+    except (urllib.error.URLError, OSError) as e:
+        if isinstance(getattr(e, 'reason', None), (socket.timeout, TimeoutError)):
+            _log(request, feature, cfg, True, False, 'timeout', len(data), 0, ms())
+            err = ExternalUnavailable(tr('The AI provider did not answer within {0} seconds. It may be busy – try again in a few minutes.', timeout_s()))
+            err.outage = True
+            raise err
         log.warning('external AI %s unreachable: %s', cfg['provider'], e)
         _log(request, feature, cfg, True, False, 'unreachable', len(data), 0, ms())
-        raise ExternalUnavailable(tr('The AI provider cannot be reached from the server. Check the API address and the server\'s internet access.'))
+        err = ExternalUnavailable(tr('The AI provider cannot be reached from the server (it may be down). Check the API address and the server\'s internet access, or try again later.'))
+        err.outage = True
+        raise err
     try:
         r = json.loads(raw)
     except ValueError:
@@ -332,7 +373,27 @@ def chat(request, feature, system, messages, tools=None, max_tokens=2000, model=
     if month_usage() >= row.monthly_limit:
         _log(request, feature, cfg, False, False, 'limit reached')
         raise ExternalUnavailable(tr('The monthly limit of {0} external AI calls is reached.', row.monthly_limit))
-    return _send(request, feature, cfg, system, messages, tools, max_tokens)
+    # v1.106.17 a provider that is down or too slow is not asked again for two minutes – every question would wait for it
+    from django.core.cache import cache
+    from django.db import connection
+    pause = f'zeo-ai-pause:{connection.schema_name}'
+    why = cache.get(pause)
+    if why:
+        _log(request, feature, cfg, False, False, 'paused')
+        raise ExternalUnavailable(tr('{0} ZEO tries the AI again in two minutes.', why))
+    try:
+        return _send(request, feature, cfg, system, messages, tools, max_tokens)
+    except ExternalUnavailable as e:
+        if getattr(e, 'outage', False):
+            cache.set(pause, str(e), 120)
+        raise
+
+
+def clear_pause():
+    """v1.106.17 settings saved or a good connection test: ask the provider again at once."""
+    from django.core.cache import cache
+    from django.db import connection
+    cache.delete(f'zeo-ai-pause:{connection.schema_name}')
 
 
 def test_connection(request, row, override=None):
@@ -356,6 +417,7 @@ def test_connection(request, row, override=None):
     except ExternalUnavailable as e:
         return {'ok': False, 'message': str(e)}
     text = ' '.join(b.get('text', '') for b in r.get('content') or [] if b.get('type') == 'text').strip()
+    clear_pause()
     return {'ok': True, 'ms': int((time.time() - t0) * 1000),
             'message': tr('Connected. The AI answered in {0} ms.', int((time.time() - t0) * 1000)),
             'reply': text[:40]}

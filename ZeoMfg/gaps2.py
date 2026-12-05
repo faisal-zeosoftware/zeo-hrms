@@ -279,7 +279,7 @@ def sample_size(plan, qty):
 
 def start_inspection(plan, product, qty, order=None, lot='', reference='', user=None):
     return Inspection.objects.create(plan=plan, product=product, order=order, lot=lot, reference=reference, qty=Decimal(str(qty)), sample=sample_size(plan, qty),
-                                     inspector=user, date=S.today(), number=S.app().next_number('inspection', 'QI'))
+                                     inspector=user, date=S.today(), number=S.app().next_number('inspection', 'QI', on=S.today()))
 
 
 def _lot_status(product, lot, status):

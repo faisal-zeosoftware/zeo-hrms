@@ -619,13 +619,31 @@ def _req_days(req, line=None):
     _sp = _lr().special_days(emp, lt, line, req.start_date, req.end_date, bool(req.dis_half_day))
     if _sp is not None:   # v1.65.0 (items 86, 87)
         return _sp
-    mode = line.count_days if line else ('calendar' if lt.include_weekend else 'working')
-    wk, hol = (_weekend_days(emp), _holidays(emp)) if mode == 'working' else (set(), set())
-    sd = _shift_days(emp, req.start_date, req.end_date) if mode == 'working' else None
+    if line:
+        mode = line.count_days
+        skip_wk = skip_hol = mode == 'working'
+    else:
+        # v1.106.15 fix (QA 15 retest, holidays): without a policy line the leave type's two switches decide, as the leave screen
+        # counts (employee_leave_request.calculate_leave_days). Before, "include holiday" was ignored: weekends off + holidays on
+        # paid 2 of 4 days, weekends on + holidays off paid 7 of 5.
+        skip_wk, skip_hol = not lt.include_weekend, not lt.include_holiday
+    if skip_wk and skip_hol:
+        mode = 'working'
+    wk = _weekend_days(emp) if skip_wk else set()
+    hol = _holidays(emp) if (skip_wk or skip_hol) else set()
+    sd = _shift_days(emp, req.start_date, req.end_date) if skip_wk else None
     days = []
     d = req.start_date
     while d <= req.end_date:
-        if mode != 'working' or (d in sd if sd is not None else (d.strftime('%A').lower() not in wk and d not in hol)):
+        if skip_wk and skip_hol:
+            ok = d in sd if sd is not None else (d.strftime('%A').lower() not in wk and d not in hol)
+        elif skip_wk:   # weekends off, holidays counted
+            ok = (d in sd or d in hol) if sd is not None else d.strftime('%A').lower() not in wk
+        elif skip_hol:  # every day but public holidays
+            ok = d not in hol
+        else:
+            ok = True
+        if ok:
             days.append(d)
         d += timedelta(days=1)
     return days

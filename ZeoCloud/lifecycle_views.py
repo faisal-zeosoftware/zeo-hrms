@@ -134,7 +134,8 @@ class ConsoleDeletedView(APIView):
         try:
             if request.data.get('database'):
                 r = L.restore_database(str(request.data['database']), by=request.user)
-                msg = tr('Database restored: {0} ({1} companies).', L.db_title(r['server']), len(r['companies']))
+                msg = (tr('Database restored: {0} (1 company).', L.db_title(r['server'])) if len(r['companies']) == 1 else   # v1.106.16 not "1 companies"
+                       tr('Database restored: {0} ({1} companies).', L.db_title(r['server']), len(r['companies'])))
             else:
                 life = L.restore_company(str(request.data.get('company') or ''), by=request.user)
                 msg = tr('Company restored: {0}.', life.company.name)

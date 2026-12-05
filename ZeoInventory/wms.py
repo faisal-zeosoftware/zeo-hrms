@@ -497,6 +497,27 @@ def _installed(label):
         return False
 
 
+# v1.106.16 (QA 12, B15-04) projected stock of chosen branches: (branch ids, include "No branch") or None. The warehouse's branch decides;
+# an order or document without a warehouse goes by its own branch. Set by the report (with the report's own branch scope off)
+import contextvars as _cvars   # noqa: E402
+BRANCH_RULE = _cvars.ContextVar('zeo_projection_branches', default=None)
+
+
+def _brq(wh_path, own_path=None):
+    rule = BRANCH_RULE.get()
+    if rule is None:
+        return Q()
+    ids, nob = rule
+    q = Q(**{f'{wh_path}__branch__in': ids})
+    if own_path:
+        q |= Q(**{f'{wh_path}__isnull': True, f'{own_path}__in': ids})
+    if nob:
+        q |= Q(**{f'{wh_path}__isnull': False, f'{wh_path}__branch__isnull': True})
+        if own_path:
+            q |= Q(**{f'{wh_path}__isnull': True, f'{own_path}__isnull': True})
+    return q
+
+
 def events(product, wh=None, on=None):
     """what will come in and go out, by date: open purchase orders, open sales orders, manufacturing orders, draft documents and
     reservations not for a sales order. [{date, kind, ref, qty}] (+ in, − out); undated or late ones on `on`"""
@@ -511,7 +532,7 @@ def events(product, wh=None, on=None):
 
     if _installed('ZeoPurchase'):
         PL = apps.get_model('ZeoPurchase', 'OrderLine')
-        qs = PL.objects.filter(product=product, order__status__in=('approved', 'sent', 'part_received')).select_related('order')
+        qs = PL.objects.filter(product=product, order__status__in=('approved', 'sent', 'part_received')).filter(_brq('order__warehouse', 'order__branch')).select_related('order')
         if wh is not None:
             qs = qs.filter(Q(order__warehouse=wh) | Q(order__warehouse__isnull=True))
         for ln in qs:
@@ -520,7 +541,7 @@ def events(product, wh=None, on=None):
                 add(ln.order.expected_date or ln.order.date, 'Purchase order', ln.order.number, left)
     if _installed('ZeoSales'):
         SL = apps.get_model('ZeoSales', 'OrderLine')
-        qs = SL.objects.filter(product=product, order__status__in=('confirmed', 'hold', 'credit', 'part_delivered')).select_related('order')
+        qs = SL.objects.filter(product=product, order__status__in=('confirmed', 'hold', 'credit', 'part_delivered')).filter(_brq('order__warehouse', 'order__branch')).select_related('order')
         if wh is not None:
             qs = qs.filter(Q(order__warehouse=wh) | Q(order__warehouse__isnull=True))
         for ln in qs:
@@ -541,17 +562,17 @@ def events(product, wh=None, on=None):
     if _installed('ZeoMfg'):
         PO = apps.get_model('ZeoMfg', 'ProductionOrder')
         ML = apps.get_model('ZeoMfg', 'MaterialLine')
-        qs = PO.objects.filter(product=product, status__in=('released', 'in_progress'))
+        qs = PO.objects.filter(product=product, status__in=('released', 'in_progress')).filter(_brq('warehouse', 'branch'))
         if wh is not None:
             qs = qs.filter(Q(warehouse=wh) | Q(warehouse__isnull=True))
         for o in qs:
             add(o.due_date or o.start_date, 'Production order (made)', o.number, Decimal(o.qty or 0) - Decimal(o.done_qty or 0) - Decimal(o.scrap_qty or 0))
-        qs = ML.objects.filter(component=product, order__status__in=('released', 'in_progress')).select_related('order')
+        qs = ML.objects.filter(component=product, order__status__in=('released', 'in_progress')).filter(_brq('order__warehouse', 'order__branch')).select_related('order')
         if wh is not None:
             qs = qs.filter(Q(order__warehouse=wh) | Q(order__warehouse__isnull=True))
         for m in qs:
             add(m.order.start_date or m.order.due_date, 'Production order (material)', m.order.number, -(Decimal(m.planned or 0) - Decimal(m.issued or 0)))
-    dl = M.StockDocLine.objects.filter(product=product, doc__status='draft').select_related('doc')
+    dl = M.StockDocLine.objects.filter(product=product, doc__status='draft').filter(_brq('doc__warehouse', 'doc__branch')).select_related('doc')
     for ln in dl:
         d, k = ln.doc, ln.doc.kind
         q = Decimal(ln.base_qty or 0) or Decimal(ln.qty or 0) * Decimal(ln.factor or 1)
@@ -574,7 +595,7 @@ def events(product, wh=None, on=None):
             if isinstance(left, dict):
                 q = Decimal(str(left.get(m.product_id, q)))
             add(m.doc.expected_date or m.doc.date, 'In transit', m.doc.number, q)
-    rq = M.Reservation.objects.filter(product=product, status='active').exclude(reference__in=so_refs)
+    rq = M.Reservation.objects.filter(product=product, status='active').exclude(reference__in=so_refs).filter(_brq('warehouse'))
     if wh is not None:
         rq = rq.filter(warehouse=wh)
     for r in rq:
@@ -585,7 +606,7 @@ def events(product, wh=None, on=None):
 def _held(product, wh):
     """on hand that can be promised: not in quarantine / damaged bins"""
     M = _M()
-    qs = M.StockMove.objects.filter(product=product).exclude(bin__kind__in=('quarantine', 'damaged')).exclude(warehouse__kind='customer')
+    qs = M.StockMove.objects.filter(product=product).exclude(bin__kind__in=('quarantine', 'damaged')).exclude(warehouse__kind='customer').filter(_brq('warehouse'))
     if wh is not None:
         qs = qs.filter(warehouse=wh)
     else:
@@ -921,7 +942,20 @@ def reports(page, codes, acc):
     def projected(run):
         on = S.today()
         days = max(((run.date_to or on) - on).days, 30) if run.date_to else 30
-        rows = projected_summary(_wh(run), on, days)
+        brs = getattr(run, 'branches', None)
+        if brs is not None and _wh(run) is None:
+            # v1.106.16 (QA 12, B15-04) the warehouse decides (an order without one: its own branch) – before, a draft receipt into a
+            # Dubai warehouse made under another branch was in neither (coming in 217 for the company, 73 over the branches)
+            from zeo.appkit.engine import SCOPE_BRANCHES as _SB
+            nob = 0 in brs or not getattr(run, 'branch_strict', False)
+            t1, t2 = BRANCH_RULE.set(([b for b in brs if b], nob)), _SB.set(None)
+            try:
+                rows = projected_summary(None, on, days)
+            finally:
+                _SB.reset(t2)
+                BRANCH_RULE.reset(t1)
+        else:
+            rows = projected_summary(_wh(run), on, days)
         for r in rows:
             r.pop('item_id', None)
         return ([('code', 'Item code', 'text'), ('item', 'Item', 'text'), ('on_hand', 'Free on hand', 'number'), ('incoming', 'Coming in', 'number'),

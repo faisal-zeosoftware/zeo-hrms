@@ -325,7 +325,7 @@ def release(o, user=None):
         ensure_setup()
         G.release_special(o)
         if not o.number:
-            o.number = app().next_number('order_' + o.kind, 'RW' if o.kind == 'rework' else 'DA')
+            o.number = app().next_number('order_' + o.kind, 'RW' if o.kind == 'rework' else 'DA', on=getattr(o, 'date', None))
         o.start_date = o.start_date or today()
         o.due_date = o.due_date or o.start_date + timedelta(days=1)
         o.status = 'released'
@@ -374,7 +374,7 @@ def release(o, user=None):
     from . import gaps as G   # v1.96.0 (#248, #250) the standard cost by element and the subcontracted operations
     G.freeze_standards(o)
     if not o.number:
-        o.number = app().next_number('order', 'MO')
+        o.number = app().next_number('order', 'MO', on=getattr(o, 'date', None))
     o.start_date = o.start_date or today()
     if not o.due_date:
         days = sum((Decimal(m) for _, m in ops), D0) / 60 / 8
@@ -927,7 +927,7 @@ def apply_plan(p, user=None):
     if buys and purchase_on():
         from ZeoPurchase.models import Request
         from ZeoPurchase.app import app as pa
-        req = Request.objects.create(number=pa.next_number('request', 'PR'), date=today(), requested_by=user, source='planning', status='approved',
+        req = Request.objects.create(number=pa.next_number('request', 'PR', on=today()), date=today(), requested_by=user, source='planning', status='approved',
                                      department='Production', warehouse=settings().default_warehouse,
                                      lines=[{'product': x['item_id'], 'qty': str(x['qty']), 'note': f'Planning {p.number}: {x["for"]}'} for x in buys])
     p.status = 'done'
@@ -1077,9 +1077,15 @@ def capacity(wc, d1, d2, memo=None):
                 people = True
         except Exception:   # noqa: BLE001
             pass
-    stops = sum((Decimal(x.minutes) for x in Downtime.objects.filter(machine__work_centre=wc, start__date__gte=d1, start__date__lte=d2)), D0) / 60
+    if memo is not None:   # v1.106.16 (QA 10/16) the machine stops of the work centre read once for the report (was every week)
+        dn = memo.setdefault('down', {})
+        if wc.pk not in dn:
+            dn[wc.pk] = [(timezone.localtime(x.start).date(), Decimal(x.minutes)) for x in Downtime.objects.filter(machine__work_centre=wc)]
+        stops = sum((m for day, m in dn[wc.pk] if d1 <= day <= d2), D0) / 60
+    else:
+        stops = sum((Decimal(x.minutes) for x in Downtime.objects.filter(machine__work_centre=wc, start__date__gte=d1, start__date__lte=d2)), D0) / 60
     from . import floor as FL   # v1.97.0 less the time off and the public holidays
-    hrs = max(D0, Decimal(hrs) - FL.off_hours(wc, d1, d2, holidays=not people))   # the operators' capacity has the holidays out already
+    hrs = max(D0, Decimal(hrs) - FL.off_hours(wc, d1, d2, holidays=not people, memo=memo))   # the operators' capacity has the holidays out already
     return r2(hrs), r2(stops)
 
 
@@ -1519,7 +1525,7 @@ def convert(proposals, user=None):
         must(purchase_on(), 'Switch on Purchase to turn the items to buy into a purchase request.')
         from ZeoPurchase.models import Request
         from ZeoPurchase.app import app as pa
-        req = Request.objects.create(number=pa.next_number('request', 'PR'), date=today(), requested_by=user, source='planning', status='approved',
+        req = Request.objects.create(number=pa.next_number('request', 'PR', on=today()), date=today(), requested_by=user, source='planning', status='approved',
                                      department='Production', warehouse=settings().default_warehouse,
                                      lines=[{'product': x.product_id, 'qty': str(x.qty), 'note': f'{x.run.number}: needed on {x.due:%d/%m/%Y}'} for x in buys])
         for x in buys:

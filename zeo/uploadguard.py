@@ -38,6 +38,23 @@ FAMILY = {
 }
 LIMIT = {'pdf': 30, 'png': 15, 'jpeg': 15, 'gif': 15, 'webp': 15, 'bmp': 15, 'tiff': 30, 'heic': 15, 'zip': 300, 'ole': 30, 'text': 50,
          'rtf': 30, 'mp3': 30, 'wav': 50, 'ogg': 30, 'ebml': 200, 'mp4': 200, 'aac': 30, 'amr': 30, 'svg': 2}
+def limit_mb(family):
+    """v1.106.17 (QA 14 documents): the largest file of a kind, in MB – a server can raise it in .env, e.g.
+    ZEO_UPLOAD_LIMITS=pdf=100,tiff=100 (long scanned contracts and drawings were refused above 30 MB; nginx lets the Document Center
+    take 300 MB). Unknown kinds and bad values keep the built-in limit; at most 300 MB."""
+    lim = LIMIT.get(family, 30)
+    try:
+        from django.conf import settings as _st
+        raw = getattr(_st, 'ZEO_UPLOAD_LIMITS', '') or ''
+        for part in str(raw).replace(';', ',').split(','):
+            k, _, v = part.partition('=')
+            if k.strip().lower() == family and v.strip().isdigit():
+                lim = max(1, min(int(v.strip()), 300))
+    except Exception:   # noqa: BLE001
+        pass
+    return lim
+
+
 NAMES = {'pdf': 'PDF', 'png': 'PNG image', 'jpeg': 'JPEG image', 'gif': 'GIF image', 'webp': 'WebP image', 'bmp': 'BMP image',
          'tiff': 'TIFF image', 'heic': 'HEIC photo', 'zip': 'Office / zip file', 'ole': 'old Office file', 'text': 'text file',
          'rtf': 'RTF document', 'mp3': 'MP3', 'wav': 'WAV', 'ogg': 'Ogg audio', 'ebml': 'WebM', 'mp4': 'MP4 / M4A',
@@ -242,7 +259,7 @@ def check(f, field=''):
             raise Refused(_t('“{0}” is empty.', name))
         raise Refused(_t('“{0}” is not a real {1} (its content is {2}). Save it again as that type and upload it.', name,
                          _t(NAMES.get(want, ext.upper())), _t(NAMES.get(fam, 'something else'))))
-    lim = LIMIT.get(want, 30)
+    lim = limit_mb(want)
     if size > lim * MB:
         raise Refused(_t('“{0}” is larger than {1} MB.', name, lim))
     if _company_scans():

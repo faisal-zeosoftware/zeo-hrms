@@ -32,9 +32,15 @@ def hr_on():
         return True
 
 
-def operators(wc, on=None):
-    """the employees qualified at the work centre on the date (trainees too – they are on the shop floor)"""
+def operators(wc, on=None, memo=None):
+    """the employees qualified at the work centre on the date (trainees too – they are on the shop floor);
+    memo (v1.106.16): the work centre's skills read once for a report that asks week by week"""
     on = on or timezone.localdate()
+    if memo is not None:
+        sk = memo.setdefault('skills', {})
+        if wc.pk not in sk:
+            sk[wc.pk] = list(OperatorSkill.objects.filter(work_centre=wc).select_related('employee'))
+        return [s.employee for s in sk[wc.pk] if (s.valid_until is None or s.valid_until >= on) and getattr(s.employee, 'is_active', True)]
     return [s.employee for s in OperatorSkill.objects.filter(work_centre=wc).filter(Q(valid_until__isnull=True) | Q(valid_until__gte=on)).select_related('employee')
             if getattr(s.employee, 'is_active', True)]
 
@@ -73,7 +79,7 @@ def capacity(wc, a, b, memo=None):
     for a caller that asks week by week (Capacity planning asked the HR calendar again for every week and work centre: 13 s)"""
     days = [a + timedelta(days=i) for i in range((b - a).days + 1)]
     base = Decimal(wc.capacity_hours(1))
-    ops = operators(wc, a) if hr_on() else []
+    ops = operators(wc, a, memo) if hr_on() else []
     if memo is not None and memo.get('span') and memo['span'][0] <= a and b <= memo['span'][1]:
         A, B = memo['span']
         w_all, l_all = memo.setdefault('work', {}), memo.setdefault('leave', {})

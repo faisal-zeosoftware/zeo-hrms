@@ -17,6 +17,8 @@ Facts and their sources (each checked in two sources on 15 Nov 2026; "confirm" =
       Middle East Briefing); non-Omani: savings scheme 9 % of the basic paid by the employer to the SPF from 19/07/2027, the
       gratuity stops for the service after (Gulf News, Oman Observer, Teamed); Omanis: SPF pension, no gratuity (Teamed, PwC).
   QA  21 days' basic a year (Middle East Briefing, Teamed); Qatari nationals: social insurance, no gratuity (Teamed – "confirm").
+      v1.106.17 GRSIA (Law 1/2022, from 03/01/2023): employee 7 %, employer 14 % of basic + social + housing allowance
+      (asiaref.dev 08/2026 from Clyde & Co, Pinsent Masons; Qatar Day) – worked out for a Qatar branch, whatever the scheme's base.
   IN  Labour Codes in force 21/11/2025: fixed-term employees get gratuity after 1 year (KPMG, Fisher Phillips); "wages" = basic +
       DA (+ retaining allowance) and the excluded allowances above 50 % of the pay are added back (HSF, Fisher Phillips); final
       wages within 2 working days of the exit (HSF, KPMG); ceiling ₹ 20 lakh (Fisher Phillips, rule set).
@@ -414,6 +416,18 @@ def statutory_override(scheme, emp, rows, nat, on):
         b = min(b, OM_SPF_CEILING)
         er = OM_SPF_EMPLOYER[1] if on >= OM_SPF_SICK_FROM else OM_SPF_EMPLOYER[0]
         return q2(b), q2(b * OM_SPF_EMPLOYEE / 100), q2(b * er / 100)
+    if code == 'grsia':   # v1.106.17 Qatar GRSIA for a Qatar branch: the contribution wage of Law 1/2022 = basic + social + housing allowance
+        if country(emp) != 'QA':
+            return None
+        if not is_national(emp, 'QA'):
+            return Decimal('0.00'), Decimal('0.00'), Decimal('0.00')
+        b = base_amount(rows, 'basic') + _housing(rows) + _social(rows)
+        if scheme.min_base is not None:
+            b = max(b, Decimal(str(scheme.min_base)))
+        if scheme.max_base is not None:
+            b = min(b, Decimal(str(scheme.max_base)))
+        e, r = Decimal(str(scheme.employee_rate or 0)), Decimal(str(scheme.employer_rate or 0))
+        return q2(b), q2(b * e / 100), q2(b * r / 100)
     if code == 'om_savings':
         if country(emp) != 'OM':
             return None
@@ -442,6 +456,17 @@ def _housing(rows):
     for r in rows:
         c = r.component
         if c.component_type == 'addition' and (c.payroll_category in ('hra', 'housing_allowance') or 'housing' in (c.name or '').lower()):
+            t += Decimal(str(r.amount or 0))
+    return t
+
+
+def _social(rows):
+    """v1.106.17: the social allowance (Qatar GRSIA wage) – an addition named "social …" (or "… اجتماعي …"), not counted as housing"""
+    t = ZERO
+    for r in rows:
+        c = r.component
+        n = (c.name or '').lower()
+        if c.component_type == 'addition' and ('social' in n or 'اجتماع' in n) and 'housing' not in n:
             t += Decimal(str(r.amount or 0))
     return t
 

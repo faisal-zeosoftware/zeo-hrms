@@ -25,7 +25,7 @@ def garage_reports(a, page):
     def queue(run):
         rows = [{'job': j.number, 'vehicle': j.vehicle.plate, 'customer': str(j.customer), 'type': j.get_job_type_display(), 'status': j.get_status_display(),
                  'bay': str(j.bay or ''), 'promised': j.promised, 'total': f(j.total), '_url': f'{page}r/job/{j.pk}'}
-                for j in Job.objects.filter(status__in=OPEN).select_related('vehicle', 'customer', 'bay').order_by('promised')]
+                for j in Job.objects.filter(status__in=OPEN).select_related('vehicle', 'customer', 'bay').order_by('promised', 'pk')]
         return ([('job', 'Job card', 'text'), ('vehicle', 'Vehicle', 'text'), ('customer', 'Customer', 'text'), ('type', 'Type', 'text'), ('status', 'Status', 'text'),
                  ('bay', 'Bay', 'text'), ('promised', 'Promised', 'datetime'), ('total', 'Total', 'number')], rows, {'filters': ['status', 'type', 'bay']})
 
@@ -294,7 +294,7 @@ def more_reports(a, page):
 
     def tyres(run):
         rows = [{'number': x.number, 'vehicle': x.vehicle.plate, 'customer': str(x.vehicle.customer), 'tyres': x.tyres, 'location': x.location, 'in': x.date_in, 'out': x.date_out,
-                 'fee': f(x.fee), 'status': x.get_status_display(), '_url': f'{page}r/tyres/{x.pk}'} for x in TyreStorage.objects.select_related('vehicle__customer')]
+                 'fee': f(x.fee), 'status': x.get_status_display(), '_url': f'{page}r/tyres/{x.pk}'} for x in TyreStorage.objects.select_related('vehicle__customer').order_by('pk')]
         return ([('number', 'Storage', 'text'), ('vehicle', 'Vehicle', 'text'), ('customer', 'Customer', 'text'), ('tyres', 'Tyres', 'text'), ('location', 'Rack', 'text'),
                  ('in', 'In', 'date'), ('out', 'Out', 'date'), ('fee', 'Fee', 'number'), ('status', 'Status', 'text')], rows, {'filters': ['status']})
 

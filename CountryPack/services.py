@@ -433,7 +433,8 @@ def eos_daily_basis(schema_name=None):
         return 'basic_30'
 
 
-def gratuity_breakdown(years, basic_monthly, termination='termination', branch_id=None, schema_name=None, wage_monthly=None, daily=None):
+def gratuity_breakdown(years, basic_monthly, termination='termination', branch_id=None, schema_name=None, wage_monthly=None, daily=None,
+                       fixed_term=False):
     """{days, amount, per_year_days, daily, cap, rule_set, uae} – floats, amount and days rounded to 2 decimals.
 
     Slab {"from_year": 1, "to_year": 5, "days": 21} = 21 days for each year from the 1st to the 5th (fractions pro rata).
@@ -491,7 +492,7 @@ def gratuity_breakdown(years, basic_monthly, termination='termination', branch_i
         share = _share(shares, years)
         if share <= 0:
             return out
-    elif not shares and years < float(g.get('min_service_years') or 0):
+    elif not shares and years < _min_service(g, rule, fixed_term):
         return out
     days = 0.0
     for s in slabs:
@@ -511,6 +512,18 @@ def gratuity_breakdown(years, basic_monthly, termination='termination', branch_i
         pass
     out.update(days=round(days, 2), amount=round(amount, 2))
     return out
+
+
+def _min_service(g, rule, fixed_term=False):
+    """v1.106.17: the minimum service of the rule set; India – a fixed-term employee (Employee › Identity › contract type Limited)
+    from 21/11/2025 (Code on Social Security 2020, s. 53): 1 year, pro rata."""
+    m = float(g.get('min_service_years') or 0)
+    try:
+        if fixed_term and rule and rule.get('country_code') == 'IN' and _zt_today() >= _date(2025, 11, 21):
+            m = min(m, 1.0)
+    except Exception:   # noqa: BLE001
+        pass
+    return m
 
 
 def gratuity_amount(years, basic_monthly, termination='termination', branch_id=None, schema_name=None):
@@ -985,6 +998,45 @@ def lock_refusal(new_pack_override):
 
 def packs_list():
     return [{'code': c, 'name': PACKS[c]['name']} for c in PACK_ORDER]
+
+
+def company_currency_code(schema_name=None):
+    """v1.106.13 (QA 11) the company's currency code (its own, else its country's) – '' when it cannot be told"""
+    try:
+        return (current_pack(schema_name)['currency']['code'] or '').upper()
+    except Exception:   # noqa: BLE001 – before the company is set up
+        return ''
+
+
+# v1.106.13 (QA 11) the settings of the apps whose "currency" is the company currency (they were made with AED in every country)
+CURRENCY_SETTINGS = ('ZeoLedger.LedgerSettings', 'ZeoSales.SalesSettings', 'ZeoPurchase.PurchaseSettings', 'ZeoInventory.InvSettings',
+                     'ZeoPOS.POSSettings', 'ZeoGarage.GarageSettings', 'ZeoCRM.CRMSettings', 'ZeoProperty.PropertySettings',
+                     'ZeoMaintenance.MaintSettings', 'ZeoAssets.AssetSettings', 'ZeoProjects.ProjectsSettings', 'AssetPlus.AssetPlusSettings',
+                     'ZeoAccounting.AccountingSettings', 'ExpenseManagement.ExpensePolicy')
+
+
+APP_CURRENCY_SETTINGS = {'accounting': 'ZeoLedger.LedgerSettings', 'sales': 'ZeoSales.SalesSettings', 'purchase': 'ZeoPurchase.PurchaseSettings',
+                         'inventory': 'ZeoInventory.InvSettings', 'pos': 'ZeoPOS.POSSettings', 'garage': 'ZeoGarage.GarageSettings',
+                         'crm': 'ZeoCRM.CRMSettings', 'property': 'ZeoProperty.PropertySettings', 'maintenance': 'ZeoMaintenance.MaintSettings',
+                         'assets': 'ZeoAssets.AssetSettings', 'projects': 'ZeoProjects.ProjectsSettings'}
+
+
+def settings_in_aed(schema_name=None, labels=None):
+    """[(label, settings row)] of the app settings of this company still in AED although the company currency is another one
+    (labels: only these settings models)"""
+    cur = company_currency_code(schema_name)
+    if not cur or cur == 'AED':
+        return cur, []
+    from django.apps import apps as _apps
+    out = []
+    for label in (labels if labels is not None else CURRENCY_SETTINGS):
+        try:
+            m = _apps.get_model(label)
+            for row in m.objects.filter(currency='AED'):
+                out.append((label, row))
+        except Exception:   # noqa: BLE001 – an app not installed / not migrated in this company
+            continue
+    return cur, out
 
 
 def swap_currency(obj, schema_name=None):

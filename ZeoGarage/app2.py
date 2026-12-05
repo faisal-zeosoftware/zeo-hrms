@@ -313,7 +313,7 @@ R(Reg('loan', LoanOut, 'Courtesy car loan', 'Courtesy car loans', 'Workshop', co
 
 def ts_defaults(o, request):
     if not o.number:
-        o.number = app.next_number('tyres', 'TS')
+        o.number = app.next_number('tyres', 'TS', on=getattr(o, 'date', None))
     if not o.date_in:
         from zeo.appkit.engine import today
         o.date_in = today()

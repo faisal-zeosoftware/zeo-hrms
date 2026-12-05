@@ -240,18 +240,22 @@ IN_ACCOUNTS = [a('1351', 'CGST input credit', 'current_asset'), a('1352', 'SGST 
 
 
 def _in_tax():
+    # v1.106.13 (QA 11) every code is a GST code ("gst": the CGST + SGST / IGST split by the place of supply, the GST head on each line, out
+    # of the UAE VAT boxes). Without it an Indian company's invoices posted CGST / SGST without their head – GSTR-3B showed no tax – and in
+    # the UAE VAT 201 box 1b.
+    S_ = {'gst': True, 'account': '@account:2211', 'sgst_account': '@account:2212', 'igst_account': '@account:2213'}
+    P_ = {'gst': True, 'account': '@account:1351', 'sgst_account': '@account:1352', 'igst_account': '@account:1353'}
     out = []
     for r in (18, 5, 40):   # v1.101.2 GST 2.0 from 22 September 2025 (#224): 5 %, 18 % and 40 %; the 12 % and 28 % slabs removed
-        out += [{'code': f'IN-GST{r}', 'name': f'GST {r} % within the state (CGST {r / 2:g} % + SGST {r / 2:g} %)', 'use': 'sale', 'treatment': 'SR', 'rate': r,
-                 'account': '@account:2211', 'split_account': '@account:2212'},
-                {'code': f'IN-IGST{r}', 'name': f'IGST {r} % between states', 'use': 'sale', 'treatment': 'SR', 'rate': r, 'account': '@account:2213'},
-                {'code': f'IN-GST{r}-P', 'name': f'GST {r} % purchase within the state (CGST + SGST)', 'use': 'purchase', 'treatment': 'SR', 'rate': r,
-                 'account': '@account:1351', 'split_account': '@account:1352'},
-                {'code': f'IN-IGST{r}-P', 'name': f'IGST {r} % purchase between states', 'use': 'purchase', 'treatment': 'SR', 'rate': r, 'account': '@account:1353'}]
-    out += [{'code': 'IN-ZR', 'name': 'Zero rated (exports, SEZ)', 'use': 'sale', 'treatment': 'ZR', 'rate': 0, 'account': '@account:2213'},
-            {'code': 'IN-EX', 'name': 'Exempt / nil rated', 'use': 'sale', 'treatment': 'EX', 'rate': 0},
-            {'code': 'IN-OS', 'name': 'Non-GST supply (outside GST)', 'use': 'sale', 'treatment': 'OS', 'rate': 0},
-            {'code': 'IN-RC', 'name': 'Reverse charge (IGST 18 %)', 'use': 'purchase', 'treatment': 'RC', 'rate': 18, 'account': '@account:1353', 'rc_account': '@account:2213'}]
+        out += [{'code': f'IN-GST{r}', 'name': f'GST {r} % within the state (CGST {r / 2:g} % + SGST {r / 2:g} %)', 'use': 'sale', 'treatment': 'SR', 'rate': r, **S_},
+                {'code': f'IN-IGST{r}', 'name': f'IGST {r} % between states', 'use': 'sale', 'treatment': 'SR', 'rate': r, **S_},
+                {'code': f'IN-GST{r}-P', 'name': f'GST {r} % purchase within the state (CGST + SGST)', 'use': 'purchase', 'treatment': 'SR', 'rate': r, **P_},
+                {'code': f'IN-IGST{r}-P', 'name': f'IGST {r} % purchase between states', 'use': 'purchase', 'treatment': 'SR', 'rate': r, **P_}]
+    out += [{'code': 'IN-ZR', 'name': 'Zero rated (exports, SEZ)', 'use': 'sale', 'treatment': 'ZR', 'rate': 0, 'export': True, **S_},
+            {'code': 'IN-EX', 'name': 'Exempt / nil rated', 'use': 'sale', 'treatment': 'EX', 'rate': 0, 'gst': True},
+            {'code': 'IN-OS', 'name': 'Non-GST supply (outside GST)', 'use': 'sale', 'treatment': 'OS', 'rate': 0, 'gst': True},
+            {'code': 'IN-RC', 'name': 'Reverse charge (IGST 18 %)', 'use': 'purchase', 'treatment': 'RC', 'rate': 18, **P_, 'account': '@account:1353',
+             'rc_account': '@account:2213'}]
     return out
 
 

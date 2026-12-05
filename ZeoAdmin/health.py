@@ -71,6 +71,24 @@ def check_cache():
         return _c('cache', 'Cache', 'bad', 'Not working', str(e)[:200])
 
 
+def queue_lengths():
+    """{queue: messages waiting} for the queues the worker reads (v1.106.15 fix, QA 15 retest); {} when the broker cannot say"""
+    out = {}
+    try:
+        from zeo.celery import app
+        names = [q.name for q in (getattr(settings, 'CELERY_TASK_QUEUES', None) or ())] or ['celery']
+        with app.connection_for_read() as conn:
+            ch = conn.default_channel
+            for q in names:
+                try:
+                    out[q] = int(ch.queue_declare(queue=q, passive=True).message_count)
+                except Exception:
+                    out[q] = 0   # an unused queue does not exist yet on the broker
+    except Exception:
+        return {}
+    return out
+
+
 def check_celery():
     if getattr(settings, 'CELERY_TASK_ALWAYS_EAGER', False):
         return _c('celery', 'Background jobs (Celery)', 'off', 'Run inside the web server (test set-up)')
@@ -78,7 +96,16 @@ def check_celery():
         from zeo.celery import app
         r = app.control.inspect(timeout=1.5).ping() or {}
         if r:
-            return _c('celery', 'Background jobs (Celery)', 'ok', _t('{0} worker(s) answering', len(r)), ', '.join(sorted(r))[:200])
+            # v1.106.15 fix (QA 15 retest): a worker that answers can still be far behind – the jobs waiting in the queues
+            waiting = queue_lengths()
+            n = waiting.get('celery') or 0
+            detail = ', '.join(f'{q}: {c}' for q, c in waiting.items()) + ' waiting' if waiting else ', '.join(sorted(r))[:200]
+            bad, warn = getattr(settings, 'ZEO_QUEUE_BAD', 500), getattr(settings, 'ZEO_QUEUE_WARN', 100)
+            if n > bad:
+                return _c('celery', 'Background jobs (Celery)', 'bad', _t('{0} jobs waiting – scheduled jobs are late', n), detail)
+            if n > warn:
+                return _c('celery', 'Background jobs (Celery)', 'warn', _t('{0} jobs waiting', n), detail)
+            return _c('celery', 'Background jobs (Celery)', 'ok', _t('{0} worker(s) answering', len(r)), detail)
         return _c('celery', 'Background jobs (Celery)', 'bad', 'No worker answers', 'Start zeo-celery (systemctl start zeo-celery).')
     except Exception as e:
         return _c('celery', 'Background jobs (Celery)', 'bad', 'Cannot reach the broker', str(e)[:200])
@@ -312,9 +339,18 @@ def check_jobs():
               _t('Waiting for their first run: {0}', names(never)) if never else '')
 
 
+def check_monitor():
+    """v1.106.16 (QA 16/16 item 12): errors and slow requests of the last 24 hours (zeo/monitor.py)"""
+    try:
+        from zeo.monitor import health_checks
+        return health_checks()
+    except Exception as e:   # noqa: BLE001
+        return [_c('errors', 'Errors (24 h)', 'warn', 'Not checked', str(e)[:200])]
+
+
 def run(test_mail=False):
     checks = [check_db(), check_cache(), check_celery(), check_beat(), check_jobs(), check_mail(test_mail), check_storage(), check_backup(), check_licence(),
-              check_migrations()] + check_messaging() + check_integrations() + check_security()
+              check_migrations()] + check_messaging() + check_integrations() + check_security() + check_monitor()
     worst = 'bad' if any(c['state'] == 'bad' for c in checks) else ('warn' if any(c['state'] == 'warn' for c in checks) else 'ok')
     try:   # v1.73.19 (item 10): each scheduled job with its last run
         from zeo.jobwatch import status as _jobs

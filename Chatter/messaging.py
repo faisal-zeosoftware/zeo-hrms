@@ -266,7 +266,10 @@ def _send_event(user_id, kind, title, body=''):
             return None
         company = ''
         try:
-            company = connection.tenant.name
+            company = getattr(connection.tenant, 'name', '') or ''
+            if not company:   # v1.106.17: a request picks the company by schema – its tenant has no name
+                from SelfService.letters import company_name as _cn
+                company = _cn()
         except Exception:
             pass
         text = f'{company + ": " if company else ""}{title}' + (f'\n{body}' if body else '')

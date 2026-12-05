@@ -15,6 +15,21 @@ from .models import DocTemplate
 
 BLUE = '#0f4c81'
 
+import contextvars as _cv   # noqa: E402
+_LANG = _cv.ContextVar('zeo_property_print_lang', default='')   # v1.106.16 (QA 11) 'ar' / 'both': every label in English and Arabic
+
+
+def _bi(label, sep='\n'):
+    """v1.106.16 (QA 11) a printed label with its Arabic under it when the document is printed in Arabic or in both languages"""
+    if _LANG.get('') not in ('ar', 'both') or not label:
+        return label
+    try:
+        from zeo.appkit.proprint import ar_of
+        a = ar_of(str(label))
+    except Exception:   # noqa: BLE001
+        a = ''
+    return f'{label}{sep}{a}' if a else label
+
 
 def _style():
     from reportlab.lib import colors
@@ -39,7 +54,7 @@ def letterhead(P, title, number):
                  (getattr(prof, 'tax_id', '') and f'TRN {prof.tax_id}'), getattr(prof, 'letterhead_header', '')):
         if line:
             left.append(P(line, 8.5, color='#5b6170'))
-    right = [P(title.upper(), 16, True, BLUE, 2), P(number, 12, True, align=2)]
+    right = [P(title.upper(), 16, True, BLUE, 2)] + ([P(_bi(title).split('\n', 1)[1], 12, True, BLUE, 2)] if '\n' in _bi(title) else []) + [P(number, 12, True, align=2)]
     logo = _img(getattr(comp, 'logo', None))
     if logo:
         right.insert(0, Image(logo, width=38 * mm, height=18 * mm, kind='proportional', hAlign='RIGHT'))
@@ -57,7 +72,7 @@ def kv(P, pairs, cols=2):
         chunk = pairs[i:i + cols]
         row = []
         for k, v in chunk:
-            row += [P(k, 8, color='#5b6170'), P(v, 9.5)]
+            row += [P(_bi(k), 8, color='#5b6170'), P(v, 9.5)]
         while len(row) < cols * 2:
             row += ['', '']
         rows.append(row)
@@ -70,7 +85,7 @@ def grid(P, head, rows, widths, right=()):
     from reportlab.lib import colors
     from reportlab.lib.units import mm
     from reportlab.platypus import Table, TableStyle
-    data = [[P(h, 8, True, '#ffffff', 2 if i in right else 0) for i, h in enumerate(head)]]
+    data = [[P(_bi(h), 8, True, '#ffffff', 2 if i in right else 0) for i, h in enumerate(head)]]
     for r in rows:
         data.append([P(c, 8.5, align=2 if i in right else 0) for i, c in enumerate(r)])
     t = Table(data, colWidths=[w * mm for w in widths], repeatRows=1)
@@ -83,21 +98,28 @@ def grid(P, head, rows, widths, right=()):
 def signatures(P, name, prof, other='Tenant', other_name=''):
     from reportlab.lib.units import mm
     from reportlab.platypus import Image, Spacer, Table, TableStyle
-    sig = [P('For ' + name, 9, True)]
+    sig = [P('For ' + name, 9, True)] + ([P('عن ' + name, 9, True)] if _LANG.get('') in ('ar', 'both') else [])
     imgs = [Image(x, width=30 * mm, height=18 * mm, kind='proportional', hAlign='LEFT') for x in (_img(getattr(prof, 'signature', None)), _img(getattr(prof, 'stamp', None))) if x]
     if imgs:
         sig.append(Table([imgs], hAlign='LEFT'))
     sig.append(P(getattr(prof, 'signatory_name', '') or '', 9))
     if getattr(prof, 'signatory_designation', ''):
         sig.append(P(prof.signatory_designation, 8.5, color='#5b6170'))
-    return Table([[sig, [P(other, 9, True), Spacer(1, 14 * mm), P(other_name or 'Name / signature / date', 8, color='#5b6170')]]], colWidths=[90 * mm, 88 * mm],
+    return Table([[sig, [P(_bi(other), 9, True), Spacer(1, 14 * mm), P(other_name or _bi('Name / signature / date', ' / '), 8, color='#5b6170')]]], colWidths=[90 * mm, 88 * mm],
                  style=TableStyle([('VALIGN', (0, 0), (-1, -1), 'TOP')]))
 
 
 def clauses(kind, ctx, lang='en'):
+    if lang == 'en' and _LANG.get('') in ('ar', 'both'):   # v1.106.16 (QA 11) the Arabic clauses (Document templates) after the English
+        en, ar = _clauses(kind, ctx, 'en'), _clauses(kind, ctx, 'ar', exact=True)
+        return (en + '\n\n' + ar).strip() if ar and ar != en else en
+    return _clauses(kind, ctx, lang)
+
+
+def _clauses(kind, ctx, lang='en', exact=False):
     from .complete import country
     qs = DocTemplate.objects.filter(kind=kind, is_active=True).exclude(review_status='to_review')
-    t = qs.filter(country=country(), language=lang).first() or qs.filter(country='', language=lang).first() or qs.filter(language=lang).first() or qs.first()
+    t = qs.filter(country=country(), language=lang).first() or qs.filter(country='', language=lang).first() or qs.filter(language=lang).first() or (None if exact else qs.first())
     if t is None:
         return ''
     body = t.body
@@ -142,20 +164,20 @@ def build(kind, o, app):
             for x in o.parties:
                 p = Party.objects.filter(pk=x.get('party')).first()
                 rows.append([p.name if p else '', dict(joint='Joint tenant', guarantor='Guarantor', occupant='Occupant', contact='Company contact').get(x.get('role'), x.get('role', '')), f'{x.get("share") or ""}'])
-            story += [P('Parties', 9, True, BLUE), grid(P, ['Name', 'Role', 'Rent share %'], rows, [90, 50, 38], right=(2,)), S()]
+            story += [P(_bi('Parties'), 9, True, BLUE), grid(P, ['Name', 'Role', 'Rent share %'], rows, [90, 50, 38], right=(2,)), S()]
         bills = [b for b in o.bills.exclude(status='void').exclude(is_credit=True).order_by('due_date')] if o.status != 'draft' else []
         if bills:
-            story += [P('Payment schedule', 9, True, BLUE), grid(P, ['Due', 'Description', 'Amount', 'VAT', 'Total'], [[d(b.due_date), b.description or b.charge.name, money(b.amount), money(b.vat), money(b.total)] for b in bills],
+            story += [P(_bi('Payment schedule'), 9, True, BLUE), grid(P, ['Due', 'Description', 'Amount', 'VAT', 'Total'], [[d(b.due_date), b.description or b.charge.name, money(b.amount), money(b.vat), money(b.total)] for b in bills],
                                                                 [26, 92, 20, 18, 22], right=(2, 3, 4)), S()]
         elif o.schedule:
-            story += [P('Payment schedule', 9, True, BLUE), grid(P, ['Due', 'Label', 'Amount'], [[d(x.get('due')), x.get('label', ''), money(x.get('amount'))] for x in o.schedule], [40, 98, 40], right=(2,)), S()]
+            story += [P(_bi('Payment schedule'), 9, True, BLUE), grid(P, ['Due', 'Label', 'Amount'], [[d(x.get('due')), x.get('label', ''), money(x.get('amount'))] for x in o.schedule], [40, 98, 40], right=(2,)), S()]
         if o.charges:
             from .models import ChargeType
-            story += [P('Other charges', 9, True, BLUE), grid(P, ['Charge', 'Amount', 'Per'], [[(ChargeType.objects.filter(pk=x.get('charge')).first() or ChargeType(name='')).name, money(x.get('amount')), x.get('per', '')] for x in o.charges], [98, 40, 40], right=(1,)), S()]
+            story += [P(_bi('Other charges'), 9, True, BLUE), grid(P, ['Charge', 'Amount', 'Per'], [[(ChargeType.objects.filter(pk=x.get('charge')).first() or ChargeType(name='')).name, money(x.get('amount')), x.get('per', '')] for x in o.charges], [98, 40, 40], right=(1,)), S()]
         body = clauses('lease', {'tenant': o.party.name, 'unit': u.label, 'building': u.building.name, 'start': d(o.start), 'end': d(o.end), 'rent': f'{c} {money(o.annual_rent)}',
                                  'deposit': f'{c} {money(o.deposit)}', 'company': name, 'registration': o.registration_ref, 'payments': o.payments, 'notice_days': ci['notice_days']})
         if body:
-            story += [P('Terms and conditions', 9, True, BLUE), P(body, 8.5, color='#3a4050'), S(6)]
+            story += [P(_bi('Terms and conditions'), 9, True, BLUE), P(body, 8.5, color='#3a4050'), S(6)]
         if o.accepted_on:
             story += [P(f'Accepted online by the tenant on {d(o.accepted_on)} from {o.accepted_ip}', 8.5, color='#1f7a4d'), S()]
         story.append(signatures(P, name, prof, 'Tenant', o.party.name))
@@ -170,13 +192,13 @@ def build(kind, o, app):
                          ('Completion', d(o.completion_on) if o.completion_on else ''), ('Status', o.get_status_display())]), S()]
         if o.co_buyers:
             from .models import Party
-            story += [P('Co-buyers', 9, True, BLUE), grid(P, ['Name', 'Share %'], [[(Party.objects.filter(pk=x.get('party')).first() or Party(name='')).name, f'{x.get("share") or ""}'] for x in o.co_buyers], [138, 40], right=(1,)), S()]
+            story += [P(_bi('Co-buyers'), 9, True, BLUE), grid(P, ['Name', 'Share %'], [[(Party.objects.filter(pk=x.get('party')).first() or Party(name='')).name, f'{x.get("share") or ""}'] for x in o.co_buyers], [138, 40], right=(1,)), S()]
         plan = o.plan or []
         if plan:
-            story += [P('Payment plan', 9, True, BLUE), grid(P, ['Instalment', '%', 'Amount', 'Due'], [[x.get('label', ''), f'{x.get("percent") or ""}', money(x.get('amount') or (float(o.price) * float(x.get('percent') or 0) / 100)), d(x.get('due')) if x.get('due') else ''] for x in plan], [80, 20, 40, 38], right=(1, 2)), S()]
+            story += [P(_bi('Payment plan'), 9, True, BLUE), grid(P, ['Instalment', '%', 'Amount', 'Due'], [[x.get('label', ''), f'{x.get("percent") or ""}', money(x.get('amount') or (float(o.price) * float(x.get('percent') or 0) / 100)), d(x.get('due')) if x.get('due') else ''] for x in plan], [80, 20, 40, 38], right=(1, 2)), S()]
         body = clauses('spa', {'buyer': o.party.name, 'unit': u.label, 'building': u.building.name, 'price': f'{c} {money(o.price)}', 'company': name, 'handover': d(o.handover_due) if o.handover_due else ''})
         if body:
-            story += [P('Terms and conditions', 9, True, BLUE), P(body, 8.5, color='#3a4050'), S(6)]
+            story += [P(_bi('Terms and conditions'), 9, True, BLUE), P(body, 8.5, color='#3a4050'), S(6)]
         story.append(signatures(P, name, prof, 'Buyer', o.party.name))
 
     elif kind == 'bill':
@@ -207,7 +229,7 @@ def build(kind, o, app):
                          ('Cheque', f'{o.cheque.cheque_no} {o.cheque.bank}' if o.cheque_id else ''), ('Accounting ref.', o.external_ref)]), S()]
         allocs = list(o.allocations.select_related('bill__charge'))
         if allocs:
-            story += [P('Applied to', 9, True, BLUE), grid(P, ['Billing record', 'Description', 'Amount'], [[a.bill.number, a.bill.description or a.bill.charge.name, money(a.amount)] for a in allocs], [34, 104, 40], right=(2,)), S()]
+            story += [P(_bi('Applied to'), 9, True, BLUE), grid(P, ['Billing record', 'Description', 'Amount'], [[a.bill.number, a.bill.description or a.bill.charge.name, money(a.amount)] for a in allocs], [34, 104, 40], right=(2,)), S()]
             if o.amount > o.allocated:
                 story += [P(f'Unallocated: {c} {money(o.amount - o.allocated)}', 9), S()]
         body = clauses('receipt', {'name': who.name if who else '', 'amount': f'{c} {money(o.amount)}', 'company': name, 'date': d(o.received_on)})
@@ -245,7 +267,7 @@ def build(kind, o, app):
         story += [grid(P, ['Line', f'Amount {c}'], rows, [138, 40], right=(1,)), S()]
         refunds = list(o.refunds.all())
         if refunds:
-            story += [P('Refund', 9, True, BLUE), grid(P, ['Refund', 'Status', 'Paid on', 'Reference', 'Amount'], [[r.number, r.get_status_display(), d(r.paid_on) if r.paid_on else '', r.reference, money(r.amount)] for r in refunds], [30, 36, 26, 56, 30], right=(4,)), S()]
+            story += [P(_bi('Refund'), 9, True, BLUE), grid(P, ['Refund', 'Status', 'Paid on', 'Reference', 'Amount'], [[r.number, r.get_status_display(), d(r.paid_on) if r.paid_on else '', r.reference, money(r.amount)] for r in refunds], [30, 36, 26, 56, 30], right=(4,)), S()]
         story.append(signatures(P, name, prof, 'Tenant', l.party.name))
 
     elif kind == 'inspection':
@@ -255,16 +277,16 @@ def build(kind, o, app):
                          ('Lease / sale', (o.lease.number if o.lease_id else '') or (o.sale.number if o.sale_id else '')), ('Tenant / buyer', o.tenant_name), ('Status', o.get_status_display()),
                          ('Compared with', o.compare_to.number if o.compare_to_id else '')]), S()]
         cond = dict(ok='OK', fair='Fair', poor='Poor', damaged='Damaged')
-        story += [P('Findings', 9, True, BLUE), grid(P, ['Room', 'Item', 'Condition', 'Severity', 'Note', 'Cost'],
+        story += [P(_bi('Findings'), 9, True, BLUE), grid(P, ['Room', 'Item', 'Condition', 'Severity', 'Note', 'Cost'],
                                                      [[x.get('room', ''), x.get('item', ''), cond.get(x.get('condition'), x.get('condition', '')), (x.get('severity') or '').capitalize(), x.get('note', ''), money(x.get('cost')) if x.get('cost') else '']
                                                       for x in (o.items or [])], [30, 40, 20, 18, 50, 20], right=(5,)), S()]
         cmp = compare(o)
         if cmp:
-            story += [P('Changes since the move-in inspection', 9, True, BLUE), grid(P, ['Room', 'Item', 'Move-in', 'Now', 'Cost'], [[x['room'], x['item'], cond.get(x['before'], x['before']), cond.get(x['after'], x['after']), money(x['cost']) if x['cost'] else ''] for x in cmp], [36, 60, 26, 26, 30], right=(4,)), S()]
+            story += [P(_bi('Changes since the move-in inspection'), 9, True, BLUE), grid(P, ['Room', 'Item', 'Move-in', 'Now', 'Cost'], [[x['room'], x['item'], cond.get(x['before'], x['before']), cond.get(x['after'], x['after']), money(x['cost']) if x['cost'] else ''] for x in cmp], [36, 60, 26, 26, 30], right=(4,)), S()]
         if o.meter_readings:
-            story += [P('Meter readings', 9, True, BLUE), grid(P, ['Meter', 'Reading'], [[x.get('meter', ''), f'{x.get("reading") or ""}'] for x in o.meter_readings], [120, 58], right=(1,)), S()]
+            story += [P(_bi('Meter readings'), 9, True, BLUE), grid(P, ['Meter', 'Reading'], [[x.get('meter', ''), f'{x.get("reading") or ""}'] for x in o.meter_readings], [120, 58], right=(1,)), S()]
         if o.keys:
-            story += [P('Keys and cards', 9, True, BLUE), grid(P, ['Item', 'Qty'], [[x.get('item', ''), f'{x.get("qty") or ""}'] for x in o.keys], [138, 40], right=(1,)), S()]
+            story += [P(_bi('Keys and cards'), 9, True, BLUE), grid(P, ['Item', 'Qty'], [[x.get('item', ''), f'{x.get("qty") or ""}'] for x in o.keys], [138, 40], right=(1,)), S()]
         story += [kv(P, [('Total cost of findings', f'{c} {money(o.total_cost)}'), ('Signed by inspector', d(o.inspector_signed_on) if o.inspector_signed_on else ''), ('Signed by tenant / buyer', d(o.tenant_signed_on) if o.tenant_signed_on else '')], 3), S(6)]
         story.append(signatures(P, name, prof, 'Tenant / buyer', o.tenant_name))
 
@@ -305,7 +327,16 @@ class RecordPdfView(Base):
         obj = r.scope(request).filter(pk=pk).first()
         if obj is None:
             raise Http404
-        data = build(kind, obj, self.app)
+        try:   # v1.106.16 (QA 11) the language chosen when printing (?lang=ar / both), else the party's print language
+            from ZeoMasters.docout import print_options
+            lg = print_options(obj, '', request.GET.get('lang', '') or '')[1]
+        except Exception:   # noqa: BLE001
+            lg = request.GET.get('lang', '') or ''
+        tok = _LANG.set(lg if lg in ('ar', 'both') else '')
+        try:
+            data = build(kind, obj, self.app)
+        finally:
+            _LANG.reset(tok)
         resp = HttpResponse(data, content_type='application/pdf')
         resp['Content-Disposition'] = f'inline; filename="{getattr(obj, "number", kind)}.pdf"'
         return resp

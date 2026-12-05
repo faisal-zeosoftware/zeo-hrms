@@ -23,15 +23,37 @@ def get_employee_context(employee):
         'emp_last_name': getattr(employee, 'emp_last_name', '') or '',   # v1.73.19 (item 7): offered on the template screens
         'emp_code': getattr(employee, 'emp_code', '') or '',
         'employee_name': ' '.join(x for x in (employee.emp_first_name, getattr(employee, 'emp_last_name', '')) if x),   # the screens' example placeholder
-        'emp_gender': employee.emp_gender,
-        'emp_date_of_birth': employee.emp_date_of_birth,
-        'emp_personal_email': employee.emp_personal_email,
-        'emp_company_email': employee.emp_company_email,
-        'emp_branch_name': employee.emp_branch_id,
-        'emp_department_name': employee.emp_dept_id,
-        'emp_designation_name': employee.emp_desgntn_id,
-        'emp_joined_date': getattr(employee, 'emp_joined_date', None),
+        # v1.106.16 (QA 8/16): the words, not codes or "None" – gender "Male" (was "M" or "None"), the branch / department /
+        # designation names, dates dd/mm/yyyy (were "Jan. 1, 2024"); an empty detail is left empty
+        'emp_gender': (employee.get_emp_gender_display() if getattr(employee, 'emp_gender', None) else ''),
+        'emp_date_of_birth': mail_value(employee.emp_date_of_birth),
+        'emp_personal_email': employee.emp_personal_email or '',
+        'emp_company_email': employee.emp_company_email or '',
+        'emp_branch_name': getattr(employee.emp_branch_id, 'branch_name', '') if employee.emp_branch_id_id else '',
+        'emp_department_name': getattr(employee.emp_dept_id, 'dept_name', '') if employee.emp_dept_id_id else '',
+        'emp_designation_name': getattr(employee.emp_desgntn_id, 'desgntn_job_title', '') if employee.emp_desgntn_id_id else '',
+        'emp_joined_date': mail_value(getattr(employee, 'emp_joined_date', None)),
     }
+
+
+def mail_value(v):
+    """v1.106.16 (QA 8/16): a merge-field value as the e-mail prints it – nothing for an empty one (not "None"), dd/mm/yyyy for a
+    date, a number with its decimals; a record by its name."""
+    import datetime as _dt
+    from decimal import Decimal as _D
+    if v is None:
+        return ''
+    if isinstance(v, _dt.datetime):
+        from django.utils import timezone as _tz
+        v = _tz.localtime(v) if _tz.is_aware(v) else v
+        return v.strftime('%d/%m/%Y %H:%M')
+    if isinstance(v, _dt.date):
+        return v.strftime('%d/%m/%Y')
+    if isinstance(v, _D):
+        return f'{v:,.2f}'
+    if isinstance(v, str) and v.strip() == 'None':
+        return ''
+    return v
 
 
 def _person_name(user, employee):
@@ -114,11 +136,11 @@ def _fill_context(context, employee, message):
     if not context.get('request_type'):
         req = context.get('request')
         context['request_type'] = (str(req).split('-', 1)[1] if isinstance(req, str) and '-' in req else '') or ''
-    if context.get('doc_number') and not (context.get('reason') and context.get('request_type')):
+    if context.get('doc_number') and not (context.get('reason') and context.get('request_type') and (context.get('rejection_reason') or context.get('note'))):
         try:   # the request itself (its reason / type), found by its document number
             from django.apps import apps as _apps
             from DashboardManagement.services import REQUESTS
-            for key, label, rm, *_ in REQUESTS:
+            for key, label, rm, am, afk, *_ in REQUESTS:
                 try:
                     R = _apps.get_model(rm)
                 except LookupError:
@@ -134,14 +156,70 @@ def _fill_context(context, employee, message):
                 if not context.get('request_type'):
                     t = getattr(r, 'leave_type', None) or getattr(r, 'request_type', None) or getattr(r, 'loan_type', None) or getattr(r, 'asset_type', None)
                     context['request_type'] = getattr(t, 'name', None) or getattr(t, 'type_name', None) or (str(t) if t else label)
+                if not context.get('rejection_reason') and not context.get('note'):
+                    # v1.106.16 (QA 8/16): the reason the approver gave, for the chains that did not pass it (asset, resignation,
+                    # late in, salary advance, air ticket) – their rejection e-mail had no reason
+                    try:
+                        A = _apps.get_model(am)
+                        st = A.objects.filter(**{afk: r}).filter(status__iregex=r'^rejected$').order_by('-id').first()
+                        why = st and (getattr(st, 'rejection_reason', None) or getattr(st, 'note', None))
+                        why = why or getattr(r, 'rejection_reason', None)
+                        if why:
+                            context['rejection_reason'] = getattr(why, 'reason_text', None) or str(why)
+                    except Exception:   # noqa: BLE001
+                        pass
                 break
         except Exception:   # noqa: BLE001
             pass
     context.setdefault('reason', '')
     context.setdefault('message', message or '')
+    # v1.106.16 (QA 8/16): {{ rejection_reason }} of every chain – a reason object, the approver's note, or empty (not "None")
+    rr = context.get('rejection_reason')
+    rr = getattr(rr, 'reason_text', None) or getattr(rr, 'name', None) or rr or context.get('note') or ''
+    context['rejection_reason'] = '' if str(rr).strip() in ('None', 'Rejected', 'No reason provided') else str(rr)
+    for k in list(context.keys()):   # every field: no "None", dates dd/mm/yyyy (a leave's start and end dates too)
+        try:
+            context[k] = mail_value(context[k])
+        except Exception:   # noqa: BLE001
+            pass
     return context
 
 logger = logging.getLogger(__name__)
+
+# v1.106.16 (QA 8/16): the notices of the HR requests said "A GeneralRequest Bank letter(Document No: GR-1) has been Rejected." –
+# the program's class names, no space, capitals, and no reason. One place makes every notice readable (the bell, the phone and the
+# {{ message }} of the e-mail): "Your general request Bank letter (Document No: GR-1) has been rejected. Reason: …".
+_KINDS = {'GeneralRequest': 'general request', 'Generalrequest': 'general request', 'DocumentRequest': 'document request',
+          'LeaveRequest': 'leave request', 'LoanRequest': 'loan request', 'AdvanceSalaryRequest': 'salary advance request',
+          'AirticketRequest': 'air ticket request', 'AssetRequest': 'asset request', 'ResignationRequest': 'resignation request',
+          'LateinEarlyoutRequest': 'late in / early out request'}
+_CODES = {'LATE_IN': 'late in', 'EARLY_OUT': 'early out', 'LATE IN': 'late in', 'EARLY OUT': 'early out'}
+
+
+def readable_message(message, template_type='', context=None):
+    import re
+    m = str(message or '')
+    if not m:
+        return m
+    kinds = '|'.join(sorted(_KINDS, key=len, reverse=True))
+    closing = re.search(r'has been (?:fully )?(?:Approved|Rejected|AutoApproved|approved|rejected|Escalated|Cancelled)', m)
+    # to the employee ("… has been approved / rejected") it is his own request: "Your …"; to an approver it stays "A …"
+    m = re.sub(rf'\b(?:A|An|Your)\s+({kinds})\b', lambda x: ('Your ' if closing else ('An ' if _KINDS[x.group(1)][0] in 'aeiou' else 'A ')) + _KINDS[x.group(1)], m)
+    m = re.sub(rf'\b({kinds})\b', lambda x: _KINDS[x.group(1)], m)
+    m = re.sub(r'(\S)\(Document No', r'\1 (Document No', m)
+    m = re.sub(r'has been AutoApproved', 'has been approved automatically', m)
+    m = re.sub(r'has been (fully )?(Approved|Rejected|Escalated|Cancelled)', lambda x: 'has been ' + (x.group(1) or '') + x.group(2).lower(), m)
+    m = re.sub(r'waiting for you(?:r)? Approval', 'waiting for your approval', m)
+    m = re.sub(r'requires your Approval', 'is waiting for your approval', m)
+    for code, word in _CODES.items():
+        m = re.sub(rf'(request )({re.escape(code)})\b', lambda x: x.group(1) + word, m)
+    m = re.sub(r'  +', ' ', m).strip()
+    ctx = context or {}
+    why = ctx.get('rejection_reason') or ''
+    why = getattr(why, 'reason_text', None) or getattr(why, 'name', None) or why
+    if 'reject' in (template_type or '') and why and str(why).strip() and 'Reason' not in m and str(why) not in m:
+        m = m.rstrip('.') + f'. Reason: {str(why).strip()}'
+    return m
 
 def send_notification_email(
 
@@ -165,6 +243,13 @@ def send_notification_email(
 
     if context is None:
         context = {}
+    try:   # v1.106.16 (QA 8/16) readable notices, with the reason of a rejection (looked up when the sender did not pass it)
+        message = readable_message(message, template_type, context)
+        if 'reject' in (template_type or ''):
+            _fill_context(context, employee, message)
+            context['message'] = message = readable_message(message, template_type, context)
+    except Exception:   # noqa: BLE001
+        pass
     if user is None and employee is not None:
         # v1.73.19 (items 5, 11): a notice to the employee (request approved / rejected) of a request he sent in self service had no
         # user (created_by is empty): it reached no bell and no phone – it goes to the employee's own login
@@ -282,6 +367,7 @@ def send_notification_email(
     from zeo import mailtemplate as _mt   # v1.106.13 (security test) the restricted engine: no password hash / debug in e-mails
     try:   # v1.73.19 (item 7): placeholders in the subject were sent as typed ("{{ doc_number }}")
         subject = _mt.render(subject, {**context, 'recipient_name': _person_name(user, employee)}).replace('\n', ' ').strip()
+        subject = ' '.join(subject.split())   # v1.106.16 (QA 8/16): an empty placeholder left two spaces
     except Exception:   # noqa: BLE001
         pass
 
@@ -722,7 +808,7 @@ def schedule_escalation(approval, level_rule):
 
     if total_seconds > 0 and level_rule.escalate_to:
         schema_name = connection.schema_name
-        escalate_approval_task.apply_async((approval.id, schema_name), countdown=total_seconds)
+        __import__('zeo.enqueue', fromlist=['enqueue']).enqueue(escalate_approval_task, (approval.id, schema_name), countdown=total_seconds, what='request escalation')   # v1.106.18 Redis down: the 15-minute sweep escalates
         print(f"🕒 Escalation task scheduled for approval {approval.id} after {total_seconds} seconds.")
 
 

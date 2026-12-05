@@ -13,6 +13,7 @@ from django.db.models import Q, Sum
 from django.utils import timezone
 
 from zeo.appkit.engine import Act, AppError, Reg, add_months, today
+from zeo.appkit.engine import ids_link   # v1.106.16 (QA 12) cards open exactly what they count
 
 from . import phase2 as P2
 from . import phase3 as P3
@@ -308,7 +309,7 @@ def dashboard(request):
         if sm['contract'] and (sm['forecast_margin_pct'] < dec(s.risk_margin_pct) or S.figures(j)['budget_used_pct'] > 90):
             risk.append((j, sm))
     prof = r2(tot['gross_profit'] * 100 / tot['invoiced']) if tot['invoiced'] else D0
-    cards = [{'label': 'Jobs', 'value': len(jobs), 'link': 'r/job'}, {'label': 'Contract value', 'value': money(tot['contract'])},
+    cards = [{'label': 'Jobs', 'value': len(jobs), 'link': ids_link('job', jobs)}, {'label': 'Contract value', 'value': money(tot['contract'])},
              {'label': 'Invoiced (net)', 'value': money(tot['invoiced']), 'hint': f"{r2(tot['invoiced'] * 100 / tot['contract']) if tot['contract'] else 0} % of the contracts"},
              {'label': 'Total cost', 'value': money(tot['cost'])}, {'label': 'Gross profit', 'value': money(tot['gross_profit']), 'hint': f'{prof} % margin',
                                                                     'tone': 'bad' if tot['gross_profit'] < 0 else 'ok'},
@@ -588,11 +589,11 @@ def price_history(product_id, limit=10):
     rows = []
     OL, SL = M('ZeoPurchase.OrderLine'), M('ZeoSales.OrderLine')
     if OL is not None and product_id:
-        for ln in OL.objects.filter(product_id=product_id).exclude(order__status__in=('draft', 'cancelled')).select_related('order', 'order__supplier').order_by('-order__date')[:limit]:
+        for ln in OL.objects.filter(product_id=product_id).exclude(order__status__in=('draft', 'cancelled')).select_related('order', 'order__supplier').order_by('-order__date', '-pk')[:limit]:
             rows.append({'kind': 'Purchase', 'date': ln.order.date, 'document': ln.order.number, 'partner': str(ln.order.supplier), 'qty': ln.qty, 'price': ln.price,
                          'job': str(ln.order.project or '') if getattr(ln.order, 'project_id', None) else ''})
     if SL is not None and product_id:
-        for ln in SL.objects.filter(product_id=product_id).exclude(order__status__in=('cancelled',)).select_related('order', 'order__partner').order_by('-order__date')[:limit]:
+        for ln in SL.objects.filter(product_id=product_id).exclude(order__status__in=('cancelled',)).select_related('order', 'order__partner').order_by('-order__date', '-pk')[:limit]:
             rows.append({'kind': 'Sale', 'date': ln.order.date, 'document': ln.order.number or ln.order.quote_number, 'partner': str(ln.order.partner), 'qty': ln.qty,
                          'price': ln.price, 'job': str(ln.order.project or '') if getattr(ln.order, 'project_id', None) else ''})
     return sorted(rows, key=lambda x: x['date'], reverse=True)
@@ -1400,7 +1401,7 @@ def p6_reports(a, page):
         if PL is not None:
             items |= set(PL.objects.exclude(project_id=None).exclude(product=None).values_list('product_id', flat=True))
         PR = M('ZeoMasters.Product')
-        for pid in list(items)[:300]:
+        for pid in sorted(items)[:300]:   # v1.106.17 the same 300 items each time (a set has no fixed order)
             p = PR.objects.filter(pk=pid).first()
             for x in price_history(pid, 20):
                 if not in_period(x['date'], run_):

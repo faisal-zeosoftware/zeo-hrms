@@ -51,6 +51,7 @@ def guard(fn):
 
 
 from .models import TicketMessage as _ZdTicketMessage, Contact as _ZdContact   # noqa: E402  v1.106.9 ZEO Developer
+from Translations.i18n import msg as _msg   # v1.106.16 (QA 11) e-mails in English and Arabic
 
 class ProjectsOff(APIException):
     status_code = 409
@@ -1623,9 +1624,9 @@ class WorkHistorySendView(Base):
         data = H.collect(request, history_filters(request, data_in))
         name = 'Work_history_' + ''.join(ch if ch.isalnum() else '_' for ch in data['subject'])[:50] + f"_{data['to']}"
         body = ((data_in.get('message') or '').strip() + '\n\n' if data_in.get('message') else '') + \
-            (f"Please find attached the work history for {data['subject']}, {data['from']} to {data['to']}: "
-             f"{data['total_hours']:g} hours in {len(data['entries'])} time entries and {len(data['tickets'])} tickets.\n")
-        ok = S.send_mail(emails, f"Work history – {data['subject']} ({data['from']} to {data['to']})", body,
+            str(_msg('Please find attached the work history for {0}, {1} to {2}: {3} hours in {4} time entries and {5} tickets.\n',
+                     data['subject'], data['from'], data['to'], f"{data['total_hours']:g}", len(data['entries']), len(data['tickets'])))   # v1.106.16 (QA 11)
+        ok = S.send_mail(emails, _msg('Work history – {0} ({1} to {2})', data['subject'], data['from'], data['to']), body,
                          reply_to=getattr(request.user, 'email', None) or None,
                          attachments=[(name + '.pdf', H.build_pdf(data), 'application/pdf'),
                                       (name + '.xlsx', H.build_xlsx(data),

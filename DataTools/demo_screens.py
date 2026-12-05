@@ -187,33 +187,25 @@ def _seq(base):
     return lambda c, i: base + i
 
 
-# v1.106.13 company currency (AED) per 1 unit – the demo exchange rates
-_FX = (('USD', 3.6725), ('EUR', 3.98), ('GBP', 4.65), ('SAR', 0.979), ('INR', 0.0441), ('QAR', 1.0089), ('OMR', 9.54), ('KWD', 11.95),
-       ('AED', 1.0))
-
-
-def _fx(i):
-    """(currency, rate in the company currency) of the i-th demo exchange rate – never the company's own currency"""
-    try:
-        from ZeoLedger.services import settings as _ls
-        home = (_ls().currency or 'AED').upper()
-    except Exception:
-        home = 'AED'
-    per_aed = dict(_FX)
-    base = per_aed.get(home, 1.0)
-    others = [x for x in _FX if x[0] != home]
-    cur, aed = others[i % len(others)]
-    return cur, round(aed / base * (1 + ((i * 7) % 11 - 5) / 1000), 6)
+# v1.106.16 (QA 16/16) _FX / _fx() removed: the demo exchange rates come from _foreign() / _fx_rate() (PER_USD) only
 
 
 HINTS = {
+    # v1.106.16 (QA 13 on 1.106.15) the item settings and warehouses made on the screens allowed negative stock at random (the demo's own
+    # school books set to "allow"): the supplier returns of the demo then took Inventory below zero – the company's rule (block) stays
+    'ZeoInventory.itemsetting': {'negative': lambda c, i: ''},
+    'ZeoAssets.asset': {'depreciated_to': None},
+    # v1.106.16 a booking is a working day (08:00 – 17:00) inside the period, at an hourly cost of plant (was months long at up to 14,400 an hour)
+    'ZeoJobCost.booking': {'start': lambda c, i: f'{min(c.end, c.start + datetime.timedelta(days=(i * 5) % max(1, (c.end - c.start).days + 1))).isoformat()}T08:00:00',
+                           'end': lambda c, i: f'{min(c.end, c.start + datetime.timedelta(days=(i * 5) % max(1, (c.end - c.start).days + 1))).isoformat()}T17:00:00',
+                           'hourly_cost': lambda c, i: 150 + 25 * (i % 6)},   # v1.106.16 an asset made on the screen has no depreciation in the books yet
+    'ZeoInventory.warehouse': {'negative': lambda c, i: 'block', 'allow_negative': lambda c, i: False},
     'ZeoInventory.putaway': {'bin_kind': lambda c, i: c.rnd.choice(['storage', 'picking', 'receiving'])},
     'ZeoInventory.reorder': {'min_qty': 5, 'max_qty': 60, 'reorder_qty': 25, 'safety_qty': 2},
     'ZeoInventory.template': {'code_pattern': '{code}-{values}', 'name_pattern': '{name} {values}'},
     'ZeoLedger.dimtype': {'slot': lambda c, i: (i % 6) + 1},
-    # v1.106.13 (QA 5/16): real-world rates per currency (company currency per 1 unit, AED). The generic number made USD 2,035 and
-    # GBP 825 – a USD 6,048 invoice was booked AED 12.3 million and every report of the demo company was off
-    'ZeoLedger.fxrate': {'currency': lambda c, i: _fx(i)[0], 'rate': lambda c, i: _fx(i)[1]},
+    # v1.106.13 (QA 5/16) real-world rates per currency: the entry 'ZeoLedger.fxrate' further down (QA 13, _foreign / _fx_rate) is the
+    # one used – v1.106.16 (QA 16/16) this earlier duplicate of the same key, silently overridden, removed
     # v1.106.13 (QA 5/16): a unit's rounding step is 1, 0.5, 0.01 or 0.001 – the generic number made PCS "counted in steps of
     # 351.39" and no line of 1, 2 or 10 pieces could be entered in the demo company
     'ZeoInventory.unit': {'rounding': lambda c, i: ('1', '0.5', '0.01', '0.001')[i % 4]},
@@ -263,7 +255,6 @@ HINTS = {
                        'split_pct': None, 'shares': None, 'price_book': None, 'currency': None},
     # v1.106.13 (B12-03) a demo job is in the company currency (rate 1); a claim's contra-charges stay small
     'ZeoJobCost.job': {'currency': None, 'fx_rate': 1},
-    'ZeoJobCost.claim': {'deductions': lambda c, i: [0, 0, 250][i % 3]},
     'ZeoJobCost.sheetline': {'package': None, 'employee': None, 'agency_partner': None, 'normal_hours': 8, 'ot_hours': 2, 'idle_hours': 0},
     'ZeoJobCost.subcert': {'subcontract': _open('ZeoJobCost.Subcontract', 'active', 'approved', 'open')},
     'ZeoCRM.customer_profile': {'category': None},
@@ -356,6 +347,12 @@ def _text_for(name, label, mx, rnd, i, plural):
         v = f'+9715{rnd.randint(0, 9)}{rnd.randint(1000000, 9999999)}'
     elif 'iban' in s:
         v = iban(rnd)
+    elif re.search(r'(^|_)(trn|vat_trn|tax_registration(_no|_number)?)$', name) or re.search(r'\btrn\b', s):
+        v = f'100{rnd.randint(100000000, 999999999)}003'   # v1.106.16 (QA 2/16) a TRN has 15 digits – it took the name of the record
+    elif re.search(r'(^|_)(emirates_id|eid)(_no|_number)?$', name):
+        from EmployeeProfile.validators import luhn_digit
+        f14 = f'784{rnd.randint(1970, 2004)}{rnd.randint(1000000, 9999999)}'
+        v = f'{f14[:3]}-{f14[3:7]}-{f14[7:]}-{luhn_digit(f14)}'
     elif re.search(r'(^|_)(code|ref|reference|sku|barcode|serial|tag|plate|lot|batch|no)(_|$)', name) or 'code' in s:
         v = f'{re.sub("[^A-Z]", "", label.upper())[:3] or "DM"}{i:03d}{rnd.randint(10, 99)}'
     elif re.search(r'website|url|link', s):

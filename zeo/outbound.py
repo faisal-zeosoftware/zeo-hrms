@@ -36,6 +36,15 @@ def private_allowed():
     return str(v).strip().lower() in ('1', 'true', 'yes', 'on')
 
 
+def loopback_allowed():
+    """v1.106.16: the server itself only when ZEO_ALLOW_PRIVATE_URLS is set to true (not when it is left empty)"""
+    v = getattr(settings, 'ZEO_ALLOW_PRIVATE_URLS', None)
+    if v is None or v == '':
+        import os
+        v = os.environ.get('ZEO_ALLOW_PRIVATE_URL', '')
+    return str(v or '').strip().lower() in ('1', 'true', 'yes', 'on')
+
+
 def url_problem(url, what='The address'):
     """'' when ZEO may call the address, else the reason (a sentence for the person who typed it)"""
     try:
@@ -64,6 +73,12 @@ def url_problem(url, what='The address'):
             ip = ip.ipv4_mapped
         if ip.is_link_local or ip.is_multicast or ip.is_unspecified or (ip.version == 4 and str(ip).startswith('0.')):
             return f'{what} points to an address ZEO never calls ({ip}).'
+        if ip.is_loopback and not loopback_allowed():
+            # v1.106.16 (security test on 1.106.15): "allowed on a company's own server" let a company administrator point a
+            # webhook or a Developer script at the server ITSELF (127.0.0.1, or a name that resolves to it) – on a server that
+            # holds several client companies, one client then called the server's own services. The office network stays
+            # allowed on an own server; the server itself only when the server administrator sets ZEO_ALLOW_PRIVATE_URLS=true.
+            return f'{what} points to this server itself ({ip}), which is not allowed here.'
         if (ip.is_private or ip.is_loopback or ip.is_reserved) and not allow:
             return f'{what} points to this server or a private network ({ip}), which is not allowed here.'
     return ''
@@ -94,6 +109,12 @@ def check_url(url, resolve=True):   # noqa: ARG001 – QA 7/16's name: the same 
 
 def why(ex, seconds=None):
     """a requests / socket exception in plain words"""
+    try:   # v1.106.17 the limit the call really had (a screen caps it at what is left of its 15 s budget)
+        from zeo.callbudget import last_timeout
+        if last_timeout():
+            seconds = int(round(last_timeout())) or 1
+    except Exception:   # noqa: BLE001
+        pass
     import requests
     name = type(ex).__name__
     text = str(ex)
@@ -132,7 +153,11 @@ def answer_text(r, limit=300):
             msg = '; '.join(parts)
             head = d.get('message') or d.get('detail') or (e if isinstance(e, str) else '')
             return (f'{head}: {msg}' if head else msg)[:limit]
-        return str(d.get('message') or e or d.get('detail') or d.get('error_description') or d)[:limit]
+        m = d.get('message') or e or d.get('detail') or d.get('error_description')
+        if m:
+            return str(m)[:limit]
+        import json   # v1.106.16 (QA 7/16 again) the answer as JSON – it was a Python dict ("{'ok': False, …}")
+        return json.dumps(d, ensure_ascii=False, default=str)[:limit]
     if isinstance(d, list):
         return '; '.join(str(x) for x in d[:8])[:limit]
     text = r.text or ''

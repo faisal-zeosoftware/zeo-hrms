@@ -118,7 +118,7 @@ def _example(model, request, limit=8):
         return []
 
 
-# v1.106.9 (bulk test gap 31): the employee template showed column names and their typos ("Employee permenent address", "Employee relegion",
+# v1.106.9 (bulk test gap 31): the employee template showed column names and their typos ("Employee permanent address", "Employee relegion",
 # "Is ess") and internal columns (face encoding, users)
 FIELD_LABELS = {'emp_permenent_address': 'Permanent address', 'emp_relegion': 'Religion', 'is_ess': 'Self-service login (yes / no)',
                 'emp_present_address': 'Present address', 'emp_father_name': "Father's name", 'emp_mother_name': "Mother's name",

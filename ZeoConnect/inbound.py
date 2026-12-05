@@ -189,7 +189,26 @@ class ErpDocsView(ErpBase):
                     return Response({'existing': True, 'document': s.build(obj)})
         try:
             with transaction.atomic():
+                if ext:
+                    # v1.106.16 (QA 7/16 again) the same external_id sent twice at the same moment (a retry after a time-out) made two
+                    # documents – 6 calls made 6 purchase orders. One call at a time per (key, document, external_id); the second
+                    # finds the first one's document.
+                    from django.db import connection as _c
+                    import zlib
+                    with _c.cursor() as cur:
+                        cur.execute('SELECT pg_advisory_xact_lock(%s, %s)', [zlib.crc32(f'{source}|{s.key}'.encode()) - 2 ** 31,
+                                                                            zlib.crc32(ext.encode()) - 2 ** 31])
+                    have = Link.objects.filter(direction='in', doc=s.key, external_id=ext, source=source).first()
+                    obj = s.model.objects.filter(pk=have.object_id).first() if have else None
+                    if obj is not None:
+                        return Response({'existing': True, 'document': s.build(obj)})
                 obj = CREATE[s.key](d, self.key.user)
+                if getattr(obj, '_zeo_existing', False):   # v1.106.16 a partner found by number / tax number / name: not made
+                    Link.objects.create(direction='in', doc=s.key, object_id=obj.pk, number=s.number_of(obj)[:60], mode='copy', state='received',
+                                        source=source, external_id=ext, external_number=str(d.get('external_number') or '')[:120],
+                                        ext_detail={'type': s.type}, created_by=self.key.user,
+                                        log=[{'at': timezone.now().isoformat(timespec='seconds'), 'text': f'Matched through API v1 by {source}'}])
+                    return Response({'existing': True, 'document': s.build(obj)})
                 Link.objects.create(direction='in', doc=s.key, object_id=obj.pk, number=s.number_of(obj)[:60], mode='copy', state='received', source=source,
                                     external_id=ext, external_number=str(d.get('external_number') or '')[:120], ext_detail={'type': s.type}, created_by=self.key.user,
                                     log=[{'at': timezone.now().isoformat(timespec='seconds'), 'text': f'Created through API v1 by {source}'}])
@@ -292,16 +311,25 @@ def c_partner(d, user):
         if p.get(k) and not have:
             have = Partner.objects.filter(**{f: p[k]}).first()
     if have:
-        roles = sorted(set(list(have.roles or []) + [role]))
-        Partner.objects.filter(pk=have.pk).update(roles=roles)
-        have.refresh_from_db()
-        return have
+        return _add_role(have, role)
+    last = Partner.objects.order_by('-pk').values_list('pk', flat=True).first() or 0
     got = _partner(dict(p, number=''), role)
     # v1.106.13 (QA 7/16) found by its name / e-mail (a customer "Acme" sent as a supplier): it was returned without the new role
-    if role not in (got.roles or []):
-        Partner.objects.filter(pk=got.pk).update(roles=sorted(set(list(got.roles or []) + [role])))
-        got.refresh_from_db()
+    if got.pk <= last:   # not made now
+        return _add_role(got, role)
     return got
+
+
+def _add_role(partner, role):
+    """v1.106.16 (QA 7/16 again) an existing partner: the role added (also to roles_text, which the lists and searches show) and the
+    answer says "existing" – it said existing: false and 201 "created", so an integration thought it made a new partner"""
+    from ZeoMasters.models import Partner
+    roles = sorted(set(list(partner.roles or []) + [role]))
+    text = ', '.join(sorted({x.strip() for x in (partner.roles_text or '').split(',') if x.strip()} | {role}))[:200]
+    Partner.objects.filter(pk=partner.pk).update(roles=roles, roles_text=text)
+    partner.refresh_from_db()
+    partner._zeo_existing = True
+    return partner
 
 
 def c_item(d, user):

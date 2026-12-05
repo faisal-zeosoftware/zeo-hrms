@@ -268,7 +268,7 @@ def start_loan(loan, user=None, manager=False):
               {'account': loan.journal.account, 'credit': r2(P - fee), 'description': f'Loan {loan.name} paid out'}]
         if fee:
             ls.append({'account': loan.fee_account, 'credit': fee, 'description': f'Loan {loan.name} fee received'})
-    loan.number = loan.number or S.next_number('LN')
+    loan.number = loan.number or S.next_number('LN', on=getattr(loan, 'date', None))
     e = S.make_entry(loan.journal, loan.start, ls, narration=f'Loan {loan.number} {loan.name} – drawdown', reference=loan.number, source='treasury',
                      source_ref=f'LN{loan.pk}', partner=loan.partner, branch=loan.branch, user=user, manager=manager)
     spread = fee_spread(loan)
@@ -470,7 +470,7 @@ def gl_tie(on):
 def place_deposit(fd, user=None, manager=False):
     must(fd.status == 'draft', 'The deposit is already placed.')
     must(fd.maturity > fd.start, 'The maturity is after the start.', 'maturity')
-    fd.number = fd.number or S.next_number('FD')
+    fd.number = fd.number or S.next_number('FD', on=getattr(fd, 'date', None))
     e = S.make_entry(fd.journal, fd.start, [{'account': fd.deposit_account, 'debit': r2(fd.principal), 'description': f'Fixed deposit {fd.reference}'},
                                             {'account': fd.journal.account, 'credit': r2(fd.principal), 'description': f'Fixed deposit {fd.reference}'}],
                      narration=f'Fixed deposit {fd.number} placed', reference=fd.reference, source='treasury', source_ref=f'FD{fd.pk}', user=user, manager=manager)

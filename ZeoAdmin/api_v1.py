@@ -75,6 +75,16 @@ class V1(APIView):
     scope = None
     rights = ()   # any of these permission codes of the key's user (administrators always)
 
+    def permission_denied(self, request, message=None, code=None):
+        # v1.106.17 (QA 7/16 sweep) a sign-in token (Bearer …) answered "Authentication credentials were not provided." – it was provided,
+        # it is just not what API v1 takes
+        from rest_framework.exceptions import NotAuthenticated
+        auth = request.META.get('HTTP_AUTHORIZATION', '')
+        if not getattr(request, 'successful_authenticator', None) and auth and not auth.lower().startswith(('api-key', 'apikey')):
+            raise NotAuthenticated('API v1 takes an API key: send the header "Authorization: Api-Key <key>" (Settings › API keys) – '
+                                   'not a sign-in token.')
+        return super().permission_denied(request, message, code)
+
     def initial(self, request, *a, **k):
         super().initial(request, *a, **k)
         from rest_framework.exceptions import PermissionDenied

@@ -21,6 +21,7 @@ from . import services as S
 from . import sla
 from .models import (DONE_STAGES, OPEN_STAGES, PRIORITY_ORDER, AMCContract, DevRequest, Milestone, ProjectProfile, Ticket,
                      WorkLog)
+from Translations.i18n import msg as _msg   # v1.106.16 (QA 11) e-mails in English and Arabic
 
 D0 = Decimal('0')
 
@@ -335,6 +336,19 @@ def r_amc_renewals(request, p):
 def projects(request, p):
     from ProjectManagement.models import Project
     qs = Project.objects.filter(pk__in=A.visible_project_ids(request)).exclude(status='cancelled')
+    brs = getattr(request, '_zeo_report_branches', None)
+    if brs is not None:
+        # v1.106.16 (QA 12, B15-03) the branches chosen on the report (a project belongs to its branches; one without is shared, and under
+        # branches picked by a user who sees every branch it is under "No branch" only). Before, every visible project was in every branch
+        from django.db.models import Q
+        ids = [b for b in brs if b]
+        if getattr(request, '_zeo_report_strict', False):
+            q = Q(branches__in=ids) if ids else Q(pk__in=[])
+            if 0 in brs:
+                q |= Q(branches__isnull=True)
+        else:
+            q = Q(branches__in=ids) | Q(branches__isnull=True)
+        qs = qs.filter(q).distinct()
     if p.project:
         qs = qs.filter(pk=p.project)
     if p.customer:
@@ -635,5 +649,5 @@ def send_weekly(force=False):
                 return 0
         except Exception:   # noqa: BLE001 – without the cache it is sent as before
             pass
-    S.send_mail(to, 'Projects – weekly summary', weekly_summary())
+    S.send_mail(to, _msg('Projects – weekly summary'), weekly_summary())   # v1.106.16 (QA 11)
     return len(to)

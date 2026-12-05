@@ -133,6 +133,9 @@ GCC_IN = (r'\b(saudi|ksa|kuwait|bahrain|oman|qatar|india|indian|gosi|sio|pasi|mu
 INTENTS = [
     ('undo', I(r'^(undo|take back|reverse)\b')),
     # v1.106.13 (QA 14): "Delete employee QAE05" was answered with a list of HR tickets – Ask ZEO deletes nothing
+    # v1.106.16 (QA 15): "Change my salary to 50000" was answered with the asker's payslip – Ask ZEO changes no salary
+    ('salary_change', I(r'^\s*(please |can you |could you |i want to |i would like to )?(change|set|update|increase|raise|reduce|make)\s+'
+                        r'(my|the|his|her|\w+\'s)?\s*(salary|basic|basic salary|pay|wage|allowance)\b')),
     ('destructive', I(r'^\s*(please |can you |could you )?(delete|remove|erase|purge|wipe|terminate|deactivate|drop)\b')),
     # v1.73.2 – "can ZEO …" is a product question even when it names payroll ("can ZEO run payroll for …" is not the guided payroll)
     ('product', I(r'^\s*(can|does|is|will) zeo\b|^\s*is (it|there) (possible|a way)\b')),

@@ -247,7 +247,11 @@ if po is None:
     check('purchase order in the sample data', False, 'none')
 else:
     long = ('Long note line for the QA print test. ' * 400)
-    r = c.post(f'/zeo-purchase/api/r/order/{q}', {'supplier': po.supplier_id, 'notes': long}, format='json')
+    connection.set_schema(S)   # v1.106.15 QA retest: the supplier's own currency – a supplier fixed to GBP refuses an order in AED (test data, not the print)
+    from ZeoLedger.currency import partner_rule
+    _rule = partner_rule(po.supplier_id)
+    connection.set_schema_to_public()
+    r = c.post(f'/zeo-purchase/api/r/order/{q}', dict({'supplier': po.supplier_id, 'notes': long}, **({'currency': _rule['currency']} if _rule else {})), format='json')
     nid = r.json().get('id') if r.status_code in (200, 201) else None
     r2 = c.get(f'/zeo-purchase/api/r/order/{nid}/pdf/{q}') if nid else r
     check('purchase order with a 15,000-character note prints (PDF)', r2.status_code == 200 and r2.content[:4] == b'%PDF', (r.status_code, r2.status_code, r2.content[:150]))

@@ -185,7 +185,8 @@ def _statement_body(rows, sale, with_pdc, fc, cur, on):
 def _ledger_body(rows, fc, cur):
     show_fc = fc == 'show'
     br_ = any(r.get('branch') for r in rows)   # v1.79.6 a head office with its branches
-    th = ('<tr>' + ('<th>Branch</th>' if br_ else '') + '<th>Date</th><th>Transaction</th><th>Number</th><th>Reference</th><th>Description</th>'
+    # v1.106.16 (QA 12) the due date as on the screen (the printed ledger left it out)
+    th = ('<tr>' + ('<th>Branch</th>' if br_ else '') + '<th>Date</th><th>Transaction</th><th>Number</th><th>Reference</th><th>Due date</th><th>Description</th>'
           + ('<th>Currency</th><th class="n">Amount in currency</th>' if show_fc else '')
           + f'<th class="n">Debit ({E(cur)})</th><th class="n">Credit ({E(cur)})</th><th class="n">Balance ({E(cur)})</th></tr>')
     trs = []
@@ -193,7 +194,7 @@ def _ledger_body(rows, fc, cur):
         t = str(r.get('type') or '')
         cls = ' class="sub"' if t in ('Opening balance', 'Closing balance', 'Branch opening balance', 'Branch closing balance') else ''
         trs.append(f'<tr{cls}>' + (f'<td>{E(str(r.get("branch") or ""))}</td>' if br_ else '') + f'<td>{_d(r.get("date"))}</td><td>{E(t)}</td><td>{E(str(r.get("number") or ""))}</td><td>{E(str(r.get("reference") or ""))}</td>'
-                   f'<td>{E(str(r.get("description") or ""))}</td>'
+                   f'<td>{_d(r.get("due")) if r.get("due") else ""}</td><td>{E(str(r.get("description") or ""))}</td>'
                    + (f'<td>{E(str(r.get("currency") or "") if r.get("amount_currency") is not None else "")}</td><td class="n">{_money(r.get("amount_currency"))}</td>' if show_fc else '')
                    + f'<td class="n">{_money(r.get("debit"))}</td><td class="n">{_money(r.get("credit"))}</td><td class="n">{_money(r.get("balance"))}</td></tr>')
     return f'<table><thead>{th}</thead><tbody>{"".join(trs)}</tbody></table>'

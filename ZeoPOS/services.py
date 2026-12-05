@@ -289,7 +289,7 @@ def open_shift(register, cashier, opening_float=0, user=None, on=None):
     now = on or timezone.now()
     s = Shift.objects.create(register=register, store=register.store, cashier=cashier, business_date=business_day(now), opened_at=now,
                              opening_float=r2(opening_float), blind=settings().blind_close)
-    s.number = app().next_number('shift', 'SH')
+    s.number = app().next_number('shift', 'SH', on=getattr(s, 'date', None))
     s.save(update_fields=['number'])
     if s.opening_float:
         CashMove.objects.create(shift=s, kind='float', amount=s.opening_float, at=now, user=user, note='Opening float')
@@ -1322,7 +1322,7 @@ def post_shift(shift, user=None):
             # invoices, so the tax-invoice series had gaps a reader could not explain; each receipt is the simplified tax invoice
             from ZeoMasters.docnumbers import free
             pre = 'POSI' if kind == 'invoice' else 'POSC'
-            doc.number = free(lambda: LS.next_number(pre))
+            doc.number = free(lambda: LS.next_number(pre, on=getattr(doc, 'date', None)))
             doc.save(update_fields=['number'])
         LS.post_doc(doc, user)
         doc.refresh_from_db()
@@ -1824,25 +1824,30 @@ def send_commission(run, user=None):
 
 # ------------------------------------------------------------------ reports
 def sales_report(start, end, store=None, group='day'):
+    # v1.106.16 (QA 10/16): grouped in the database. Before, every sale line was read as an object with its sale, cashier, store and
+    # category and added up here – two years of a three-store retailer (257,000 lines) took 41–52 s per report; the same rows now.
+    from django.db.models import CharField, Count, F, Sum, Value
+    from django.db.models.functions import Coalesce, Concat, ExtractHour
     qs = SaleLine.objects.filter(sale__status='done', sale__business_date__gte=start, sale__business_date__lte=end)
     if store:
         qs = qs.filter(sale__store=store)
-    rows = {}
-    for ln in qs.select_related('sale', 'sale__cashier', 'sale__store', 'product__category'):
-        s = ln.sale
-        k = {'day': s.business_date.isoformat(), 'hour': f'{timezone.localtime(s.at).hour:02d}:00', 'store': str(s.store), 'cashier': str(s.cashier or '–'),
-             'item': ln.name, 'category': str(ln.product.category) if ln.product_id and ln.product.category_id else '–'}[group]
-        r = rows.setdefault(k, {'key': k, 'bills': set(), 'qty': D0, 'net': D0, 'vat': D0, 'total': D0, 'cost': D0, 'discount': D0})
-        r['bills'].add(s.pk)
-        r['qty'] += ln.qty
-        r['net'] += ln.net
-        r['vat'] += ln.vat
-        r['total'] += ln.total
-        r['cost'] += ln.cost
-        r['discount'] += ln.discount
+    key = {'day': F('sale__business_date'),
+           'hour': ExtractHour('sale__at', tzinfo=timezone.get_current_timezone()),
+           'store': Concat('sale__store__code', Value(' '), 'sale__store__name', output_field=CharField()),   # str(Store)
+           'cashier': Coalesce('sale__cashier__name', Value('–'), output_field=CharField()),                 # str(cashier or '–')
+           'item': F('name'),
+           'category': Coalesce('product__category__name', Value('–'), output_field=CharField())}[group]
+    agg = (qs.order_by().values(k=key)
+           .annotate(bills=Count('sale_id', distinct=True), q=Sum('qty'), n=Sum('net'), v=Sum('vat'), t=Sum('total'), c=Sum('cost'), d=Sum('discount')))
+    rows = []
+    for a in agg:
+        k = a['k']
+        k = k.isoformat() if group == 'day' else (f'{int(k):02d}:00' if group == 'hour' else k)
+        rows.append({'key': k, 'bills': a['bills'], 'qty': a['q'] or D0, 'net': a['n'] or D0, 'vat': a['v'] or D0, 'total': a['t'] or D0,
+                     'cost': a['c'] or D0, 'discount': a['d'] or D0})
     out = []
-    for r in sorted(rows.values(), key=lambda r: r['key']):
-        n = len(r['bills'])
+    for r in sorted(rows, key=lambda r: r['key']):
+        n = r['bills']
         out.append({'key': r['key'], 'bills': n, 'qty': float(r['qty']), 'net': float(r2(r['net'])), 'vat': float(r2(r['vat'])), 'total': float(r2(r['total'])),
                     'discount': float(r2(r['discount'])), 'margin': float(r2(r['net'] - r['cost'])),
                     'margin_pct': round(float((r['net'] - r['cost']) / r['net'] * 100), 1) if r['net'] else None,

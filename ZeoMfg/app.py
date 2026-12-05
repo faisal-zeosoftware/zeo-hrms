@@ -5,6 +5,7 @@ import re
 from decimal import Decimal
 
 from zeo.appkit.engine import Act, App, AppError, Reg, d, in_branches, today
+from zeo.appkit.engine import ids_link   # v1.106.16 (QA 12) cards open exactly what they count
 
 from . import services as S
 from .models import (ROLES, Routing, Bom, BomLine, BomOperation, BomOutput, BomSubstitute, Downtime, EngineeringChange, Forecast, ItemPlan, Machine, MaterialLine, MfgEvent,
@@ -230,6 +231,9 @@ def bomline_check(o, request, old):
         o.unit_qty = o.qty
     if Decimal(o.qty or 0) <= 0:
         raise AppError('Enter the quantity.', 'qty')
+    # v1.106.17 (QA 4/16): scrap is a % of the quantity – 100 % or more would mean more waste than the quantity used (a typing error)
+    if not (0 <= Decimal(str(o.scrap or 0)) < 100):
+        raise AppError('Scrap %: 0 to 99.99.', 'scrap')
 
 
 def _factor(product, unit):
@@ -283,7 +287,7 @@ def mo_check(o, request, old):
 
 def mo_saver(o, request, creating, old):
     if not o.number:
-        o.number = app.next_number('order', 'MO')
+        o.number = app.next_number('order', 'MO', on=o)
     o.save()
     return o
 
@@ -734,7 +738,7 @@ def eco_check(o, request, old):
 
 def eco_saver(o, request, creating, old):
     if not o.number:
-        o.number = app.next_number('eco', 'ECO')
+        o.number = app.next_number('eco', 'ECO', on=o)
     o.save()
     return o
 
@@ -1006,7 +1010,7 @@ def dashboard(request):
         if lr is not None:
             cards = [{'label': 'Planned orders to act on', 'value': lr.proposals.filter(status__in=('proposed', 'firm')).count(), 'link': f'r/proposal?run={lr.pk}'},
                      {'label': 'MRP messages', 'value': lr.messages.count(), 'link': f'r/mrpmsg?run={lr.pk}', 'tone': 'bad' if lr.messages.exists() else 'ok'}]
-    return {'cards': cards + [{'label': 'Orders in production', 'value': open_.count(), 'link': 'r/order?status=in_progress'},
+    return {'cards': cards + [{'label': 'Orders in production', 'value': open_.count(), 'link': ids_link('order', open_)},
                       {'label': 'To release', 'value': drafts.count(), 'link': 'r/order?status=draft'},
                       {'label': 'Late', 'value': late.count(), 'tone': 'bad' if late.exists() else 'ok'},
                       {'label': 'Done, to close', 'value': done.count(), 'link': 'r/order?status=done'},
@@ -1189,7 +1193,7 @@ def sr_defaults(o, request):
     if not o.date:
         o.date = today()
     if not o.number:
-        o.number = app.next_number('scrap', 'SCR')
+        o.number = app.next_number('scrap', 'SCR', on=o)
 
 
 def sr_saver(o, request, creating, old):
@@ -1419,7 +1423,7 @@ def ins_defaults(o, request):
     o.inspector = o.inspector or request.user
     o.date = o.date or today()
     if not o.number:
-        o.number = app.next_number('inspection', 'QI')
+        o.number = app.next_number('inspection', 'QI', on=o)
     if o.plan_id and not o.sample:
         o.sample = G2.sample_size(o.plan, o.qty)
 
@@ -1462,7 +1466,7 @@ def ncr_defaults(o, request):
     o.created_by = o.created_by or request.user
     o.date = o.date or today()
     if not o.number:
-        o.number = app.next_number('ncr', 'NCR')
+        o.number = app.next_number('ncr', 'NCR', on=o)
 
 
 def ncr_saver(o, request, creating, old):
@@ -1703,7 +1707,7 @@ def eto_extra(o, request):
 def eto_defaults(o, request):
     o.created_by = o.created_by or request.user
     if not o.number:
-        o.number = app.next_number('eto', 'ETO')
+        o.number = app.next_number('eto', 'ETO', on=o)
 
 
 def a_eto_next(o, request, f):

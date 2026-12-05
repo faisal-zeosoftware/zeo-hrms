@@ -282,12 +282,10 @@ def send_template_email(template_name, recipient_email, context):
         from zeo import mailtemplate as _mt   # v1.106.13 (security test) the restricted engine
         html_message = _mt.render(template_obj.body, context)
     elif template_name in ('User Notification', 'ESS User Notification'):
-        subject = "Document expiry – {0} document(s)".format(context.get('count', ''))
-        html_message = (
-            f"Dear {context.get('user_first_name') or 'colleague'},\n\n"
-            f"These documents are expiring or have expired:\n\n"
-            f"{context.get('documents', '')}\n\nRegards,\n{company or 'HR'}"
-        )
+        from Translations.i18n import bilingual as _bi, msg as _m   # v1.106.16 (QA 11) in English and Arabic
+        subject = _bi(_m('Document expiry – {0} document(s)', context.get('count', '')), subject=True)
+        html_message = _bi(_m('Dear {0},\n\nThese documents are expiring or have expired:\n\n{1}\n\nRegards,\n{2}',
+                              context.get('user_first_name') or _m('colleague'), context.get('documents', ''), company or 'HR'))
     else:
         status = 'expires' if context.get('status') == 'expiring' else 'expired'
         subject = f"Your {context.get('document_type', 'document')} {status} on {context.get('expiry_date', '')}"

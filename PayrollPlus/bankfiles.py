@@ -83,6 +83,15 @@ SOURCES = {
 }
 
 
+
+def _ccur():
+    """v1.106.13 (QA 11) the company currency in the payment files' letters and summaries (AED in every country before)"""
+    try:
+        from CountryPack.services import company_currency_code
+        return company_currency_code() or 'AED'
+    except Exception:   # noqa: BLE001
+        return 'AED'
+
 def src(*keys):
     return [{'key': k, 'title': SOURCES[k][0], 'url': SOURCES[k][1], 'checked': CHECKED} for k in keys]
 
@@ -780,7 +789,7 @@ def file_context(run, prof, now, count, total, extra=None):
     total = Decimal(str(total)).quantize(Decimal('0.01'), rounding='ROUND_HALF_UP')
     x = {'company': getattr(t, 'name', '') or '', 'company_code': (connection.schema_name or '').upper(), 'now': now, 'today': now.date(),
          'salary_month': datetime.date(run.year, run.month, 1), 'payment_date': run.payment_date or now.date(), 'count': count, 'total': total,
-         'total_words_en': amount_words(total, 'en'), 'total_words_ar': amount_words(total, 'ar'), 'currency': 'AED', 'run_name': run.name or '',
+         'total_words_en': amount_words(total, 'en'), 'total_words_ar': amount_words(total, 'ar'), 'currency': _ccur(), 'run_name': run.name or '',
          'run': run.pk, 'month': f'{run.month:02d}', 'year': str(run.year), 'mmyyyy': f'{run.month:02d}{run.year}', 'yyyymm': f'{run.year}{run.month:02d}',
          'date': now.date(), 'employer_reference': _clean((prof or {}).get('employer_reference'))[:35], 'bank': a.get('name', ''),
          'company_account': (prof or {}).get('account') or '', 'account': re.sub(r'\W+', '', (prof or {}).get('account') or (prof or {}).get('name') or 'ACCOUNT')[:24] or 'ACCOUNT',

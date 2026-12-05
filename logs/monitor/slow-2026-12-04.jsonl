@@ -1,0 +1,12 @@
+{"at": "2026-12-04T23:15:16", "method": "GET", "path": "/cloud/api/console/health/", "seconds": 10.61, "status": 200, "company": "public", "user": 12276}
+{"at": "2026-12-04T23:25:18", "method": "GET", "path": "/zeo-apps/api/apps/", "seconds": 17.21, "status": 200, "company": "public", "user": 11661}
+{"at": "2026-12-04T23:34:20", "method": "POST", "path": "/zeo-maintenance/api/r/work_order/", "seconds": 5.24, "status": 201, "company": "public", "user": 11661}
+{"at": "2026-12-04T23:38:46", "method": "GET", "path": "/zeo-apps/api/setup-overview/", "seconds": 30.71, "status": 200, "company": "public", "user": 11661}
+{"at": "2026-12-04T23:39:25", "method": "GET", "path": "/zeo-apps/api/apps/documents/setup/", "seconds": 7.6, "status": 200, "company": "public", "user": 3785}
+{"at": "2026-12-04T23:45:15", "method": "POST", "path": "/zeo-purchase/api/r/advance/N/do/approve/", "seconds": 7.05, "status": 200, "company": "public", "user": 11661}
+{"at": "2026-12-04T23:45:22", "method": "POST", "path": "/zeo-purchase/api/r/order/N/do/chase/", "seconds": 6.5, "status": 200, "company": "public", "user": 11661}
+{"at": "2026-12-04T23:48:03", "method": "GET", "path": "/zeo-apps/api/setup-overview/", "seconds": 38.33, "status": 200, "company": "public", "user": 12282}
+{"at": "2026-12-04T23:48:45", "method": "POST", "path": "/zeo-property/api/r/lease/N/do/activate/", "seconds": 5.95, "status": 200, "company": "public", "user": 3785}
+{"at": "2026-12-04T23:48:50", "method": "POST", "path": "/zeo-property/api/r/lease/N/do/terminate/", "seconds": 5.27, "status": 200, "company": "public", "user": 3785}
+{"at": "2026-12-04T23:50:00", "method": "GET", "path": "/organisation/api/permissions/", "seconds": 15.74, "status": 200, "company": "public", "user": 3785}
+{"at": "2026-12-04T23:51:29", "method": "GET", "path": "/zeo-apps/api/setup-overview/", "seconds": 39.9, "status": 200, "company": "public", "user": 3785}

@@ -75,6 +75,12 @@ def _cashier(request, data=None):
     return c
 
 
+def _rm(x):   # v1.106.16 (QA 4/16) the receipt's VAT summary rounded like the documents: half up, in the currency's decimals
+    from decimal import Decimal
+    from zeo.money import rmoney
+    return rmoney(Decimal(str(x)))
+
+
 def receipt(sale, gift=False):
     """the receipt (and the tax invoice / credit note) as the till prints it, in English and Arabic"""
     st = S.settings()
@@ -102,7 +108,7 @@ def receipt(sale, gift=False):
            'phone': store.phone, 'trn': store.trn or co['trn'], 'register': str(sale.register.code), 'cashier': str(sale.cashier or ''),
            'lines': lines, 'subtotal': None if gift else _f(sale.subtotal), 'discount': None if gift else _f(sale.discount), 'vat': None if gift else _f(sale.vat),
            'total': None if gift else _f(sale.total), 'service_charge': None if gift else _f(sale.service_charge),
-           'vat_rates': [] if gift else [dict(v, net=round(v['net'], 2), vat=round(v['vat'], 2)) for v in vat_rates.values()],
+           'vat_rates': [] if gift else [dict(v, net=float(_rm(v['net'])), vat=float(_rm(v['vat']))) for v in vat_rates.values()],
            'payments': [] if gift else [{'method': p.method.name, 'method_ar': p.method.name_ar, 'amount': _f(p.amount), 'ref': p.reference,
                                          'fx': f'{p.foreign_amount} {p.currency}' if p.currency else '', 'tip': _f(p.tip)} for p in sale.payments.select_related('method')],
            'paid': None if gift else _f(sale.paid), 'change': None if gift else _f(sale.change), 'currency': st.currency,

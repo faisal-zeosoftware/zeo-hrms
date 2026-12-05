@@ -32,6 +32,14 @@ RECOVERY_METHODS = (('none', 'No recovery'), ('payroll', 'Payroll deduction'), (
 RESPONSIBILITY = (('company', 'Company'), ('employee', 'Employee'), ('shared', 'Shared (employee pays part)'), ('third_party', 'Third party / insurance'))
 
 
+
+def _co_currency():
+    try:   # v1.106.13 (QA 11) the company's currency, not AED in every country
+        from CountryPack.services import company_currency_code
+        return company_currency_code()
+    except Exception:   # noqa: BLE001
+        return ''
+
 class AssetPlusSettings(models.Model):
     currency = models.CharField(max_length=3, default='AED')
     code_padding = models.PositiveSmallIntegerField(default=4)
@@ -45,7 +53,8 @@ class AssetPlusSettings(models.Model):
     @classmethod
     def get(cls):
         obj = cls.objects.order_by('id').first()
-        return obj or cls.objects.create()
+        cur = '' if obj else _co_currency()
+        return obj or cls.objects.create(**({'currency': cur} if cur else {}))
 
 
 class AssetTypeConfig(models.Model):

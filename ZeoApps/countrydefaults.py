@@ -75,6 +75,16 @@ def apply(tenant, keys):
             out['property'] = {k: getattr(s, k) for k in upd}
         except Exception:   # noqa: BLE001
             log.exception('country defaults of Property')
+    try:   # v1.106.13 (QA 11) the apps' currency is the company's: a Saudi company's Accounting, Sales, Inventory … were in AED
+        from CountryPack.services import settings_in_aed
+        cur, rows = settings_in_aed()
+        for label, row in rows:
+            row.currency = cur
+            row.save(update_fields=['currency'])
+        if rows:
+            out['currency'] = {'code': cur, 'settings': sorted({l for l, _ in rows})}
+    except Exception:   # noqa: BLE001
+        log.exception('country defaults: currency')
     if 'jobcosting' in keys and rate is not None:
         try:
             s = kit('jobcosting').settings()

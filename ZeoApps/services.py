@@ -676,6 +676,17 @@ def activate(key, industry=None, user=None):
                 added = dict(added or {}, stock_items=n)
         except Exception:
             log.exception('stock items at the first Inventory activation')
+    try:   # v1.106.13 (QA 11) an app switched on later gets the company currency too (its settings were made with AED)
+        from CountryPack.services import APP_CURRENCY_SETTINGS, settings_in_aed
+        if first_time:   # only the apps set up now – an app in use keeps the currency it has
+            cur, rows = settings_in_aed(labels=[APP_CURRENCY_SETTINGS[k] for k in [key] + list(need) if k in APP_CURRENCY_SETTINGS])
+        else:
+            rows = []
+        for _label, row in rows:
+            row.currency = cur
+            row.save(update_fields=['currency'])
+    except Exception:
+        log.exception('currency of %s', key)
     if need:
         added = dict(added or {}, **{'with': [BY_KEY[d][2] for d in need]})
     return added

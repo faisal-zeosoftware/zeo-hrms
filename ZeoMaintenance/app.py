@@ -11,6 +11,7 @@ from .models import (ROLES, Asset, Category, Checklist, CostLine, Inspection, Lo
                      PreventivePlan, Quote, Vendor, WorkOrder)
 from .packs import PACKS
 from zeo.service_industries import FROM_COMPANY as SERVICE_FROM_COMPANY   # v1.67.14 (service release 2)
+from Translations.i18n import msg as _msg   # v1.106.16 (QA 11) e-mails in English and Arabic
 
 PAGE = '/main-sidebar/zeo-maintenance/'
 ZERO = Decimal('0')
@@ -132,13 +133,14 @@ def announce(o):
     app.tell(app.users_with_role('mnt_coordinator'), f'New work order {o.number} ({o.get_priority_display()})', f'{o.title}\n{place(o)}\n{o.description}',
              'work_order', o.pk, f'{o.number} {o.title}', PAGE + f'r/work_order/{o.pk}', summary=f'Assign {o.number}: {o.title}')
     if o.requester_email:
-        app.send_mail([o.requester_email], f'We received your request {o.number}',
-                      f'Dear {o.requester or "customer"},\n\nYour request "{o.title}" was registered as {o.number}. We will contact you to arrange the work.\n')
+        app.send_mail([o.requester_email], _msg('We received your request {0}', o.number),   # v1.106.16 (QA 11) in English and Arabic
+                      _msg('Dear {0},\n\nYour request "{1}" was registered as {2}. We will contact you to arrange the work.\n', o.requester or _msg('customer'), o.title, o.number))
 
 
 def tell_requester(o, text):
     if o.requester_email:
-        app.send_mail([o.requester_email], f'Your request {o.number}: {o.get_status_display()}', f'Dear {o.requester or "customer"},\n\n{text}\n')
+        app.send_mail([o.requester_email], _msg('Your request {0}: {1}', o.number, o.get_status_display()),   # v1.106.16 (QA 11)
+                      _msg('Dear {0},\n\n{1}\n', o.requester or _msg('customer'), _msg(text) if isinstance(text, str) else text))
 
 
 def total_cost(o):
@@ -166,9 +168,11 @@ def ask_approval(o, request):
     if who == 'owner':
         app.event('work_order', o.pk, f'Waiting for the owner ({info["name"]}) to approve {cur()} {o.estimate} (limit {info["limit"]:,.0f})', request.user if request else None)
         if info.get('email'):
-            app.send_mail([info['email']], f'Approval needed: {o.number}',
-                          f'Dear {info["name"]},\n\nWork "{o.title}" at {place(o)} is estimated at {cur()} {o.estimate}, above your approval limit. '
-                          + ('Please approve or decline it in the owner portal.\n' if info.get('portal') else 'Please reply to approve or decline.\n'))
+            app.send_mail([info['email']], _msg('Approval needed: {0}', o.number),   # v1.106.16 (QA 11) in English and Arabic
+                          _msg('Dear {0},\n\nWork "{1}" at {2} is estimated at {3} {4}, above your approval limit. Please approve or decline it in the owner portal.\n'
+                               if info.get('portal') else
+                               'Dear {0},\n\nWork "{1}" at {2} is estimated at {3} {4}, above your approval limit. Please reply to approve or decline.\n',
+                               info['name'], o.title, place(o), cur(), o.estimate))
     else:
         app.event('work_order', o.pk, f'Waiting for the maintenance manager to approve {cur()} {o.estimate}', request.user if request else None)
         app.tell(app.users_with_role('mnt_manager'), f'Approve {o.number}: {cur()} {o.estimate}', f'{o.title} – {place(o)}', 'work_order', o.pk,
@@ -194,7 +198,8 @@ def a_assign(o, request, f):
         app.tell([tech.users], f'Work order {o.number} for you', f'{o.title}\n{place(o)}\nAccess: {o.access or "-"}', 'work_order', o.pk,
                  f'{o.number} {o.title}', PAGE + f'r/work_order/{o.pk}', summary=f'Do {o.number}: {o.title}')
     if vendor and vendor.email:
-        app.send_mail([vendor.email], f'Work order {o.number}', f'Please attend: {o.title}\nWhere: {place(o)}\nAccess: {o.access or "-"}\n{o.description}')
+        app.send_mail([vendor.email], _msg('Work order {0}', o.number),   # v1.106.16 (QA 11) in English and Arabic
+                      _msg('Please attend: {0}\nWhere: {1}\nAccess: {2}\n{3}', o.title, place(o), o.access or '-', o.description))
     if o.estimate:
         ask_approval(o, request)
     tell_requester(o, 'Your request is assigned. We will contact you to arrange access.')
@@ -220,7 +225,8 @@ def a_select_quote(o, request, f):
     o.save()
     app.event('work_order', o.pk, f'Quote {q.number} selected: {q.vendor.name} {cur()} {q.amount}', request.user)
     if not ask_approval(o, request) and q.vendor.email:
-        app.send_mail([q.vendor.email], f'Quote accepted – {o.number}', f'Your quote {cur()} {q.amount} for "{o.title}" is accepted. Please schedule the work.')
+        app.send_mail([q.vendor.email], _msg('Quote accepted – {0}', o.number),   # v1.106.16 (QA 11) in English and Arabic
+                      _msg('Your quote {0} {1} for "{2}" is accepted. Please schedule the work.', cur(), q.amount, o.title))
     return o
 
 

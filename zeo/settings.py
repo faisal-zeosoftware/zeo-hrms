@@ -176,6 +176,10 @@ DATABASE_ROUTERS = (
     'ZeoCloud.dbrouting.ControlRouter',            # v1.24.0 shared tables stay in the main database
     'django_tenants.routers.TenantSyncRouter',
 )
+# v1.106.16 (QA 10/16): the company's search_path is set once per database connection instead of before every query (half of all
+# statements were `SET search_path`; a quarter of a payroll run's time). Safe with CONN_MAX_AGE 0 and PgBouncer in session mode (the
+# shipped deploy/pgbouncer.ini); ZeoCloud/dbbackend forgets it on every rollback. ZEO_LIMIT_SET_CALLS=0 goes back to the old way.
+TENANT_LIMIT_SET_CALLS = env('ZEO_LIMIT_SET_CALLS', '1') not in ('0', 'false', 'False', 'off')
 PG_EXTRA_SEARCH_PATHS = ['extensions']
 SESSION_COOKIE_DOMAIN = '.zeo.com'
 SESSION_COOKIE_SECURE = True
@@ -212,6 +216,12 @@ LOGGING = {
 # otherwise (DEBUG with ZEO_DEBUG), the noisiest libraries at WARNING, an optional rotating file (ZEO_LOG_FILE) and errors
 # e-mailed to ZEO_ALERT_EMAILS (each error at most once in 30 minutes – zeo/alerts.py).
 ZEO_ALERT_EMAILS = env('ZEO_ALERT_EMAILS', '')
+# v1.106.16 (QA 16/16 item 12) live monitoring (zeo/monitor.py): the error register and slow requests (one file a day), the daily error
+# report to ZEO_ALERT_EMAILS; a request over ZEO_SLOW_REQUEST_SECONDS is slow, ZEO_SLOW_ALERT_COUNT slow ones of an address in an hour alert
+ZEO_MONITOR_DIR = env('ZEO_MONITOR_DIR', '')   # empty: <zeo-hrms>/logs/monitor
+ZEO_MONITOR_KEEP_DAYS = int(env('ZEO_MONITOR_KEEP_DAYS', '90') or 90)
+ZEO_SLOW_REQUEST_SECONDS = float(env('ZEO_SLOW_REQUEST_SECONDS', '5') or 5)
+ZEO_SLOW_ALERT_COUNT = int(env('ZEO_SLOW_ALERT_COUNT', '5') or 5)
 LOGGING['loggers']['']['level'] = env('ZEO_LOG_LEVEL', 'DEBUG' if DEBUG else 'INFO').upper()
 for _quiet in ('fontTools', 'weasyprint', 'urllib3', 'PIL', 'asyncio', 'kombu', 'amqp', 'botocore', 'boto3', 'paramiko', 'pdfminer', 'openpyxl'):
     LOGGING['loggers'][_quiet] = {'level': 'WARNING'}
@@ -227,6 +237,8 @@ CORS_ALLOWED_ORIGINS = env_list('ZEO_CORS_ORIGINS', ['http://localhost:4200'])  
 CORS_ALLOWED_ORIGINS = list(CORS_ALLOWED_ORIGINS) + [o for o in ('https://localhost', 'capacitor://localhost', 'http://localhost') if o not in CORS_ALLOWED_ORIGINS]
 
 FORMAT_MODULE_PATH = ['LanguagePack.formats']   # v1.15.0
+# v1.106.18 (QA 7/16) a browser app may read the paging headers of the paged lists and Retry-After of 429 / 503 answers
+CORS_EXPOSE_HEADERS = ['X-Total-Count', 'X-Page', 'X-Page-Size', 'X-Next-Page', 'Retry-After', 'Content-Disposition']
 CORS_ALLOW_HEADERS = [
     'x-language',        # v1.15.0
     'x-include-inactive',   # v1.62.1 a master's own register lists inactive records too
@@ -254,6 +266,7 @@ CORS_ALLOW_METHODS = [
     'PUT',
 ]
 MIDDLEWARE = [
+    'zeo.monitor.MonitorMiddleware',   # v1.106.16 (QA 16/16 item 12) slow requests logged and alerted; an error answer carries its bug reference
     'zeo.dbguard.DatabaseDownMiddleware',   # v1.106.13 (QA 7/16) the database cannot be reached: 503 "try again", not 400 / 500
     'corsheaders.middleware.CorsMiddleware',
     'django.middleware.common.CommonMiddleware',  # Optional for trailing slash handling
@@ -288,6 +301,8 @@ ZEO_LICENCE_PRIVATE_KEY = env('ZEO_LICENCE_PRIVATE_KEY', '')           # Adept's
 ZEO_LICENCE_PUBLIC_KEYS = env('ZEO_LICENCE_PUBLIC_KEYS', '')           # optional extra public keys id:key,id:key
 ZEO_LICENCE_ACCEPT_TEST = env_bool('ZEO_LICENCE_ACCEPT_TEST', False)   # Adept's test servers only
 ZEO_LICENCE_GRACE_DAYS = int(env('ZEO_LICENCE_GRACE_DAYS', '15'))
+# v1.106.17 ZEO Books support tickets from an Enterprise server: Adept's server that receives them (empty = cloud, same server)
+ZEO_SUPPORT_URL = env('ZEO_SUPPORT_URL', '') or ''
 ZEO_LICENCE_EVALUATION_DAYS = int(env('ZEO_LICENCE_EVALUATION_DAYS', '30'))
 ZEO_LICENCE_CONTACT = env('ZEO_LICENCE_CONTACT', '')                   # e-mail shown on the licence screen for renewals
 # v1.28.0 Odoo link for ZEO Cloud invoices and online payment (Adept's cloud server; the API key only in .env)
@@ -448,8 +463,8 @@ REST_FRAMEWORK = {
     'DEFAULT_THROTTLE_RATES': {
         'user': env('ZEO_RATE_USER', '600/min'),
         'anon': env('ZEO_RATE_ANON', '120/min'),
-        'signin': env('ZEO_RATE_SIGNIN', '20/min'),
-        'code': env('ZEO_RATE_CODE', '20/min'),
+        'signin': env('ZEO_RATE_SIGNIN', '120/min'),   # v1.106.16 (QA 10/16) per address: an office signs in from one (was 20/min – about 10 people)
+        'code': env('ZEO_RATE_CODE', '60/min'),        # v1.106.16 e-mail codes of an office on new devices (was 20/min)
         'reset': env('ZEO_RATE_RESET', '10/hour'),
         'export': env('ZEO_RATE_EXPORT', '60/hour'),
         'search': env('ZEO_RATE_SEARCH', '120/min'),
@@ -571,6 +586,11 @@ DEFAULT_FROM_EMAIL = env('ZEO_DEFAULT_FROM_EMAIL', EMAIL_HOST_USER or 'ZEO Books
 ZEO_REAL_EMAIL_BACKEND = env('ZEO_EMAIL_BACKEND', 'django.core.mail.backends.smtp.EmailBackend' if EMAIL_HOST_USER else 'django.core.mail.backends.console.EmailBackend')
 # v1.22.3: every e-mail goes through the guard – a neutralized company (test copy) sends none
 EMAIL_BACKEND = 'zeo.mailguard.GuardedBackend'
+# v1.106.17: larger uploads of a kind (MB, at most 300), e.g. pdf=100,tiff=100 – zeo/uploadguard.py LIMIT has the defaults
+ZEO_UPLOAD_LIMITS = env('ZEO_UPLOAD_LIMITS', '')
+ZEO_AI_TIMEOUT = env('ZEO_AI_TIMEOUT', '')   # v1.106.17 seconds to wait for the AI provider (default 90)
+# v1.106.17 (QA 7/16) a mail server that does not answer held the screen (and a server worker) without a limit
+EMAIL_TIMEOUT = int(env('ZEO_EMAIL_TIMEOUT', '20'))
 
 
 
@@ -614,9 +634,25 @@ STORAGES = {
     'staticfiles': {'BACKEND': 'django.contrib.staticfiles.storage.StaticFilesStorage'},
 }
 CELERY_BEAT_SCHEDULE['zeoadmin-history-nightly'] = {'task': 'ZeoAdmin.tasks.history_nightly', 'schedule': crontab(hour=3, minute=35)}   # v1.62.0 02:05 Gulf time
+CELERY_BEAT_SCHEDULE['zeoadmin-error-report'] = {'task': 'ZeoAdmin.tasks.error_report', 'schedule': crontab(hour=2, minute=10)}   # v1.106.16 (QA 16/16) yesterday's errors and slow requests – 06:10 Gulf time
 CELERY_BEAT_SCHEDULE['zeoadmin-health-alert'] = {'task': 'ZeoAdmin.tasks.health_alert', 'schedule': crontab(minute='3,33')}   # v1.106.12 fix (QA 15): red health checks e-mailed (ZEO_ALERT_EMAILS)
 CELERY_BEAT_SCHEDULE['askzeo-monthly-summary'] = {'task': 'AskZeo.tasks.monthly_summary', 'schedule': crontab(day_of_month=1, hour=7, minute=10)}   # v1.72.0 Ask ZEO monthly summary e-mail
 
 # v1.106.12 fix (QA 15): every run sent by beat carries its entry name – zeo.jobwatch.SlotTask then runs it once in its slot
 for _n, _e in CELERY_BEAT_SCHEDULE.items():
     _e.setdefault('options', {}).setdefault('headers', {})['zeo_beat'] = _n
+
+# v1.106.15 fix (QA 15 retest – queue under load): long batch work (payslip e-mails, payroll runs, imports, exports, workbooks) has its
+# own queue "bulk". The worker reads both queues in turn (it reads every queue of CELERY_TASK_QUEUES when started without -Q, as the
+# deploy/zeo-celery.service does), so scheduled jobs no longer wait behind thousands of payslip e-mails. One task at a time per
+# worker process (prefetch 1): a process busy with a long task does not hold back queued jobs.
+from kombu import Queue  # noqa: E402
+CELERY_TASK_DEFAULT_QUEUE = 'celery'
+CELERY_TASK_QUEUES = (Queue('celery', routing_key='celery'), Queue('bulk', routing_key='bulk'))
+ZEO_BULK_TASKS = ('PayrollManagement.tasks.send_payslip_email_task', 'PayrollPlus.tasks.calculate_run_task',
+                  'DataTools.tasks.run_import', 'DataTools.tasks.run_data_export', 'DataTools.tasks.run_workbook')
+CELERY_TASK_ROUTES = {_t: {'queue': 'bulk', 'routing_key': 'bulk'} for _t in ZEO_BULK_TASKS}
+CELERY_WORKER_PREFETCH_MULTIPLIER = int(env('ZEO_CELERY_PREFETCH', '1'))
+# System health › Background jobs: scheduled and short jobs waiting in the queue "celery" (warn / red above these numbers)
+ZEO_QUEUE_WARN = int(env('ZEO_QUEUE_WARN', '100'))
+ZEO_QUEUE_BAD = int(env('ZEO_QUEUE_BAD', '500'))

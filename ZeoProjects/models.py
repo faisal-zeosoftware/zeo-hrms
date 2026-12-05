@@ -129,6 +129,14 @@ LEVEL = (('low', 'Low'), ('medium', 'Medium'), ('high', 'High'))
 RISK_STATUS = (('open', 'Open'), ('mitigating', 'Being handled'), ('closed', 'Closed'))
 
 
+
+def _co_currency():
+    try:   # v1.106.13 (QA 11) the company's currency, not AED in every country
+        from CountryPack.services import company_currency_code
+        return company_currency_code()
+    except Exception:   # noqa: BLE001
+        return ''
+
 class ProjectsSettings(models.Model):
     ticket_prefix = models.CharField(max_length=10, default='TKT')
     amc_prefix = models.CharField(max_length=10, default='AMC')
@@ -198,7 +206,8 @@ class ProjectsSettings(models.Model):
             return obj
         try:   # v1.67.23 (GCC invoices): a new company's VAT rate is its country's (SA 15 %, BH 10 %, QA / KW none)
             from .gcc_invoice import default_vat_rate
-            return cls.objects.create(default_vat_rate=default_vat_rate())
+            cur = _co_currency()
+            return cls.objects.create(default_vat_rate=default_vat_rate(), **({'currency': cur} if cur else {}))
         except Exception:   # noqa: BLE001
             return cls.objects.create()
 

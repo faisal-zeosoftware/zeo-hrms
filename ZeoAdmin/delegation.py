@@ -515,6 +515,30 @@ def on_new_approval(instance):
     to = pick(o, kind, instance)
     if to and _move(kind, type(instance), instance, to, o):
         _record(o, kind, [(instance.pk, to)])
+        _tell(o, kind, instance, to)
+
+
+def _tell(o, kind, a, to):
+    """v1.106.16 (QA 8/16): a request made while the approver is away went to the colleague without a word – only the absent
+    approver was told. The colleague now gets a notice naming the request, the employee and for whom he decides."""
+    try:
+        from zeo.module_helpers import notify
+        from Translations.i18n import msg
+        who = o.user.get_full_name() or o.user.username
+        if kind == FLOW:
+            r = getattr(a, 'request', None)
+            what = (getattr(r, 'record_label', '') or getattr(getattr(r, 'flow', None), 'name', '') or '').strip()
+        else:
+            r = _request(kind, a)
+            label = next((l for k, l, *_ in kinds() if k == kind), kind)
+            emp = getattr(r, 'employee', None)
+            name = f"{getattr(emp, 'emp_first_name', '') or ''} {getattr(emp, 'emp_last_name', '') or ''}".strip()
+            num = getattr(r, 'document_number', '') or ''
+            what = ' '.join(x for x in (str(label).lower(), num, f'of {name}' if name else '') if x)
+        notify(user=_U().objects.filter(pk=to).first(), title=msg('You approve for {0}', who),
+               message=msg('{0} is out of office: {1} is waiting for your approval.', who, what or msg('an approval')))
+    except Exception:   # noqa: BLE001
+        log.debug('out of office notice', exc_info=True)
 
 
 def on_new_step(instance):
@@ -527,6 +551,7 @@ def on_new_step(instance):
     to = pick(o, FLOW, instance)
     if to and type(instance).objects.filter(pk=instance.pk, delegate__isnull=True).update(delegate_id=to):
         _record(o, FLOW, [(instance.pk, to)])
+        _tell(o, FLOW, instance, to)
 
 
 def end(o, day=None):

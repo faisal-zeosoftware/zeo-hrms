@@ -3,6 +3,7 @@ current law before relying on them for payroll – every rule set can be edited 
 from decimal import Decimal
 
 MON, TUE, WED, THU, FRI, SAT, SUN = range(7)
+KW_RESIGNATION_SHARE = [{'from_year': 3, 'to_year': 5, 'share': 0.5}, {'from_year': 5, 'to_year': 10, 'share': 0.6667}, {'from_year': 10, 'to_year': None, 'share': 1}]
 
 STANDARD = [
     {
@@ -95,7 +96,12 @@ STANDARD = [
         'sick_leave': [[15, 100], [10, 75], [10, 50], [10, 25], [30, 0]],
         'maternity': {'days': 70, 'full_pay_days': 70, 'half_pay_days': 0}, 'paternity_days': 0,
         'gratuity': {'basis': 'last_wage', 'min_service_years': 1, 'slabs': [{'from_year': 1, 'to_year': 5, 'days': 15}, {'from_year': 6, 'to_year': None, 'days': 30}],
-                     'cap_years_of_pay': 1.5},
+                     'cap_years_of_pay': 1.5,
+                     # v1.106.13 (QA 11) art. 53: a resignation (indefinite contract) pays nothing under 3 years, half for 3 – 5, two thirds for 5 – 10, all after;
+                     # art. 51: an end by the employer pays for any service, pro rata – before, a resignation was paid in full
+                     'resignation_share': KW_RESIGNATION_SHARE,
+                     'note': 'Art. 51: 15 days’ wage a year for the first 5 years, a month after; capped at 18 months’ wage. Art. 53: on resignation '
+                             'nothing under 3 years, 1/2 (3–5 years), 2/3 (5–10 years), full after 10.'},
         'overtime': {'normal': 125, 'night': 125, 'rest_day': 150, 'holiday': 200, 'max_hours_per_day': 2},
         'notice_period': {'min_days': 90, 'max_days': 90}, 'probation_max_months': 3,
         'public_holiday_source': 'Civil Service Commission / Council of Ministers announcements', 'wps_notes': 'PAM salary transfer through the bank.',

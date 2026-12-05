@@ -125448,5 +125448,119 @@
   "where": [
    "1.106.13 What's new"
   ]
+ },
+ {
+  "text": "Calculations checked again on 1.106.15: numbering by the date of the document, every report column printed, prints in the currency decimals",
+  "where": [
+   "1.106.16 QA 4/16"
+  ]
+ },
+ {
+  "text": "Yearly numbers follow the date of the document",
+  "where": [
+   "1.106.16 QA 4/16"
+  ]
+ },
+ {
+  "text": "With \"Restart numbering every financial year\", sales and purchase orders, stock documents, manufacturing, POS and garage documents take the financial year of their own date, as invoices and journals already did (an order dated in March of the year before is numbered in that year).",
+  "where": [
+   "1.106.16 QA 4/16"
+  ]
+ },
+ {
+  "text": "Wide reports print every column",
+  "where": [
+   "1.106.16 QA 4/16"
+  ]
+ },
+ {
+  "text": "A report too wide for the page (the payroll register has 26 columns) is printed in column groups that each fit the page, with the employee or item repeated – before, Gross, Deductions and Net pay ran off the page and were not printed.",
+  "where": [
+   "1.106.16 QA 4/16"
+  ]
+ },
+ {
+  "text": "Prints in the currency decimals",
+  "where": [
+   "1.106.16 QA 4/16"
+  ]
+ },
+ {
+  "text": "Printed documents and reports show amounts in the company currency decimals (3 for KWD, OMR and BHD), the same as the screen, the database and the Excel export; the POS receipt VAT summary rounds half up.",
+  "where": [
+   "1.106.16 QA 4/16"
+  ]
+ },
+ {
+  "text": "Sample data without refused rows",
+  "where": [
+   "1.106.16 QA 4/16"
+  ]
+ },
+ {
+  "text": "Sample data no longer posts asset costs to the books when Accounting › Fixed assets in the books is off (6 rows were refused in every new company).",
+  "where": [
+   "1.106.16 QA 4/16"
+  ]
+ },
+ {
+  "text": "Columns {0} of {1}",
+  "where": [
+   "1.106.16 QA 4/16"
+  ]
+ },
+ {
+  "text": "Scrap %: 0 to 99.99.",
+  "where": [
+   "1.106.17 QA 4/16"
+  ]
+ },
+ {
+  "text": "Calculation rules decided after QA 4/16: quantity 0 in Sales, scrap limit, depreciation by exact days",
+  "where": [
+   "1.106.17 QA 4/16"
+  ]
+ },
+ {
+  "text": "Sales lines need a quantity",
+  "where": [
+   "1.106.17 QA 4/16"
+  ]
+ },
+ {
+  "text": "A sales item line with quantity 0 is refused, as in Purchase. For a free item, use quantity 1 at price 0 or a 100 % discount. Section, note and text rows are not affected.",
+  "where": [
+   "1.106.17 QA 4/16"
+  ]
+ },
+ {
+  "text": "Scrap below 100 %",
+  "where": [
+   "1.106.17 QA 4/16"
+  ]
+ },
+ {
+  "text": "A component's scrap % is 0 to 99.99 – 100 % or more would mean more waste than the quantity used.",
+  "where": [
+   "1.106.17 QA 4/16"
+  ]
+ },
+ {
+  "text": "Depreciation by exact days",
+  "where": [
+   "1.106.17 QA 4/16"
+  ]
+ },
+ {
+  "text": "With the \"by days\" convention the amount is worked out on the exact days (10 days of a 36-month life on 12,000 is 109.51, not 110.00 from 0.33 months); the months shown on the run stay at 2 decimals.",
+  "where": [
+   "1.106.17 QA 4/16"
+  ]
+ },
+ {
+  "text": "Enter the quantity.",
+  "where": [
+   "1.106.17 QA 4/16"
+  ]
  }
 ]

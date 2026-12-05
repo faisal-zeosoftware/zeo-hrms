@@ -16,6 +16,7 @@ from django.utils import timezone
 from .models import (DisplaySlide, GoBasket, PosAlert, Promotion, Register, RepairOrder, Sale, SaleLine, Shift, ShelfPrice, Store, Ticket, TicketEvent,
                      Voucher, WarrantyPlan)
 from .services import D0, POSError, app, audit, dec, linked, must, r2, settings, store_price
+from Translations.i18n import msg as _msg   # v1.106.16 (QA 11) e-mails in English and Arabic
 
 log = logging.getLogger(__name__)
 
@@ -530,7 +531,7 @@ def repair_save(data, store, user=None):
     if new:
         st = settings()
         r = RepairOrder(store=store, promised_on=timezone.localdate() + timedelta(days=st.repair_days))
-        r.number = app().next_number('repair', 'REP')
+        r.number = app().next_number('repair', 'REP', on=getattr(r, 'date', None))
     for k in ('name', 'phone', 'item', 'serial', 'fault', 'accessories', 'technician', 'note'):
         if k in data:
             setattr(r, k, str(data.get(k) or '')[:RepairOrder._meta.get_field(k).max_length])
@@ -736,7 +737,7 @@ def raise_alert(kind, text, shift=None):
     to = [x.strip() for x in (st.alert_emails or '').replace(';', ',').split(',') if '@' in x]
     if to:
         try:
-            if app().send_mail(to, f'POS alert – {shift.store if shift else "ZEO POS"}', text + '\n\nZEO POS'):
+            if app().send_mail(to, _msg('POS alert – {0}', shift.store if shift else 'ZEO POS'), (_msg(text) if isinstance(text, str) and '{' not in text else text) + '\n\nZEO POS'):   # v1.106.16 (QA 11)
                 a.emailed = ', '.join(to)[:250]
                 a.save(update_fields=['emailed'])
         except Exception:   # noqa: BLE001
@@ -804,7 +805,7 @@ def send_reports(on=None):
     to = [x.strip() for x in st.report_emails.replace(';', ',').split(',') if '@' in x]
     if not to:
         return 0
-    ok = app().send_mail(to, f'ZEO POS sales {p[0]:%d/%m/%Y}' + (f' – {p[1]:%d/%m/%Y}' if p[1] != p[0] else ''), report_text(*p))
+    ok = app().send_mail(to, _msg('ZEO POS sales {0}', f'{p[0]:%d/%m/%Y}' + (f' – {p[1]:%d/%m/%Y}' if p[1] != p[0] else '')), report_text(*p))   # v1.106.16 (QA 11)
     audit('report', f'Sales report {p[0]} – {p[1]} emailed to {", ".join(to)}.' if ok else 'Sales report email failed.', None, 0)
     return len(to) if ok else 0
 

@@ -85,6 +85,23 @@ AR = {
 }
 
 _FONTS = {}
+import contextvars as _cv   # noqa: E402
+PRINT_LANG = _cv.ContextVar('zeo_print_lang', default='')   # v1.106.16 (QA 11) the language of the document being printed
+
+
+def ar_of(text):
+    """v1.106.16 (QA 11) the Arabic of a printed label: the document list above, else the company's Arabic language pack ('' when none) –
+    before only the ~120 words above had Arabic, so most labels printed in English even in an Arabic or bilingual print"""
+    if not text:
+        return ''
+    if AR.get(text):
+        return AR[text]
+    try:
+        from Translations.i18n import tr
+        x = tr(text, lang='ar')
+        return x if x and x != text and _arabic(x) else ''
+    except Exception:   # noqa: BLE001
+        return ''
 
 
 def fonts(family='sans'):
@@ -155,11 +172,11 @@ class Ctx:
     def L(self, text, size=7, bold=True, color=None, align=0, upper=True):
         """a label: in capitals for most designs; with the Arabic under it in the bilingual design"""
         en = text.upper() if upper and self.t['key'] not in ('classic', 'minimal', 'elegant') else text
-        if self.t['bilingual'] and AR.get(text):   # one paragraph: the English, the Arabic under it in the Arabic font
+        if self.t['bilingual'] and ar_of(text):   # one paragraph: the English, the Arabic under it in the Arabic font
             sz = size * self.t['size']
             lat = self.f[1] if bold else self.f[0]
             arf = self.f[3] if bold else self.f[2]
-            markup = f'<font name="{lat}">{_esc(en)}</font><br/><font name="{arf}" size="{sz * 1.05:.2f}">{_esc(_shape(AR[text]))}</font>'
+            markup = f'<font name="{lat}">{_esc(en)}</font><br/><font name="{arf}" size="{sz * 1.05:.2f}">{_esc(_shape(ar_of(text)))}</font>'
             return Paragraph(markup, ParagraphStyle('pl', fontName=lat, fontSize=sz, leading=sz * 1.45, textColor=C(color or self.t['muted']), alignment=align))
         return self.P(en, size, bold, color or self.t['muted'], align)
 
@@ -235,6 +252,13 @@ def _numbered(footer_left, th, closing=''):
             else:
                 self.drawString(left, y - 4 * mm, footer_left[:150])
                 self.drawRightString(PAGE_W - MARGIN, y - 4 * mm, f'Page {self._pageNumber} of {total}')
+                if th.get('bilingual'):   # v1.106.16 (QA 11) the page number in Arabic too
+                    try:
+                        f_ar = fonts(th['font'])[2]
+                        self.setFont(f_ar, 7)
+                        self.drawRightString(PAGE_W - MARGIN, y - 7.5 * mm, _shape(f'صفحة {self._pageNumber} من {total}'))
+                    except Exception:   # noqa: BLE001
+                        pass
             self.restoreState()
     return NumberedCanvas
 
@@ -267,7 +291,7 @@ def _plain(st):
 def _header(x, d, name, prof, logo):
     t = x.t
     title, number = x.title(d.get('title') or ''), f"# {d.get('number') or 'Draft'}"
-    title_ar = d.get('title_ar') or AR.get(d.get('title', ''), '')
+    title_ar = d.get('title_ar') or ar_of(d.get('title', ''))
 
     def lg(w=44, h=15, al='LEFT'):
         return Image(logo, width=w * mm, height=h * mm, kind='proportional', hAlign=al)
@@ -572,7 +596,9 @@ def _signatures(x, labels, comp_name, prof, sign_imgs):
             cell.append(Spacer(1, 9 * mm))
         sub = ', '.join(v for v in (getattr(prof, 'signatory_name', ''), getattr(prof, 'signatory_designation', '')) if v) if i == 0 and lab in SIGNATORY else ''
         lab_t = Table([[x.L(lab, 7.6, color=x.t['ink'], upper=False)],
-                       [x.P(sub or (f'For {comp_name}' if i == 0 and lab in SIGNATORY else 'Name, signature and date'), 7.2, color=x.t['muted'])]], colWidths=[w * mm])
+                       [x.P(sub or (f'For {comp_name}' if i == 0 and lab in SIGNATORY else 'Name, signature and date'), 7.2, color=x.t['muted'])]]
+                      + ([[x.P(f'عن {comp_name}' if i == 0 and lab in SIGNATORY else 'الاسم والتوقيع والتاريخ', 7.2, color=x.t['muted'])]]
+                         if x.t['bilingual'] and not sub else []), colWidths=[w * mm])   # v1.106.16 (QA 11) the Arabic on its own line
         lab_t.setStyle(TableStyle([('LINEABOVE', (0, 0), (-1, 0), 0.6, C(x.t['accent'] if x.t['key'] == 'elegant' else '#9aa5b1')),
                                    ('LEFTPADDING', (0, 0), (-1, -1), 0), ('TOPPADDING', (0, 0), (-1, -1), 1.5), ('BOTTOMPADDING', (0, 0), (-1, -1), 0.5)]))
         cell.append(lab_t)
@@ -593,14 +619,14 @@ def _company():
 
 
 # ------------------------------------------------------------------ the document
-def render(d, theme='professional', accent=None):
+def render(d, theme='professional', accent=None, lang=''):
     """v1.106.11 a text too long for its place (a line description or a note of thousands of characters, a word of hundreds) stopped the
     PDF with "too large on page" – a server error on Print, Print as and E-mail. Then the document is made again with such texts shortened."""
     from reportlab.platypus.doctemplate import LayoutError
     try:
-        return _render(d, theme, accent)
+        return _render(d, theme, accent, lang)
     except LayoutError:
-        return _render(_shorten(d), theme, accent)
+        return _render(_shorten(d), theme, accent, lang)
 
 
 def _shorten(v, limit=1200):
@@ -616,8 +642,10 @@ def _shorten(v, limit=1200):
     return v
 
 
-def _render(d, theme='professional', accent=None):
+def _render(d, theme='professional', accent=None, lang=''):
     th = dict(THEMES.get(theme) or THEMES['professional'])
+    if lang in ('ar', 'both'):   # v1.106.16 (QA 11) "Print in Arabic" (or the customer's / supplier's print language) – every label in English and Arabic
+        th['bilingual'] = True
     if accent:   # the company's colour (Masters settings › Print colour)
         th['accent'] = accent
     side_bar = 3 * mm if th['frame'] == 'sidebar' else 0
@@ -661,7 +689,8 @@ def _render(d, theme='professional', accent=None):
 # ------------------------------------------------------------------ helpers for the documents
 def money(v, cur=''):
     try:
-        s = f'{float(v or 0):,.2f}'
+        from zeo.money import fmt   # v1.106.16 the company's decimals
+        s = fmt(float(v or 0))
     except (TypeError, ValueError):
         s = str(v or '')
     return f'{cur} {s}'.strip() if cur else s

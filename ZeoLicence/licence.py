@@ -20,7 +20,12 @@ from django.utils import timezone
 
 from .signing import LicenceError, verify
 
-APPS_ALWAYS = ('settings', 'hrms')       # Settings and HR come with every licence
+APPS_ALWAYS = ('settings', 'hrms', 'documents')       # Settings and HR come with every licence
+# v1.106.15 fix (QA 16 retest): Documents comes with every licence, as on ZEO Cloud (ZeoCloud.models.FREE_APPS) – it was never in
+# the issuer's app list. POS, Garage and Job Costing could not be put in a licence before 1.106.15 (ZeoLicence.views.APPS had 13 apps)
+# and were not checked: a licence issued before then ("apps_known" missing) keeps them open; a newer licence names them or closes them.
+APPS_BEFORE_10615 = ('hrms', 'payroll', 'projects', 'crm', 'property', 'maintenance', 'assets', 'hse', 'inventory', 'accounting',
+                     'sales', 'purchase', 'manufacturing')
 _cache = {'until': 0, 'value': None}
 TTL = 30
 
@@ -145,8 +150,11 @@ def app_allowed(app):
     st = current()
     if st['status'] == 'evaluation':
         return True
-    apps = _lic().get('apps')
-    return apps is None or app in apps
+    lic = _lic()
+    apps = lic.get('apps')
+    if apps is None or app in apps:
+        return True
+    return 'apps_known' not in lic and app not in APPS_BEFORE_10615   # issued before the app could be licensed
 
 
 def limit(name):

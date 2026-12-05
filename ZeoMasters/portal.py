@@ -21,6 +21,7 @@ from zeo.appkit.views import Base
 
 from .app import app
 from .models import Partner, PortalUpload
+from Translations.i18n import msg as _msg   # v1.106.16 (QA 11) e-mails in English and Arabic
 
 
 
@@ -104,9 +105,9 @@ def invite(partner, schema, reset=False):
     roles = role_names(partner)
     what = ' and '.join(x for x in (('your orders, invoices, statement and prices' if 'customer' in roles else ''),
                                     ('our purchase orders, your shipping notices and invoices' if 'supplier' in roles else '')) if x) or 'your documents with us'
-    app.send_mail([email], 'Your portal login', f'Dear {partner.name},\n\nYou can now see {what} in our portal.\n\n'
-                  f'Address: {_portal_url()}\nCompany code: {schema}\nUser name: {user.username}\n'
-                  + (f'Password: {password}\n' if password else 'Password: the one you already use for our portal\n') + '\nPlease keep it safe.\n')
+    app.send_mail([email], _msg('Your portal login'),   # v1.106.16 (QA 11) in English and Arabic
+                  _msg('Dear {0},\n\nYou can now see your documents with us in our portal.\n\nAddress: {1}\nCompany code: {2}\nUser name: {3}\n'
+                       'Password: {4}\n\nPlease keep it safe.\n', partner.name, _portal_url(), schema, user.username, password or '-'))
     return user.username, password
 
 

@@ -1,3 +1,4 @@
+import os
 import json
 import logging
 import mimetypes
@@ -146,6 +147,42 @@ class RematchView(APIView):
         return Response({'lines': prop.get('lines') or []})
 
 
+def attach_scan(user, j, res):
+    """v1.106.17 (K4): the scanned document goes with the record it made – a file on that record in its app, so it is in the
+    record's folder of the Document Center (and the partner's), can be copied there as a managed document and approved.
+    Before, the scan stayed in Document Capture only and the bill had no source invoice."""
+    if not j.file:
+        return False
+    import re as _re
+    from django.urls import get_resolver
+    from zeo.appkit.engine import REGISTRY
+    m = _re.match(r'^/main-sidebar/([\w-]+)/r/(\w+)/(\d+)', res.get('link') or '')
+    if not m:
+        return False
+    slug, kind, pk = m.group(1), m.group(2), int(m.group(3))
+    if res.get('bill_id'):   # a supplier bill: its own record (Purchase › Supplier bills › BILL-…), not the order
+        kind, pk = 'bill', int(res['bill_id'])
+    get_resolver().url_patterns
+    app = next((a for a in REGISTRY.values() if a.slug == slug), None)
+    if app is None or app.file_model is None:
+        return False
+    try:
+        name = (j.source_name or os.path.basename(j.file.name))[:255]
+        j.file.open('rb')
+        data = j.file.read()
+        j.file.close()
+        note = f'Scanned document (Document Capture job {j.pk})'[:255]
+        if app.file_model.objects.filter(model=kind, object_id=pk, note=note).exists():
+            return True   # attached already (zeo_fix_1_107_1_scans run again)
+        app.file_model.objects.create(model=kind, object_id=pk, file=ContentFile(data, name=name), name=name, size=len(data),
+                                      note=note, uploaded_by=user)
+        app.event(kind, pk, f'Scanned document {name} attached (Document Capture)', user)
+        return True
+    except Exception:   # noqa: BLE001 – the record is made; a file that could not be kept is logged, not an error
+        log.exception('doc capture: attach the scan')
+        return False
+
+
 class CreateView(APIView):
     permission_classes = [IsAuthenticated]
     parser_classes = [JSONParser]
@@ -169,6 +206,7 @@ class CreateView(APIView):
         if not pid and res.get('target', '').startswith(('sales', 'purchase')):
             pid = None
         learnt = M.learn(request.user, j.kind, (j.proposal or {}).get('partner_text'), int(pid) if pid else None, payload.get('lines') or [])
+        res['attached'] = attach_scan(request.user, j, res)   # v1.106.17 (K4)
         j.status, j.target, j.target_id, j.target_number, j.target_link = 'created', res['target'], res['id'], res['number'] or '', res['link']
         j.save(update_fields=['status', 'target', 'target_id', 'target_number', 'target_link'])
         res['learnt'] = learnt

@@ -61,7 +61,7 @@ urlpatterns = [
     path('fiscal_periods/<int:fiscal_year_id>/<int:period_number>/dates/', FiscalPeriodDatesView.as_view(), name='fiscal-period-dates'),
     path('fiscal_years/<int:fiscal_year_id>/dates/', FiscalYearDatesView.as_view(), name='fiscal-year-dates'),
     path('save-notification-settings/', save_notification_settings, name='save-notification-settings'),
-    path('policies/<int:policy_id>/download/', CompanyPolicyViewSet.as_view({'get': 'download_policy'}), name='download_policies'),
+    path('policies/<int:pk>/download/', CompanyPolicyViewSet.as_view({'get': 'download_policy'}), name='download_policies'),   # v1.106.16 pk (policy_id: 500 on every call)
     path('api/schema-data/', list_data_in_schema, name='list_data_in_schema'),
     path('api/user-accessible-branches/',UserAccessibleBranchListAPIView.as_view(),name='user-accessible-branches'),
 

@@ -14,6 +14,7 @@ from .models import (KeyResult, KRCheckIn, Objective,  # v1.67.26 OKR
                      PeopleEvent, PeopleFile, PeopleSequence, PeopleSettings, ROLES, Recognition, Review360, Reviewer, Reward, SignRequest, Survey,
                      SurveyResponse)
 from .packs import PACKS
+from Translations.i18n import msg as _msg   # v1.106.16 (QA 11) e-mails in English and Arabic
 
 PAGE = '/main-sidebar/zeo-people/'
 app = App(label='ZeoPeople', slug='zeo-people', title='People', settings_model=PeopleSettings, sequence_model=PeopleSequence, event_model=PeopleEvent,
@@ -342,7 +343,8 @@ def send_sign(o, request, remind=False):
         app.tell_emp(o.employee, f'Please sign: {o.title}', (o.message or f'Please sign {o.title} in ZEO (Self service → Signatures).') + f'\n{link}',
                      'sign_request', o.pk, o.number, link, summary=f'Sign: {o.title}')
     if o.signer_email:
-        app.send_mail([o.signer_email], f'Please sign: {o.title}', (o.message or f'Please open the link below to read and sign {o.title}.') + f'\n\n/sign/{o.token}')
+        app.send_mail([o.signer_email], _msg('Please sign: {0}', o.title),   # v1.106.16 (QA 11) in English and Arabic
+                      (o.message + f'\n\n/sign/{o.token}') if o.message else _msg('Please open the link below to read and sign {0}.\n\n{1}', o.title, f'/sign/{o.token}'))
     app.event('sign_request', o.pk, 'Reminder sent' if remind else 'Sent to the signer', request.user)
 
 

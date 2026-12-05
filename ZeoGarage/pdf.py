@@ -37,6 +37,22 @@ def qty(v):
     return f'{float(v or 0):g}'
 
 
+import contextvars as _cv   # noqa: E402
+_LANG = _cv.ContextVar('zeo_garage_print_lang', default='')   # v1.106.16 (QA 11) 'ar' / 'both': every label in English and Arabic
+
+
+def _bi(label):
+    """v1.106.16 (QA 11) the label with its Arabic under it in an Arabic or bilingual print"""
+    if _LANG.get('') not in ('ar', 'both') or not label:
+        return label
+    try:
+        from zeo.appkit.proprint import ar_of
+        a = ar_of(str(label))
+    except Exception:   # noqa: BLE001
+        a = ''
+    return f'{label}\n{a}' if a else label
+
+
 def _P():
     from reportlab.lib import colors
     from reportlab.lib.styles import ParagraphStyle
@@ -65,7 +81,7 @@ def _table(data, widths, style=()):
 
 
 def grid(P, head, rows, widths, right=()):
-    data = [[P(h, 7.8, True, '#ffffff', 2 if i in right else 0) for i, h in enumerate(head)]]
+    data = [[P(_bi(h), 7.8, True, '#ffffff', 2 if i in right else 0) for i, h in enumerate(head)]]
     for r in rows:
         data.append([c if not isinstance(c, (str, int, float)) else P(c, 8.3, align=2 if i in right else 0) for i, c in enumerate(r)])
     return _table(data, widths, 'grid')
@@ -82,7 +98,7 @@ def head(P, title, number, sub=''):
                  (getattr(prof, 'tax_id', '') and f'TRN {prof.tax_id}'), getattr(prof, 'letterhead_header', '')):
         if line:
             left.append(P(line, 8.3, color=MUTED))
-    right = [P(title.upper(), 17, True, ACCENT, 2), P(number, 12, True, align=2)]
+    right = [P(title.upper(), 17, True, ACCENT, 2)] + ([P(_bi(title).split('\n', 1)[1], 12, True, ACCENT, 2)] if '\n' in _bi(title) else []) + [P(number, 12, True, align=2)]
     if sub:
         right.append(P(sub, 8.5, color=MUTED, align=2))
     logo = _img(getattr(comp, 'logo', None))
@@ -98,7 +114,7 @@ def kv(P, pairs, cols=2, total=178):
     for i in range(0, len(pairs), cols):
         row = []
         for k, v in pairs[i:i + cols]:
-            row += [P(k, 7.8, color=MUTED), P(v, 9)]
+            row += [P(_bi(k), 7.8, color=MUTED), P(v, 9)]
         while len(row) < cols * 2:
             row += ['', '']
         rows.append(row)
@@ -108,13 +124,13 @@ def kv(P, pairs, cols=2, total=178):
 def box(P, title, body, width=178):
     """a titled panel"""
     from reportlab.lib import colors
-    return _table([[P(title, 8.5, True, ACCENT)], [body]], (width,), (('BOX', (0, 0), (-1, -1), 0.6, colors.HexColor(LINE)),
+    return _table([[P(_bi(title), 8.5, True, ACCENT)], [body]], (width,), (('BOX', (0, 0), (-1, -1), 0.6, colors.HexColor(LINE)),
                                                                        ('BACKGROUND', (0, 0), (-1, 0), colors.HexColor(SOFT)),
                                                                        ('LEFTPADDING', (0, 0), (-1, -1), 6), ('RIGHTPADDING', (0, 0), (-1, -1), 6)))
 
 
 def party_block(P, p, label='Customer'):
-    out = [P(label, 7.8, color=MUTED), P(p.name if p else '', 11, True)]
+    out = [P(_bi(label), 7.8, color=MUTED), P(p.name if p else '', 11, True)]
     if p:
         if p.legal_name and p.legal_name != p.name:
             out.append(P(p.legal_name, 8.8))
@@ -167,8 +183,8 @@ def _sig(data):
 
 
 def signs(P, left_title, right_title, left_note='Name / signature / date', right_note='Name / signature / date', left_sig='', right_sig=''):
-    return _table([[[P(left_title, 9, True), _sig(left_sig), P(left_note, 7.8, color=MUTED)],
-                     [P(right_title, 9, True), _sig(right_sig), P(right_note, 7.8, color=MUTED)]]], (89, 89),
+    return _table([[[P(_bi(left_title), 9, True), _sig(left_sig), P(_bi(left_note), 7.8, color=MUTED)],
+                     [P(_bi(right_title), 9, True), _sig(right_sig), P(_bi(right_note), 7.8, color=MUTED)]]], (89, 89),
                   (('LINEABOVE', (0, 0), (0, 0), 0, '#ffffff'),))
 
 
@@ -455,7 +471,16 @@ class JobPdfView(Base):
         doc = request.GET.get('doc') or 'jobcard'
         if doc not in BUILDERS:
             raise Http404
-        data = build(j, doc)
+        try:   # v1.106.16 (QA 11) the language chosen when printing, else the customer's print language
+            from ZeoMasters.docout import print_options
+            lg = print_options(j, '', request.GET.get('lang', '') or '')[1]
+        except Exception:   # noqa: BLE001
+            lg = request.GET.get('lang', '') or ''
+        tok = _LANG.set(lg if lg in ('ar', 'both') else '')
+        try:
+            data = build(j, doc)
+        finally:
+            _LANG.reset(tok)
         name = f'{"Q-" if doc == "quotation" else ""}{j.number}{"" if doc in ("jobcard", "quotation") else "-" + doc}.pdf'
         resp = HttpResponse(data, content_type='application/pdf')
         resp['Content-Disposition'] = f'inline; filename="{name}"'

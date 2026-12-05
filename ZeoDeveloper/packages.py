@@ -10,7 +10,7 @@ import os
 
 from django.db import transaction
 
-from .models import RateTable, Script, ModuleReport, PrintLayout, ScheduledCalc, InstalledPackage
+from .models import RateTable, Script, ModuleReport, PrintLayout, ScheduledCalc, InstalledPackage, SafeAction
 
 FORMAT = 'zeo-developer-package'
 FORMAT_VERSION = 1
@@ -246,3 +246,92 @@ def install_template(key, user):
     # demo scripts are switched on at once (they were tested with the package); the admin can switch them off
     Script.objects.filter(key__in=[s['key'] for s in d.get('scripts', [])]).update(active=True, stopped=False, failures=0)
     return summary
+
+
+def uninstall_plan(module_keys):
+    """What an uninstall removes – nothing is changed. Refuses when another module, script or rate table still uses it."""
+    from ZeoFlow.models import CustomModule
+    from Translations.i18n import tr
+    import re
+    keys = [k for k in dict.fromkeys(module_keys or []) if isinstance(k, str)]
+    mods = list(CustomModule.objects.filter(key__in=keys))
+    if not mods:
+        raise PackageError(tr('Choose at least one module to uninstall.'))
+    keys = [m.key for m in mods]
+    blockers = []
+    for o in CustomModule.objects.exclude(key__in=keys):
+        for f in o.fields or []:
+            if f.get('type') == 'link' and str(f.get('options') or '').strip() in [f'custom:{k}' for k in keys]:
+                blockers.append(tr('Module "{0}" links to it (field {1}).', o.plural or o.name, f.get('label') or f.get('key')))
+    for s in Script.objects.exclude(module_key__in=keys):
+        for k in keys:
+            if re.search(r'["\']%s["\']' % re.escape(k), s.code or ''):
+                blockers.append(tr('Script "{0}" uses module {1}.', s.name, k))
+                break
+    scripts = Script.objects.filter(module_key__in=keys)
+    # rate tables only these modules / scripts look up go with them
+    used = set()
+    for m in mods:
+        for f in m.fields or []:
+            txt = str(f.get('options') or '')
+            used |= set(re.findall(r'LOOKUP\(\s*"([a-z][a-z0-9_]*)"', txt, re.I))
+            if f.get('type') == 'lookup':
+                used.add(txt.split('.', 1)[0].strip())
+    for s in scripts:
+        used |= set(re.findall(r'lookup\(\s*["\']([a-z][a-z0-9_]*)["\']', s.code or '', re.I))
+    others = set()
+    for o in CustomModule.objects.exclude(key__in=keys):
+        for f in o.fields or []:
+            txt = str(f.get('options') or '')
+            others |= set(re.findall(r'LOOKUP\(\s*"([a-z][a-z0-9_]*)"', txt, re.I))
+            if f.get('type') == 'lookup':
+                others.add(txt.split('.', 1)[0].strip())
+    for s in Script.objects.exclude(module_key__in=keys):
+        others |= set(re.findall(r'lookup\(\s*["\']([a-z][a-z0-9_]*)["\']', s.code or '', re.I))
+    tables = sorted(used - others)
+    return {
+        'modules': [{'key': m.key, 'name': m.plural or m.name, 'records': m.records.count()} for m in mods],
+        'records': sum(m.records.count() for m in mods),
+        'scripts': scripts.count(),
+        'pending_actions': SafeAction.objects.filter(script__in=scripts, status='pending').count(),
+        'reports': ModuleReport.objects.filter(module_key__in=keys).count(),
+        'prints': PrintLayout.objects.filter(module_key__in=keys).count(),
+        'scheduled': ScheduledCalc.objects.filter(module_key__in=keys).count(),
+        'rate_tables': tables,
+        'blockers': blockers,
+        'confirm_word': 'UNINSTALL',
+    }
+
+
+@transaction.atomic
+def uninstall(module_keys, user, confirm='', with_records=False):
+    """v1.106.17 – removes custom modules and everything that belongs to them (scripts and their versions, buttons, reports,
+    print layouts, scheduled calculations, rate tables no other module uses); waiting money actions of their scripts are
+    rejected. Run history and the action log stay (with the script name) for the audit trail."""
+    from ZeoFlow.models import CustomModule
+    from django.utils import timezone
+    from Translations.i18n import tr
+    plan = uninstall_plan(module_keys)
+    if plan['blockers']:
+        raise PackageError(tr('{0} Remove that first.', ' '.join(plan['blockers'])), 409)
+    if str(confirm or '').strip().upper() != 'UNINSTALL':
+        raise PackageError(tr('Type UNINSTALL to confirm.'))
+    if plan['records'] and not with_records:
+        raise PackageError(tr('The modules have {0} records – tick "Delete the records too" or switch the modules off instead.', plan['records']), 409)
+    keys = [m['key'] for m in plan['modules']]
+    scripts = Script.objects.filter(module_key__in=keys)
+    name = getattr(user, 'get_full_name', lambda: '')() or getattr(user, 'username', '')
+    SafeAction.objects.filter(script__in=scripts, status='pending').update(
+        status='rejected', decided_by_id=user.pk, decided_by_name=name[:120], decided_at=timezone.now(), note='Module uninstalled')
+    scripts.delete()
+    ModuleReport.objects.filter(module_key__in=keys).delete()
+    PrintLayout.objects.filter(module_key__in=keys).delete()
+    ScheduledCalc.objects.filter(module_key__in=keys).delete()
+    RateTable.objects.filter(key__in=plan['rate_tables']).delete()
+    for m in CustomModule.objects.filter(key__in=keys):
+        m.records.all().delete()
+        m.delete()
+    InstalledPackage.objects.create(name=('Uninstalled: ' + ', '.join(x['name'] for x in plan['modules']))[:120], source='uninstall',
+                                    summary={k: plan[k] for k in ('records', 'scripts', 'reports', 'prints', 'scheduled')} | {'modules': len(keys), 'rate_tables': len(plan['rate_tables'])},
+                                    installed_by_id=user.pk)
+    return plan

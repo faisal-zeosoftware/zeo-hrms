@@ -301,6 +301,13 @@ class Bill(models.Model):
     class Meta:
         ordering = ['-date', '-id']
 
+    def get_status_display(self):
+        """v1.106.17 (K9, QA 3/16 UAT): "Open" means not on hold – a bill paid in full showed "Open" next to "Fully paid on"; the
+        payables clerk read it as unpaid. The badge says Paid / Partly paid (the status itself stays open: filters and actions are unchanged)"""
+        if self.status == 'open' and self.total and self.paid:
+            return 'Paid' if self.paid >= self.total else 'Partly paid'
+        return dict(self._meta.get_field('status').choices).get(self.status, self.status)
+
 
 class Return(models.Model):
     number = models.CharField(max_length=30, blank=True)

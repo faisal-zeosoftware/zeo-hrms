@@ -294,7 +294,7 @@ class OpeningImportView(Base):
         op = OperationType.objects.filter(warehouse=wh, kind='opening', is_active=True).first()
         d = StockDoc.objects.create(kind='opening', date=on, document_date=on, warehouse=wh, operation=op, reference=f'Import {f.name}'[:80], branch_id=wh.branch_id,
                                     created_by=request.user if getattr(request.user, 'is_authenticated', False) else None)
-        d.number = self.app.next_number(f'op_{op.pk}', op.code) if op is not None and op.code else self.app.next_number('doc_opening', PREFIX['opening'])
+        d.number = self.app.next_number(f'op_{op.pk}', op.code, on=on) if op is not None and op.code else self.app.next_number('doc_opening', PREFIX['opening'], on=on)
         d.save(update_fields=['number'])
         for row, p, q, c, exp, b in rows:
             StockDocLine.objects.create(doc=d, product=p, uom=p.uom, qty=q, unit_cost=c, lot=row['lot'], serial=row['serial'], expiry=exp, bin=b)
@@ -340,7 +340,7 @@ class ScanDocsView(Base):
                 raise AppError('Choose the warehouse it goes to.', 'to_warehouse')
             d.to_warehouse = to
         from .app import PREFIX
-        d.number = self.app.next_number(f'doc_{kind}', PREFIX.get(kind, 'STK'))
+        d.number = self.app.next_number(f'doc_{kind}', PREFIX.get(kind, 'STK'), on=d.date)   # v1.106.16 (K2) numbered by the document date
         d.save()
         self.app.event('doc', d.pk, 'Made on the phone for scanning', request.user)
         return Response({'id': d.pk, 'number': d.number, 'kind': kind, 'warehouse_id': wh.pk})

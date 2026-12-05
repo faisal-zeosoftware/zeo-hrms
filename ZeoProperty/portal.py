@@ -16,6 +16,7 @@ from zeo.appkit.views import Base
 
 from .app import PAGE, app, cur
 from .models import Bill, Cheque, Lease, Owner, OwnerStatement, Party, PropertyFile, SaleContract, Unit
+from Translations.i18n import msg as _msg   # v1.106.16 (QA 11) e-mails in English and Arabic
 
 
 def _password():
@@ -79,10 +80,10 @@ def invite(person, schema, reset=False):
         UserTenantPermissions.objects.get_or_create(profile=user, defaults={'is_superuser': False, 'is_staff': False})
     cache.delete(cache_key(schema, user.pk))
     s = app.settings()
-    app.send_mail([email], 'Your portal login',
-                  f'Dear {person.name},\n\nYou can now see your leases, payments, statements and maintenance requests in our portal.\n\n'
-                  f'Address: {s.portal_url or "the portal address given by our team"}\nCompany code: {schema}\nUser name: {user.username}\n'
-                  + (f'Password: {password}\n' if password else 'Password: the one you already use for this portal\n') + '\nPlease keep it safe.\n')
+    app.send_mail([email], _msg('Your portal login'),   # v1.106.16 (QA 11) in English and Arabic
+                  _msg('Dear {0},\n\nYou can now see your leases, payments, statements and maintenance requests in our portal.\n\n'
+                       'Address: {1}\nCompany code: {2}\nUser name: {3}\nPassword: {4}\n\nPlease keep it safe.\n',
+                       person.name, s.portal_url or '-', schema, user.username, password or '-'))
     return user.username, password
 
 

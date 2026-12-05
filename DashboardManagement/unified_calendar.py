@@ -31,6 +31,12 @@ from rest_framework.views import APIView
 from . import services as S
 from .overview import rec, rpt
 
+
+def _t(text, *params):
+    """v1.106.16 (QA 2/16) the calendar's titles in the user's language: "Birthday · …", "… expires · …", "(pending)" stayed English"""
+    from Translations.i18n import tr
+    return tr(text, *params)
+
 M_ = '/main-sidebar/'
 MAX_DAYS = 100
 LAYERS = [
@@ -142,9 +148,9 @@ class Cal:
     def leave(self):
         LR = _m('calendars.employee_leave_request')
         for l in LR.objects.filter(employee_id__in=self.ids, status__in=('approved', 'pending')).filter(self.overlap('start_date', 'end_date')).select_related('employee', 'leave_type'):
-            typ = l.leave_type.name if l.leave_type_id else 'Leave'
+            typ = l.leave_type.name if l.leave_type_id else _t('Leave')
             mine = self.me is not None and l.employee_id == self.me.id
-            title = (typ if mine else f'{S.emp_name(l.employee)} · {typ}') + (' (pending)' if l.status == 'pending' else '')
+            title = (typ if mine else f'{S.emp_name(l.employee)} · {typ}') + ((' ' + _t('(pending)')) if l.status == 'pending' else '')
             self.add('leave', l.id, title, l.start_date, l.end_date, employee=_who(l.employee), link=rec(l), status=l.status,
                      extra={'days': l.number_of_days, 'tentative': l.status == 'pending'})
 
@@ -182,7 +188,7 @@ class Cal:
                         self._att_event(e, a, res)
                     elif d['status'] == 'Absent':
                         hr = self.c.admin or any(x in self.c.codes for x in ('view_attendancereport', 'view_attendance'))
-                        self.add('attendance', f"{e.id}-{d['date']}", 'Absent' + (f" · leave pending ({d['pending'].leave_type})" if d['pending'] else ''),
+                        self.add('attendance', f"{e.id}-{d['date']}", _t('Absent') + ((' · ' + _t('leave pending ({0})', d['pending'].leave_type)) if d['pending'] else ''),
                                  d['date'], employee=_who(e), status='absent',
                                  link=rpt('attendance', {'employee': self._full(e)}, **{'from': d['date'], 'to': d['date']}) if hr else None)
                 a = att.get((e.id, self.today))
@@ -218,9 +224,9 @@ class Cal:
         sh = res.shift(e.id, a.date, a) if res else None
         late = S.minutes_late(a, sh)
         early = S.minutes_early(a, sh)
-        t = f"In {a.check_in_time:%H:%M}" if a.check_in_time else 'No check-in'
-        t += f" – out {a.check_out_time:%H:%M}" if a.check_out_time else (' (still in)' if a.date >= self.today else ' – no check-out')
-        flags = (['late %d min' % late] if late else []) + (['left %d min early' % early] if early else [])
+        t = _t('In {0}', f'{a.check_in_time:%H:%M}') if a.check_in_time else _t('No check-in')
+        t += (' – ' + _t('out {0}', f'{a.check_out_time:%H:%M}')) if a.check_out_time else ((' (' + _t('still in') + ')') if a.date >= self.today else (' – ' + _t('no check-out')))
+        flags = ([_t('late {0} min', late)] if late else []) + ([_t('left {0} min early', early)] if early else [])
         st = 'bad' if (not a.check_out_time and a.date < self.today) else 'warn' if flags else 'good'
         self.add('attendance', f'{e.id}-{a.date}', t + (' · ' + ', '.join(flags) if flags else ''), a.date, employee=_who(e), link=rec(a), status=st)
 
@@ -311,17 +317,17 @@ class Cal:
                     d = _anniv(e.emp_joined_date, y)
                     if self.in_range(d) and y > e.emp_joined_date.year:
                         n = y - e.emp_joined_date.year
-                        self.add('events', f'anniv-{e.id}-{y}', f"{S.emp_name(e)} · {n} year{'s' if n > 1 else ''} with us", d, employee=_who(e), link=rec(e), status='anniversary')
+                        self.add('events', f'anniv-{e.id}-{y}', _t('{0} · 1 year with us', S.emp_name(e)) if n == 1 else _t('{0} · {1} years with us', S.emp_name(e), n), d, employee=_who(e), link=rec(e), status='anniversary')
             if self.in_range(e.emp_date_of_confirmation):
-                self.add('events', f'prob-{e.id}', f'{S.emp_name(e)} · probation ends', e.emp_date_of_confirmation, employee=_who(e), link=rec(e), status='probation')
+                self.add('events', f'prob-{e.id}', _t('{0} · probation ends', S.emp_name(e)), e.emp_date_of_confirmation, employee=_who(e), link=rec(e), status='probation')
             if self.in_range(e.emp_joined_date):
-                self.add('events', f'join-{e.id}', f'{S.emp_name(e)} · joins', e.emp_joined_date, employee=_who(e), link=rec(e), status='joining')
+                self.add('events', f'join-{e.id}', _t('{0} · joins', S.emp_name(e)), e.emp_joined_date, employee=_who(e), link=rec(e), status='joining')
         DOC = _m('EmpManagement.Emp_Documents')
         from .documents import current_doc_ids   # v1.17.0 (audit C1): renewed copies are not expiries
         _cur = current_doc_ids(self.ids)
         for d in DOC.objects.filter(id__in=_cur, emp_doc_expiry_date__gte=self.d_from, emp_doc_expiry_date__lte=self.d_to).select_related('emp_id', 'document_type'):
-            typ = d.document_type.type_name if d.document_type_id else 'Document'
-            self.add('events', f'doc-{d.id}', f'{typ} expires · {S.emp_name(d.emp_id)}', d.emp_doc_expiry_date, employee=_who(d.emp_id), link=rec(d),
+            typ = _t(d.document_type.type_name) if d.document_type_id else _t('Document')
+            self.add('events', f'doc-{d.id}', _t('{0} expires · {1}', typ, S.emp_name(d.emp_id)), d.emp_doc_expiry_date, employee=_who(d.emp_id), link=rec(d),
                      status='expired' if d.emp_doc_expiry_date < self.today else 'expiry')
 
     def birthday(self):
@@ -340,7 +346,7 @@ class Cal:
                 d = _anniv(e.emp_date_of_birth, y)
                 if self.in_range(d):
                     # day and month only – never the year of birth or the age
-                    self.add('birthday', f'{e.id}-{y}', f'Birthday · {S.emp_name(e)}', d, employee={'id': e.id if links else None, 'name': S.emp_name(e)},
+                    self.add('birthday', f'{e.id}-{y}', _t('Birthday · {0}', S.emp_name(e)), d, employee={'id': e.id if links else None, 'name': S.emp_name(e)},
                              link=None, extra={'day': d.strftime('%d/%m/%Y')})
 
     def company(self):

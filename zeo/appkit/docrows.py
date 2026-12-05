@@ -50,6 +50,15 @@ class DocRowFields(models.Model):
         super().save(*a, **kw)
 
 
+
+def _word_currencies():
+    """v1.106.13 (QA 11) the currencies ZEO writes in words (only AED before: a Saudi or Indian invoice had no amount in words)"""
+    try:
+        from PayrollPlus.services import WORD_CURRENCIES
+        return WORD_CURRENCIES
+    except Exception:   # noqa: BLE001
+        return {'AED': None}
+
 def has_rows(model):
     return isinstance(model, type) and issubclass(model, DocRowFields)
 
@@ -370,8 +379,9 @@ def run_op(reg, parent, request, body):
 
 
 # ------------------------------------------------------------------ the printed document (GET api/r/<kind>/<pk>/pdf/)
-def _fmt(v):
-    return f'{float(v or 0):,.2f}'
+def _fmt(v):   # v1.106.16 (QA 4/16 – prints) in the company's money decimals (3 for KWD, OMR, BHD), as on the screen
+    from zeo.money import fmt
+    return fmt(v)
 
 
 def _q(v):
@@ -571,12 +581,12 @@ def build_pdf(reg, obj, request=None, print_layout=None, print_lang=None):
     # v1.95.0 (#238) / v1.101.0 the amount in words on every invoice, bill, credit note and voucher in dirhams (English; Arabic too in
     # the formal layout or an Arabic print)
     amt_ = getattr(obj, 'total', None) if getattr(obj, 'total', None) is not None else getattr(obj, 'amount', None)
-    if amt_ is not None and cur_ == 'AED' and lay_ != 'compact' and (title in ('Tax invoice', 'Bill') or getattr(obj, 'kind', '') in ('invoice', 'credit', 'bill', 'debit') or getattr(obj, 'total', None) is None or lay_ == 'formal'):
+    if amt_ is not None and cur_ in _word_currencies() and lay_ != 'compact' and (title in ('Tax invoice', 'Bill') or getattr(obj, 'kind', '') in ('invoice', 'credit', 'bill', 'debit') or getattr(obj, 'total', None) is None or lay_ == 'formal'):
         try:
             from PayrollPlus.services import amount_words
-            story += [Spacer(1, 2 * mm), P(tr('Amount in words') + ': ' + amount_words(amt_, 'en'), 8.5, color='#4a5060')]
+            story += [Spacer(1, 2 * mm), P(tr('Amount in words') + ': ' + amount_words(amt_, 'en', cur_), 8.5, color='#4a5060')]
             if lay_ == 'formal' or lang_ in ('ar', 'both'):
-                story.append(P(amount_words(amt_, 'ar'), 8.5, color='#4a5060', align=2))
+                story.append(P(amount_words(amt_, 'ar', cur_), 8.5, color='#4a5060', align=2))
         except Exception:   # noqa: BLE001
             pass
     if optional:

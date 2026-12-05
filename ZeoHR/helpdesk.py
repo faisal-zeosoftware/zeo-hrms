@@ -373,8 +373,8 @@ def dashboard_part(request):
     done = qs.filter(resolved_at__isnull=False, resolved_at__gte=t - timedelta(days=30))
     met = done.filter(resolved_at__lte=F('resolve_due')).count()
     rating = qs.filter(rating__isnull=False).aggregate(a=Avg('rating'))['a']
-    cards = [{'label': 'Open HR tickets', 'value': op.count(), 'link': 'r/ticket?open=1'},
-             {'label': 'HR tickets late', 'value': late, 'tone': 'bad' if late else 'ok', 'link': 'r/ticket?open=1'},
+    cards = [{'label': 'Open HR tickets', 'value': op.count(), 'link': 'r/ticket?status=' + ','.join(OPEN)},   # v1.106.16 (QA 12) open=1 also listed resolved tickets
+             {'label': 'HR tickets late', 'value': late, 'tone': 'bad' if late else 'ok', 'link': 'r/ticket?status=' + ','.join(OPEN) + '&late=ticket'},
              {'label': 'Solved on time (30 days)', 'value': f'{round(met * 100 / done.count())} %' if done.count() else '–', 'link': 'r/ticket'},
              {'label': 'Employee rating', 'value': f'{rating:.1f} / 5' if rating else '–', 'link': 'r/ticket'}]
     bars = [{'title': 'Open HR tickets by category', 'items': [{'label': x['category__name'], 'value': x['n']}

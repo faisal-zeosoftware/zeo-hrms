@@ -362,6 +362,12 @@ def clean_template(data, current=None):
 def context(provider, obj, answers=None):
     from django.db import connection as cn
     comp = getattr(getattr(cn, 'tenant', None), 'name', '') or ''
+    if not comp:   # v1.106.17 (QA 14 documents): a request picks the company by its schema – "employed by  as Executive"
+        try:
+            from SelfService.letters import company_name
+            comp = company_name()
+        except Exception:   # noqa: BLE001
+            comp = ''
     today = _zt_today()
     ctx = {'company': comp, 'today': today.strftime('%d/%m/%Y'), 'answer': {k: v for k, v in (answers or {}).items()}}
     if obj is not None:

@@ -1297,7 +1297,7 @@ def settlement_row(st, full=False):
         # v1.62.0 EOS – the statement of the Leavers workspace
         row.update({'exit_reason': st.exit_reason, 'other_lines': st.other_lines or [], 'asset_decisions': st.asset_decisions or {},
                     'history': history_rows(st), 'blocked': any(l.get('kind') == 'block' for l in (st.lines or [])),
-                    'net_words': amount_words(st.net), 'currency': 'AED'})
+                    'net_words': amount_words(st.net), 'currency': _company_cur()})
         from . import eos_settings as _ES   # v1.62.11 (EOS settings): HR's entries, rules used, journal, accounting date, net recoverable
         row.update(_ES.row_extra(st))
     return row
@@ -1510,20 +1510,49 @@ def _ar(n):
     return ' و'.join(out)
 
 
-def amount_words(v, lang=None):
-    """'Twenty-four thousand eight hundred and twelve dirhams and 23 fils' (Arabic when the reader's language is Arabic)."""
+def _company_cur():
+    try:
+        from CountryPack.services import company_currency_code
+        return company_currency_code() or 'AED'
+    except Exception:   # noqa: BLE001
+        return 'AED'
+
+
+# v1.106.13 (QA 11) the words of each currency: (one, many, fraction, parts in one, Arabic unit, Arabic fraction) – a Saudi final settlement,
+# a Kuwaiti bank letter or an Indian invoice said "dirhams and fils"
+WORD_CURRENCIES = {
+    'AED': ('dirham', 'dirhams', 'fils', 100, 'درهم', 'فلس'), 'SAR': ('riyal', 'riyals', 'halalas', 100, 'ريال', 'هللة'),
+    'QAR': ('riyal', 'riyals', 'dirhams', 100, 'ريال', 'درهم'), 'OMR': ('rial', 'rials', 'baisa', 1000, 'ريال', 'بيسة'),
+    'KWD': ('dinar', 'dinars', 'fils', 1000, 'دينار', 'فلس'), 'BHD': ('dinar', 'dinars', 'fils', 1000, 'دينار', 'فلس'),
+    'INR': ('rupee', 'rupees', 'paise', 100, 'روبية', 'بيسة'), 'USD': ('dollar', 'dollars', 'cents', 100, 'دولار', 'سنت'),
+    'EUR': ('euro', 'euros', 'cents', 100, 'يورو', 'سنت'), 'GBP': ('pound', 'pounds', 'pence', 100, 'جنيه', 'بنس'),
+}
+
+
+def amount_words(v, lang=None, currency=None):
+    """'Twenty-four thousand eight hundred and twelve dirhams and 23 fils' (Arabic when the reader's language is Arabic).
+    v1.106.13: in the currency given, else the company's (riyals and halalas in Saudi Arabia, dinars and fils – 3 decimals – in Kuwait …)."""
     try:
         from Translations.i18n import current_lang
         lang = lang or current_lang()
     except Exception:
         lang = lang or 'en'
-    v = q2(v)
+    cur = (currency or '').upper()
+    if not cur:
+        try:
+            from CountryPack.services import company_currency_code
+            cur = company_currency_code() or 'AED'
+        except Exception:   # noqa: BLE001
+            cur = 'AED'
+    one, many, frac, parts, ar_unit, ar_frac = WORD_CURRENCIES.get(cur, WORD_CURRENCIES['AED'] if cur == 'AED' else (cur, cur, 'cents', 100, cur, ''))
+    v = Decimal(str(v or 0)).quantize(Decimal('0.001') if parts == 1000 else Decimal('0.01'), rounding=ROUND_HALF_UP)
     neg = v < 0
     v = abs(v)
-    whole, fils = int(v), int((v - int(v)) * 100)
+    whole = int(v)
+    sub = int(((v - whole) * parts).to_integral_value(rounding=ROUND_HALF_UP))
     if str(lang).startswith('ar'):
-        t = _ar(whole) + ' درهم' + (f' و{_ar(fils)} فلس' if fils else '') + ' فقط لا غير'
+        t = _ar(whole) + ' ' + ar_unit + (f' و{_ar(sub)} {ar_frac}' if sub and ar_frac else '') + ' فقط لا غير'
         return ('سالب ' if neg else '') + t
-    t = (_en(whole) or 'zero') + (' dirham' if whole == 1 else ' dirhams') + (f' and {fils} fils' if fils else '') + ' only'
+    t = (_en(whole) or 'zero') + (f' {one}' if whole == 1 else f' {many}') + (f' and {sub} {frac}' if sub else '') + ' only'
     t = ('minus ' if neg else '') + t
     return t[:1].upper() + t[1:]

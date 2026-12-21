@@ -98,7 +98,11 @@ def start_from(data, user):
     if scope == 'one' and country not in COUNTRIES:
         return None, tr('Choose the country of the demo data.')
     if J.running():
-        return J.running()['job'], None
+        # v1.107.10 (QA 13) one demo job at a time: a second request (Create company with demo data while one is being made) was given the
+        # running job – the screen said the demo was being made while the one asked for never was. Now it is said, and nothing is started.
+        _r = J.running() or {}
+        _n = ', '.join(c.get('name') or '' for c in (_r.get('companies') or [])[:2]) or tr('another demo')
+        return None, tr('{0} is being made now – one demo at a time. Make this one from Choose a company › Demo data when it is ready.', _n)
     period = None   # v1.101.0 a fixed period of full months: period_from / period_to as YYYY-MM (e.g. 2025-10 and 2026-03)
     pf, pt = str(data.get('period_from') or '').strip(), str(data.get('period_to') or '').strip()
     if pf or pt:
@@ -130,9 +134,8 @@ class _Base(APIView):
 
 class DemoView(_Base):
     def get(self, request):
-        r = self.refuse(request)
-        if r:
-            return r
+        if not may_make(request):   # v1.107.2 (QA): a question, not an error – the company picker logged a 403 for every company administrator
+            return Response({'allowed': False})
         return Response(dict(choices(), companies=J.demo_companies(), job=J.status(), server_admin=is_system_admin(request)))   # v1.106.9 the screen offers All / Refresh / Remove to system administrators only
 
     def post(self, request):

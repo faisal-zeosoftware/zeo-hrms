@@ -88,19 +88,51 @@ def start(cat, user, return_url):
 
 
 def returned_cart(cat, cxml):
-    """the cart the supplier's page posts back: only for a session we opened (its buyer cookie), once"""
+    """the cart the supplier's page posts back: only for a session we opened (its buyer cookie), once.
+    v1.107.2 (QA 7/16): the session is closed only when the order is made – a cart with a line that could not be read (quantity "abc",
+    price 1e30, an empty cart) closed it first, so the cart was lost and the buyer had to start again; the catalogue row is locked so
+    the same cart posted twice at once makes one order"""
     try:
         root = ET.fromstring(_strip_doctype(cxml))
     except ET.ParseError:   # v1.101.2 text that is not cXML: a message (it was a server error)
         raise PurIntlError('This is not a cXML cart (PunchOutOrderMessage).', 'cxml')
     cookie = (root.findtext('.//BuyerCookie') or '').strip()
-    oc = dict(cat.open_cookies or {})
-    must(cookie and cookie in oc, 'This cart is not from a punch-out session we opened.')
+    _cart_lines(root)   # every line readable before anything is changed
     from django.contrib.auth import get_user_model
-    user = get_user_model().objects.filter(pk=oc.pop(cookie)).first()
-    cat.open_cookies = oc
-    cat.save(update_fields=['open_cookies'])
-    return cart_to_po(cat, cxml, user)
+    with transaction.atomic():
+        cat = type(cat).objects.select_for_update().get(pk=cat.pk)
+        oc = dict(cat.open_cookies or {})
+        must(cookie and cookie in oc, 'This cart is not from a punch-out session we opened.')
+        user = get_user_model().objects.filter(pk=oc.pop(cookie)).first()
+        out = cart_to_po(cat, cxml, user)
+        cat.open_cookies = oc
+        cat.save(update_fields=['open_cookies'])
+    return out
+
+
+_MAX = Decimal('999999999')
+
+
+def _cart_lines(root):
+    """v1.107.2 (QA 7/16) the lines of a cart, checked: a quantity above 0, a price of 0 or more, both plain numbers of a sensible size
+    (a negative quantity made a negative order line; NaN, 1e30 or "abc" ended in "The cart could not be read")"""
+    from decimal import InvalidOperation
+    items = root.findall('.//ItemIn')
+    must(items, 'The cart is empty.')
+    out = []
+    for n, it in enumerate(items, 1):
+        part = (it.findtext('ItemID/SupplierPartID') or '').strip()
+        desc = (it.findtext('ItemDetail/Description') or part).strip()
+        try:
+            price = Decimal((it.findtext('ItemDetail/UnitPrice/Money') or '0').strip() or 0)
+            qty = Decimal((it.get('quantity') or '1').strip())
+        except (InvalidOperation, ValueError):
+            raise PurIntlError(f'Line {n} ({part or desc}): the quantity and the price are numbers.')
+        must(qty.is_finite() and price.is_finite(), f'Line {n} ({part or desc}): the quantity and the price are numbers.')
+        must(0 < qty <= _MAX, f'Line {n} ({part or desc}): the quantity is more than 0.')
+        must(0 <= price <= _MAX, f'Line {n} ({part or desc}): the price is 0 or more and below 1,000,000,000.')
+        out.append((part, desc, qty, price))
+    return out
 
 
 def _strip_doctype(text):
@@ -121,15 +153,10 @@ def cart_to_po(cat, cxml, user=None, warehouse=None):
         root = ET.fromstring(_strip_doctype(cxml))
     except ET.ParseError:   # v1.101.2 text that is not cXML: a message (it was a server error)
         raise PurIntlError('This is not a cXML cart (PunchOutOrderMessage).', 'cxml')
-    items = root.findall('.//ItemIn')
-    must(items, 'The cart is empty.')
+    lines = _cart_lines(root)   # v1.107.2 checked lines
     o = Order.objects.create(supplier=cat.supplier, date=timezone.localdate(), buyer=user, warehouse=warehouse, supplier_ref=f'Punch-out {cat.name}'[:60])
     unknown = []
-    for it in items:
-        part = (it.findtext('ItemID/SupplierPartID') or '').strip()
-        desc = (it.findtext('ItemDetail/Description') or part).strip()
-        price = Decimal((it.findtext('ItemDetail/UnitPrice/Money') or '0').strip() or 0)
-        qty = Decimal(it.get('quantity') or '1')
+    for part, desc, qty, price in lines:
         p = Product.objects.filter(code=part).first() or Product.objects.filter(number=part).first() or Product.objects.filter(barcode=part).first()
         if p is None:
             unknown.append(part)

@@ -32,12 +32,17 @@ def _json(data, status):
 
 
 def _user(request):
+    return _auth(request)[0]
+
+
+def _auth(request):
+    """(user, token) of the request's JWT, or (None, None)"""
     try:
         from rest_framework_simplejwt.authentication import JWTAuthentication
         r = JWTAuthentication().authenticate(request)
-        return r[0] if r else None
+        return (r[0], r[1]) if r else (None, None)
     except Exception:
-        return None
+        return None, None
 
 
 
@@ -72,22 +77,66 @@ class CloudMiddleware:
             log.exception('cloud check')
             # v1.106.13 fail closed: who may use the company and the subscription could not be checked
             blocked = _json({'detail': _safe_tr('The subscription could not be checked. Please try again in a minute.'), 'cloud': 'error'}, 503)
-        return blocked or self.get_response(request)
+        if blocked:
+            return blocked
+        resp = self.get_response(request)
+        sa = getattr(request, '_zeo_support_access', None)
+        if sa is not None:   # v1.107.2 (QA 11/16) what Adept support opened or changed in the customer's company
+            try:
+                from .supportaccess import visit
+                visit(sa, request._zeo_support_user, request, getattr(resp, 'status_code', 0))
+            except Exception:   # noqa: BLE001
+                log.exception('support visit')
+        return resp
 
     def check(self, request, schema):
         from .services import app_licence_state, is_platform_admin, link_of_schema, status_of, tr
-        user = _user(request)
-        if user is not None and not is_platform_admin(user) and not user.tenants.filter(schema_name=schema).exists():
+        user, token = _auth(request)
+        member = user is None or user.tenants.filter(schema_name=schema).exists()
+        if not member and not is_platform_admin(user):
             return _json({'detail': tr('You do not have access to this company.'), 'cloud': 'access'}, 403)
         link = link_of_schema(schema)
         if link is None:
             return None
+        if not member:   # v1.107.2 (QA 11/16) Adept staff in a customer's company: only while its administrator allows it
+            from .supportaccess import active
+            sa = active(schema)
+            if sa is None:
+                return _json({'detail': tr('Adept support can open this company only while its administrator allows it (Help & support › Support access).'),
+                              'cloud': 'consent'}, 403)
+            if sa.read_only and request.method not in SAFE:
+                return _json({'detail': tr('The customer allowed Adept support to view only – changes are not allowed.'), 'cloud': 'consent'}, 403)
+            request._zeo_support_access, request._zeo_support_user = sa, user
+        imp = token.get('imp') if token is not None and hasattr(token, 'get') else None
+        if imp and is_platform_admin(type(user).objects.filter(pk=imp).first()):
+            # v1.107.2 (QA 11/16) Adept support opened the company as the administrator who allowed it (Console › Support): only while
+            # the customer's support access lasts – ended or expired, the sign-in stops at once; every page and change is logged
+            from .supportaccess import active
+            sa = active(schema)
+            if sa is None:
+                return _json({'detail': tr('The customer ended support access (or it expired). Stop viewing and ask the customer to allow it again.'),
+                              'cloud': 'consent'}, 403)
+            request._zeo_support_access, request._zeo_support_user = sa, type(user).objects.filter(pk=imp).first()
         acc = link.account
         if link.moving:
             return _json({'detail': tr('{0} is being moved. This takes a few minutes; nothing is lost. Please try again shortly.', link.company.name), 'cloud': 'moving'}, 503)
         st = status_of(acc)
-        if st['blocked']:
-            return _json({'detail': tr('This subscription is cancelled.'), 'cloud': 'cancelled'}, 403)
+        if st['blocked'] or st.get('locked'):
+            # v1.107.2 (QA 11/16) a cancelled account (while its data is kept) and a suspended one: the account owner and the company
+            # administrators may still open the companies read-only, to export the data; everybody else is refused
+            admin = False
+            if user is not None and not (st['blocked'] and st.get('data_deleted')):
+                try:
+                    from .companyadmin import is_admin
+                    admin = acc.owner_id == user.pk or is_admin(user, schema)
+                except Exception:   # noqa: BLE001
+                    admin = False
+            if not admin:
+                if st['blocked']:
+                    return _json({'detail': tr('This subscription is cancelled.'), 'cloud': 'cancelled'}, 403)
+                return _json({'detail': tr('The subscription is suspended. Only administrators can open the company, to export its data, until the invoice is paid.'),
+                              'cloud': 'suspended'}, 403)
+            st = dict(st, read_only=True)
         unsafe = request.method not in SAFE and not READONLY_OK.search(request.path)
         if st['read_only'] and unsafe:
             return _json({'detail': tr('Read-only: the subscription is suspended. You can view, export and print; adding or changing records is off until the invoice is paid.'), 'cloud': 'readonly'}, 423)

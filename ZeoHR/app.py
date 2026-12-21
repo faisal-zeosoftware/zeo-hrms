@@ -810,7 +810,7 @@ def dashboard(request):
                                                                     for x in pros.values('service').annotate(n=Count('id')).order_by('-n')[:8]]})
         lists.append({'title': 'PRO services due', 'kind': 'pro', 'rows': [{'id': x.pk, 'title': f'{x.number} {x.title}', 'sub': x.get_status_display(),
                                                                           'badge': d(x.expected_date) if x.expected_date else ''}
-                                                                         for x in pros.order_by('expected_date')[:8]]})
+                                                                         for x in pros.order_by('expected_date', 'pk')[:8]]})
     return {'cards': cards, 'bars': [b for b in bars if b['items']], 'lists': lists}
 
 

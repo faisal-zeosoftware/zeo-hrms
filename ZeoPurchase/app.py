@@ -51,6 +51,32 @@ REQ = ('pur_manager', 'pur_buyer', 'pur_requester')
 AP = ('pur_manager', 'pur_ap')
 VIEW = ('pur_buyer', 'pur_requester', 'pur_ap', 'pur_viewer')
 ALL = ('pur_manager', 'pur_buyer', 'pur_requester', 'pur_ap', 'pur_viewer')
+# v1.107.10 (1.107.9 manual test, finding 1): an Inventory storekeeper / manager may press Receive (v1.106.13) but could not open the
+# order ("Not found") – the orders that are or were to be received are now visible to them, read-only apart from Receive
+STORE_SEES = ('approved', 'sent', 'part_received', 'received', 'billed', 'closed')
+
+
+def store_only(request):
+    """v1.107.14 (QA 6/16 on 1.107.13) a user who sees purchase orders only as store staff (no purchase role, no rights on orders): they
+    receive the goods, they do not get the prices, totals, bills or the printed order"""
+    try:
+        return bool(store_staff(request) and not app.is_admin(request) and not app.any(request, *ALL)
+                    and not app.regs['order'].model_right(request, 'view'))
+    except Exception:   # noqa: BLE001
+        return False
+
+
+def store_q(request, path):
+    """v1.107.14 (QA 6/16 on 1.107.13) store staff see the orders of the warehouses of their warehouse rights only (Inventory ›
+    Warehouses › users; managers, accountants and viewers of Inventory: all) – before, a storekeeper with no warehouse opened every
+    order to receive with its prices"""
+    from ZeoInventory.wh_scope import limited
+    ids = limited(request)
+    return Q() if ids is None else Q(**{f'{path}_id__in': list(ids)})
+
+
+PRICE_FIELDS = ('net', 'vat', 'total', 'billed', 'approved_total', 'retention_pct', 'retention_held', 'retention_released', 'advance_paid')
+LINE_PRICE_FIELDS = ('price', 'discount', 'tax_code', 'account_code', 'net', 'vat')
 OPEN_PO = ('approved', 'sent', 'part_received', 'received')
 
 
@@ -84,7 +110,7 @@ except Exception:   # noqa: BLE001
 try:
     from ZeoMasters.models import PaymentTerm as _PT, Product as _Product, UOM as _UOM
     app.option('units', lambda: _UOM.objects.filter(is_active=True), lambda x: f'{x.code} – {x.name}', ('code', 'name'), _UOM)   # v1.93.1: the line's unit picker was empty
-    app.option('items', lambda: _Product.objects.filter(is_active=True, is_purchased=True), lambda x: f'{x.number} {x.name}', ('number', 'name', 'code', 'barcode'), _Product)
+    app.option('items', lambda: _Product.objects.filter(is_active=True, is_purchased=True), lambda x: f'{x.number} {x.name}' + (f' · {x.code}' if x.code and x.code != x.number else ''), ('number', 'name', 'code', 'barcode'), _Product)   # v1.107.2 (G14)
     app.option('payment-terms', lambda: _PT.objects.filter(is_active=True), lambda x: x.name, ('code', 'name'), _PT)
 except Exception:   # noqa: BLE001
     pass
@@ -326,23 +352,36 @@ def order_extra(o, request):
     if late:
         warn.append(f'Late: expected on {d(o.expected_date)}.')
     out['warnings'] = warn
+    so = store_only(request)   # v1.107.14 store staff: no prices, values or bills
     rows = [{'item': ln.description, 'ordered': float(ln.qty), 'received': float(ln.received), 'billed': float(ln.billed_qty), 'returned': float(ln.returned),
              'to_receive': float(max(Decimal(0), ln.qty - ln.received)), 'price': float(ln.price)} for ln in o.lines.all()]
+    if so:
+        for x in rows:
+            x.pop('price', None)
     out['tables'] = [tbl('Receive and bill', [('item', 'Item', 'text'), ('ordered', 'Ordered', 'number'), ('received', 'Received', 'number'), ('billed', 'Billed', 'number'),
-                                              ('returned', 'Returned', 'number'), ('to_receive', 'To receive', 'number'), ('price', 'Order price', 'number')], rows)]
-    rc = [{'date': d(x.date), 'number': x.stock_number or '(services)', 'note': x.delivery_note, 'value': money(x.value), 'on_time': 'Yes' if x.on_time else 'Late'} for x in o.receipts.all()]
-    bl = [{'date': d(x.date), 'number': x.doc_number, 'ref': x.supplier_ref, 'kind': x.get_kind_display(), 'total': money(x.total)} for x in o.bills.all()]
+                                              ('returned', 'Returned', 'number'), ('to_receive', 'To receive', 'number')]
+                          + ([] if so else [('price', 'Order price', 'number')]), rows)]
+    rc = [{'date': d(x.date), 'number': x.stock_number or '(services)', 'note': x.delivery_note, 'value': money(x.value), 'on_time': 'Yes' if x.on_time else 'Late',
+           '_to_number': f'/main-sidebar/zeo-inventory/r/doc/{x.stock_doc_id}' if x.stock_doc_id else ''} for x in o.receipts.all()]   # v1.107.10 open it
+    bl = [{'date': d(x.date), 'number': x.doc_number, 'ref': x.supplier_ref, 'kind': x.get_kind_display(), 'total': money(x.total),
+           '_to_number': f'/main-sidebar/zeo-ledger/r/doc/{x.doc_id}' if x.doc_id and x.made_in == 'ledger' else ''} for x in o.bills.all()]
+    if so:
+        bl = []
+        for x in rc:
+            x.pop('value', None)
     if rc:
-        out['tables'].append(tbl('Receipts', [('date', 'Date', 'text'), ('number', 'Receipt', 'text'), ('note', 'Delivery note', 'text'), ('value', 'Value', 'number'),
-                                              ('on_time', 'On time', 'text')], rc))
+        out['tables'].append(tbl('Receipts', [('date', 'Date', 'text'), ('number', 'Receipt', 'text'), ('note', 'Delivery note', 'text')]
+                                 + ([] if so else [('value', 'Value', 'number')]) + [('on_time', 'On time', 'text')], rc))
     if bl:
         out['tables'].append(tbl('Bills', [('date', 'Date', 'text'), ('number', 'Bill', 'text'), ('ref', 'Supplier invoice', 'text'), ('kind', 'Kind', 'text'), ('total', 'Total', 'number')], bl))
-    last = o.bills.filter(kind='bill').first()
+    last = None if so else o.bills.filter(kind='bill').first()
     if last and last.match:
         out['tables'].append(tbl('Three-way match (last bill)', [('item', 'Item', 'text'), ('ordered', 'Ordered', 'number'), ('received', 'Received', 'number'),
                                                                  ('bill_qty', 'Billed', 'number'), ('order_price', 'Order price', 'number'), ('bill_price', 'Bill price', 'number'),
                                                                  ('ok', 'Match', 'text')],
                                  [dict(m, ok='Yes' if m.get('qty_ok') and m.get('price_ok') else 'No') for m in last.match]))
+    if so:
+        out.pop('totals', None)   # v1.107.14 store staff: no totals
     return out
 
 
@@ -453,10 +492,43 @@ def a_bill(o, request, f):
     return {'message': f'Bill {b.doc_number} of {b.total:,.2f} made in Accounting (supplier invoice {b.supplier_ref}).'}
 
 
+def return_rows(o):
+    """v1.107.10 (manual QA on 1.107.9) the lines that can go back, by item name – the quantity starts at 0"""
+    return [{'line': ln.pk, 'item': ln.description, 'received': _num(ln.received), 'returned': _num(ln.returned), 'qty': 0}
+            for ln in o.lines.all() if ln.received > ln.returned]
+
+
+RETURN_COLS = [('item', 'Item', 'ro'), ('received', 'Received', 'ro'), ('returned', 'Returned', 'ro'), ('qty', 'Quantity to return', 'number')]
+
+
 def a_return(o, request, f):
-    rt = Return.objects.create(order=o, date=today(), reason=f.s('note'),
-                               lines=[{'line': ln.pk, 'qty': str(ln.received - ln.returned)} for ln in o.lines.all() if ln.received > ln.returned])
-    return {'message': 'Return drafted with everything received – change the quantities and press Done.', 'open': f'r/return/{rt.pk}'}
+    # v1.107.10 (manual QA on 1.107.9): the return was drafted with everything received and its lines showed order-line ids without
+    # the item – the user had to know that "2" is the steel pipe, and Done right away sent back all the goods. The quantities to return
+    # are now entered by item here; the API without lines keeps the old draft (everything received).
+    lines = f.j('lines') if f.has('lines') else None
+    names = {ln.pk: ln for ln in o.lines.all()}
+    if isinstance(lines, list):
+        rows = []
+        for x in lines:
+            if not isinstance(x, dict):
+                continue
+            try:
+                q, ln = Decimal(str(x.get('qty') or 0)), names.get(int(x.get('line')))
+            except (TypeError, ValueError, ArithmeticError):
+                raise AppError('Enter the quantities to return as numbers.', 'lines')
+            if ln is None or q <= 0:
+                continue
+            if q > ln.received - ln.returned:
+                raise AppError(f'{ln.description}: {_num(q)} is more than received and not yet returned ({_num(ln.received - ln.returned)}).', 'lines')
+            rows.append({'line': ln.pk, 'item': ln.description, 'qty': str(q)})
+        if not rows:
+            raise AppError('Enter the quantity to return on at least one line.', 'lines')
+        msg = 'Return drafted – check it and press Done.'
+    else:
+        rows = [{'line': ln.pk, 'item': ln.description, 'qty': str(ln.received - ln.returned)} for ln in names.values() if ln.received > ln.returned]
+        msg = 'Return drafted with everything received – change the quantities and press Done.'
+    rt = Return.objects.create(order=o, date=today(), reason=f.s('note'), lines=rows)
+    return {'message': msg, 'open': f'r/return/{rt.pk}'}
 
 
 def a_copy(o, request, f):
@@ -569,6 +641,8 @@ R(Reg('order', Order, 'Purchase order', 'Purchase orders', 'Purchase',
       form=('supplier', 'pay_to', 'date', 'expected_date', 'supplier_ref', 'ship_to_kind', 'warehouse', 'ship_to_site', 'payment_term', 'currency', 'bill_policy', 'branch',
             'project', 'notes', 'terms'),   # v1.89.0 (#196) Ordered from / Bill from – Pay to / Ship to; Bill to = the branch
       manage=MGR, view=VIEW, create=BUY, own=(('buyer', 'user'), ('created_by', 'user')), own_edit=True,
+      public=lambda r: (Q(status__in=STORE_SEES) & store_q(r, 'warehouse')) if store_staff(r) else Q(pk__in=[]),   # v1.107.10 the storekeeper opens the orders to receive (v1.107.14 of their warehouses)
+      restricted=PRICE_FIELDS, can_restricted=lambda r, o=None: not store_only(r),   # v1.107.14 no prices for store staff
       search=('number', 'supplier_ref', 'supplier__name'), filters=('status', 'supplier', 'warehouse', 'branch'),
       title='number', subtitle='supplier', defaults=order_defaults, check=order_check, saver=order_saver, extra=order_extra, deletable=True, pdf='Purchase order',
       edit_when=lambda o: o.status == 'draft', info=('billed', 'approval_note', 'rfq', 'request'),
@@ -587,13 +661,16 @@ R(Reg('order', Order, 'Purchase order', 'Purchase orders', 'Purchase',
                            ('lines', 'Lines to bill', 'json', False),
                            ('force', 'Accept although it does not match (purchase manager)', 'bool', False)), tables={'lines': (BILL_COLS, bill_rows)}),
                Act('return', 'Return to the supplier', a_return, lambda o, r: o.status in ('part_received', 'received', 'billed', 'closed') and app.any(r, *AP),
-                   fields=(('note', 'Reason', 'text', False),), shown=lambda r: S._feature('returns')),   # v1.106.6 not while Supplier returns is off
+                   fields=(('note', 'Reason', 'text', False), ('lines', 'Lines to return', 'json', False)),
+                   tables={'lines': (RETURN_COLS, return_rows)}, shown=lambda r: S._feature('returns')),   # v1.106.6 not while Supplier returns is off
                Act('copy', 'Copy', a_copy, lambda o, r: app.any(r, *BUY)),
                Act('cancel', 'Cancel / close', a_cancel, lambda o, r: o.status in ('draft', 'approval', 'approved', 'sent', 'part_received', 'received') and app.any(r, *MGR),
                    style='danger', fields=(('note', 'Why', 'text', False),))],
       help='Approved by amount; received in full or in part (Inventory); the supplier bill is checked against what was ordered and received before it goes to Accounting.'))
 R(Reg('line', OrderLine, 'Line', 'Lines', 'Purchase', cols=('product', 'description', 'qty', 'uom', 'price', 'discount', 'tax_code', 'net', 'vat', 'received', 'billed_qty', 'returned'),
       form=('order', 'row_type', 'product', 'description', 'qty', 'uom', 'price', 'discount', 'tax_code', 'account_code', 'optional', 'project', 'cost_category_id', 'work_package_id'), manage=MGR, view=VIEW, create=BUY, child_of='order',
+      public=lambda r: (Q(order__status__in=STORE_SEES) & store_q(r, 'order__warehouse')) if store_staff(r) else Q(pk__in=[]),   # v1.107.10 the lines of an order to receive
+      restricted=LINE_PRICE_FIELDS, can_restricted=lambda r, o=None: not store_only(r),   # v1.107.14 no prices for store staff
       links={'cost_category_id': 'jobcosting.categories', 'work_package_id': 'jobcosting.packages'},   # v1.94.0 Job Costing
       search=('description', 'product__name'), filters=(), title='description', defaults=line_defaults, check=line_check, saver=line_saver,
       edit_when=lambda o: o.order.status == 'draft', files=False, deletable=True, info=('net', 'vat', 'received', 'billed_qty', 'returned', 'is_service')))
@@ -605,7 +682,10 @@ R(Reg('return', Return, 'Supplier return', 'Supplier returns', 'Purchase', cols=
                    confirm='The stock goes out (Inventory) and a debit note is made against the bill (Accounting).')],
       help='Goods sent back to the supplier: out of stock and a debit note.'))
 app.regs['return'].field_options = {'order': 'returnable-orders'}   # v1.106.6
+app.regs['order'].pdf_restricted = True   # v1.107.14 store staff do not print the order with its prices
 R(Reg('receipt', Receipt, 'Receipt', 'Receipts', 'Purchase', cols=('order', 'date', 'stock_number', 'delivery_note', 'value', 'on_time'), form=(), manage=MGR, view=ALL,
+      public=lambda r: store_q(r, 'order__warehouse') if store_staff(r) else Q(pk__in=[]),   # v1.107.10 the storekeeper sees the receipts made (v1.107.14 of their warehouses)
+      restricted=('value',), can_restricted=lambda r, o=None: not store_only(r),   # v1.107.14 no values for store staff
       create='none', search=('order__number', 'stock_number', 'delivery_note'), filters=('on_time',), title='stock_number', files=False))
 def bill_paid(o, request, f):   # v1.92.0
     run(lambda: S.record_bill_paid(o, f.s('amount') or None, f.dt('date'), request.user))
@@ -640,6 +720,17 @@ except Exception:   # noqa: BLE001
 # ------------------------------------------------------------------ dashboard, my work
 def dashboard(request):
     t = today()
+    if store_only(request):
+        # v1.107.14 (QA 6/16 on 1.107.13) store staff (since 1.107.10 in Purchase to receive): the orders of their warehouses to receive –
+        # not the purchases of the month, the suppliers' spend or order totals
+        qs = in_branches(Order.objects.filter(store_q(request, 'warehouse')), request)
+        to_receive = qs.filter(status__in=('approved', 'sent', 'part_received'))
+        late = to_receive.filter(expected_date__lt=t)
+        return {'cards': [{'label': 'Orders to receive', 'value': to_receive.count(), 'link': 'r/order?status=approved'},
+                          {'label': 'Late deliveries', 'value': late.count(), 'tone': 'bad' if late.exists() else 'ok'}],
+                'lists': [{'title': 'To receive', 'kind': 'order', 'rows': [{'id': o.pk, 'title': f'{o.number} {o.supplier}',
+                                                                             'sub': f'expected {d(o.expected_date)}' if o.expected_date else ''}
+                                                                            for o in to_receive.select_related('supplier').order_by('expected_date', 'pk')[:10]]}]}
     qs = in_branches(Order.objects.all(), request)
     month = qs.filter(date__gte=t.replace(day=1)).exclude(status__in=('draft', 'cancelled'))
     approval = qs.filter(status='approval')
@@ -660,7 +751,7 @@ def dashboard(request):
                       {'label': 'Received, not billed', 'value': len(to_bill), 'tone': 'bad' if to_bill else 'ok'}],
             'bars': [{'title': 'Purchases this month by supplier', 'items': [{'label': k, 'value': round(v, 2)} for k, v in sorted(by_sup.items(), key=lambda x: -x[1])[:10]]}],
             'lists': [{'title': 'To receive', 'kind': 'order', 'rows': [{'id': o.pk, 'title': f'{o.number} {o.supplier}', 'sub': f'expected {d(o.expected_date)}' if o.expected_date else '',
-                                                                         'badge': f'{o.total:,.2f}'} for o in to_receive.select_related('supplier').order_by('expected_date')[:10]]},
+                                                                         'badge': f'{o.total:,.2f}'} for o in to_receive.select_related('supplier').order_by('expected_date', 'pk')[:10]]},
                       {'title': 'Waiting for approval', 'kind': 'order', 'rows': [{'id': o.pk, 'title': f'{o.number} {o.supplier}', 'sub': o.approval_note[:80], 'badge': f'{o.total:,.2f}'}
                                                                                    for o in approval.select_related('supplier')[:10]]}]}
 
@@ -692,6 +783,19 @@ def _doc_parties():
 from ZeoMasters.app import partner_label as _pl   # noqa: E402
 from ZeoMasters.models import Partner as _PartnerM   # noqa: E402
 app.option('doc-parties', _doc_parties, _pl, ('name', 'number', 'mobile', 'email', 'tax_id', 'id_number'), _PartnerM)
+
+
+def _suppliers():
+    """v1.107.2 (test finding 6d): the supplier list of a purchase document showed every partner, customers too – now the suppliers and
+    the partners with no role yet (a new supplier becomes one with its first order)"""
+    from django.db.models import Q as _Q
+    return _doc_parties().filter(_Q(roles_text='') | _Q(roles_text__icontains='supplier') | _Q(roles_text__icontains='vendor'))
+
+
+app.option('suppliers', _suppliers, _pl, ('name', 'number', 'mobile', 'email', 'tax_id', 'id_number'))
+for _k in ('order', 'quote', 'supplier_price', 'suppagreement', 'vmi', 'punchout'):
+    if _k in app.regs:
+        app.regs[_k].field_options = dict(getattr(app.regs[_k], 'field_options', None) or {}, supplier='suppliers')
 
 from zeo.appkit.features import Feature as _F   # noqa: E402
 
@@ -1564,7 +1668,7 @@ def punchout_check(o, request, old):
 R(Reg('punchout', PunchoutCatalog, 'Punch-out catalogue', 'Punch-out catalogues', 'Setup', cols=('name', 'supplier', 'url', 'is_active'), check=punchout_check,
       form=('name', 'supplier', 'url', 'from_domain', 'from_identity', 'to_identity', 'is_active'), manage=MGR, view=ALL, search=('name', 'supplier__name'),
       filters=('is_active',), title='name', subtitle='supplier', files=False,
-      actions=[Act('secret', 'Shared secret', a_po_secret, lambda o, r: app.any(r, *MGR), fields=(('secret', 'Shared secret', 'text', True),)),
+      actions=[Act('secret', 'Shared secret', a_po_secret, lambda o, r: app.any(r, *MGR), fields=(('secret', 'Shared secret', 'password', True),)),
                Act('start', 'Open the catalogue', a_po_start, lambda o, r: o.is_active and app.any(r, *BUY), style='primary'),
                Act('cart', 'Bring the cart', a_po_cart, lambda o, r: o.is_active and app.any(r, *BUY), fields=(('cxml', 'The cart (cXML PunchOutOrderMessage)', 'textarea', True),))],
       help='Shop in the supplier\'s own web catalogue (cXML punch-out): the cart comes back as a draft purchase order with the supplier\'s prices.'))

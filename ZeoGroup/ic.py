@@ -232,7 +232,7 @@ def rows(group, kind=None, status=None):
     names = {c.schema_name: c.name for c in group['companies']}
     return [{'id': d.pk, 'kind': d.kind, 'kind_label': d.get_kind_display(), 'from': names.get(d.src_schema, d.src_schema), 'from_schema': d.src_schema,
              'from_doc': d.src_number, 'to': names.get(d.tgt_schema, d.tgt_schema), 'to_schema': d.tgt_schema, 'to_doc': d.tgt_number, 'status': d.status,
-             'note': d.note, 'amount': float(d.amount or 0), 'at': d.updated_at.isoformat()} for d in qs.order_by('-updated_at')[:500]]
+             'note': d.note, 'amount': float(d.amount or 0), 'at': d.updated_at.isoformat()} for d in qs.order_by('-updated_at', '-pk')[:500]]
 
 
 def retry(group, doc_id):

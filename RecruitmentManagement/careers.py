@@ -498,7 +498,7 @@ def suggest_for_job(job, limit=50):
              if w not in ('and', 'the', 'with', 'for', 'years', 'experience', 'year', 'able', 'good', 'work', 'must', 'have', 'will')}
     out = []
     applied = set(job.applications.values_list('candidate_id', flat=True))
-    for cand in Candidate.objects.exclude(pk__in=applied).order_by('-created_at')[:2000]:
+    for cand in Candidate.objects.exclude(pk__in=applied).order_by('-created_at', '-pk')[:2000]:
         if not cand.may_contact:
             continue
         hay = ' '.join([' '.join(str(t) for t in (cand.tags or [])), cand.skills or '', cand.current_designation or '']).lower()

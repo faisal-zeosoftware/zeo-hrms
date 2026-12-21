@@ -71,6 +71,14 @@ def place_of_supply(emirate='', branch=None):
 CT_RATE, CT_THRESHOLD, SBR_REVENUE, SBR_LAST = Decimal('0.09'), Decimal('375000'), Decimal('3000000'), date(2029, 12, 31)
 
 
+def _not_waiting(obj):
+    """v1.107.2 (QA 8/16): an invoice, bill, payment or journal entry sent for approval in ZEO Flow is not posted before the
+    decision – by the screen, a workflow action, a recurring entry or a script."""
+    from zeo.appkit.engine import waiting_approval
+    name = waiting_approval(obj)
+    must(not name, f'This record is waiting for approval ("{name}") – it is posted after the decision.')
+
+
 class LedgerError(Exception):
     def __init__(self, message, field=None):
         super().__init__(message)
@@ -96,7 +104,7 @@ def must_plain_account(a, field, label, old_id=None):
         from django.apps import apps as _apps
         st = _inv.settings()
         keep |= {_inv.account(k, st=st) for k in ('inventory', 'grni')}
-        keep |= set(_apps.get_model('ZeoInventory', 'StockValue').objects.values_list('inventory_account', flat=True).distinct())
+        keep |= set(_apps.get_model('ZeoInventory', 'StockValue').objects.order_by().values_list('inventory_account', flat=True).distinct())
     except Exception:   # noqa: BLE001 – no Inventory in the company
         pass
     bad = a.code in {x for x in keep if x} or a.control in ('receivable', 'payable') or a.group == 'tax' or a.group == 'inventory'
@@ -162,6 +170,10 @@ def balance_on(doc, on):
     back = D0
     for a in doc.allocations.filter(payment__date__gt=on).exclude(payment__status__in=('reversed', 'bounced', 'cancelled', 'draft')):
         back += (a.doc_amount or a.amount) + (a.discount or D0)
+    und = undone_after(on, doc.allocations.values_list('payment_id', flat=True))   # v1.107.15 reversed / returned after that day
+    if und:
+        for a in doc.allocations.filter(payment_id__in=und):
+            back -= (a.doc_amount or a.amount) + (a.discount or D0)
     if doc.kind in ('invoice', 'bill'):
         for n in doc.adjust_notes.filter(date__gt=on).exclude(status__in=('draft', 'cancelled')):
             paid_by = sum(((x.doc_amount or x.amount) + (x.discount or D0)
@@ -180,6 +192,22 @@ def balance_on(doc, on):
 _BAD_PAY = ('reversed', 'bounced', 'cancelled', 'draft')
 
 
+def undone_after(on, pay_ids=None):
+    """v1.107.15 (QA 10/16 retest on 1.107.14): the receipts / payments dated by `on` (a past day) that were reversed or returned (cheque)
+    AFTER that day – {payment id}. Until their reversal they settled their invoices and bills and the ledger has them; the ageing and the
+    open balance of a past day left them out on every date: a receipt of 04/11 reversed on 18/12 was missing from the customer ageing at
+    30/11 (0.00 for the customer against 1,150.00 received on the receivable account)."""
+    if on is None or on >= timezone.localdate():
+        return set()
+    qs = Payment.objects.filter(status__in=('reversed', 'bounced'), date__lte=on).exclude(entry__isnull=True)
+    if pay_ids is not None:
+        qs = qs.filter(pk__in=list(pay_ids))
+    by_entry = dict(qs.values_list('entry_id', 'pk'))
+    if not by_entry:
+        return set()
+    return {by_entry[e] for e in Entry.objects.filter(reversal_of_id__in=list(by_entry), date__gt=on).values_list('reversal_of_id', flat=True)}
+
+
 def balances_on(docs, on):
     """v1.106.16 (QA 10/16): balance_on() of many documents with a few queries – the ageing of a past day called it once per document
     (2 queries and ~12 ms each: a two-year customer ageing took 28 s). The same rules as balance_on(), the same results."""
@@ -191,6 +219,12 @@ def balances_on(docs, on):
     for doc_id, da, a, disc in (Allocation.objects.filter(doc_id__in=ids, payment__date__gt=on).exclude(payment__status__in=_BAD_PAY)
                                 .values_list('doc_id', 'doc_amount', 'amount', 'discount')):
         back[doc_id] += (da or a) + (disc or D0)
+    # v1.107.15 a receipt / payment of that day or before, reversed or returned later: it had settled its part that day (today's balance
+    # has it back)
+    und = undone_after(on, Allocation.objects.filter(doc_id__in=ids).values_list('payment_id', flat=True).distinct())
+    if und:
+        for doc_id, da, a, disc in Allocation.objects.filter(doc_id__in=ids, payment_id__in=und).values_list('doc_id', 'doc_amount', 'amount', 'discount'):
+            back[doc_id] -= (da or a) + (disc or D0)
     inv = [d.pk for d in docs if d.kind in ('invoice', 'bill')]
     notes = list(Document.objects.filter(original_id__in=inv, date__gt=on).exclude(status__in=('draft', 'cancelled'))
                  .only('id', 'original_id', 'total', 'balance')) if inv else []
@@ -300,15 +334,42 @@ def build_periods(y):
             break
 
 
-def make_year(on):
+def year_bounds(on):
+    """v1.107.10 the name, start and end the financial year of a day has or would get (make_year's rules) – nothing saved"""
     start = year_start_of(on)
+    # v1.107.2 (N12): the next year follows the company's own years – a company keeping Dec–Nov years (entered in Financial years)
+    # got a calendar year "2026" (Jan–Dec) on top of "FY 2025-26" (Dec 2025 – Nov 2026) when a December document was posted
+    prev = FiscalYear.objects.filter(end__lt=on).order_by('-end').first()
+    if prev is not None and (on - prev.end).days <= 366:
+        start = prev.end + timedelta(days=1)
+        while add_months(start, 12) - timedelta(days=1) < on:
+            start = add_months(start, 12)
     end = add_months(start, 12) - timedelta(days=1)
+    nxt = FiscalYear.objects.filter(start__gt=on).order_by('start').first()
+    if nxt is not None and end >= nxt.start:
+        end = nxt.start - timedelta(days=1)
     sy = start.year
     name = str(sy) if (start.month, start.day) == (1, 1) else f'{sy}-{str(sy + 1)[-2:]}'
+    return name, start, end
+
+
+def make_year(on):
+    name, start, end = year_bounds(on)
     y = FiscalYear.objects.filter(start__lte=on, end__gte=on).first()
     if y is None:
         y, _ = FiscalYear.objects.get_or_create(name=name, defaults={'start': start, 'end': end})
     build_periods(y)
+    return y
+
+
+def fiscal_year_seen(on):
+    """v1.107.10 (QA 12) for reports: the financial year of the day, or – when none is kept yet – an unsaved one with the dates it would get.
+    Opening a report saves nothing: a trial balance or general ledger of a year without a financial year created that year and its 12
+    periods (fiscal_year_of makes them, as posting must)."""
+    y = FiscalYear.objects.filter(start__lte=on, end__gte=on).first()
+    if y is None:
+        name, start, end = year_bounds(on)
+        y = FiscalYear(name=name, start=start, end=end)
     return y
 
 
@@ -443,6 +504,7 @@ def _dims_on_lines(e, lines_):
 @transaction.atomic
 def post_entry(e, user=None, manager=False, prior_year=False):
     must(e.status == 'draft', 'Only a draft can be posted.')
+    _not_waiting(e)
     from . import closing as CL   # v1.83.1 part 2: audit period 13 and approval of journal entries
     if e.audit_period:
         CL.check_period13(e, manager)
@@ -507,6 +569,10 @@ def _reporting_amounts(e):
 def reverse_entry(e, on=None, user=None, narration='', prior_year=False):
     must(e.status == 'posted', 'Only a posted entry can be reversed.')
     on = on or e.date
+    # v1.107.15 (QA 10/16 retest on 1.107.14): never before the entry it reverses. A payment of 08/12 reversed "on 25/11" put the reversal
+    # in November without the payment: the supplier account at 30/11 showed 550.00 that no bill or payment of November explains, and the
+    # ageing at 30/11 disagreed with the payables account. Payments, returned cheques, cancelled documents and the Reverse button use it.
+    must(on >= e.date, f'The reversal date ({on:%d/%m/%Y}) is before {e.number} ({e.date:%d/%m/%Y}) – a reversal is dated on or after the entry it reverses.')
     r = make_entry(e.journal, on, [{'account': ln.account, 'debit': ln.credit, 'credit': ln.debit, 'partner': ln.partner, 'cost_centre': ln.cost_centre,
                                     'branch': ln.branch, 'description': ln.description, 'currency': ln.currency, 'amount_currency': -ln.amount_currency,
                                     'tax': ln.tax, 'tax_base': -(ln.tax_base or 0) if ln.tax_base is not None else None, 'vat_box': ln.vat_box,
@@ -662,6 +728,8 @@ def calc_doc(doc):
         ln.net = r2(Decimal(ln.qty) * Decimal(ln.price) * (1 - Decimal(ln.discount or 0) / 100))
         t = ln.tax
         ln.vat = r2(ln.net * t.rate / 100) if t is not None and t.treatment in ('SR', 'BL') else D0
+        if ln.fixed_vat is not None and ln.vat and abs(ln.fixed_vat - ln.vat) <= Decimal('1'):   # v1.107.3 the VAT as charged (a POS shift's receipts)
+            ln.vat = r2(ln.fixed_vat)
         ln.save(update_fields=['net', 'vat'])
         net += ln.net
         vat += ln.vat
@@ -683,9 +751,16 @@ def journal_of(kind):
 def post_doc(doc, user=None):
     """invoice: Dr receivable / Cr revenue + VAT output; bill: Dr expense + VAT input / Cr payable; reverse charge: Dr VAT input / Cr VAT output (notional)"""
     must(doc.status == 'draft', 'Only a draft can be posted.')
+    _not_waiting(doc)
     calc_doc(doc)
     must(doc.lines.exists(), 'Add the lines.')
     must(doc.total, 'The total is 0 – enter the prices of the lines.')   # v1.106.6 it said "Add the lines." on a document that has them
+    # v1.107.10 (QA19-A01, QA 13): a line saved with a tax of the other side (a purchase tax on a customer invoice) is not posted – it
+    # went out with VAT 0.00 and in no box of the VAT return
+    _want = 'sale' if doc.sale else 'purchase'
+    _bad = doc.lines.exclude(tax__isnull=True).exclude(tax__use=_want).select_related('tax').first()
+    must(_bad is None, (f'Line "{(_bad.description or "")[:40]}" has {_bad.tax.code}, a ' + ('purchase' if _want == 'sale' else 'sales')
+                        + ' tax – choose a ' + ('sales' if _want == 'sale' else 'purchase') + ' tax for it.') if _bad else '', 'lines')
     set_schedule(doc)   # v1.89.0 (#198)
     sale = doc.sale
     sign = doc_sign(doc)
@@ -834,7 +909,10 @@ def cancel_doc(doc, user=None, on=None):
     if doc.kind in ('credit', 'debit') and doc.original_id and doc.status in ('part_paid', 'paid'):
         paid_by = sum(((a.doc_amount or a.amount) + (a.discount or D0) for a in doc.allocations.exclude(payment__status__in=('reversed', 'bounced'))), D0)
         applied = r2(doc.total - doc.balance - paid_by)
-        must(applied > 0 and not paid_by, 'Only a posted document that nothing was paid on can be cancelled.')
+        if paid_by:   # v1.107.14 say what stops it: a note refunded or settled by a payment
+            nums = ', '.join(sorted({a.payment.number for a in doc.allocations.exclude(payment__status__in=('reversed', 'bounced')).select_related('payment') if a.payment_id}))
+            must(False, f'{doc.number} is settled by {nums or "a payment"} – reverse that payment first, then cancel the note.')
+        must(applied > 0, 'Only a posted document that nothing was paid on can be cancelled.')
     else:
         must(doc.status in ('posted',), 'Only a posted document that nothing was paid on can be cancelled.')
     # v1.105.3 (multi-branch test): the allocations of a receipt that was reversed or a cheque that was returned are history – before, they
@@ -859,6 +937,7 @@ def post_payment(p, user=None):
     """receipt: Dr bank (or PDC received) / Cr receivable; payment: Dr payable / Cr bank (or PDC issued); transfer: Dr to-bank / Cr bank.
     Allocations settle the invoices / bills; the exchange difference between the invoice rate and the payment rate is realised."""
     must(p.status == 'draft', 'Only a draft can be posted.')
+    _not_waiting(p)
     must(p.amount and p.amount > 0, 'Enter the amount.', 'amount')
     must(p.journal.account_id or p.contra_account_id, f'{p.journal} has no bank / cash account.')   # v1.83.1 netting / write-off: against an account
     from . import banking as BK   # v1.83.2.1 dual release, cheque numbers, vouchers against the general ledger, bank charges
@@ -958,16 +1037,20 @@ def post_payment(p, user=None):
         a.save(update_fields=['fx_diff'])
         fx_total += a.fx_diff
         dcur = (doc.currency or '').upper()
+        # v1.107.10 (manual QA on 1.107.9): the control account of the DOCUMENT is settled – the refund of a customer credit note (a payment)
+        # was posted to Trade payables and the receipt of a supplier's refund of a debit note to Trade receivables; the customer kept his
+        # credit in receivables and the supplier a debit balance in receivables
+        dctl = account('receivable' if doc.kind in ('invoice', 'credit') else 'payable')
         if disc:
             d_base = r2(disc * doc_rate)
-            ctl_lines.append({'account': ctl, 'debit': D0 if sale else d_base, 'credit': d_base if sale else D0, 'partner': doc.partner, 'doc': doc,
+            ctl_lines.append({'account': dctl, 'debit': D0 if sale else d_base, 'credit': d_base if sale else D0, 'partner': doc.partner, 'doc': doc,
                               'description': f'{doc.number} – early-payment discount', 'currency': dcur if dcur != base_currency() else '',
                               'amount_currency': -disc if sale else disc})
             ctl_lines.append({'account': account('disc_allowed' if sale else 'disc_received'), 'debit': d_base if sale else D0, 'credit': D0 if sale else d_base,
                               'description': f'Early-payment discount {doc.number}'})
         # v1.79.6 the line is the document's partner – a branch's invoice paid by its head office is settled on the branch
         dcur = (doc.currency or '').upper()
-        ctl_lines.append({'account': ctl, 'debit': D0 if sale else at_doc, 'credit': at_doc if sale else D0, 'partner': doc.partner, 'doc': doc,
+        ctl_lines.append({'account': dctl, 'debit': D0 if sale else at_doc, 'credit': at_doc if sale else D0, 'partner': doc.partner, 'doc': doc,
                           'description': f'{doc.number}' + (f' – paid by {p.partner}' if doc.partner_id != p.partner_id else ''),
                           'currency': dcur if dcur != base_currency() else '', 'amount_currency': -d_amt if sale else d_amt})
         doc.balance = r2(doc.balance - d_amt - disc)
@@ -989,7 +1072,9 @@ def post_payment(p, user=None):
             lines_.append({'account': account('fx_loss'), 'debit': -fx_total, 'description': 'Realised exchange loss'})
     lines_ = _merge_bank(lines_ + _charge_lines(p, rate), bank_acc)
     p.number = p.number or next_number('RCT' if sale else 'PAY', p.date)
-    e = make_entry(p.journal, p.date, lines_, narration=f'{p.get_kind_display()} {p.number} – {p.partner}', reference=p.reference or p.cheque_no,
+    kinds_ = set(p.allocations.values_list('doc__kind', flat=True))   # v1.107.10 a refund is named a refund, not "payment to a supplier"
+    what_ = ('Refund to a customer' if kinds_ == {'credit'} else 'Refund from a supplier' if kinds_ == {'debit'} else p.get_kind_display())
+    e = make_entry(p.journal, p.date, lines_, narration=f'{what_} {p.number} – {p.partner}', reference=p.reference or p.cheque_no,
                    source='payment', source_ref=p.pk, partner=p.partner, branch=p.branch, currency=cur if cur != base_currency() else '', rate=rate, user=user)
     p.entry, p.unallocated, p.status = e, rest, ('pdc' if pdc else 'posted')
     p.rate = rate if cur and cur != base_currency() else None
@@ -1070,6 +1155,9 @@ def clear_pdc(p, on=None, user=None):
     """the cheque is cleared on its date: Dr bank / Cr PDC received (receipt) – Dr PDC issued / Cr bank (payment)"""
     must(p.status == 'pdc', 'Only a held post-dated cheque can be cleared.')
     on = on or p.cheque_date
+    # v1.107.15 a cheque dated 15/01/2027 was "cleared" on 20/12/2026 – a bank does not pay a cheque before its date
+    must(not p.cheque_date or not on or on >= p.cheque_date,
+         f'A post-dated cheque is cleared on or after its date ({p.cheque_date:%d/%m/%Y}) – leave the date empty to use it.', 'date')
     base = r2(p.amount * (p.rate or 1))
     sale = p.kind == 'receipt'
     pdc_acc = _pdc_account_of(p, sale)
@@ -1199,8 +1287,23 @@ def ageing(on, sale=True, buckets=(30, 60, 90, 120), branch=None):
             rows[doc.partner_id]['total'] += amt
         names[doc.partner_id] = str(doc.partner)
     # receipts / payments on account
-    for p in Payment.objects.filter(kind='receipt' if sale else 'payment', status__in=('posted', 'pdc', 'cleared'), unallocated__gt=0, date__lte=on).filter(_branch_q(branch)).select_related('partner'):
-        amt = -r2(p.unallocated * (p.rate or 1))
+    pays = Payment.objects.filter(kind='receipt' if sale else 'payment', status__in=('posted', 'pdc', 'cleared'), date__lte=on).filter(_branch_q(branch))
+    late = defaultdict(lambda: D0)
+    if on is not None and on < timezone.localdate():
+        # v1.107.15 (QA 10/16 retest) and those reversed or returned after that day: on account that day as any other
+        und = undone_after(on, Payment.objects.filter(kind='receipt' if sale else 'payment', date__lte=on).filter(_branch_q(branch))
+                           .values_list('pk', flat=True))
+        if und:
+            pays = Payment.objects.filter(Q(pk__in=pays.values('pk')) | Q(pk__in=list(und)))
+        # v1.107.10 (QA 12) a past day: what a receipt dated by then settled on documents dated after it was still on account that day – a
+        # receipt of 30/11 allocated in part to an invoice of 05/12 left that part out of the ageing at 30/11 (customer 157.50 against 0.00 in the account)
+        for pid, a in (Allocation.objects.filter(payment__in=pays, doc__date__gt=on).values_list('payment_id', 'amount')):
+            late[pid] += a or D0
+        pays = pays.filter(Q(unallocated__gt=0) | Q(pk__in=list(late)))
+    else:
+        pays = pays.filter(unallocated__gt=0)
+    for p in pays.select_related('partner'):
+        amt = -r2((p.unallocated + late[p.pk]) * (p.rate or 1))
         rows[p.partner_id]['on account'] += amt
         rows[p.partner_id]['total'] += amt
         names[p.partner_id] = str(p.partner)
@@ -1452,7 +1555,12 @@ def return_rows(ret):
     if form == 'IN':
         from . import india as IN
         t, pay = IN.gstr3b(ret.start, ret.end)
-        rows = [{'box': k, 'label': k, 'amount': v['taxable'], 'vat': v['igst'] + v['cgst'] + v['sgst'], 'adjustment': D0} for k, v in t.items()]
+        # v1.107.10 (QA 13) the GSTR-3B lines had their code as description ("3.1a  3.1a") and no tax payable line: the names of the
+        # report GSTR-3B (Reports) and the tax payable after the input tax credit
+        lab = {'3.1a': 'Outward taxable supplies', '3.1b': 'Zero rated (exports)', '3.1c': 'Nil rated / exempt', '3.1d': 'Inward supplies (reverse charge)',
+               '4A3': 'ITC – inward supplies under reverse charge', '4A5': 'ITC – all other', '4D': 'ITC not available (blocked)', '4C': 'Net ITC available'}
+        rows = [{'box': k, 'label': lab.get(k, k), 'amount': v['taxable'], 'vat': v['igst'] + v['cgst'] + v['sgst'], 'adjustment': D0} for k, v in t.items()]
+        rows.append({'box': '6.1', 'label': 'Tax payable (3.1 a + d − 4 C)', 'amount': D0, 'vat': r2(sum(pay.values(), D0)), 'adjustment': D0})
         return rows, r2(sum(pay.values(), D0))
     from . import gcc as G
     return G.vat_return(form, ret.start, ret.end, ret.adjustments)
@@ -1946,6 +2054,7 @@ def open_items(on, sale=True, branch=None, partner=None, include_pdc=True, in_cu
     Open amount = total − payments counted on the date (a held PDC is not counted: it is listed below) − notes applied by the date.
     include_pdc=False: the cheques held are not listed (the open items stay before them – what is owed until the cheques clear).
     in_currency=True: one statement per partner and currency, the amounts in that currency."""
+    _bc = base_currency()   # v1.107.10 (QA 10/16 repeat): once – it was read for every open item (10,043 reads of the ledger settings, 5 of the 6 s of Confirmations)
     kinds = PARTY_KINDS[sale]
     docs = Document.objects.filter(kind__in=kinds, date__lte=on).exclude(status__in=('draft', 'cancelled')).filter(_branch_q(branch))
     pays = Payment.objects.filter(kind='receipt' if sale else 'payment', date__lte=on).exclude(status='draft').filter(_branch_q(branch))
@@ -1953,7 +2062,7 @@ def open_items(on, sale=True, branch=None, partner=None, include_pdc=True, in_cu
         docs = docs.filter(partner_id=partner)
         pays = pays.filter(Q(partner_id=partner) | Q(allocations__doc__partner_id=partner)).distinct()
     docs = list(docs.select_related('partner', 'original'))
-    pays = list(pays.select_related('partner', 'clear_entry', 'journal').prefetch_related('allocations'))   # v1.106.16 (QA 10/16): journal and allocations with the list (two queries per payment before)
+    pays = list(pays.select_related('partner', 'clear_entry', 'journal').prefetch_related('allocations', 'allocations__doc'))   # v1.106.16 (QA 10/16): journal and allocations with the list (two queries per payment before)
     held = {p.pk for p in pays if _held_pdc(p, on)}
     counted = {p.pk for p in pays if p.pk not in held and _counted(p, on)}
     alloc = defaultdict(lambda: D0)
@@ -1986,11 +2095,11 @@ def open_items(on, sale=True, branch=None, partner=None, include_pdc=True, in_cu
             o_amt = r2(ins['open'])
             by[d.partner_id]['items'].append({'type': d.get_kind_display(), 'number': d.number + (f' ({ins.get("seq")}/{len(d.schedule)})' if len(parts) > 1 or len(d.schedule or []) > 1 else ''),
                                               'date': d.date, 'due': due, 'reference': d.supplier_ref or d.reference,
-                                              'currency': (d.currency or base_currency()).upper(), 'total': r2(d.total * sign) if k == 0 else D0, 'open_currency': r2(o_amt * sign),
+                                              'currency': (d.currency or _bc).upper(), 'total': r2(d.total * sign) if k == 0 else D0, 'open_currency': r2(o_amt * sign),
                                               'open': r2(o_amt * rate) * sign, 'days': max((on - due).days, 0), 'url': f'r/doc/{d.pk}'})
     for p in pays:
         rate = p.rate or Decimal(1)
-        cur = (p.currency or p.journal.currency or base_currency()).upper() if p.journal_id else base_currency()
+        cur = (p.currency or p.journal.currency or _bc).upper() if p.journal_id else _bc
         if p.pk in held:
             al = pdc_alloc.get(p.pk, [])
             # v1.79.6 a cheque of a head office for its branches' documents: listed under each partner whose documents it pays (the rest on account
@@ -1998,6 +2107,7 @@ def open_items(on, sale=True, branch=None, partner=None, include_pdc=True, in_cu
             parts = defaultdict(list)
             for a in al:
                 parts[a.doc.partner_id].append(a)
+            al = [a for a in al if a.doc.date <= on]   # v1.107.10 (QA 12) a document dated after the day: the cheque was on account that day
             rest = r2(p.amount - sum((a.amount for a in al), D0))
             if not al or rest > Decimal('0.005'):
                 parts.setdefault(p.partner_id, [])
@@ -2012,7 +2122,9 @@ def open_items(on, sale=True, branch=None, partner=None, include_pdc=True, in_cu
                                        'against': ', '.join(a.doc.number for a in als) or 'On account', 'url': f'r/payment/{p.pk}',
                                        'paid_by': str(p.partner) if pid != p.partner_id else ''})
         elif p.pk in counted:
-            onacc = r2(p.amount - sum((a.amount for a in p.allocations.all()), D0))
+            # v1.107.10 (QA 12) what it settled on documents dated after the day was still on account that day (a statement at 30/11 of a
+            # receipt of 30/11 allocated in part to an invoice of 05/12 showed 157.50 owed against 0.00 in the customer's ledger)
+            onacc = r2(p.amount - sum((a.amount for a in p.allocations.all() if a.doc.date <= on), D0))
             if onacc > Decimal('0.005'):
                 by[p.partner_id]['partner'] = p.partner
                 by[p.partner_id]['items'].append({'type': 'Payment on account' if not sale else 'Receipt on account', 'number': p.number, 'date': p.date, 'due': p.date,
@@ -2034,7 +2146,7 @@ def open_items(on, sale=True, branch=None, partner=None, include_pdc=True, in_cu
             fld_i, fld_p = ('open_currency', 'amount_currency') if cur else ('open', 'amount')
             outstanding = r2(sum((r[fld_i] for r in items), D0))
             pdc_total = r2(sum((r[fld_p] for r in pdc), D0))
-            out.append({'partner': v['partner'], 'partner_id': pid, 'currency': cur or base_currency(), 'items': items, 'pdc': pdc,
+            out.append({'partner': v['partner'], 'partner_id': pid, 'currency': cur or _bc, 'items': items, 'pdc': pdc,
                         'outstanding': outstanding, 'pdc_total': pdc_total, 'net': r2(outstanding - pdc_total)})
     out.sort(key=lambda x: (str(x['partner'].name).lower(), x['currency']))
     return out

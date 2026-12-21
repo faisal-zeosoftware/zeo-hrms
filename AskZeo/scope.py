@@ -63,7 +63,8 @@ def payslips(c):
     P = M('PayrollManagement', 'Payslip')
     qs = P.objects.select_related('payroll_run', 'employee')
     if not c.admin and 'view_payslip' not in c.codes:
-        return qs.filter(employee=c.emp, status__in=RELEASED) if c.emp else qs.none()
+        from PayrollManagement.released import released_q   # v1.107.10 (B1079-12)
+        return qs.filter(released_q(), employee=c.emp) if c.emp else qs.none()
     return qs.filter(employee__in=employees(c))
 
 

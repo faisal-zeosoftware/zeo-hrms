@@ -203,3 +203,26 @@ class FieldHelpView(APIView):
         row.save()
         text, edited = _effective(c, data, key, lang)
         return Response({'key': key, 'lang': lang, 'text': text, 'edited': edited})
+
+
+# v1.107.2 (G21): import columns whose caption was the raw field name ("Employee qf instituition", "Branch branch nmbr 1")
+CAPTIONS = {
+    'emp_id': 'Employee', 'ef_company_expence': 'Paid by the company', 'emp_jh_years_experiance': 'Years of experience',
+    'emp_qf_instituition': 'Institution', 'emp_qf_year': 'Year passed', 'emp_qf_subject': 'Subject',
+    'br_branch_nmbr_1': 'Phone number 1', 'br_branch_nmbr_2': 'Phone number 2', 'br_state_id': 'Emirate / state',
+    'branch_id': 'Branch', 'gps_device': 'GPS tracker', 'einvoice_id': 'E-invoice address (Peppol ID)', 'buyer_id_type': 'Buyer ID type',
+    'buyer_id': 'Buyer ID', 'accounting_ref': 'Code in the accounting system', 'task_id': 'Task', 'our_id': 'Our EDI ID',
+    'their_id': 'Their EDI ID', 'marketplace_id': 'Marketplace ID (Amazon)',
+}
+RAW = {'Employee id', 'Family company expence', 'Employee Job history years experiance', 'Employee qf instituition', 'Employee qf year',
+       'Employee qf subject', 'Branch branch nmbr 1', 'Branch branch nmbr 2', 'Branch state id', 'Branch id', 'GPS tracker id',
+       'E-invoice address (endpoint id)', 'Other buyer id type', 'Other buyer id', 'Accounting partner id', 'Task id',
+       'Our interchange id', 'Their interchange id', 'Marketplace id (Amazon)'}
+
+
+def nice_captions(fields):
+    """the caption of a column shown as its raw field name → a readable one (only those known as raw)"""
+    for f in fields or []:
+        if isinstance(f, dict) and f.get('label') in RAW and f.get('key') in CAPTIONS:
+            f['label'] = CAPTIONS[f['key']]
+    return fields

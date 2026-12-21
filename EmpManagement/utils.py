@@ -208,6 +208,9 @@ def readable_message(message, template_type='', context=None):
     m = re.sub(rf'\b({kinds})\b', lambda x: _KINDS[x.group(1)], m)
     m = re.sub(r'(\S)\(Document No', r'\1 (Document No', m)
     m = re.sub(r'has been AutoApproved', 'has been approved automatically', m)
+    # v1.107.10 (manual QA): "… has been approved by ReportingManager." – the code of the step, not words (leave, general, document,
+    # loan, advance, resignation requests)
+    m = re.sub(r'\bby ReportingManager\b', 'by your reporting manager', m)
     m = re.sub(r'has been (fully )?(Approved|Rejected|Escalated|Cancelled)', lambda x: 'has been ' + (x.group(1) or '') + x.group(2).lower(), m)
     m = re.sub(r'waiting for you(?:r)? Approval', 'waiting for your approval', m)
     m = re.sub(r'requires your Approval', 'is waiting for your approval', m)
@@ -266,6 +269,15 @@ def send_notification_email(
     except Exception:   # noqa: BLE001
         pass
 
+    # v1.107.10 (manual QA): a notice sent without a title (salary advance, late in / early out …) showed an empty heading in the bell
+    # and the phone; it gets the heading of its kind
+    if not str(title or '').strip():
+        _low = str(message or '').lower()
+        title = {'request_approved': 'Request Approved', 'request_rejected': 'Request Rejected', 'request_created': 'Request Created',
+                 'request_escalated': 'Request Escalated', 'request_cancelled': 'Request Cancelled'}.get(str(template_type or ''), '') \
+            or ('Request Rejected' if 'rejected' in _low else 'Request Approved' if 'approved' in _low
+                else 'Request Created' if 'waiting for' in _low else 'Notification')
+
     # Default models if not passed
     from .models import EmailTemplate, RequestNotification, EmailConfiguration
 
@@ -279,7 +291,12 @@ def send_notification_email(
         from Translations.services import reader_lang as _reader_lang
         reader_lang = _reader_lang(user, employee)
         if reader_lang != 'en':
+            try:   # v1.107.2 (QA 8/16): the merge fields are read from the English notice (the number, the type …) before it is translated
+                _fill_context(context, employee, message)
+            except Exception:   # noqa: BLE001
+                pass
             message, title = for_lang(message, reader_lang), for_lang(title, reader_lang)
+            context['message'] = message
     except ImportError:
         pass
     except Exception as e:
@@ -646,9 +663,9 @@ def _calculate_settlement(eos, opts=None):
                 _unpaid += _days * _inside / _span if _span > 0 else 0
             # v1.18.0: days of absence without pay (absent, no leave) are not service either (Art. 51) – only unpaid leave was taken off
             try:
-                _AD = _apps.get_model('AttendancePlus', 'AttendanceDay')
-                _unpaid += _AD.objects.filter(employee_id=employee.pk, date__range=(start_date, end_date), status='absent').count()
-            except LookupError:
+                from AttendancePlus.engine import tracked_absent_days   # v1.107.2: not when the company keeps no attendance
+                _unpaid += tracked_absent_days(employee.pk, start_date, end_date)
+            except (LookupError, ImportError):
                 pass
             eos.leave_days_without_pay = round(_unpaid + _golive_unpaid, 2)
         except Exception:

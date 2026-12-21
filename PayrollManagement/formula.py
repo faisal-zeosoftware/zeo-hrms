@@ -37,6 +37,9 @@ VARIABLES = {
     'weekend_ot_hours': 'Approved weekend / off-day overtime hours',
     'holiday_ot_hours': 'Approved public holiday overtime hours',
     'night_ot_hours': 'Approved night overtime hours (22:00–04:00, workers not on rotating shifts)',
+    'ot_rate_base_pay': 'Monthly pay the overtime hourly rate is worked out from (same as ot_basis_amount)',   # v1.107.2 (F16)
+    'ot_rate_hours': 'Hours the monthly pay is divided by for the overtime hourly rate (same as ot_divisor_hours)',
+    'ot_amount': 'Overtime pay: ot_hourly_rate × rate-weighted approved overtime hours',
     'ot_normal_rate': 'Normal overtime rate (multiplier)',
     'ot_weekend_rate': 'Weekend overtime rate (multiplier)',
     'ot_holiday_rate': 'Holiday overtime rate (multiplier)',
@@ -68,6 +71,9 @@ VARIABLES = {
     'break_minutes': 'Break / lunch minutes taken in the period',
     'net_worked_hours': 'Hours worked after unpaid breaks (attendance rules)',
     'ot_weighted_hours': 'Approved overtime hours × their rate (e.g. 2 h at 1.25 = 2.5)',
+    'ot_hourly_rate': 'Pay of one normal hour for overtime: the payroll rule\'s Overtime basis when it has one, else the method in Payroll controls, else basic ÷ the planned hours of the month',   # v1.107.9
+    'ot_basis_amount': 'Monthly amount the overtime rate is worked out from (basic, or basic + the components chosen in the payroll rule)',
+    'ot_divisor_hours': 'Hours the overtime basis is divided by (planned hours of the month, or fixed days × hours of the payroll rule)',
     'normal_ot_weighted_hours': 'Approved normal overtime hours × rate',
     'weekend_ot_weighted_hours': 'Approved weekend overtime hours × rate',
     'holiday_ot_weighted_hours': 'Approved holiday overtime hours × rate',

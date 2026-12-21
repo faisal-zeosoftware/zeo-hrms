@@ -291,7 +291,7 @@ class LookupsView(Base):
                            'usable': (t.review_status == 'reviewed' or not s.require_review)} for t in tpls],
             'categories': [{'id': c.pk, 'code': c.code, 'name': c.name, 'kind': c.kind, 'restricted': c.restricted}
                            for c in IncidentCategory.objects.filter(is_active=True)],
-            'employees': [{'id': e.pk, 'name': S.emp_name(e), 'code': e.emp_code} for e in _in_locs(A.in_branches(emp_master.objects.filter(is_active=True), request, 'emp_branch_id'), request=request).order_by('emp_first_name')[:3000]]   # v1.106.9 + locations
+            'employees': [{'id': e.pk, 'name': S.emp_name(e), 'code': e.emp_code} for e in _in_locs(A.in_branches(emp_master.objects.filter(is_active=True), request, 'emp_branch_id'), request=request).order_by('emp_first_name', 'pk')[:3000]]   # v1.106.9 + locations
             if hasattr(emp_master, 'is_active') else [{'id': e.pk, 'name': S.emp_name(e), 'code': e.emp_code} for e in emp_master.objects.all()[:3000]],
             'matrix': {'likelihood': s.likelihood_labels, 'severity': s.severity_labels, 'bands': s.risk_bands, 'size': s.matrix_size or 5},   # v1.67.27 size
             'roles': choices(ROLES), 'industries': choices(INDUSTRIES),
@@ -570,6 +570,11 @@ def save_master(kind, obj, f, request):
 
 
 class MasterListView(Base):
+    @staticmethod
+    def zeo_model_for(kwargs):   # v1.107.2 (QA 14) the record type of the master, so its screen can get custom fields
+        m = MASTER.get((kwargs or {}).get('kind'))
+        return m[0] if m else None
+
     @guard
     def get(self, request, kind):
         if kind not in MASTER:
@@ -598,6 +603,11 @@ class MasterListView(Base):
 
 
 class MasterDetailView(Base):
+    @staticmethod
+    def zeo_model_for(kwargs):   # v1.107.2 (QA 14) the record type of the master, so its screen can get custom fields
+        m = MASTER.get((kwargs or {}).get('kind'))
+        return m[0] if m else None
+
     @guard
     def get(self, request, kind, pk):
         if kind not in MASTER:

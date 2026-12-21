@@ -122,7 +122,7 @@ class TransferView(_G):
                 if text:
                     qs = qs.filter(Q(emp_code__icontains=text) | Q(emp_first_name__icontains=text) | Q(emp_last_name__icontains=text))
                 rows = [{'id': e.id, 'emp_code': e.emp_code, 'name': ' '.join(x for x in [e.emp_first_name, e.emp_last_name] if x)}
-                        for e in qs.order_by('emp_code')[:30]]
+                        for e in qs.order_by('emp_code', 'pk')[:30]]
             return Response({'employees': rows})
         if what == 'form':
             return Response(O.transfer_form(g, q.get('source'), int(q.get('employee') or 0), q.get('target')))

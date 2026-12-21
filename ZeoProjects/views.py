@@ -474,6 +474,11 @@ def save_master(kind, o, f):
 
 
 class MasterListView(Base):
+    @staticmethod
+    def zeo_model_for(kwargs):   # v1.107.2 (QA 14) the record type of the master, so its screen can get custom fields
+        m = MASTERS.get((kwargs or {}).get('kind'))
+        return m[0] if m else None
+
     @guard
     def get(self, request, kind):
         if kind not in MASTERS:
@@ -494,6 +499,11 @@ class MasterListView(Base):
 
 
 class MasterDetailView(Base):
+    @staticmethod
+    def zeo_model_for(kwargs):   # v1.107.2 (QA 14) the record type of the master, so its screen can get custom fields
+        m = MASTERS.get((kwargs or {}).get('kind'))
+        return m[0] if m else None
+
     @guard
     def patch(self, request, kind, pk):
         if kind not in MASTERS:
@@ -622,7 +632,7 @@ class PartnerSearchView(Base):
             qs = qs.filter(Q(name__icontains=s) | Q(number__icontains=s) | Q(email__icontains=s) | Q(tax_id__icontains=s))
         linked = dict(Customer.objects.filter(partner__isnull=False).values_list('partner_id', 'code'))
         return Response([{'id': p.pk, 'number': p.number, 'name': p.name, 'email': p.email or '', 'customer': linked.get(p.pk, ''),
-                          'label': f'{p.name} ({p.number})'} for p in qs.order_by('name')[:25]])
+                          'label': f'{p.name} ({p.number})'} for p in qs.order_by('name', 'pk')[:25]])
 
 
 def customers_from_partners(user=None):
@@ -635,7 +645,7 @@ def customers_from_partners(user=None):
     from ZeoMasters.partners import role_codes
     from django.core.validators import validate_email
     n = 0
-    for p in Partner.objects.filter(status__in=('active', 'approved', '')).exclude(merged_into__isnull=False).order_by('name')[:2000]:
+    for p in Partner.objects.filter(status__in=('active', 'approved', '')).exclude(merged_into__isnull=False).order_by('name', 'pk')[:2000]:
         if 'customer' not in role_codes(p) or Customer.objects.filter(code=p.number).exists():
             continue
         # v1.106.11 (1.106.10 bulk test, gap 22): one partner at a time – an e-mail Masters accepted but Projects refuses

@@ -9,6 +9,7 @@ log = logging.getLogger(__name__)
 
 
 def run_daily(today=None):
+    from django.conf import settings
     from django.core.mail import send_mail
     from django.utils import timezone
     from .models import Account
@@ -29,7 +30,7 @@ def run_daily(today=None):
             log.exception('drop retired databases')
         return 0
     sent = 0
-    for acc in Account.objects.exclude(state='cancelled').select_related('plan'):
+    for acc in Account.objects.select_related('plan'):   # v1.107.2 cancelled accounts too (their kept days)
         st = status_of(acc, d)
         msg = None
         if st['status'] in ('trial', 'active') and st['days_left'] in (30, 14, 7, 1):
@@ -39,6 +40,28 @@ def run_daily(today=None):
             msg = (tr('ZEO Books – grace period started'), tr('The renewal date has passed. Everything still works for {0} days; after that ZEO becomes read-only until the invoice is paid.', st['days_left']))
         elif st['status'] == 'suspended' and st.get('expired') and st['until'] == (d - __import__('datetime').timedelta(days=1)).isoformat():
             msg = (tr('ZEO – read-only'), tr('Your ZEO account {0} is read-only: users can view, export and print. Nothing is deleted. Pay the invoice to continue.', acc.name))
+        # v1.107.2 (QA 11/16) the data of an unpaid (read-only, then suspended) or cancelled account is deleted on the stated day;
+        # the owner is told 30, 14, 7 and 1 days before, with the export offered (Account › Export all data)
+        if not msg and st.get('delete_on') and not (acc.console_flags or {}).get('data_deleted'):
+            from datetime import date as _date
+            left = (_date.fromisoformat(st['delete_on']) - d).days
+            where = (getattr(settings, 'ZEO_APP_URL', '') or '').rstrip('/')
+            if left in (30, 14, 7, 1):
+                msg = (tr('ZEO Books – your data will be deleted on {0}', st['delete_on']),
+                       tr('The ZEO subscription of {0} is not paid or was cancelled. Its companies and their data will be deleted on {1}. '
+                          'To keep them, pay the invoice (or ask Adept to reactivate the account). To take a copy, export it now: '
+                          'ZEO Books › Account › Export all data{2}.', acc.name, st['delete_on'], f' ({where}/main-sidebar/cloud-account)' if where else ''))
+            elif left <= 0 and (st.get('locked') or st['status'] == 'cancelled'):
+                from .lifecycle import delete_account_data
+                done = delete_account_data(acc, d)
+                flags = dict(acc.console_flags or {}, data_deleted=d.isoformat(), deleted_companies=done)
+                if acc.state != 'cancelled':
+                    flags['cancelled_on'] = flags.get('cancelled_on') or d.isoformat()
+                acc.console_flags = flags
+                acc.state = 'cancelled'
+                acc.save(update_fields=['console_flags', 'state'])
+                msg = (tr('ZEO Books – the data was deleted'),
+                       tr('The subscription of {0} ended and its companies were deleted today. Adept can still restore them for 30 days – contact Adept: info@adept-sol.com, +971 55 890 9733.', acc.name))
         if msg and acc.owner_email:
             send_mail(msg[0], msg[1], None, [acc.owner_email], fail_silently=True)
             event(acc, 'reminder', f'E-mail to the owner: {msg[0]}')

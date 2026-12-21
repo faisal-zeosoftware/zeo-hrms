@@ -80,6 +80,9 @@ def payslip(c, emp, ym=None, lang=None):
     leave_lines = [{'label': str(x.leave_type), 'days': f'{_d(x.days).normalize():f}'} for x in ps.leave_details.select_related('leave_type').all()]
     t = [tr('**Payslip of {0} – {1}** (status {2}).', S.emp_label(emp), _period(ps, lang), tr(ps.status or '', lang=lang), lang=lang),
          tr('Gross pay {0}, deductions {1}, **net pay {2}**.', money(ps.gross_salary), money(ps.total_deductions), money(ps.net_salary), lang=lang)]
+    ded = [x for x in lines if x['kind'] == 'deduction' and x['amount'] not in ('0.00', '0', '')]
+    if ded:   # v1.107.2 (QA 14): "why is the net lower than the gross" – the answer named no deduction (they were only on the card)
+        t.append(tr('Deductions: {0}.', ', '.join(f"{tr(x['label'], lang=lang)} {x['amount']}" for x in ded), lang=lang))
     if ps.total_working_days and (ps.days_worked or 0) < ps.total_working_days:
         t.append(tr('Paid for {0} of {1} days of the month.', ps.days_worked, ps.total_working_days, lang=lang))
     if unpaid:
@@ -139,7 +142,8 @@ def leave_balance(request, c, emp, lang=None):
         bal = s.get('leave_balances') or []
         if not bal:
             return {'error': tr('No leave balance found for you.', lang=lang)}
-        rows = [[b.get('name'), f"{_d(b.get('balance')).normalize():f}"] for b in bal]
+        # v1.107.14 (QA): leave type names in the asker's language ("رصيد إجازاتك اليوم: Annual Leave 40.5" was half English)
+        rows = [[tr(b.get('name') or '', lang=lang), f"{_d(b.get('balance')).normalize():f}"] for b in bal]
         return {'text': tr('**Your leave balance today:** {0}.', ', '.join(f'{a} {b}' for a, b in rows), lang=lang) + '\n\n' +
                 tr('The balance is the days earned this leave year plus the days carried forward, less the days taken, encashed or waiting for approval.', lang=lang),
                 'card': {'type': 'table', 'title': tr('My leave balance', lang=lang), 'columns': [tr('Leave type', lang=lang), tr('Balance (days)', lang=lang)], 'rows': rows},

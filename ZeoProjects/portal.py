@@ -101,7 +101,7 @@ class PortalTicketListView(PortalBase):
             qs = qs.exclude(stage__in=S.OPEN_STAGES)
         if q.get('q'):
             qs = qs.filter(Q(number__icontains=q['q']) | Q(subject__icontains=q['q']))
-        return Response([RW.ticket_row(t, staff=False) for t in qs.order_by('-created_at')[:300]])
+        return Response([RW.ticket_row(t, staff=False) for t in qs.order_by('-created_at', '-pk')[:300]])
 
     @guard
     def post(self, request):

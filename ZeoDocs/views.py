@@ -152,6 +152,11 @@ def doc_row(d, who=None):
 
 def _folder(pk, who=None):
     f = Mo.DocFolder.objects.filter(pk=pk).select_related('parent').first()
+    if f is None and not Mo.DocFolder.objects.filter(kind='root').exists():
+        # v1.107.2 (QA 14): the main folders are made when the Document Center is first opened – a folder or file sent by the
+        # API, a script or Ask ZEO before that got "Not found."
+        S.ensure_roots()
+        f = Mo.DocFolder.objects.filter(pk=pk).select_related('parent').first()
     if f is None or (f.deleted_at and not (who and who.dms_admin)):
         raise Http404
     return f
@@ -265,7 +270,7 @@ class FolderOne(APIView):
         qs = f.documents.filter(deleted_at__isnull=True).select_related('folder', 'category', 'current', 'published').prefetch_related('grants')
         if request.GET.get('status'):
             qs = qs.filter(status=request.GET['status'])
-        docs = [doc_row(d) for d in S.visible_documents(who, qs.order_by('title')[:2000])]
+        docs = [doc_row(d) for d in S.visible_documents(who, qs.order_by('title', 'pk')[:2000])]
         out = folder_out(f, who)
         out.update({'path': crumbs, 'documents': docs, 'grants': grants_out(f) if 'admin' in r else None, 'hr_documents': _hr_docs(f, who),
                     'fields': f.fields or {}, 'field_defs': [x for x in F.folder_fields() if not x['hidden']],   # v1.70.7 folder fields
@@ -425,14 +430,15 @@ class DocOne(APIView):
         dist = None
         if 'share' in r:
             dist = [{'user': uname(x.user_id), 'version': x.version.label, 'require_ack': x.require_ack, 'sent_at': x.sent_at, 'viewed_at': x.viewed_at,
-                     'acknowledged_at': x.acknowledged_at, 'sent_by': uname(x.sent_by_id)} for x in d.distributions.select_related('version').order_by('-sent_at')[:1000]]
+                     'acknowledged_at': x.acknowledged_at, 'sent_by': uname(x.sent_by_id)} for x in d.distributions.select_related('version').order_by('-sent_at', '-pk')[:1000]]
         mine = d.distributions.filter(user_id=who.uid).order_by('-sent_at').first()
         links = None
         if 'share' in r:
             links = [{'id': x.id, 'recipient': x.recipient, 'expires_at': x.expires_at, 'downloads': x.downloads, 'max_downloads': x.max_downloads,
+                      'has_password': bool(x.password),
                       'allow_download': x.allow_download, 'state': S.link_state(x), 'by': uname(x.created_by_id), 'created_at': x.created_at,
-                      'token': x.token if S.link_state(x) == 'active' else ''} for x in d.links.order_by('-created_at')[:200]]
-        act = [{'action': a.action, 'detail': a.detail, 'user': uname(a.user_id), 'at': a.at} for a in d.activity.order_by('-at')[:300]] \
+                      'token': x.token if S.link_state(x) == 'active' else ''} for x in d.links.order_by('-created_at', '-pk')[:200]]
+        act = [{'action': a.action, 'detail': a.detail, 'user': uname(a.user_id), 'at': a.at} for a in d.activity.order_by('-at', '-pk')[:300]] \
             if ({'audit', 'admin', 'edit'} & r or d.owner_id == who.uid) else None
         out.update({
             'rights': sorted(r, key=Mo.RIGHTS.index), 'remarks': d.remarks, 'fields': d.fields, 'category_fields': F.cat_fields(d.category),
@@ -451,7 +457,7 @@ class DocOne(APIView):
                     'renewal_owner': uname(LC.renewal_owner(d)), 'legal_hold_reason': d.legal_hold_reason, 'legal_hold_by': uname(d.legal_hold_by_id),
                     'legal_hold_at': d.legal_hold_at, 'held': LC.is_held(d), 'archive_location': d.archive_location, 'archived_at': d.archived_at,
                     'archived_by': uname(d.archived_by_id), 'retention_reviewed_at': d.retention_reviewed_at,
-                    'alerts': [{'kind': a.kind, 'days': a.days, 'to': uname(a.to_user_id), 'sent_at': a.sent_at} for a in d.expiry_alerts.order_by('-sent_at')[:20]],
+                    'alerts': [{'kind': a.kind, 'days': a.days, 'to': uname(a.to_user_id), 'sent_at': a.sent_at} for a in d.expiry_alerts.order_by('-sent_at', '-pk')[:20]],
                     'disposal': next(({'method': x.method, 'certificate': x.certificate, 'by': uname(x.authorised_by_id), 'at': x.authorised_at, 'early': x.early,
                                        'reason': x.reason, 'evidence': bool(x.evidence)} for x in d.disposals.order_by('-id')[:1]), None)})
         return Response(out)
@@ -607,6 +613,7 @@ class DocLinks(APIView):
         d, _ = _doc(pk, who)
         b = _body(request)
         lk = S.make_link(who, d, days=b.get('days') or 7, recipient=b.get('recipient') or '', max_downloads=b.get('max_downloads'),
+                         password=b.get('password') or '',
                          allow_download=str(b.get('allow_download', 'true')).lower() in ('1', 'true'))
         return Response({'id': lk.id, 'token': lk.token, 'expires_at': lk.expires_at}, status=201)
 
@@ -657,14 +664,14 @@ class Inbox(APIView):
         rd = []
         for x in Mo.Distribution.objects.filter(user_id=who.uid, document__deleted_at__isnull=True).filter(
                 Q(require_ack=True, acknowledged_at__isnull=True) | Q(require_ack=False, viewed_at__isnull=True)).select_related(
-                'document__folder', 'document__category', 'document__current', 'document__published', 'version').order_by('-sent_at')[:300]:
+                'document__folder', 'document__category', 'document__current', 'document__published', 'version').order_by('-sent_at', '-pk')[:300]:
             row = doc_row(x.document)
             row.update({'require_ack': x.require_ack, 'sent_at': x.sent_at, 'sent_by': uname(x.sent_by_id), 'version_label': x.version.label})
             rd.append(row)
         mine = Mo.Document.objects.filter(deleted_at__isnull=True).filter(Q(owner_id=who.uid) | Q(created_by_id=who.uid)).select_related(
             'folder', 'category', 'current', 'published')
         exp = [doc_row(d) for d in mine.filter(expiry_date__isnull=False, expiry_date__lte=today + timedelta(days=30)).exclude(
-            status__in=('archived', 'obsolete', 'disposed')).order_by('expiry_date')[:200]]
+            status__in=('archived', 'obsolete', 'disposed')).order_by('expiry_date', 'pk')[:200]]
         back = [doc_row(d) for d in mine.filter(status__in=('revision_required', 'rejected', 'approved'))[:200]]
         locked = [doc_row(d) for d in Mo.Document.objects.filter(locked_by_id=who.uid, deleted_at__isnull=True).select_related('folder', 'category', 'current', 'published')[:200]]
         return Response({'approvals': ap, 'to_read': rd, 'expiring': exp, 'returned': back, 'checked_out': locked})
@@ -739,7 +746,7 @@ class Trash(APIView):
         if not who.dms_admin:
             qs = qs.filter(deleted_by_id=who.uid)
         rows = []
-        for d in qs.order_by('-deleted_at')[:500]:
+        for d in qs.order_by('-deleted_at', '-pk')[:500]:
             row = doc_row(d)
             row.update({'deleted_by': uname(d.deleted_by_id), 'purge_on': (d.deleted_at + timedelta(days=30)).date()})
             rows.append(row)
@@ -1062,17 +1069,70 @@ p{{color:#4b5a55;line-height:1.5}}a.b{{display:inline-block;background:#1f6f5c;c
 <body><main>{body}</main></body></html>''')
 
 
+# v1.107.2 (QA 8/16): a share link with a password – the page asks for it; the right one opens the page and the file for 30 minutes
+# (a signed cookie for this link only); ten wrong ones in 15 minutes close the link for that time.
+_PW_MINUTES = 30
+
+
+def _pw_cookie(lk):
+    return f'zdl{lk.pk}'
+
+
+def _pw_ok(request, lk):
+    if not lk.password:
+        return True
+    from django.core import signing
+    try:
+        return signing.loads(request.COOKIES.get(_pw_cookie(lk), ''), salt='zeodocs-link', max_age=_PW_MINUTES * 60) == lk.token[:16]
+    except signing.BadSignature:
+        return False
+
+
+def _pw_form(lk, msg=''):
+    from django.db import connection
+    err = f'<p style="color:#b42318">{escape(msg)}</p>' if msg else ''
+    return _page(tr('Password'), f'<h1>{escape(tr("This document is protected"))}</h1><p>{escape(tr("Type the password you were given."))}</p>{err}'
+                 f'<form method="post" action="?schema={escape(connection.schema_name)}"><input type="password" name="password" autofocus required '
+                 f'style="width:100%;padding:10px;margin:8px 0;border:1px solid #c9d3cf;border-radius:6px">'
+                 f'<p><button class="b" type="submit" style="background:#1f6f5c;color:#fff;border:0;padding:10px 18px;border-radius:6px">{escape(tr("Open"))}</button></p></form>')
+
+
 class PublicLink(APIView):
     permission_classes = [AllowAny]
     authentication_classes = []
+    parser_classes = [FormParser, MultiPartParser, JSONParser]
 
-    def get(self, request, token):
+    def post(self, request, token):
+        lk = _link(token)
+        if not lk.password or S.link_state(lk) != 'active':
+            return self.get(request, token)
+        from django.contrib.auth.hashers import check_password
+        from django.core import signing
+        from django.core.cache import cache
+        key = f'zdl-fail:{lk.pk}'
+        if (cache.get(key) or 0) >= 10:
+            return _pw_form(lk, tr('Too many wrong passwords – try again in 15 minutes.'))
+        if not check_password(str(request.data.get('password') or ''), lk.password):
+            cache.set(key, (cache.get(key) or 0) + 1, 15 * 60)
+            Mo.Activity.objects.create(document=lk.document, action='link_password_wrong', detail=lk.recipient[:200],
+                                       ip=(request.META.get('HTTP_X_FORWARDED_FOR') or request.META.get('REMOTE_ADDR') or '').split(',')[0][:64])
+            resp = _pw_form(lk, tr('The password is not right.'))
+            resp.status_code = 403
+            return resp
+        resp = self.get(request, token, unlocked=True)
+        resp.set_cookie(_pw_cookie(lk), signing.dumps(lk.token[:16], salt='zeodocs-link'), max_age=_PW_MINUTES * 60, httponly=True, samesite='Lax',
+                        secure=request.is_secure())
+        return resp
+
+    def get(self, request, token, unlocked=False):
         lk = _link(token)
         st = S.link_state(lk)
         if st != 'active':
             msg = {'revoked': tr('This link was withdrawn by the sender.'), 'expired': tr('This link has expired.'),
                    'used': tr('This link was used the number of times allowed.'), 'withdrawn': tr('This document is no longer available.')}[st]
             return _page(tr('Link not available'), f'<h1>{escape(tr("Link not available"))}</h1><p>{escape(msg)}</p>')
+        if not unlocked and not _pw_ok(request, lk):
+            return _pw_form(lk)
         d = lk.document
         v = lk.version or d.published or d.current
         Mo.Activity.objects.create(document=d, action='link_opened', detail=lk.recipient[:200],
@@ -1094,6 +1154,8 @@ class PublicLinkFile(APIView):
         lk = _link(token)
         if S.link_state(lk) != 'active':
             raise Http404
+        if not _pw_ok(request, lk):   # v1.107.2 (QA 8/16) the password first
+            return HttpResponse(status=403)
         d = lk.document
         v = lk.version or d.published or d.current
         if v is None or not v.file:
@@ -1336,7 +1398,7 @@ class Expiring(APIView):
             ren = d.renewals.filter(deleted_at__isnull=True).order_by('-id').first()
             row = doc_row(d)
             row.update({'renewal_owner': uname(LC.renewal_owner(d)), 'renewed_by': {'id': ren.id, 'number': ren.number, 'status': ren.status} if ren else None,
-                        'last_alert': next(({'kind': a.kind, 'days': a.days, 'at': a.sent_at} for a in d.expiry_alerts.order_by('-sent_at')[:1]), None)})
+                        'last_alert': next(({'kind': a.kind, 'days': a.days, 'at': a.sent_at} for a in d.expiry_alerts.order_by('-sent_at', '-pk')[:1]), None)})
             rows.append(row)
         rows.sort(key=lambda r: (r['expiry_date'] or today))
         return Response({'documents': rows, 'days': days})
@@ -1352,10 +1414,10 @@ class RetentionDue(APIView):
         today = _zt_today()
         base = Mo.Document.objects.filter(deleted_at__isnull=True).select_related('category', 'folder')
         due = [dict(doc_row(d), held=LC.is_held(d), action=(d.category.retention_action if d.category_id else 'review'))
-               for d in base.filter(retention_until__lte=today).exclude(status='disposed').order_by('retention_until')[:500]]
+               for d in base.filter(retention_until__lte=today).exclude(status='disposed').order_by('retention_until', 'pk')[:500]]
         holds = [dict(doc_row(d), reason=d.legal_hold_reason, by=uname(d.legal_hold_by_id), at=d.legal_hold_at) for d in base.filter(legal_hold=True)[:500]]
         arch = [dict(doc_row(d), location=d.archive_location, archived_at=d.archived_at, archived_by=uname(d.archived_by_id))
-                for d in base.filter(status='archived').order_by('-archived_at')[:500]]
+                for d in base.filter(status='archived').order_by('-archived_at', '-pk')[:500]]
         disp = [{'id': r.id, 'number': r.number, 'title': r.title, 'category': r.category, 'retention_until': r.retention_until, 'early': r.early, 'reason': r.reason,
                  'method': r.method, 'method_label': tr(r.get_method_display()), 'certificate': r.certificate, 'evidence': r.evidence_name,
                  'by': uname(r.authorised_by_id), 'at': r.authorised_at} for r in Mo.DisposalRecord.objects.all()[:1000]]

@@ -380,7 +380,7 @@ def dashboard_part(request):
     bars = [{'title': 'Open HR tickets by category', 'items': [{'label': x['category__name'], 'value': x['n']}
                                                                for x in op.values('category__name').annotate(n=Count('id')).order_by('-n')[:8]]}]
     lists = [{'title': 'HR tickets due first', 'kind': 'ticket', 'rows': [{'id': o.pk, 'title': f'{o.number} {o.subject}', 'sub': emp_name(o.employee),
-                                                                         'badge': sla_state(o, t)} for o in op.select_related('employee').order_by('resolve_due')[:8]]}]
+                                                                         'badge': sla_state(o, t)} for o in op.select_related('employee').order_by('resolve_due', 'pk')[:8]]}]
     return {'cards': cards, 'bars': [b for b in bars if b['items']], 'lists': lists}
 
 

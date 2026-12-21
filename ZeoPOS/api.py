@@ -87,6 +87,16 @@ def receipt(sale, gift=False):
     co = S.company_info()
     kind = 'gift' if gift else ('return' if sale.kind == 'return' else 'order' if sale.status in ('layaway', 'order', 'parked') else sale.invoice_type)
     t, t_ar = TITLES[kind]
+    try:   # v1.107.2 (QA 13) the title of the country: no "Tax Invoice" where the company charges no VAT (Qatar, Kuwait, not registered);
+        # a Saudi B2C receipt is a "Simplified Tax Invoice" (ZATCA)
+        from ZeoLedger import services as _LS, zatca as _Z
+        _vat = bool(getattr(_LS.settings(), 'vat_registered', True))
+        if not _vat and kind in ('simplified', 'full', 'return'):
+            t, t_ar = {'simplified': ('Receipt', 'إيصال'), 'full': ('Invoice', 'فاتورة'), 'return': ('Credit Note', 'إشعار دائن')}[kind]
+        elif kind == 'simplified' and _Z.is_saudi():
+            t, t_ar = 'Simplified Tax Invoice', 'فاتورة ضريبية مبسطة'
+    except Exception:   # noqa: BLE001
+        pass
     lines = []
     for ln in sale.lines.all():
         x = {'name': ln.name, 'name_ar': ln.product.arabic_name if ln.product_id else '', 'qty': float(ln.qty), 'price': _f(ln.price), 'discount': _f(ln.discount),
@@ -115,6 +125,14 @@ def receipt(sale, gift=False):
            'language': st.receipt_language, 'footer': st.receipt_footer, 'footer_ar': st.receipt_footer_ar, 'offline': sale.offline,
            'return_days': st.return_days, 'barcode': st.receipt_barcode, 'original': sale.original.number if sale.original_id else '', 'table': sale.table.code if sale.table_id else '',
            'points': sale.loyalty_earned, 'qr': f'{sale.number}|{store.trn or co["trn"]}|{sale.at.isoformat()}|{sale.total}|{sale.vat}'}
+    if not gift and kind not in ('order',):
+        try:   # v1.107.2 (QA 13) a Saudi receipt is a simplified tax invoice: the ZATCA phase 1 QR code (TLV) instead of the plain text
+            from ZeoLedger import zatca as _Z
+            if _Z.is_saudi():
+                out['qr'] = _Z.phase1_qr(co['name_ar'] or co['name'], store.trn or co['trn'], sale.at, sale.total, sale.vat)
+                out['qr_kind'] = 'zatca'
+        except Exception:   # noqa: BLE001 – the receipt prints anyway
+            pass
     # v1.98.0 order number to call, brand, tags, answers, the QR code to ask for a tax invoice
     out.update({'call_no': sale.call_no, 'brand': str(sale.brand) if sale.brand_id else '', 'tags': sale.tags or [],
                 'answers': [a for a in sale.answers or [] if a.get('answer')], 'vat_treatment': sale.get_vat_treatment_display() if sale.vat_treatment else ''})
@@ -157,7 +175,7 @@ class POSView(Base):
                 return Response({'registers': regs})
             if not S.PayMethod.objects.exclude(journal=None).exists():
                 app.hooks['pos_activated']()
-            cat = S.catalogue(r.store)
+            cat = S.catalogue(r.store, register=r)
             me = Cashier.objects.filter(user=request.user).first()
             sh = Shift.objects.filter(register=r, status='open').select_related('cashier').first()
             return Response({'registers': regs, 'register': {'id': r.pk, 'name': str(r), 'code': r.code, 'prefix': r.prefix, 'last_no': r.last_no, 'layout': r.layout,
@@ -187,7 +205,7 @@ class POSView(Base):
             if x is None:
                 raise AppError(f'No item with the code {q.get("code")}.', 'code')
             p = x['product']
-            t, rate = S.tax_of(p)
+            t, rate = S.tax_for(p, r)
             return Response({'id': p.pk, 'name': p.name, 'name_ar': p.arabic_name, 'price': _f(S.store_price(p, r.store, register=r)), 'vat': float(rate), 'qty': float(x['qty']),
                              'uom': x['uom'].pk if x.get('uom') else None, 'factor': float(x['factor']), 'scale': x.get('scale', ''), 'tracking': S.tracking(p),
                              'on_hand': S.on_hand(p, r.store), 'lot': x.get('lot') or '', 'serial': x.get('serial') or '', 'expiry': x.get('expiry')})
@@ -207,7 +225,7 @@ class POSView(Base):
                 tail = ''.join(c for c in t if c.isdigit())[-9:]
                 qs = qs.filter(Q(name__icontains=t) | Q(arabic_name__icontains=t) | (Q(mobile__endswith=tail) | Q(phone__endswith=tail) if len(tail) >= 6 else Q(pk=0)))
             out = []
-            for c in qs.order_by('name')[:20]:
+            for c in qs.order_by('name', 'pk')[:20]:
                 m = LoyaltyMember.objects.filter(customer=c, is_active=True).select_related('tier').first()
                 out.append({'id': c.pk, 'name': c.name, 'name_ar': c.arabic_name, 'phone': c.mobile or c.phone, 'trn': c.tax_id, 'credit_limit': _f(c.credit_limit),
                             'member': {'card': m.card_no, 'points': m.points, 'tier': m.tier.name if m.tier_id else ''} if m else None})
@@ -221,6 +239,19 @@ class POSView(Base):
         if call == 'lookup':
             self._who(request)
             s = Sale.objects.filter(Q(number=q.get('number')) | Q(client_uuid=q.get('number')), kind='sale').first()
+            num = str(q.get('number') or '').strip()
+            if s is None and num.isdigit() and 0 < len(num) <= 6:   # v1.107.15 (manual test on 1.107.14) "1" was refused: 3 digits were needed
+                # v1.107.10 (manual QA on 1.107.9): the cashier types the number printed at the end of the receipt ("000001" or "1") –
+                # "Receipt 000001 is not found" unless the whole "QSS-QSS-1-000001" was typed. Found at this register's store when only one matches.
+                try:
+                    r_ = _reg(request, required=False)   # the till sends no register with the lookup: then every store, still only one match
+                    st_ = Sale.objects.filter(kind='sale', number__endswith='-' + num.zfill(6))
+                    if r_ is not None:
+                        st_ = st_.filter(store=r_.store)
+                    st_ = st_.order_by('-at')[:2]
+                    s = st_[0] if len(st_) == 1 else None
+                except Exception:   # noqa: BLE001
+                    s = None
             if s is None:
                 raise AppError(f'Receipt {q.get("number")} is not found.', 'number')
             rows = []
@@ -234,7 +265,7 @@ class POSView(Base):
         if call == 'parked':
             self._who(request)
             r = _reg(request)
-            qs = Sale.objects.filter(store=r.store, status__in=('parked', 'layaway', 'order')).order_by('-at')[:50]
+            qs = Sale.objects.filter(store=r.store, status__in=('parked', 'layaway', 'order')).order_by('-at', '-pk')[:50]
             return Response({'bills': [{'id': s.pk, 'uuid': s.client_uuid, 'number': s.number, 'status': s.status, 'at': timezone.localtime(s.at).strftime('%d/%m %H:%M'),
                                         'customer': s.customer_name, 'total': _f(s.total), 'paid': _f(s.paid), 'table': s.table.code if s.table_id else '',
                                         'lines': [{'product': ln.product_id, 'name': ln.name, 'qty': float(ln.qty), 'price': _f(ln.price), 'discount': _f(ln.discount),
@@ -335,7 +366,7 @@ class POSView(Base):
             if x is None:
                 raise AppError(f'No item with the code {q.get("code")}.', 'code')
             p = x['product']
-            t, rate = S.tax_of(p)
+            t, rate = S.tax_for(p, r)
             oh = S.on_hand(p, st)
             mi = getattr(p, 'pos_menu', None) if hasattr(p, 'pos_menu') else None
             return Response({'id': p.pk, 'name': p.name, 'name_ar': p.arabic_name, 'barcode': p.barcode, 'price': _f(S.store_price(p, st, register=r)), 'vat': float(rate),
@@ -380,7 +411,7 @@ class POSView(Base):
                 from ZeoMasters.models import Product
                 s = q['q'].strip()
                 found = [{'id': p.pk, 'name': p.name, 'barcode': p.barcode, 'number': p.number} for p in Product.objects.filter(is_active=True, is_sold=True).filter(
-                    Q(name__icontains=s) | Q(arabic_name__icontains=s) | Q(barcode=s) | Q(number__iexact=s) | Q(code__iexact=s)).order_by('name')[:30]]
+                    Q(name__icontains=s) | Q(arabic_name__icontains=s) | Q(barcode=s) | Q(number__iexact=s) | Q(code__iexact=s)).order_by('name', 'pk')[:30]]
             return Response({'store': str(st) if st else '', 'store_id': st.pk if st else None, 'currency': S.settings().currency, 'labels': rows, 'registers': regs, 'found': found,
                              'stores': [{'id': x.pk, 'name': str(x)} for x in Store.objects.filter(is_active=True)],
                              'sizes': [list(x) for x in LABEL_SIZES]})
@@ -391,7 +422,7 @@ class POSView(Base):
         from ZeoMasters.models import Product
         out = []
         stores = [store] if store else list(Store.objects.filter(is_active=True).exclude(warehouse=None))
-        ids = set(SaleLine.objects.filter(sale__store__in=stores, product__track_stock=True).values_list('product_id', flat=True).distinct())
+        ids = set(SaleLine.objects.filter(sale__store__in=stores, product__track_stock=True).order_by().values_list('product_id', flat=True).distinct())
         for p in Product.objects.filter(pk__in=ids):
             for s in stores:
                 oh = S.on_hand(p, s)
@@ -700,7 +731,7 @@ class HubView(Base):
     def get(self, request, call):
         r = self._dev(request)
         if call == 'pull':
-            cat = S.catalogue(r.store)
+            cat = S.catalogue(r.store, register=r)
             cat['registers'] = [{'id': x.pk, 'code': x.code, 'prefix': x.prefix, 'last_no': x.last_no, 'layout': x.layout, 'theme': x.theme,
                                  'backup_hub': x.is_backup_hub} for x in r.store.registers.filter(is_active=True)]
             cat['open_bills'] = [{'uuid': s.client_uuid, 'number': s.number, 'table': s.table_id, 'total': _f(s.total)}

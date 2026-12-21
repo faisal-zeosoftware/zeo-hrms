@@ -104,7 +104,7 @@ def job_body(job, msg='', err=''):
              (f'<tr><td></td><td>You pay (the insurer pays {job.insurer_share:,.2f})</td><td></td><td class="n">{job.customer_share:,.2f}</td></tr>' if job.is_insurance else '') + '</table>')
     if asking:
         body += ('<form method="post"><input type="hidden" name="do" value="approve"><label>Your name<input name="name" required maxlength="80"></label>'
-                 '<label>Your signature</label><canvas id="sig"></canvas><input type="hidden" id="sigdata" name="signature"><a href="#" id="sigclear" class="b">Clear</a>'
+                 '<label>Your signature</label><canvas id="sig" role="img" aria-label="Signature box – sign with your finger or the mouse"></canvas><input type="hidden" id="sigdata" name="signature"><a href="#" id="sigclear" class="b">Clear</a>'
                  '<br><button class="a">Approve the ticked work</button><button class="r" name="do" value="decline_all">Decline all</button></form>')
     if job.invoice_numbers:
         bal = S.balance(job)
@@ -185,7 +185,7 @@ class SignPage(Public):
              + (f' · belongings: {e(job.belongings)}' if job.belongings else '') + (f'<br>Existing damage: {e(job.damage)}' if job.damage else '') + '</p>')
         if done:
             return b + f'<p>Signed by {e(job.signed_in_by if stage == "in" else job.signed_out_by)}.</p><img src="{done}" style="max-width:320px">'
-        return b + ('<form method="post"><label>Name<input name="name" required maxlength="80"></label><canvas id="sig"></canvas>'
+        return b + ('<form method="post"><label>Name<input name="name" required maxlength="80"></label><canvas id="sig" role="img" aria-label="Signature box – sign with your finger or the mouse"></canvas>'
                     '<input type="hidden" id="sigdata" name="signature"><a href="#" id="sigclear" class="b">Clear</a><br><button class="a big">Sign</button></form>')
 
     def get(self, request, token, stage):

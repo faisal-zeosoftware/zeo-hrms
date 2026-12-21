@@ -39,7 +39,7 @@ def people():
         ids |= {m.pk for m in t.members.all()}
         if t.lead_id:
             ids.add(t.lead_id)
-    ids |= set(Ticket.objects.exclude(assigned_to=None).values_list('assigned_to', flat=True).distinct()[:500])
+    ids |= set(Ticket.objects.exclude(assigned_to=None).order_by().values_list('assigned_to', flat=True).distinct()[:500])
     out = []
     for e in emp_master.objects.filter(pk__in=ids).order_by('emp_first_name'):
         out.append({'id': e.pk, 'name': S.emp_name(e), 'has_login': bool(getattr(e, 'users_id', None))})
@@ -209,7 +209,7 @@ def job_pack(a):
     if t.equipment_id:
         r['equipment'] = RW.equipment_row(t.equipment)
         r['equipment_history'] = [{'number': x.number, 'subject': x.subject, 'stage_label': x.get_stage_display(), 'created_at': RW.d(x.created_at)}
-                                  for x in Ticket.objects.filter(equipment_id=t.equipment_id).exclude(pk=t.pk).order_by('-created_at')[:15]]
+                                  for x in Ticket.objects.filter(equipment_id=t.equipment_id).exclude(pk=t.pk).order_by('-created_at', '-pk')[:15]]
     if t.contract_id:
         k = t.contract
         r['contract'] = {'number': k.number, 'title': getattr(k, 'title', ''), 'status': k.status, 'end_date': str(k.end_date),
@@ -234,10 +234,13 @@ class PlannerView(Base):
         q = request.query_params
         manager = A.can(request, 'ticket_manage')
         me = A.my_emp(request)
-        if not manager and me is None:
-            raise A.Denied('The support planner is for support staff.')
         start = date.fromisoformat(q['from']) if q.get('from') else S.local_today() - timedelta(days=S.local_today().weekday())
         end = date.fromisoformat(q['to']) if q.get('to') else start + timedelta(days=6)
+        if not manager and me is None:
+            if q.get('mine'):   # v1.107.2 (QA): "My support jobs" of a login with no employee record was an error page – no jobs instead
+                return Response({'from': str(start), 'to': str(end), 'allocations': [], 'load': {}, 'manager': False, 'me': None, 'people': [],
+                                 'note': 'Your login is not linked to an employee, so no support jobs are planned for you.'})
+            raise A.Denied('The support planner is for support staff.')
         if (end - start).days > 62:
             raise S.ProjectsError('Show at most two months.', 'to')
         qs = SupportAllocation.objects.select_related('ticket', 'ticket__customer', 'ticket__site', 'ticket__equipment', 'employee') \

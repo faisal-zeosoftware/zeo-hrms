@@ -114,6 +114,15 @@ def year_of(on=None):
             on = tz.today()
         except Exception:
             on = date.today()
+    # v1.107.2 (N4): the company's own financial years first (Accounting › Financial years) – a company keeping Dec–Nov years got
+    # INV-2025-00001 on 1 January and its December documents went on in the old year's series
+    try:
+        from ZeoLedger.models import FiscalYear
+        fy = FiscalYear.objects.filter(start__lte=on, end__gte=on).order_by('start').values_list('start', flat=True).first()
+        if fy is not None:
+            return fy.year
+    except Exception:   # noqa: BLE001 – no Accounting
+        pass
     m, d = _fy_start()
     return on.year if (on.month, on.day) >= (m, d) else on.year - 1
 

@@ -12,6 +12,7 @@ from rest_framework.views import APIView
 
 from . import packs as P
 from .engine import (DYN, check_stamp, clean_note, dyn_defs, dyn_map, dyn_meta, dyn_raw, dyn_show)  # noqa: E402  v1.67.27
+from .engine import SAFE_WHILE_WAITING, need_not_waiting  # noqa: E402  v1.107.2 (QA 8/16)
 from .engine import (REGISTRY, AppError, CompanyMember, In, action_ok, locked_again, d, detail, field_of, fmeta, form_defaults, guard, jsonable, link_options,
                      need, other_app, ser, save, tables, user_name)
 
@@ -154,6 +155,15 @@ def _smeta(app, name):
         return m
     if f.choices:
         m['choices'] = [{'value': k, 'label': str(v)} for k, v in f.choices]
+    elif name.endswith('_journal') and m['type'] == 'int':
+        # v1.107.4 a bank account of ZEO Accounting kept by its id (Property: "Bank account for receipts and refunds") is offered as a
+        # choice of the bank and cash journals – it was a bare number box, and a user had to know the journal's internal id
+        try:
+            from ZeoLedger.models import Journal
+            m['type'] = 'choice'
+            m['choices'] = [{'value': '', 'label': '–'}] + [{'value': j.pk, 'label': f'{j.code} – {j.name}'} for j in Journal.objects.filter(kind__in=('bank', 'cash')).order_by('code')[:300]]
+        except Exception:   # noqa: BLE001 – Accounting not installed
+            pass
     return m
 
 
@@ -197,7 +207,8 @@ class AppInfoView(Base):
                 v = (None if fld.null else fld.get_default()) if v is None else v
             elif t == 'json':
                 v = f.j(n)
-            elif t in ('date', 'datetime'):   # v1.75.0 an empty date clears it
+            elif t in ('date', 'datetime', 'time') or isinstance(fld, M.TimeField):   # v1.75.0 an empty date clears it; v1.107.4 an empty time too
+                # (the Garage settings could not be saved while "Workshop opens / closes" were empty: '' is not a time)
                 v = f.s(n) or None
                 if v is None and not fld.null:
                     continue
@@ -215,6 +226,10 @@ class AppInfoView(Base):
                     continue
             else:
                 v = f.s(n)
+            if t in ('decimal', 'int') and v is not None:   # v1.107.2 (QA 4/16) settings were saved without the number check of the screens
+                from .engine import _num_ok                   # (a late fee of 500 %, a negative rate …)
+                from decimal import Decimal as _Dec
+                _num_ok(fld, n, _Dec(str(v)))
             setattr(s, n, v)
             changed.append(str(fld.verbose_name))
         if f.has('secret') and f.s('secret') and hasattr(a, 'set_secret'):   # v1.40.0: a provider key, kept encrypted and never returned (empty = keep)
@@ -444,6 +459,8 @@ def reg_meta(r, request):
     try:   # v1.105.2 Settings › Field access: hidden fields left out, read-only ones not on the form
         from .engine import fa_sets
         fh, fr = fa_sets(r, request)
+        if r.restricted and not r.show_restricted(request):   # v1.107.15 the register's restricted fields too (store staff saw "NaN" for prices)
+            fh = set(fh) | set(r.restricted)
         if fh or fr:
             m['cols'] = [x for x in m['cols'] if x['name'] not in fh]
             m['filters'] = [x for x in m['filters'] if x['name'] not in fh]
@@ -676,6 +693,8 @@ class RegisterDetailView(Base):
         obj = r.scope(request).filter(pk=pk).first()
         if obj is None:
             raise Http404
+        from .engine import need_not_waiting
+        need_not_waiting(obj, 'changed')   # v1.107.2 (QA 8/16)
         if not r.can_edit(obj, request):
             raise AppError('This record can no longer be changed here – use its actions.' if r.manages(request) else 'You cannot change this record.', status=403)
         check_stamp(r, obj, request)   # v1.106.16 (QA 2/16) changed in another tab since the form was opened: 409, not saved over
@@ -691,13 +710,18 @@ class RegisterDetailView(Base):
         obj = r.scope(request).filter(pk=pk).first()
         if obj is None:
             raise Http404
+        from .engine import need_not_waiting
+        need_not_waiting(obj, 'deleted')   # v1.107.2 (QA 8/16)
         if not getattr(r, 'deletable', False):
             # v1.106.16 (QA 5/16 – deleting a master record used in transactions): say WHY – see _not_deleted()
             n_, msg_, extra_ = _not_deleted(r, obj)
             if n_:
                 return Response({'detail': msg_, **extra_}, status=status.HTTP_409_CONFLICT)
-            need(False, msg_)
-        need(r.can_delete(request), 'You cannot delete these records.')
+            # v1.107.10 (QA 14): Ask ZEO's Undo of a record its own change just created (a lead, an item …) – registers that never
+            # delete refused it, so the change could not be undone. Only Ask ZEO's in-process undo call carries this mark, and only a
+            # record nothing uses yet; every other delete keeps the rule.
+            need(getattr(request, 'askzeo_undo', False), msg_)
+        need(r.can_delete(request) or getattr(request, 'askzeo_undo', False), 'You cannot delete these records.')   # v1.107.10 undo of own change
         # v1.67.9 (screens) item 17: the same "in use" answer as every other screen (409, where it is used, Make inactive)
         from DataTools.usage import active_field, usage, used_message
         # v1.105.3 (accounting test): a draft invoice, entry, payment or statement with its own lines was refused as "in use – it is used in
@@ -710,6 +734,9 @@ class RegisterDetailView(Base):
         if n:
             return Response({'detail': used_message(obj, n, kinds), 'used': n, 'kinds': kinds, 'active_field': active_field(r.model),
                              'code': 'used'}, status=status.HTTP_409_CONFLICT)
+        refused = _depends_refusal(self.app, r, obj)   # v1.107.2 (QA 5/16) the records of the business apps that depend on it
+        if refused is not None:
+            return refused
         from django.db.models.deletion import ProtectedError
         try:
             obj.delete()
@@ -766,6 +793,11 @@ class RegisterActionView(Base):
         a = next((x for x in r.actions if x.name == action), None)
         if a is None or getattr(a, 'many', False) or not a.offered(request):   # v1.82.0 a group action runs from the list (bulk)
             raise Http404
+        if a.name not in SAFE_WHILE_WAITING:
+            need_not_waiting(obj, f'moved on ("{a.label}")')   # v1.107.2 (QA 8/16) say why, not "not possible now"
+        from .engine import priced_doc_refused
+        if priced_doc_refused(r, a, obj, request):   # v1.107.15 the printed / sent document with the prices hidden from the user
+            raise AppError('You cannot print this document.', status=403)
         if not action_ok(r, a, obj, request):
             if not (r.manages(request) or r.can_create(request) or r.can_edit(obj, request)):   # v1.56.1 a viewer: refused as a right, not a state
                 raise AppError(f'You can only view {r.plural.lower()}.', status=403)
@@ -777,6 +809,12 @@ class RegisterActionView(Base):
         for n, l, t, req in a.fields:
             if req and t not in ('bool', 'file', 'files') and f.d.get(n) in (None, ''):
                 raise AppError(f'{l} is required.', n)
+        if getattr(a, 'long', False) and not request.META.get('HTTP_X_ZEO_JOB') and not request.FILES:
+            # v1.107.2 (QA 10/16) a long action in the background – checked above (rights, state, required fields) before it is handed over
+            from DataTools.request_jobs import post_in_background
+            bg = post_in_background(request, f'{a.label} – {obj}'[:80])
+            if bg is not None:
+                return bg
         with transaction.atomic():
             # v1.106.13 (QA 5/16 – two users at once): the record is locked and read again, and the action checked again on it.
             # Two users pressing Post on the same draft at the same instant both passed the check above (made before either had
@@ -814,8 +852,16 @@ class RegisterFileView(Base):
         if not xs:
             raise AppError('Choose a file.', 'files')
         for x in xs:
-            if (x.size or 0) > 20 * 1024 * 1024:
-                raise AppError(f'{x.name} is larger than 20 MB.', 'files')
+            # v1.107.2 (N15): the same limit per kind of file as the upload check of the server (PDF 30 MB, images 15 MB …) – a 25 MB
+            # PDF read "larger than 20 MB" here and a 35 MB one "larger than 30 MB" there
+            try:
+                from zeo.uploadguard import FAMILY, limit_mb
+                _ext = (x.name or '').rsplit('.', 1)[-1].lower() if '.' in (x.name or '') else ''
+                _lim = limit_mb(FAMILY.get(_ext, 'pdf'))
+            except Exception:   # noqa: BLE001
+                _lim = 30
+            if (x.size or 0) > _lim * 1024 * 1024:
+                raise AppError(f'{x.name} is larger than {_lim} MB.', 'files')
             a.file_model.objects.create(model=r.kind, object_id=obj.pk, file=x, name=x.name[:255], size=x.size or 0, note=f.s('note')[:255],
                                         portal=f.b('portal'), uploaded_by=request.user)
         a.event(r.kind, obj.pk, f'{len(xs)} file(s) added: ' + ', '.join(x.name for x in xs), request.user)
@@ -831,7 +877,11 @@ class FileView(Base):
             raise Http404
         r = a.regs.get(x.model)
         need(r is not None and r.can_open(request) and r.scope(request).filter(pk=x.object_id).exists(), 'You cannot open this file.')
-        return FileResponse(x.file.open('rb'), as_attachment=True, filename=x.name)
+        try:
+            fh = x.file.open('rb')
+        except (FileNotFoundError, OSError):   # v1.107.10 (QA 6/16) the file is gone from the disk: 404, not a server error
+            raise Http404
+        return FileResponse(fh, as_attachment=True, filename=x.name)
 
 
 class OptionsView(Base):
@@ -864,7 +914,7 @@ class OptionsView(Base):
                 qs = emp_master.objects.filter(pk__in=ids)
             elif q.get('q'):
                 qs = qs.filter(Q(emp_first_name__icontains=q['q']) | Q(emp_last_name__icontains=q['q']) | Q(emp_code__icontains=q['q']))
-            return Response([{'id': e.pk, 'label': f'{emp_name(e)} ({e.emp_code})'} for e in qs.order_by('emp_first_name')[:limit]])
+            return Response([{'id': e.pk, 'label': f'{emp_name(e)} ({e.emp_code})'} for e in qs.order_by('emp_first_name', 'pk')[:limit]])
         if name == 'users':
             from tenant_users.tenants.models import UserTenantPermissions
             xs = [u.profile for u in _company_perms().select_related('profile') if u.profile and u.profile.is_active]
@@ -960,8 +1010,48 @@ class RegisterExportView(Base):
                 continue
             if getattr(f, 'many_to_one', False) or getattr(f, 'one_to_one', False):
                 fks.append(c['name'])
+        # v1.107.2 (N17): the lines of a document (journal lines, invoice lines …) carry their document's number and date – 20,500
+        # exported journal lines could not be traced back to their entries
+        pcols = []
+        pk_ = getattr(r, 'child_of', None)
+        if pk_ and pk_ not in [c['name'] for c in cols]:
+            try:
+                pm = r.model._meta.get_field(pk_).related_model
+                pnames = {f.name for f in pm._meta.fields}
+                pv = str(pm._meta.verbose_name).capitalize()
+                pcols.append((pv, lambda o, k=pk_: str(getattr(o, k, '') or '')))
+                if 'date' in pnames:
+                    pcols.append((f'{pv} date', lambda o, k=pk_: getattr(getattr(o, k, None), 'date', None)))
+                qs = qs.select_related(pk_)
+            except Exception:   # noqa: BLE001
+                pcols = []
         if fks:
             qs = qs.select_related(*fks)
+        if str(request.query_params.get('file') or '').lower() == 'csv':   # ?file=csv (?format= is taken by the API's own format choice)
+            # v1.107.2 (N5, N17): every row as CSV for other systems – plain numbers (no thousands separators), dates as YYYY-MM-DD;
+            # the browser's CSV had only the 1,000 rows loaded and wrote "3,423.25"
+            import csv as _csv
+            from io import StringIO
+            sio = StringIO()
+            w = _csv.writer(sio)
+            w.writerow([lb for lb, _ in pcols] + [_xl_label(c['label']) for c in cols])
+            for x in qs.iterator(chunk_size=2000):
+                row = ser(r, x, request, [c['name'] for c in cols])
+                out = []
+                for c in cols:
+                    v = row.get(c['name'])
+                    if isinstance(v, list):
+                        v = row.get(c['name'] + '_label', '')
+                    elif c['name'] in dm and dm[c['name']].get('type') == 'yesno':
+                        v = dyn_show(dm[c['name']], v)
+                    elif str(c.get('type') or '') not in ('date', 'datetime', 'int', 'decimal', 'money', 'number'):
+                        v = row.get(c['name'] + '_label', v)
+                    out.append('' if v is None else v)
+                w.writerow([('' if fn(x) is None else (fn(x).isoformat() if hasattr(fn(x), 'isoformat') else fn(x))) for _, fn in pcols] + out)
+                IJ.row_done(True)
+            resp = HttpResponse(('\ufeff' + sio.getvalue()).encode('utf-8'), content_type='text/csv; charset=utf-8')
+            resp['Content-Disposition'] = f'attachment; filename="{self.app.slug}-{r.kind}.csv"'
+            return resp
         wb = Workbook(write_only=True)
         head_font, head_fill = Font(bold=True, color='FFFFFF'), PatternFill('solid', fgColor='334155')
 
@@ -971,21 +1061,45 @@ class RegisterExportView(Base):
             for i, c in enumerate(cols, 1):
                 ws.column_dimensions[_col_letter(i)].width = max(12, min(40, len(c['label']) + 4))
             hd = []
+            for lb, _ in pcols:
+                x = WriteOnlyCell(ws, value=lb)
+                x.font, x.fill = head_font, head_fill
+                hd.append(x)
             for c in cols:
-                x = WriteOnlyCell(ws, value=c['label'])
+                x = WriteOnlyCell(ws, value=_xl_label(c['label']))   # v1.107.2 (G23) "Vat" → "VAT"
                 x.font, x.fill = head_font, head_fill
                 hd.append(x)
             ws.append(hd)
             return ws
         ws, k, no = sheet(1), 0, 1
+        # v1.107.2 (QA 10/16) one object per linked record for the whole export: a register's name shows its store, read again for
+        # each of 128,000 receipts (128,000 queries, the export ran on for minutes after the user left); now once per register
+        memo = {}
         for x in qs.iterator(chunk_size=2000):
             if k and k % 1_000_000 == 0:   # an Excel sheet holds 1,048,576 rows
                 no += 1
                 ws = sheet(no)
+            for fk in fks:
+                o = getattr(x, fk, None)
+                if o is not None and getattr(o, 'pk', None) is not None:
+                    key = (fk, o.pk)
+                    if key in memo:
+                        setattr(x, fk, memo[key])
+                    elif len(memo) < 50000:
+                        memo[key] = o
             row = ser(r, x, request, [c['name'] for c in cols])
-            ws.append([(dyn_show(dm[c['name']], row.get(c['name'])) if c['name'] in dm and dm[c['name']].get('type') in ('yesno', 'date') else
-                        row.get(c['name'] + '_label', row.get(c['name']))) if not isinstance(row.get(c['name']), list)
-                       else row.get(c['name'] + '_label', '') for c in cols])
+            vals = [(dyn_show(dm[c['name']], row.get(c['name'])) if c['name'] in dm and dm[c['name']].get('type') in ('yesno', 'date') else
+                     row.get(c['name'] + '_label', row.get(c['name']))) if not isinstance(row.get(c['name']), list)
+                    else row.get(c['name'] + '_label', '') for c in cols]
+            pv = []
+            for _lb, fn in pcols:
+                v = fn(x)
+                if hasattr(v, 'isoformat') and not isinstance(v, str):
+                    cell = WriteOnlyCell(ws, value=v)
+                    cell.number_format = 'dd/mm/yyyy'
+                    v = cell
+                pv.append(v)
+            ws.append(pv + [_xl_cell(ws, c, v, WriteOnlyCell) for c, v in zip(cols, vals)])   # v1.107.2 (G16) dates as Excel dates
             k += 1
             IJ.row_done(True)
         buf = BytesIO()
@@ -994,6 +1108,33 @@ class RegisterExportView(Base):
         resp = HttpResponse(buf.getvalue(), content_type='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
         resp['Content-Disposition'] = f'attachment; filename="{self.app.slug}-{r.kind}.xlsx"'
         return resp
+
+
+_XL_WORDS = {'Vat': 'VAT', 'vat': 'VAT', 'Trn': 'TRN', 'trn': 'TRN', 'Wps': 'WPS', 'Iban': 'IBAN', 'Lpo': 'LPO', 'Grn': 'GRN', 'Uom': 'UoM'}
+
+
+def _xl_label(label):
+    """v1.107.2 (G23): the column title as people write it – "Vat" was written for VAT"""
+    return ' '.join(_XL_WORDS.get(w, w) for w in str(label or '').split(' '))
+
+
+def _xl_cell(ws, c, v, cell_cls):
+    """v1.107.2 (G16): a date column is written as an Excel date (it sorts and filters as a date); text stays text"""
+    t = str(c.get('type') or '')
+    if t in ('date', 'datetime') and isinstance(v, str) and len(v) >= 10:
+        from datetime import date as _d, datetime as _dt
+        try:
+            if t == 'datetime' and len(v) > 10:
+                val = _dt.fromisoformat(v.replace('Z', '+00:00')).replace(tzinfo=None)
+                fmt = 'dd/mm/yyyy hh:mm'
+            else:
+                val, fmt = _d.fromisoformat(v[:10]), 'dd/mm/yyyy'
+        except ValueError:
+            return v
+        x = cell_cls(ws, value=val)
+        x.number_format = fmt
+        return x
+    return v
 
 
 def _col_letter(i):
@@ -1045,6 +1186,22 @@ def _optional(r, name):
         return False
 
 
+COPY_MARK = '-COPY'
+
+
+def copy_text_ok(fld):
+    """v1.107.2 (QA 1) a text value that can carry "-COPY": no list of choices (an "accessory" kind became "cessory-COPY", refused as
+    not a valid kind) and room for at least 3 characters of its own value and the mark (a currency code of 3 became "OPY": a
+    currency nobody knows, made by Duplicate)."""
+    return isinstance(fld, (M.CharField, M.SlugField)) and not getattr(fld, 'choices', None) and (fld.max_length or 50) >= len(COPY_MARK) + 3
+
+
+def copy_text(base, fld, i=1):
+    """The value of a copy: the start of the old value, cut so that "-COPY" (-COPY2 …) fits – never the end of it."""
+    mark = COPY_MARK + ('' if i == 1 else str(i))
+    return str(base)[:(fld.max_length or 50) - len(mark)] + mark
+
+
 def dup_possible(r):
     """v1.106.9 (sweep) a copy can be saved only when what makes the record unique can change by itself: an item's unit, a lot, the cost
     category of an item, a rate of the day … are unique by their item / unit / date – Duplicate always ended in "already exists" (or
@@ -1055,10 +1212,14 @@ def dup_possible(r):
         for f in fs.values():
             if f.unique and not f.primary_key and f.name != 'number' and not isinstance(f, (M.CharField, M.SlugField)) and f.name in r.form:
                 return False
+            # v1.107.2 (QA 1) a unique code too short for "-COPY" (a currency's ISO code): no copy, + New with its own code
+            if f.unique and not f.primary_key and f.name != 'number' and isinstance(f, (M.CharField, M.SlugField)) and not copy_text_ok(f) \
+                    and f.name in r.form and not f.blank:
+                return False
         sets = [tuple(x) for x in (r.model._meta.unique_together or ())]
         sets += [tuple(c.fields) for c in r.model._meta.constraints if isinstance(c, UniqueConstraint) and c.fields and c.condition is None]
         for st in sets:
-            if st and all(n in fs for n in st) and not any(isinstance(fs[n], (M.CharField, M.SlugField)) for n in st):
+            if st and all(n in fs for n in st) and not any(copy_text_ok(fs[n]) for n in st):   # v1.107.2 a text part that can take "-COPY"
                 return False
     except Exception:   # noqa: BLE001
         return True
@@ -1084,10 +1245,12 @@ def copy_values(r, obj):
             d.pop(n)
             continue
         if getattr(fld, 'unique', False) and isinstance(fld, (M.CharField, M.SlugField)) and d[n]:
+            if not copy_text_ok(fld):   # v1.107.2 (QA 1) no room for "-COPY" (dup_possible refuses it when it is required)
+                d[n] = None if fld.null else ''
+                continue
             base, i = str(d[n]), 1
             while True:
-                cand = f'{base}-COPY' + ('' if i == 1 else str(i))
-                cand = cand[-(fld.max_length or 50):] if len(cand) > (fld.max_length or 50) else cand
+                cand = copy_text(base, fld, i)   # v1.107.2 the start of the code kept (was its end: "AED-COPY" → "OPY")
                 if not r.model._default_manager.filter(**{n: cand}).exists():
                     d[n] = cand
                     break
@@ -1099,10 +1262,10 @@ def copy_values(r, obj):
         sets = [tuple(x) for x in (r.model._meta.unique_together or ())]
         sets += [tuple(c.fields) for c in r.model._meta.constraints if isinstance(c, UniqueConstraint) and c.fields and c.condition is None]
         for st in sets:
-            txt = next((n for n in st if n in d and d[n] and isinstance(field_of(r.model, n), (M.CharField, M.SlugField))), None)
-            if txt and not str(d[txt]).endswith('-COPY'):
-                mx = getattr(field_of(r.model, txt), 'max_length', None) or 50
-                d[txt] = (str(d[txt]) + '-COPY')[-mx:]
+            # v1.107.2 (QA 1) a text part without choices and with room for the mark ("accessory" → "cessory-COPY" was refused)
+            txt = next((n for n in st if n in d and d[n] and copy_text_ok(field_of(r.model, n))), None)
+            if txt and not str(d[txt]).endswith(COPY_MARK):
+                d[txt] = copy_text(d[txt], field_of(r.model, txt))
     except Exception:   # noqa: BLE001
         pass
     t = r.title if isinstance(r.title, str) else None
@@ -1139,6 +1302,23 @@ class RegisterDuplicateView(Base):
                 if _try == 5 or not f_ or f_ not in d or d[f_] in (None, '', []) or not _optional(r, f_):
                     raise
                 d[f_] = None if getattr(field_of(r.model, f_), 'null', False) else ''
+        # v1.107.2 (test finding 6a): the lines of a document kept in a child register (a journal entry's lines) are copied too –
+        # Duplicate gave an empty entry. A register lists them as dup_children = ((child kind, link field), …).
+        with transaction.atomic():
+            # v1.107.10 (manual test): Duplicate of an invoice / bill (and any document whose lines are its "Lines" or "Items" child)
+            # copied the header with no lines – registers without their own dup_children take those children; allocations, returns
+            # and credit notes are never copied
+            dc = getattr(r, 'dup_children', None)
+            if dc is None:
+                dc = tuple((c[1], c[2]) for c in (getattr(r, 'children', ()) or ()) if len(c) >= 3 and c[0] in ('Lines', 'Items'))
+            for ck, fk in dc:
+                cr = self.app.regs.get(ck)
+                if cr is None:
+                    continue
+                for c in cr.model._default_manager.filter(**{fk: obj}).order_by('pk'):
+                    cd = copy_values(cr, c)
+                    cd[fk] = new.pk
+                    save(cr, cr.model(), In(_Data(cd)), request, True)
         self.app.event(r.kind, new.pk, f'Duplicated from {getattr(obj, "number", "") or obj.pk} by {user_name(request.user)}', request.user)
         return Response(detail(r, r.model.objects.get(pk=new.pk), request), status=status.HTTP_201_CREATED)
 
@@ -1193,6 +1373,8 @@ class RegisterBulkView(Base):
                 continue
             try:
                 with transaction.atomic():
+                    if a is None or a.name not in SAFE_WHILE_WAITING:
+                        need_not_waiting(obj, 'changed')   # v1.107.2 (QA 8/16) the selected rows too
                     if a is not None:
                         if not action_ok(r, a, obj, request):
                             raise AppError(f'"{a.label}" is not possible for this record now.')
@@ -1211,6 +1393,9 @@ class RegisterBulkView(Base):
                         n_, k_ = usage(obj)
                         if n_:
                             raise AppError(used_message(obj, n_, k_))
+                        refused = _depends_refusal(self.app, r, obj)   # v1.107.2 the same rule as one by one
+                        if refused is not None:
+                            raise AppError(refused.data.get('detail') or 'In use – cannot be deleted.', status=409)
                         from django.db.models.deletion import ProtectedError
                         try:
                             obj.delete()
@@ -1267,3 +1452,65 @@ def _not_deleted(r, obj):
         return 0, (f'{what} are not deleted – make “{obj}” inactive{" (Blocked)" if blocks and not af else ""} instead '
                    f'(it stays in the history).'), {}
     return 0, 'This record cannot be deleted – cancel or archive it instead.', {}
+
+
+def _own_models(app, r, obj):
+    """The models that are the record's own parts (its lines and child registers): they go with it while it can still be edited."""
+    ew = getattr(r, 'edit_when', None)
+    if ew is not None and not ew(obj):
+        return ()
+    own = set()
+    for _l, ck, _fk in (getattr(r, 'children', None) or ()):
+        if ck in app.regs and app.regs[ck].model is not r.model:
+            own.add(app.regs[ck].model)
+    for ck, cr in app.regs.items():
+        if getattr(cr, 'child_of', None) == r.kind and cr.model is not r.model:
+            own.add(cr.model)
+    return tuple(own)
+
+
+def _depends_refusal(app, r, obj):
+    """v1.107.2 (QA 5/16 – deleting is refused where records depend on it). A record that can no longer be edited (posted, released,
+    in progress) is not deleted – it is cancelled / closed; and a record other records point to – a production order with its
+    stock movements and time logs, a floor with its units, a salesperson on orders, a checklist on inspections, a purchase request
+    an RFQ came from – is not deleted either. Before, only the HR "transactions" were looked at: those deletes went through and took
+    the movements with them (CASCADE) or silently emptied the link on the orders (SET_NULL). Returns the 409 answer, or None."""
+    from DataTools.usage import active_field as _af, used_counts_answer as _answer
+    ew = getattr(r, 'edit_when', None)
+    if ew is not None and not ew(obj):
+        st = getattr(obj, 'get_status_display', None)
+        return Response({'detail': f'“{obj}” is {st().lower() if callable(st) else "no longer a draft"} – it cannot be deleted. Cancel or close it '
+                                   'instead (it stays in the history).', 'code': 'not_draft'}, status=status.HTTP_409_CONFLICT)
+    own = set(_own_models(app, r, obj))
+    regs_of = {cr.model: cr for cr in app.regs.values()}
+    from django.db.models import CASCADE
+    counts = {}
+    for rel in obj._meta.related_objects:
+        rm = rel.related_model
+        if rel.field is None or rm is type(obj) or rm._meta.auto_created:
+            continue
+        try:
+            qs = rm._base_manager.filter(**{rel.field.name: obj})
+        except Exception:   # noqa: BLE001
+            continue
+        if rm in own and rel.on_delete is CASCADE:
+            # its own parts go with it – unless a part has moved on itself (a funding draw made, a line posted)
+            cr = regs_of.get(rm)
+            cew = getattr(cr, 'edit_when', None) if cr is not None else None
+            if cew is None:
+                continue
+            c = sum(1 for x in qs[:500] if not cew(x))
+        else:
+            # a record shown under it but not part of it (the units of a floor: SET_NULL) still depends on it
+            try:
+                c = qs.count()
+            except Exception:   # noqa: BLE001
+                continue
+        if c:
+            k = _plural(rm._meta.verbose_name_plural)
+            counts[k] = counts.get(k, 0) + c
+    if not counts:
+        return None
+    ans = _answer(str(obj), counts, bool(_af(r.model)))
+    ans.data['active_field'] = _af(r.model)
+    return ans

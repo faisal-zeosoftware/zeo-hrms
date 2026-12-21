@@ -82,7 +82,7 @@
  "Changes made via Ask ZEO": "التغييرات التي تمت عبر Ask ZEO",
  "Check this file": "افحص هذا الملف",
  "Checks before go-live and before approval": "فحوصات قبل التشغيل الفعلي وقبل الاعتماد",
- "Choose Claude (Anthropic), ChatGPT (OpenAI), Gemini (Google) or Azure OpenAI.": "اختر Claude (Anthropic) أو ChatGPT (OpenAI) أو Gemini (Google) أو Azure OpenAI.",
+ "Choose Anthropic, ChatGPT (OpenAI), Gemini (Google) or Azure OpenAI.": "اختر Anthropic أو ChatGPT (OpenAI) أو Gemini (Google) أو Azure OpenAI.",
  "Choose one of: {0}": "اختر أحد: {0}",
  "Column mapping": "مطابقة الأعمدة",
  "Column of the workbook": "عمود المصنف",

@@ -90,7 +90,7 @@ class SalaryComponent(models.Model):
 class SalaryStructure(models.Model):
     name = models.CharField(max_length=100, help_text="Name of the structure (e.g., Manager, Worker)")
     description = models.TextField(blank=True, null=True)
-    branch = models.ManyToManyField('OrganisationManager.brnch_mstr',null=True, blank=True, related_name='salary_structures')
+    branch = models.ManyToManyField('OrganisationManager.brnch_mstr', blank=True, related_name='salary_structures')
     components = models.ManyToManyField(SalaryComponent, related_name='salary_structures', help_text="Salary components included in this structure")
     employees = models.ManyToManyField('EmpManagement.emp_master', related_name='assigned_salary_structures', blank=True, help_text="Employees assigned to this structure")
     is_active = models.BooleanField(default=True)
@@ -157,10 +157,10 @@ class PayStructure(models.Model):
         ('CUSTOM', 'Custom Cycle'),
     ]
 
-    branch       = models.ManyToManyField('OrganisationManager.brnch_mstr',  null=True, blank=True, related_name='payroll_structures')
-    department   = models.ManyToManyField('OrganisationManager.dept_master',  null=True, blank=True, related_name='payroll_deptstructures')
-    category     = models.ManyToManyField('OrganisationManager.ctgry_master', null=True, blank=True, related_name='payroll_ctgrystructures')
-    designation  = models.ManyToManyField('OrganisationManager.desgntn_master', null=True, blank=True, related_name='payroll_desgntnstructures')
+    branch       = models.ManyToManyField('OrganisationManager.brnch_mstr', blank=True, related_name='payroll_structures')
+    department   = models.ManyToManyField('OrganisationManager.dept_master', blank=True, related_name='payroll_deptstructures')
+    category     = models.ManyToManyField('OrganisationManager.ctgry_master', blank=True, related_name='payroll_ctgrystructures')
+    designation  = models.ManyToManyField('OrganisationManager.desgntn_master', blank=True, related_name='payroll_desgntnstructures')
     # 1️⃣ Working week
     working_days = models.JSONField(
         default=list,
@@ -249,10 +249,10 @@ class PayrollRun(models.Model):
     attendance_end_date = models.DateField(blank=True,null=True,)
     payment_date = models.DateField(null=True, blank=True, help_text="When employees will be paid")
     branch = models.ManyToManyField('OrganisationManager.brnch_mstr',through='PayrollRunBranch',related_name='payroll_runs',blank=True,)
-    department = models.ManyToManyField('OrganisationManager.dept_master',null=True,blank=True)
-    employees = models.ManyToManyField('EmpManagement.emp_master',blank=True,null=True)
-    category = models.ManyToManyField('OrganisationManager.ctgry_master',null=True,blank=True)
-    designation = models.ManyToManyField('OrganisationManager.desgntn_master',null=True,blank=True)
+    department = models.ManyToManyField('OrganisationManager.dept_master',blank=True)
+    employees = models.ManyToManyField('EmpManagement.emp_master',blank=True)
+    category = models.ManyToManyField('OrganisationManager.ctgry_master',blank=True)
+    designation = models.ManyToManyField('OrganisationManager.desgntn_master',blank=True)
     status = models.CharField(max_length=20, choices=STATUS_CHOICES, default='pending')
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
@@ -501,6 +501,15 @@ class Payslip(models.Model):
             self.save(update_fields=['status'])
 
 
+def employee_visible_q():
+    """v1.107.10 (QA): the payslips an employee may see. A payslip was shown as soon as its own status was Approved – with "No approval"
+    for payslips (the default of a new company) that is the moment it is calculated, so employees saw (and downloaded) the trial payroll
+    of the setup and every run still being checked. Now: an approved payslip of a run that is approved or paid, or a payslip that is
+    paid (runs settled outside the 8 steps keep their history)."""
+    from .released import released_q   # v1.107.12: one rule for every screen
+    return released_q()
+
+
 class PayslipApprovalWorkflow(models.Model):
 
     APPROVAL_TYPE_CHOICES = [
@@ -648,6 +657,13 @@ def own_payslip_approver(payslip, approver, role):
     mgr = getattr(emp, 'emp_reporting_manager', None)
     if mgr is not None and mgr.pk != approver.pk:
         return mgr, f'{role or "Approver"} (own payslip – reporting manager)'[:100]
+    try:   # F19: no reporting manager (e.g. the general manager) – branch HR → company HR → another administrator, never himself
+        from LeavePolicy.approvers import pick
+        other, how = pick(None, emp, exclude_ids=(approver.pk,))
+        if other is not None:
+            return other, f'{role or "Approver"} (own payslip – {how.replace("_", " ")})'[:100]
+    except Exception:   # noqa: BLE001
+        pass
     return None, f'{role or "Approver"} (own payslip – company administrator)'[:100]
 
 
@@ -821,7 +837,42 @@ class LoanType(models.Model):
     def __str__(self):
         return f"{self.loan_type}"
 
-class  LoanApplication(models.Model):
+
+def _v1072_pause_dates(obj, start_date=None, resume_date=None):
+    """v1.107.2 (QA 4/16) dates of a pause / resume as dates (the screens send text); a resume before the pause start is refused"""
+    from datetime import date as _date
+
+    def _d(v):
+        if v in (None, ''):
+            return None
+        if isinstance(v, _date):
+            return v
+        try:
+            return _date.fromisoformat(str(v)[:10])
+        except ValueError:
+            raise ValidationError(f'{v} is not a date (YYYY-MM-DD).')
+    s, r = _d(start_date), _d(resume_date)
+    base = s or obj.pause_start_date
+    if r is not None and base and r < base:
+        raise ValidationError(f'The resume date {r:%d/%m/%Y} is before the pause start {base:%d/%m/%Y}.')
+    return s, r
+
+
+def _v1072_resume(obj, resume_date, reason, active='Approved'):
+    """v1.107.2 (QA 4/16) a resume dated in the future keeps the loan / advance paused until then (payroll deducts again from the
+    period of the resume date, as the loan plan shows); before, it was active at once and the months still meant to be paused
+    were deducted. A resume dated today or earlier makes it active now."""
+    from zeo.tz import today as _today
+    if obj.status != 'Paused':
+        raise ValidationError("Loan is not currently paused.")
+    _, r = _v1072_pause_dates(obj, None, resume_date)
+    obj.resume_date = r
+    obj.resume_reason = reason   # kept on the object for the screen's answer (no column)
+    if r is None or r <= _today():
+        obj.status = active
+    obj.save()
+
+class LoanApplication(models.Model):
     STATUS_CHOICES = [
         ('Pending', 'Pending'),
         ('Approved', 'Approved'),
@@ -926,22 +977,19 @@ class  LoanApplication(models.Model):
 
     
     def pause(self, start_date, reason=None):
-        """Pause the loan repayments."""
-        if self.status not in ['Approved']:
+        """Pause the loan repayments. v1.107.2 (QA 4/16): a Disbursed / In Progress loan is deducted too – it may be paused as well."""
+        if self.status not in ['Approved', 'Disbursed', 'In Progress']:
             raise ValidationError("Only active loans can be paused.")
+        s, _ = _v1072_pause_dates(self, start_date, None)
         self.status = 'Paused'
-        self.pause_start_date = start_date
+        self.pause_start_date = s
+        self.resume_date = None
         self.pause_reason = reason
         self.save()
 
     def resume(self, resume_date, reason=None):
-        """Resume the loan repayments."""
-        if self.status != 'Paused':
-            raise ValidationError("Loan is not currently paused.")
-        self.status = 'Approved'
-        self.resume_date = resume_date
-        self.resume_reason = reason
-        self.save()
+        """Resume the loan repayments (v1.107.2: a future date keeps the pause until then)."""
+        _v1072_resume(self, resume_date, reason)
         def __str__(self):
             return f"{self.employee} - {self.loan_type} - {self.status}"
       
@@ -1311,6 +1359,11 @@ class LoanApproval(models.Model):
         self.save()
         if self.loan_request:
             self.loan_request.status = 'Rejected'
+            # v1.107.15 (retest): the reason went only to the approval row – the loan itself (Loans desk, the employee's
+            # My loans, the loan's own page) showed "Rejected" with an empty reason, unlike advances and air tickets
+            reason = (rejection_reason or note or '').strip()
+            if reason:
+                self.loan_request.rejection_reason = reason
             self.loan_request.save()
         send_notification_email(
         user=self.loan_request.created_by,
@@ -1565,6 +1618,8 @@ class AdvanceSalaryRequest(models.Model):
     pause_start_date = models.DateField(null=True, blank=True)
     resume_date = models.DateField(null=True, blank=True)
     pause_reason = models.TextField(null=True, blank=True)
+    # v1.107.10 (G5): the day the employee asked – an advance keyed in later is still deducted from the pay period of this day
+    requested_on = models.DateField(null=True, blank=True)
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
     created_by = models.ForeignKey('UserManagement.CustomUser', on_delete=models.CASCADE, null=True, blank=True)
@@ -1735,22 +1790,19 @@ class AdvanceSalaryRequest(models.Model):
             )
             return
     def pause(self, start_date, reason=None):
-        """Pause the loan repayments."""
+        """Pause the advance deduction."""
         if self.status not in ['Approved']:
             raise ValidationError("Only active advance salary request can be paused.")
+        s, _ = _v1072_pause_dates(self, start_date, None)
         self.status = 'Paused'
-        self.pause_start_date = start_date
+        self.pause_start_date = s
+        self.resume_date = None
         self.pause_reason = reason
         self.save()
 
     def resume(self, resume_date, reason=None):
-        """Resume the loan repayments."""
-        if self.status != 'Paused':
-            raise ValidationError("Loan is not currently paused.")
-        self.status = 'Approved'
-        self.resume_date = resume_date
-        self.resume_reason = reason
-        self.save()
+        """Resume the advance deduction (v1.107.2: a future date keeps the pause until then)."""
+        _v1072_resume(self, resume_date, reason)
         def __str__(self):
             return f"{self.employee} - {self.loan_type} - {self.status}"
 
@@ -2059,6 +2111,13 @@ class AirTicketAllocation(models.Model):
 
     def __str__(self):
         return f"{self.employee} - {self.amount} ({self.status})"
+
+    def save(self, *args, **kwargs):
+        # v1.107.2 (G6): an allocation entered by HR (screen or import) started with nothing left – the employee's ticket request was
+        # refused "Nothing is left on this air ticket allocation". A new allocation starts with its whole amount left.
+        if self._state.adding and not self.remaining_amount and self.amount:
+            self.remaining_amount = self.amount
+        super().save(*args, **kwargs)
     
 class AirticketNotification(models.Model):
     recipient_user     = models.ForeignKey('UserManagement.CustomUser', null=True, blank=True,on_delete=models.CASCADE)

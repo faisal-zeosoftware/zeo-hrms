@@ -194,6 +194,9 @@ def send(lid):
         link.error = e.message[:2000]
         if e.retry and link.attempts <= len(BACKOFF):
             link.state, link.next_try = 'failed', timezone.now() + timedelta(seconds=BACKOFF[link.attempts - 1])
+        elif e.retry and link.created_at and link.created_at > timezone.now() - timedelta(days=3):
+            # v1.107.2 (QA 7/16 – a partner down over a weekend): after the 5 quick tries every 6 hours for 3 days, then "stopped"
+            link.state, link.next_try = 'failed', timezone.now() + timedelta(seconds=BACKOFF[-1])
         else:
             link.state, link.next_try = 'stopped', None
         link.note(f'Not sent: {e.message[:300]}')
@@ -266,7 +269,7 @@ def poll(now=None):
             continue
         Connection.objects.filter(pk=c.pk).update(last_poll=now)
         qs = (Link.objects.filter(connection=c, direction='out', state='sent', rule__status_back=True).exclude(ext_status__in=FINAL)
-              .select_related('connection', 'rule').order_by('status_at')[:200])
+              .select_related('connection', 'rule').order_by('status_at', 'pk')[:200])
         for link in qs:
             if poll_link(link):
                 out['status'] += 1

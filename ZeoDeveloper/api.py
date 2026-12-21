@@ -23,8 +23,10 @@ nothing is removed or changed within v1.
     records made under a parent (project milestones / risks / change requests / expenses, ticket replies): give the parent field
     ("project_id", "ticket") in the values of data.create
     app record: record.id .key .label .url .data  record["field"]  record.get("field")  record.link("field")  record.update({...})
-                record.actions()  record.do("action", values=None)
+                record.actions()  record.do("action", values=None)  record.custom("field")  record.set_custom("field", value)
     trigger in "when a record of an app is changed": {"event", "key", "id", "changed": [fields], "old": {field: value}, "new": {…}}
+    triggers "when a record of an app is approved" (its status / state becomes approved) and "… is deleted" (no record; trigger["old"]
+    holds the values it had)
     Records and actions that hold money (invoices, payments, journals; actions that invoice, bill, pay or post) wait for an
     administrator's approval: the answer then has status "pending".
 
@@ -696,6 +698,10 @@ HELP = [
         ('Trigger "When a record of an app is created / changed"', 'The script gets that record as record (e.g. a CRM lead, a maintenance work order, an HSE incident).', 'if record["priority"] == "high":\n    notify(record["owner"], "High priority", record.label)'),
         ('trigger["changed"], trigger["old"], trigger["new"]', 'When a record of an app is changed: the fields this save changed, with their values before and after. "Only when this field changes" on the script runs it only then.',
          'if "status" in trigger["changed"] and record["status"] == "closed":\n    log("closed – was", trigger["old"]["status"])'),
+        ('Trigger "When a record of an app is approved / deleted"', 'Approved: runs when the record\'s status (or state) changes to approved – record is the approved record. Deleted: runs after the delete; there is no record, trigger["old"] holds the values it had.',
+         'if trigger["event"] == "app_delete":\n    notify("hr", "Deleted: " + str(trigger["old"].get("name")))'),
+        ('record.custom(name=None), record.set_custom(name, value)', 'The custom fields added to the record\'s screen with Design this form: custom() gives all of them, custom("visa_type") one. set_custom changes one through the screen\'s own rights and rules (a test run changes nothing).',
+         'if record.custom("visa_type") == "Golden":\n    record.set_custom("renewal_reminder", "No")'),
         ('data.actions(key, id), record.actions()', 'The actions of the record\'s screen (Confirm, Approve, Close, Deliver …): [{"name", "label", "possible", "approval", "fields"}]. Developer › Models shows which types have actions.',
          'for a in record.actions():\n    log(a["name"], a["possible"])'),
         ('data.action(key, id, name, values=None), record.do(name, values=None)', 'Runs an action of the record\'s screen as the user – its own checks, numbering and history. On a record that holds money, and on an action that invoices, bills, pays or posts, it waits for an administrator\'s approval. Answer: x.status "done" / "pending" / "dry", x.record (the record after it), x.created {"key", "id", "number"} of a record it made, x.message.',

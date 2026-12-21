@@ -153,7 +153,9 @@ class ChecklistGaps(APIView):
         if prov not in S.PROVIDERS:
             raise S.Refused(tr('Choose the kind of record.'))
         if not (who.dms_admin or who.has(*S.PROVIDERS[prov][5])):
-            raise S.Refused(tr('You may not see these records.'), 403)
+            # v1.107.10 (QA): the Checklists page (in every user's Documents menu) opened with an error for an employee – nothing of
+            # others is shown, the page says why
+            return Response({'rows': [], 'count': 0, 'note': tr('You may not see these records.')})
         rows = P.gaps(who, prov, request.query_params.get('checklist'))
         return Response({'rows': rows, 'count': len(rows)})
 
@@ -438,6 +440,7 @@ class SignRequests(APIView):
         who = S.Who(request)
         d = _body(request)
         doc, _r = _doc(d.get('document') or 0, who)
+        P.set_base(request)   # v1.107.2 (G11) for the link in the signer's e-mail
         sr = P.sign_request(who, doc, _json(d, 'signers') or [], str(d.get('sequential', True)).lower() not in ('false', '0'), d.get('message'), d.get('days') or 14)
         return Response(sr_out(sr, request, who), status=201)
 
@@ -465,6 +468,7 @@ class SignInternal(APIView):
 
     @refused
     def post(self, request, pk):
+        P.set_base(request)   # v1.107.2 (G11)
         who = S.Who(request)
         s = Mo.Signer.objects.filter(pk=pk).select_related('request__document').first()
         if s is None:
@@ -540,7 +544,7 @@ class PublicSign(APIView):
         form = (f'<p><a class="b" href="{q}&amp;file=1" target="_blank" rel="noopener">{escape(tr("Open the document"))}</a></p>'
                 f'<form method="post" action="{q}" onsubmit="document.getElementById(\'img\').value=window.zsig&&window.zsig()||\'\'">'
                 f'<label for="tn">{escape(tr("Type your full name"))}</label><input id="tn" type="text" name="typed_name" required maxlength="200">'
-                f'<label>{escape(tr("Draw your signature (optional)"))}</label><canvas id="c" width="560" height="150"></canvas>'
+                f'<label>{escape(tr("Draw your signature (optional)"))}</label><canvas id="c" width="560" height="150" role="img" aria-label="{escape(tr("Draw your signature (optional)"))}"></canvas>'
                 f'<input type="hidden" name="image" id="img"><input type="hidden" name="decision" value="sign">'
                 f'<p><label style="font-weight:400"><input type="checkbox" required> {escape(tr("I have read the document and I sign it electronically."))}</label></p>'
                 f'<p><button type="submit">{escape(tr("Sign"))}</button></p></form>'
@@ -570,6 +574,7 @@ class PublicSign(APIView):
         return self._page(request, s)
 
     def post(self, request, token):
+        P.set_base(request)   # v1.107.2 (G11)
         s = self._s(token)
         try:
             if request.data.get('decision') == 'decline':

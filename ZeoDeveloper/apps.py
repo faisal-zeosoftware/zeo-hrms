@@ -15,6 +15,8 @@ class ZeoDeveloperConfig(AppConfig):
         from .appdata import on_pre_save
         pre_save.connect(on_pre_save, dispatch_uid='zeodeveloper-app-triggers-old')   # v1.106.9 the values before a change (trigger["old"])
         from django.db.models.signals import post_delete
+        from .appdata import on_delete
+        post_delete.connect(on_delete, dispatch_uid='zeodeveloper-app-triggers-delete')   # v1.107.2 trigger app_delete
         from .appdata import on_script_change
         from .models import Script, DeveloperSettings
         for m in (Script, DeveloperSettings):   # v1.70.3: the trigger lists of all workers follow a change at once

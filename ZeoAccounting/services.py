@@ -738,7 +738,13 @@ def build_settlement(settlement_id, user=None):
     st = book_settings()
     e = M('EmpManagement', 'emp_master').objects.filter(pk=s.employee_id).first()
     dept, branch = (e.emp_dept_id_id, e.emp_branch_id_id) if e else (None, None)
-    b = Builder('settlement', s.pk, f'Final settlement {s.number or s.pk} – {emp_name(e)}', getattr(s, 'accounting_date', None) or s.paid_on or s.last_working_date,
+    # v1.107.10 (QA 1 by hand, B1079-13): posted at approval, before the payment, it took the last working day – a settlement approved and
+    # paid in December for a last day in January was an expense of January while its payment (December) cleared the liability
+    # first (Salaries payable in debit at the year end). Not paid yet: the earlier of the last working day and today.
+    _acc = getattr(s, 'accounting_date', None) or s.paid_on
+    if not _acc:
+        _acc = min(d for d in (s.last_working_date, _zt_today()) if d)
+    b = Builder('settlement', s.pk, f'Final settlement {s.number or s.pk} – {emp_name(e)}', _acc,
                 s.number or f'Settlement {s.pk}', doc_date=s.paid_on or s.last_working_date)   # v1.62.11 (EOS settings): the accounting date first; v1.70.5: document = paid on / last day
     if e:
         b.dims.emps[e.pk] = e
@@ -820,6 +826,74 @@ def build_settlement(settlement_id, user=None):
     return b.save(user)
 
 
+# v1.107.2 (G9): the expense categories of the pack name accounts of the HR chart (6110 mileage … 6230 training). In ZEO Accounting's chart
+# most of them do not exist – the expense claims journal was refused ("These accounts are not in the chart of accounts: 6140") – and two
+# mean something else: 6150 is End-of-service benefits and 6160 Leave salary and air tickets, so a taxi claim was booked as gratuity.
+# With ZEO Accounting keeping the books a pack code is read as the ZEO account below (made in the chart the first time when it is new).
+EXPENSE_ZEO = {'6110': '7100', '6120': '7100', '6130': '7100', '6145': '7100', '6150': '7100', '6160': '7100', '6170': '7100',
+               '6140': '6165', '6180': '6550', '6190': '6800', '6210': '6650', '6220': '7110', '6230': '6190', '6990': '7000'}
+EXPENSE_ZEO_NEW = {'7100': ('Travel and transport', 'السفر والنقل'), '7110': ('Office supplies', 'لوازم مكتبية')}
+EXPENSE_ZEO_CLASH = {'6150', '6160', '6190', '6990'}   # in ZEO's chart these are payroll / rounding accounts
+
+
+def expense_category_code(code, books=None):
+    code = str(code or '').strip()
+    if not code or code not in EXPENSE_ZEO or not (zeo_books() if books is None else books):
+        return code
+    try:
+        from ZeoLedger.models import GLAccount
+        if code not in EXPENSE_ZEO_CLASH and GLAccount.objects.filter(code=code).exists():
+            return code   # the company made this account itself
+        new = EXPENSE_ZEO[code]
+        if new in EXPENSE_ZEO_NEW and not GLAccount.objects.filter(code=new).exists():
+            from ZeoLedger.closing import ensure_account
+            ref = GLAccount.objects.filter(code='7000').first()
+            ensure_account(new, EXPENSE_ZEO_NEW[new][0], getattr(ref, 'group', '') or 'expense', EXPENSE_ZEO_NEW[new][1])
+        return new
+    except Exception:   # noqa: BLE001 – the journal shows the account as it was
+        return code
+
+
+def expense_paid(report, user=None):
+    """v1.107.2 (G10): an expense report reimbursed directly (bank / cash) made no journal for the payment – the expense claims journal
+    credits "Reimbursements due" and that stayed open while the bank never showed the money paid. Once the report is in an expense
+    claims journal and reimbursed directly: Dr Reimbursements due / Cr bank, dated the day reimbursed (source 'expense_pay')."""
+    if getattr(report, 'status', '') != 'reimbursed' or report.reimburse_via != 'direct' or q2(report.amount_to_reimburse or 0) <= 0:
+        return None
+    if report.payroll_run_id:
+        return None
+    if JournalBatch.objects.filter(source='expense_pay', source_id=str(report.pk)).exclude(status__in=('reversed', 'cancelled')).exists():
+        return None
+    inj = [x for x in JournalBatch.objects.filter(source='expense').exclude(status__in=('reversed', 'cancelled')).values_list('rules', flat=True)
+           if report.pk in ((x or {}).get('reports') or [])]
+    if not inj:
+        return None   # paid before its expense journal is built: build_expenses makes this journal then
+    ES = M('ExpenseManagement', 'ExpenseSettings')
+    est = ES.objects.order_by('id').first()
+    e = M('EmpManagement', 'emp_master').objects.filter(pk=report.employee_id).first()
+    dept, branch = (report.department_id or (e.emp_dept_id_id if e else None)), (report.branch_id or (e.emp_branch_id_id if e else None))
+    b = Builder('expense_pay', str(report.pk), f'Expense report {report.number or report.pk} reimbursed', report.reimbursed_on or _zt_today(),
+                (report.reimbursement_reference or report.number or f'Expenses {report.pk}')[:120])
+    if e:
+        b.dims.emps[e.pk] = e
+    try:
+        from PayrollPlus.pay_journal import _bank_default
+        bank = _bank_default()
+    except Exception:   # noqa: BLE001
+        bank = '1010'
+    amt = q2(report.amount_to_reimburse)
+    b.add(zeo_code('expense_payable', est.payable_account if est else '2150'), 'Reimbursements due', amt, 'debit', report.employee_id, dept, branch, group='pay')
+    b.add(bank, 'Reimbursed by bank', amt, 'credit', report.employee_id, dept, branch, group='bank')
+    b.extra = {'report': report.pk}
+    try:
+        bt = b.save(user)
+    except Refused:
+        return None
+    if bt.status == 'ready' and zeo_books() and settings().connector not in ('odoo', 'zoho'):
+        transaction.on_commit(lambda pk=bt.pk: _ledger_quiet(pk, user))
+    return bt
+
+
 def build_expenses(date_from, date_to, user=None):
     """Approved / reimbursed expense reports of the period that are not in another journal yet."""
     Rep = M('ExpenseManagement', 'ExpenseReport')
@@ -869,7 +943,8 @@ def build_expenses(date_from, date_to, user=None):
                 _amt -= _t
                 if not _amt:
                     continue
-            acct, lvl = b.accts.find('expense', x.category_id, 'debit', r.employee_id, dept, branch, x.category.gl_account or exp_default)
+            acct, lvl = b.accts.find('expense', x.category_id, 'debit', r.employee_id, dept, branch,
+                                     expense_category_code(x.category.gl_account) or exp_default)   # v1.107.2 (G9)
             b.add(acct, x.category.name, _amt, 'debit', r.employee_id, dept, branch, cost=True, level=lvl, group=f'cat{x.category_id}')
         if r.advance_applied:
             b.add(zeo_code('expense_advance', est.advance_account if est else '1450'), 'Advances used', r.advance_applied, 'credit', r.employee_id, rdept, branch, group='adv')
@@ -878,7 +953,11 @@ def build_expenses(date_from, date_to, user=None):
     b.extra = {'reports': [r.pk for r in reps]}
     if _air_used:   # v1.67.22 (C12): taken off ProvisionBalance when the journal is posted / exported
         b.extra['air_provision_used'] = _air_used
-    return b.save(user)
+    bt = b.save(user)
+    for r in reps:   # v1.107.2 (G10) reports already reimbursed directly: their payment journal too
+        if r.status == 'reimbursed' and r.reimburse_via == 'direct':
+            transaction.on_commit(lambda r=r: expense_paid(r, user))
+    return bt
 
 
 # ------------------------------------------------------------------ v1.40.0 Property app (SRS 9.1 / 23) – one journal per Property document
@@ -1851,6 +1930,15 @@ def make_roles():
     for name, codes in ROLES.items():
         g, _ = Group.objects.get_or_create(name=name)
         g.permissions.add(*Permission.objects.filter(content_type__app_label='ZeoAccounting', codename__in=codes))
+        if name in FINANCE_EOS:   # v1.107.2 (G7)
+            g.permissions.add(*Permission.objects.filter(content_type__app_label='PayrollPlus', codename__in=FINANCE_EOS[name]))
+
+
+# v1.107.2 (G7): a final settlement waits for "Settlement checked by Finance", but only the HR / payroll managers and administrators could
+# open it – a finance user (payroll journals manager or accountant) was told "Final settlement not found". Finance now sees the settlements and
+# checks them; the payroll journals manager also releases the payment.
+FINANCE_EOS = {'Payroll journals – manager': ('view_exitsettlement', 'validate_exitsettlement', 'pay_exitsettlement'),
+               'Payroll journals – accountant': ('view_exitsettlement', 'validate_exitsettlement')}
 
 
 # ------------------------------------------------------------------ webhooks (pull API users)

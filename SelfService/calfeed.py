@@ -50,7 +50,11 @@ def url(request, f):
 
 
 def _esc(s):
-    return str(s or '').replace('\\', '\\\\').replace(';', '\\;').replace(',', '\\,').replace('\n', '\\n')
+    """v1.107.2 (QA 7/16) a reason typed with Windows line ends (\\r\\n) left a bare CR in the feed, which Outlook refuses; other control
+    characters are dropped too"""
+    import re as _re
+    t = _re.sub(r'[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]', '', str(s or '').replace('\r\n', '\n').replace('\r', '\n'))
+    return t.replace('\\', '\\\\').replace(';', '\\;').replace(',', '\\,').replace('\n', '\\n')
 
 
 def _fold(line):

@@ -25,6 +25,15 @@ def _run_saved(sender, instance, **kw):
 
 
 def _settlement_saved(sender, instance, **kw):
+    if instance.status == 'paid':   # v1.107.2 (G8) the payment of the settlement: Dr Final settlement payable / Cr bank
+        try:
+            from ZeoAccounting.services import settings as _st
+            if _st().auto_build:
+                from PayrollPlus.pay_journal import on_settlement_paid
+                on_settlement_paid(instance)
+        except Exception:   # noqa: BLE001 – never stop the payment
+            log.exception('settlement payment journal for %s', instance.pk)
+        return
     if instance.status != 'approved':
         return
     try:

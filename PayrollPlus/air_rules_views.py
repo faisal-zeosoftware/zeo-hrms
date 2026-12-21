@@ -128,7 +128,7 @@ class CheckView(AtBase):
             qs = _in_locs(qs.filter(emp_branch_id__in=self.c.branches))   # v1.106.9 and the user's locations
         eid = request.query_params.get('employee_id')
         if not eid:
-            return Response({'employees': [{'id': e.pk, 'code': e.emp_code, 'name': emp_name(e)} for e in qs.order_by('emp_code')[:2000]]})
+            return Response({'employees': [{'id': e.pk, 'code': e.emp_code, 'name': emp_name(e)} for e in qs.order_by('emp_code', 'pk')[:2000]]})
         e = qs.select_related('emp_branch_id', 'emp_nationality').filter(pk=eid).first()
         if e is None:
             raise S.Refused(tr('Employee not found.'), status=404)

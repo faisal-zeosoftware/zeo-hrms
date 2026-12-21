@@ -14,6 +14,7 @@ import email
 import email.utils
 import hashlib
 import imaplib
+from zeo.mailread import imap_timeout as _imap_t
 import logging
 import re
 from email.header import decode_header, make_header
@@ -421,21 +422,30 @@ def check_mailbox():
         return 'off'
     n = 0
     try:
-        box = imaplib.IMAP4_SSL(ms.imap_host, ms.imap_port, timeout=30) if ms.imap_ssl else imaplib.IMAP4(ms.imap_host, ms.imap_port, timeout=30)   # v1.106.17 a limit
+        box = imaplib.IMAP4_SSL(ms.imap_host, ms.imap_port, timeout=_imap_t()) if ms.imap_ssl else imaplib.IMAP4(ms.imap_host, ms.imap_port, timeout=_imap_t())   # v1.106.17 a limit
         box.login(ms.imap_user, get_password(ms))
         box.select(ms.folder or 'INBOX')
         _, data = box.search(None, 'UNSEEN')
         for num in (data[0].split() if data and data[0] else [])[:50]:
             _, raw = box.fetch(num, '(RFC822)')
+            from zeo import mailread as MR
+            key = MR.mail_key('chatter', raw[0][1])
             try:
                 if take_reply(email.message_from_bytes(raw[0][1])):
                     n += 1
-            except Exception:
+                MR.done(key)
+            except Exception as exc:   # v1.107.2 (QA 7/16) a reply that failed stays unread – tried again next run (it was lost)
                 log.exception('chatter mailbox: one e-mail failed')
+                MR.unread(box, num)   # first: also when the database is down (failed() then stops the run)
+                if not MR.failed(key, exc):
+                    continue
             box.store(num, '+FLAGS', '\\Seen')
         box.logout()
         ms.last_error = ''
     except Exception as e:
+        from zeo import mailread as MR
+        if isinstance(e, MR.DatabaseDown):
+            raise   # v1.107.2 the database is down: the mail stays unread for the next run
         ms.last_error = str(e)[:255]
     ms.last_check, ms.replies_received = timezone.now(), ms.replies_received + n
     ms.save(update_fields=['last_check', 'last_error', 'replies_received'])

@@ -150,9 +150,11 @@ def install(industry, user=None, primary=True):
                                                  action_level=Decimal(str(act)) if act is not None else None, averaging=avg, jurisdiction=SAMPLE,
                                                  is_active=False)
                     added['exposure_limits'] += 1
+        before = (list(s.packs_installed or []), s.industry)
         s.packs_installed = sorted(set((s.packs_installed or []) + codes))
         if industry in PACKS and (primary or not s.packs_installed or s.industry == 'general'):
             s.industry = industry
-        s.pack_installed_at = timezone.now()
-        s.save()
+        if any(added.values()) or (s.packs_installed, s.industry) != before or s.pack_installed_at is None:
+            s.pack_installed_at = timezone.now()   # v1.107.2: only when something was added (a re-run changed nothing)
+            s.save()
     return added

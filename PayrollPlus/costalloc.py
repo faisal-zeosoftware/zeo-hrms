@@ -232,10 +232,10 @@ def options():
     out = {'project': [], 'cost_center': [], 'department': []}
     P = _model('ProjectManagement', 'Project')
     if P:
-        out['project'] = [{'id': p.pk, 'name': p.title} for p in P.objects.filter(is_active=True).order_by('title')[:500]]
+        out['project'] = [{'id': p.pk, 'name': p.title} for p in P.objects.filter(is_active=True).order_by('title', 'pk')[:500]]
     CC = _model('OrgStructure', 'CostCenter')
     if CC:
-        out['cost_center'] = [{'id': c.pk, 'name': f'{c.code} {c.name}'.strip()} for c in CC.objects.all().order_by('code')[:500]]
+        out['cost_center'] = [{'id': c.pk, 'name': f'{c.code} {c.name}'.strip()} for c in CC.objects.all().order_by('code', 'pk')[:500]]
     D = M('OrganisationManager', 'dept_master')
-    out['department'] = [{'id': x.pk, 'name': x.dept_name} for x in D.objects.all().order_by('dept_name')[:500]]
+    out['department'] = [{'id': x.pk, 'name': x.dept_name} for x in D.objects.all().order_by('dept_name', 'pk')[:500]]
     return out

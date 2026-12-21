@@ -181,7 +181,9 @@ FIELD_LABELS = {'is_ess': 'Self-service user', 'emp_code': 'Employee code', 'emp
                 'emp_branch_id': 'Branch', 'emp_dept_id': 'Department', 'emp_desgntn_id': 'Designation', 'emp_ctgry_id': 'Category',
                 'emp_reporting_manager': 'Reporting manager', 'emp_ot_applicable': 'Overtime applies', 'person_id': 'MOHRE person code',
                 'barcode_number': 'Card / barcode number', 'attendance_source': 'Attendance', 'created_by': 'Created by', 'users': 'User'}
-_WORDS = {'desgntn': 'designation', 'dept': 'department', 'ctgry': 'category', 'brnch': 'branch', 'cntry': 'country', 'emp': 'employee'}
+FIELD_LABELS.update({'emp_permenent_address': 'Permanent address', 'emp_present_address': 'Present address', 'emp_relegion': 'Religion'})   # F5
+_WORDS = {'desgntn': 'designation', 'dept': 'department', 'ctgry': 'category', 'brnch': 'branch', 'cntry': 'country', 'emp': 'employee',
+          'permenent': 'permanent', 'relegion': 'religion', 'critirea': 'criteria', 'applicablity': 'applicability'}   # F5 spelling of old column names
 
 
 def _label(field):

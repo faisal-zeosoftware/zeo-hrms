@@ -31,8 +31,9 @@ OPEN_WO = ('approval', 'open', 'assigned', 'in_progress', 'on_hold', 'handed_ove
 OPEN_T = ('new', 'assigned', 'in_progress', 'waiting')
 
 
-def money(v):
-    return Decimal(str(v or 0)).quantize(C2, ROUND_HALF_UP)
+def money(v):   # v1.107.2 (QA 4/16) the company currency's decimals (3 for KWD, OMR, BHD), half up
+    from zeo.money import rmoney
+    return rmoney(Decimal(str(v or 0)))
 
 
 def today():
@@ -375,7 +376,21 @@ def plan_cards(p):
 
 
 def run_plans(on=None, user=None):
-    """Create the work orders of preventive plans that are due (date plans: lead days ahead; meter plans: reading reached)."""
+    """Create the work orders of preventive plans that are due (date plans: lead days ahead; meter plans: reading reached).
+    v1.107.2 (50-user test): two users pressing "Create due work orders now" at the same moment (or the button and the daily job)
+    deadlocked in the database (500). One run at a time per company: the company's plan lock is tried – never waited for, because
+    the button has locked its own plan already and a run in progress also saves that plan. While another run is in progress the
+    answer is None (that run makes the work orders)."""
+    from django.db import connection, transaction
+    with transaction.atomic():
+        with connection.cursor() as cur:
+            cur.execute('SELECT pg_try_advisory_xact_lock(hashtext(%s))', [f'zeo-asset-plans:{connection.schema_name}'])
+            if not cur.fetchone()[0]:
+                return None
+        return _run_plans(on=on, user=user)
+
+
+def _run_plans(on=None, user=None):
     on = on or today()
     made = 0
     for p in MaintenancePlan.objects.filter(is_active=True).select_related('activity', 'card', 'category'):

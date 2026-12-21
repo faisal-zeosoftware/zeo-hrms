@@ -198,7 +198,7 @@ def plan(request, c, conv, y, m, key, data=None, lang=None):
         ref = (data.get('payment_ref') or '').strip()[:60] or f'ASKZEO-{rid}'
         api = [{'method': 'patch', 'path': f'/payroll/api/PayrollRun/{rid}/', 'data': {'status': 'paid', 'payment_ref': ref}, 'label': a['label'], 'show': f'approved → paid ({ref})',
                 'undo': None}]
-        return changes.preview(request, conv, 'guided_payroll', tr('Guided payroll – mark paid and release the payslips', lang=lang), {'api': api, 'step': key, 'ym': [y, m]},
+        return changes.preview(request, conv, 'guided_payroll', tr('Guided payroll – mark paid', lang=lang), {'api': api, 'step': key, 'ym': [y, m]},
                                tr('Employees can then see their payslips. A paid run is closed.', lang=lang), group='work', undoable=False)
     raise changes.Refused(tr('Unknown step.', lang=lang))
 

@@ -24,6 +24,10 @@ def has_arabic(s):
 
 # Arabic (normalised) → English words of the rules. Longest first when applied.
 AR = {
+    # v1.107.10 (QA 14): UAE places and the head office – "كم عدد الموظفين في فرع دبي" kept "دبي" in Arabic and found no branch
+    'دبي': 'dubai', 'ابوظبي': 'abu dhabi', 'ابو ظبي': 'abu dhabi', 'الشارقه': 'sharjah', 'شارقه': 'sharjah', 'عجمان': 'ajman',
+    'راس الخيمه': 'ras al khaimah', 'الفجيره': 'fujairah', 'فجيره': 'fujairah', 'ام القيوين': 'umm al quwain', 'العين': 'al ain',
+    'المكتب الرييسي': 'head office', 'مكتب رييسي': 'head office', 'المقر الرييسي': 'head office',
     'رصيد الاجازات': 'leave balance', 'رصيد اجازتي': 'my leave balance', 'رصيدي': 'my leave balance', 'رصيد': 'balance',
     'الاجازه السنويه': 'annual leave', 'اجازه سنويه': 'annual leave', 'الاجازات': 'leave', 'اجازات': 'leave', 'الاجازه': 'leave', 'اجازه': 'leave',
     'اجازتي': 'my leave', 'طلبات الاجازه': 'leave requests', 'معلقه': 'pending', 'المعلقه': 'pending', 'قيد الانتظار': 'pending', 'بانتظار': 'pending',

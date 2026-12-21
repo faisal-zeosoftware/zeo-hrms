@@ -516,7 +516,7 @@ def assets_of(group, schema):
             return []
         from ZeoAssets.models import AssetCard
         return [{'id': a.pk, 'code': a.code, 'name': a.name, 'category': str(a.category), 'cost': _num(a.purchase_cost), 'accumulated': _num(a.accumulated),
-                 'book_value': _num(a.book_value), 'status': a.get_status_display()} for a in AssetCard.objects.exclude(status='disposed').select_related('category').order_by('code')[:2000]]
+                 'book_value': _num(a.book_value), 'status': a.get_status_display()} for a in AssetCard.objects.exclude(status='disposed').select_related('category').order_by('code', 'pk')[:2000]]
 
 
 def transfer_asset(group, user, source_schema, asset_id, target_schema, on=None, post_gl=True):

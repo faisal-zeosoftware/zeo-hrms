@@ -965,6 +965,15 @@ def _inventory(a):
             qs = qs.filter(branch_q(None, list(run.branches), 'branch', strict=getattr(run, 'branch_strict', False)))
         return list(qs)
 
+    def _stock_cells(item, on, n_wh):
+        """v1.107.15 (QA 12) the quantity and the value open the item's stock ledger for the year up to the day (its Closing line is the
+        figure) – the click opened the warehouse. With more than one warehouse the ledger is of every warehouse, so the warehouse stays."""
+        if n_wh != 1:
+            return {}
+        from DashboardManagement.reports import drill
+        d = drill('inv-ledger', {'item': item}, **{'from': on.replace(month=1, day=1), 'to': on})
+        return {'_cell': {'qty': d, 'value': d}}
+
     def valuation(run):
         on = run.date_to or _zt_today()
         ws = {w.pk: w for w in whs(run)}
@@ -974,7 +983,7 @@ def _inventory(a):
             if w is None:
                 continue
             rows.append({'warehouse': str(w), 'item': r['item'], 'qty': r['qty'], 'unit_cost': round(r['unit_cost'], 4), 'value': r['value'],
-                         '_url': f'{page}r/warehouse/{w.pk}'})
+                         '_url': f'{page}r/warehouse/{w.pk}', **_stock_cells(r['item'], on, len(ws))})
         lvl = S.settings().costing_level
         notes = [f'Stock and value at {on:%d/%m/%Y} (valuation date up to it) – later postings do not change it; the total is the stock ledger closing and the ageing total.']
         if lvl != 'warehouse':
@@ -1112,7 +1121,8 @@ def _inventory(a):
         return ([('what', 'What', 'text'), ('date', 'Date', 'date'), ('document', 'Document', 'text'), ('item', 'Item', 'text'), ('warehouse', 'Warehouse', 'text'),
                  ('qty', 'Quantity', 'number'), ('value', 'Value / correction', 'number')], rows,
                 {'notes': ['Stock below zero at the date, and the cost corrections the cost adjustment made to earlier issues (negative stock costed at the last '
-                           'cost, back-dated receipts) in the period.'], 'filters': ['what', 'warehouse']})
+                           'cost, back-dated receipts) in the period.'], 'filters': ['what', 'warehouse'],
+                 'empty_ok': 'No stock below zero and no cost corrections.'})   # v1.107.14
 
     def returnable(run):
         from ZeoInventory.models import ItemSetting as IS
@@ -1192,7 +1202,10 @@ def _inventory(a):
         rows = S.integrity(on)
         return ([('check', 'Check', 'text'), ('what', 'What', 'text'), ('expected', 'Expected', 'number'), ('found', 'Found', 'number')], rows,
                 {'no_totals': ('expected', 'found'), 'notes': [f'At {on:%d/%m/%Y}: ' + ('everything ties – move values, cost layers, stock ledger, ageing and the GL.' if not rows else
-                                                    f'{len(rows)} findings – run the cost adjustment (Period close) and post the journals, then check again.')]})
+                                                    f'{len(rows)} findings – run the cost adjustment (Period close) and post the journals, then check again.')],
+                 # v1.107.14 (manual test on 1.107.13): with nothing to report the page said "Nothing in 01/06/2026 – 30/11/2026 – pick another
+                 # period", as if the check had not run; now it says that everything ties
+                 'empty_ok': 'Everything ties – the stock ledger, cost layers, valuation, ageing and the GL agree.'})
 
     def provision(run):
         on = run.date_to or _zt_today()
@@ -1331,6 +1344,10 @@ def _inventory(a):
             'inv-archived': ('Archived movements', 'Inventory', 'The movements moved to the archive, as they were.', archived, 'month', codes)}
     from ZeoInventory import wms as _W   # v1.105.3 projected stock / ATP, near expiry, slow and dead stock, pallets, quality checks, customer consignment
     _r.update(_W.reports(page, codes, acc))
+    from ZeoInventory.wh_scope import scoped as _wh   # v1.107.10 (QA 6/16) a storekeeper limited to some warehouses: their stock only
+    for _k, _v in list(_r.items()):
+        if isinstance(_v, tuple) and len(_v) > 3 and callable(_v[3]):
+            _r[_k] = _v[:3] + (_wh(_v[3]),) + _v[4:]
     return _r
 
 
@@ -1355,6 +1372,10 @@ def _sales(a):
     from ZeoSales import gaps as _SG   # v1.105.4 quotations about to expire, revisions, samples and gifts
     _r = sales_reports(a, SLUG_PAGE['sales'])
     _r.update(_SG.reports(a, SLUG_PAGE['sales']))
+    from ZeoSales.reports import own_scoped as _own   # v1.107.10 (QA 6/16) "own orders" users: their own orders only
+    for _k, _v in list(_r.items()):
+        if isinstance(_v, tuple) and len(_v) > 3 and callable(_v[3]):
+            _r[_k] = _v[:3] + (_own(a, _v[3]),) + _v[4:]
     return _r
 
 

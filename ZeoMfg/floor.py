@@ -995,7 +995,7 @@ def resource_free(res, s, e, hours, skip=None):
 
 
 def check_slot(sl):
-    must(sl.end > sl.start, 'The shift ends after it starts.', 'end')
+    must(sl.end > sl.start, 'The shift must end after it starts – enter an end time later than the start time.', 'end')   # v1.107.15 said what is right, not what is wrong
     if not sl.hours:
         sl.hours = r2(Decimal((sl.end - sl.start).total_seconds()) / 3600)
     if sl.resource_id:
@@ -1135,10 +1135,14 @@ def _ts_hours(emp, a, b):
         return None
 
 
-def planned_vs_actual(a, b):
-    """per employee: hours planned, worked (attendance) and booked (timesheets) between two dates"""
+def planned_vs_actual(a, b, employees=None):
+    """per employee: hours planned, worked (attendance) and booked (timesheets) between two dates; v1.107.2 employees = the employee ids
+    of the report's branches (None: every employee)"""
     rows = []
-    for r in PlanResource.objects.filter(kind='employee').exclude(employee=None).select_related('employee'):
+    qs = PlanResource.objects.filter(kind='employee').exclude(employee=None).select_related('employee')
+    if employees is not None:
+        qs = qs.filter(employee_id__in=employees)
+    for r in qs.order_by('pk'):
         pl = sum((_hours(x) for x in PlanSlot.objects.filter(resource=r, start__date__gte=a, start__date__lte=b)), D0)
         att, ts = _att_hours(r.employee, a, b), _ts_hours(r.employee, a, b)
         if not pl and not att and not ts:

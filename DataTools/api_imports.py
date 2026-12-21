@@ -191,6 +191,17 @@ def kit_spec(path):
         except Exception:   # noqa: BLE001 – a form entry that is not a field (section title)
             continue
         t, label, req = meta.get('type'), meta.get('label') or name, bool(meta.get('required'))
+        tab = (getattr(r, 'tables', None) or {}).get(name)
+        if t == 'json' and tab and len(tab) == 1 and tab[0][2] == 'choice':
+            # v1.107.2 (G12): a table of one choice (a partner's roles: customer, supplier …) – one column, the values comma-separated
+            col = tab[0]
+            ch = col[3]() if callable(col[3]) else col[3]
+            pairs = [tuple(x.split('=', 1)) if '=' in x else (x, x) for x in str(ch or '').split('|') if x]
+            f = F(name, label, required=req, choices=pairs, many=True,
+                  help_=(meta.get('help') or '') + ' – one or more, comma-separated: ' + ', '.join(v for _, v in pairs))
+            f['_table'] = col[0]
+            out.append(f)
+            continue
         if t in ('json', 'file', 'image'):
             continue
         if t in ('fk', 'm2m'):
@@ -226,9 +237,10 @@ def _date(v):
     if isinstance(v, (datetime, date)):
         return v.strftime('%Y-%m-%d')
     s = str(v).strip()
-    m = re.fullmatch(r'(\d{1,2})[/.-](\d{1,2})[/.-](\d{4})', s)
-    if m:
-        return f'{m.group(3)}-{int(m.group(2)):02d}-{int(m.group(1)):02d}'
+    from .dates import iso as _iso   # v1.107.2 (G8): day / month or month / day by the file
+    d = _iso(s)
+    if d:
+        return d
     return s[:10]
 
 
@@ -241,6 +253,20 @@ def _find(model, raw, match, scope_q):
             q |= Q(**{f'{k}__iexact': s})
             if k == 'title':   # "AMC-2601" finds "AMC-2601 ERP AMC (Odoo) …"
                 q |= Q(title__istartswith=s + ' ')
+    # v1.107.2 (G5): a draft has no number yet – the lines of a file find their draft header by its reference (the number of the
+    # old system kept in Reference / Supplier invoice no.). Every line was refused "Doc: this field is required" unless it gave the
+    # internal record id.
+    if 'status' in names and s and not s.isdigit():
+        for k in ('reference', 'supplier_ref', 'source_ref'):
+            if k in names:
+                q |= Q(**{f'{k}__iexact': s, 'status': 'draft'})
+    if model._meta.label == 'ZeoMasters.TaxCode':
+        # v1.107.2 (G13): the item's tax by the VAT treatment the invoices use (SR, ZR, EX, OS) – "Sales tax: SR not found"
+        alias = {'sr': Q(kind='vat', rate=5), 'sr-p': Q(kind='vat', rate=5), 'vat5': Q(kind='vat', rate=5), '5%': Q(kind='vat', rate=5),
+                 'zr': Q(kind='vat', rate=0), 'zr-p': Q(kind='vat', rate=0), 'ex': Q(code__iexact='EXEMPT'), 'ex-p': Q(code__iexact='EXEMPT'),
+                 'exempt': Q(code__iexact='EXEMPT'), 'os': Q(code__iexact='OOS'), 'out of scope': Q(code__iexact='OOS')}.get(s.lower())
+        if alias is not None and not model._default_manager.filter(q).exists():
+            q = alias & Q(is_active=True)
     if model._meta.model_name == 'emp_master':
         p = s.split()
         if len(p) >= 2:
@@ -278,6 +304,17 @@ def convert(path, row):
                 problems.append(_tr('{0}: “{1}” is not a number', _tr(f['label']), v))
         elif t == 'date':
             data[f['key']] = _date(v)
+        elif t == 'choice' and f.get('_table'):   # v1.107.2 (G12) "Customer, Supplier" → [{role: customer}, {role: supplier}]
+            got = []
+            _alias = {'vendor': 'supplier', 'vendors': 'supplier', 'suppliers': 'supplier', 'customers': 'customer', 'client': 'customer'}
+            for part in [_alias.get(x.strip().lower(), x.strip().lower()) for x in str(v).replace(';', ',').replace(' and ', ',').split(',') if x.strip()]:
+                hit = next((c['value'] for c in f['choices'] if part in (str(c['value']).lower(), str(c['label']).lower())), None)
+                if hit is None:
+                    problems.append(_tr('{0}: “{1}” – use one of {2}', _tr(f['label']), part, ', '.join(_tr(c['label']) for c in f['choices'])))
+                elif hit not in [g[f['_table']] for g in got]:
+                    got.append({f['_table']: hit})
+            if got:
+                data[f['key']] = got
         elif t == 'choice':
             s = str(v).strip().lower()
             hit = next((c['value'] for c in f['choices'] if s in (str(c['value']).lower(), str(c['label']).lower())), None)

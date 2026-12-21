@@ -59,10 +59,9 @@ class ManpowerRequisition(models.Model):
             raise ValidationError("Select the employee being replaced.")
 
     def save(self, *args, **kwargs):
-        if not self.document_number:
-            from zeo.module_helpers import next_document_number
-            self.document_number = next_document_number(ManpowerRequisition, 'document_number', 'MRF')
-        super().save(*args, **kwargs)
+        # v1.107.17 (QA block 5): numbered one save at a time – users saving at the same moment got the same number
+        from zeo.module_helpers import next_document_number, save_numbered
+        save_numbered(self, 'document_number', lambda: next_document_number(ManpowerRequisition, 'document_number', 'MRF'), super().save, *args, **kwargs)
 
     def __str__(self):
         return f"{self.document_number} - {self.position_title}"
@@ -131,10 +130,9 @@ class JobOpening(models.Model):
             raise ValidationError("Minimum salary cannot be greater than maximum salary.")
 
     def save(self, *args, **kwargs):
-        if not self.job_code:
-            from zeo.module_helpers import next_document_number
-            self.job_code = next_document_number(JobOpening, 'job_code', 'JOB')
-        super().save(*args, **kwargs)
+        # v1.107.17 (QA block 5): numbered one save at a time – users saving at the same moment got the same number
+        from zeo.module_helpers import next_document_number, save_numbered
+        save_numbered(self, 'job_code', lambda: next_document_number(JobOpening, 'job_code', 'JOB'), super().save, *args, **kwargs)
 
     def __str__(self):
         return f"{self.job_code} - {self.title}"
@@ -338,10 +336,9 @@ class Offer(models.Model):
             raise ValidationError("Offer validity date is in the past.")
 
     def save(self, *args, **kwargs):
-        if not self.document_number:
-            from zeo.module_helpers import next_document_number
-            self.document_number = next_document_number(Offer, 'document_number', 'OFR')
-        super().save(*args, **kwargs)
+        # v1.107.17 (QA block 5): numbered one save at a time – users saving at the same moment got the same number
+        from zeo.module_helpers import next_document_number, save_numbered
+        save_numbered(self, 'document_number', lambda: next_document_number(Offer, 'document_number', 'OFR'), super().save, *args, **kwargs)
 
     def __str__(self):
         return f"{self.document_number} - {self.application.candidate}"

@@ -190,9 +190,28 @@ R(Reg('einvoice', EInvoiceIn, 'E-invoice received', 'E-invoices received', 'Bill
            'the purchase order by the reference in the e-invoice; matched line by line against what was received; entered as the supplier bill.'))
 
 
+class _XmlText:
+    """v1.107.2 (QA 7/16) the body as it is, for an XML or text body (the e-invoice). Without it a body sent as application/xml – what
+    the help says and what an ASP sends – was refused with 415 "Unsupported media type"; only JSON {"xml": …} or a form worked."""
+    media_type = '*/*'
+
+    def __init__(self, media_type):
+        self.media_type = media_type
+
+    def __call__(self):
+        return self
+
+    def parse(self, stream, media_type=None, parser_context=None):
+        return {'xml': (stream.read() if stream is not None else b'').decode('utf-8', 'replace')}
+
+
 class EInvoiceInView(Base):
     """POST the e-invoice XML (body, or field "xml") – the ASP connector or a mailbox reader; accounts payable or the purchase manager"""
     app = app
+
+    def get_parsers(self):
+        return list(super().get_parsers()) + [_XmlText('application/xml'), _XmlText('text/xml'), _XmlText('text/plain'),
+                                              _XmlText('application/octet-stream')]
 
     @guard
     def post(self, request):

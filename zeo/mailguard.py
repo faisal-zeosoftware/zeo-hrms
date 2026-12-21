@@ -112,17 +112,89 @@ def forget(schema=None):
         _off_cache.clear()
 
 
+def secure_flags(port, use_tls=None, use_ssl=None):
+    """v1.107.10 (Bug07_12 #10) (use_tls, use_ssl) for one mail server: never both (Django refuses "mutually exclusive"); port 465 is
+    SSL from the first byte, 587 / 25 / 2525 STARTTLS. An explicit choice that fits the port is kept."""
+    try:
+        port = int(port or 0)
+    except (TypeError, ValueError):
+        port = 0
+    tls, ssl = bool(use_tls), bool(use_ssl)
+    if port == 465:
+        return False, True
+    if ssl and tls:
+        return True, False
+    if ssl and port in (587, 25, 2525):
+        return True, False
+    return tls, ssl
+
+
+def company_config():
+    """v1.107.10 (Bug07_12 #8) the company's own mail server (Settings › E-mail configuration) when it is complete and active, else None"""
+    schema = getattr(connection, 'schema_name', 'public')
+    if not schema or schema == 'public':
+        return None
+    try:
+        from EmpManagement.models import EmailConfiguration
+        cfg = EmailConfiguration.objects.filter(is_active=True).exclude(email_host_user='').exclude(email_host_user=None).first()
+    except Exception:   # noqa: BLE001 – a schema without the table
+        return None
+    if cfg is None or not cfg.email_host or not cfg.email_host_password:
+        return None
+    return cfg
+
+
+_company_server = company_config   # v1.107.13 one helper (the setup guide asks for it by this name)
+
+
 class GuardedBackend(BaseEmailBackend):
+    """v1.107.10 (Bug07_12 #8–#10) two kinds of connection, each with only its own settings:
+    company – get_connection(host=…) of a screen, or (when the company has its own active mail server) every e-mail of the company that
+              is not a sign-in / password / invitation e-mail; host, port, user, password, TLS / SSL and the sender are the company's –
+              nothing of the default server (its SSL / TLS flags, its From address) is taken over;
+    default – the server of the .env (ZEO_EMAIL_*) for the platform's own e-mails and companies without their own server."""
+
     def __init__(self, fail_silently=False, **kwargs):
         super().__init__(fail_silently=fail_silently)
         real = getattr(settings, 'ZEO_REAL_EMAIL_BACKEND', None) or 'django.core.mail.backends.smtp.EmailBackend'
-        # v1.62.1 (user report 2 Nov: "Send message – nothing received"): a server without ZEO_EMAIL_USER falls back to the
-        # console backend, which also swallowed the mail of a company that has its own SMTP in Settings › E-mail
-        # configuration (get_connection(host=…)) – printed in the server log, reported as sent, never delivered.
-        # The company's own server is now always used through SMTP; an explicit ZEO_EMAIL_BACKEND is still obeyed.
-        if kwargs.get('host') and real.endswith('console.EmailBackend') and not os.environ.get('ZEO_EMAIL_BACKEND'):
-            real = 'django.core.mail.backends.smtp.EmailBackend'
+        self.sender = None
+        smtp = 'django.core.mail.backends.smtp.EmailBackend'
+        cfg = None
+        forced = os.environ.get('ZEO_EMAIL_BACKEND', '')   # an explicit backend (tests: locmem) is obeyed as it is
+        if not kwargs.get('host') and not is_essential() and not forced.endswith(('locmem.EmailBackend', 'console.EmailBackend', 'filebased.EmailBackend', 'dummy.EmailBackend')):
+            cfg = company_config()
+        elif not kwargs.get('host') and not forced and real.endswith('console.EmailBackend'):
+            # v1.107.13 (1.107.12 manual QA kept): sign-in links, password links and invitations on a server without its own
+            # mailbox (no ZEO_EMAIL_USER) were only printed in the server log – the company's working server sends them
+            cfg = company_config()
+        if cfg is not None:   # the company's own server, chosen here for e-mails sent without a connection
+            kwargs.update(host=cfg.email_host, port=cfg.email_port, username=cfg.email_host_user, password=cfg.email_host_password,
+                          use_tls=cfg.email_use_tls)
+        if kwargs.get('host'):
+            # v1.62.1: the company's own server is always used through SMTP (the console fallback swallowed its mail); an explicit
+            # ZEO_EMAIL_BACKEND (tests: locmem) is still obeyed
+            if real.endswith('console.EmailBackend') and not forced:
+                real = smtp
+            tls, ssl = secure_flags(kwargs.get('port'), kwargs.get('use_tls'), kwargs.get('use_ssl'))
+            kwargs['use_tls'], kwargs['use_ssl'] = tls, ssl
+            kwargs.setdefault('timeout', getattr(settings, 'EMAIL_TIMEOUT', 20) or 20)
+            # never the default server's certificate files
+            kwargs.setdefault('ssl_keyfile', None)
+            kwargs.setdefault('ssl_certfile', None)
+            self.sender = kwargs.get('username') or None
+            if not real.endswith('smtp.EmailBackend'):   # locmem / file backends take no server settings
+                kwargs = {}
         self.real = get_connection(backend=real, fail_silently=fail_silently, **kwargs)
+
+    def _own_sender(self, msgs):
+        """a message left with the default From address goes out from the company's own account (its server refuses another sender)"""
+        if not self.sender:
+            return
+        default = (getattr(settings, 'DEFAULT_FROM_EMAIL', '') or '').strip().lower()
+        for m in msgs:
+            f = (getattr(m, 'from_email', '') or '').strip().lower()
+            if not f or f == default or (getattr(settings, 'EMAIL_HOST_USER', '') and f == str(settings.EMAIL_HOST_USER).lower()):
+                m.from_email = self.sender
 
     def open(self):
         if is_suppressed() or is_neutralized():   # v1.62.0 workbook
@@ -146,6 +218,7 @@ class GuardedBackend(BaseEmailBackend):
         if msgs and not is_essential() and is_mail_off():   # v1.79.5 the company's e-mails are switched off
             log.info('company %s has e-mails switched off: %d e-mail(s) not sent', getattr(connection, 'schema_name', '?'), len(msgs))
             return len(msgs)
+        self._own_sender(msgs)   # v1.107.10 (Bug07_12 #9)
         try:
             n = self.real.send_messages(msgs)
         except Exception as e:
@@ -157,6 +230,23 @@ class GuardedBackend(BaseEmailBackend):
 
 
 FAIL_KEY = 'mail_failures'   # v1.106.13 (QA 8/16 "failed sends are handled")
+
+
+def explain(err):
+    """v1.107.10 (QA 11 as a user) the mail server's answer in plain words – the list showed Python's text of the error,
+    e.g. {'x@y.com': (550, b'5.1.1 No such mailbox')}"""
+    import smtplib
+
+    def _t(v):
+        return v.decode('utf-8', 'replace') if isinstance(v, (bytes, bytearray)) else str(v)
+    try:
+        if isinstance(err, smtplib.SMTPRecipientsRefused):
+            return '; '.join(f'{to}: {c} {_t(m)}' for to, (c, m) in (err.recipients or {}).items()) or str(err)
+        if isinstance(err, smtplib.SMTPResponseException):
+            return f'{err.smtp_code} {_t(err.smtp_error)}'
+    except Exception:   # noqa: BLE001
+        pass
+    return str(err) or type(err).__name__
 
 
 def record_failure(msgs, err):
@@ -178,7 +268,7 @@ def record_failure(msgs, err):
             items = list(v.get('items') or [])
             for m in msgs[:20]:
                 items.append({'at': now.isoformat(timespec='seconds'), 'subject': str(getattr(m, 'subject', '') or '')[:200],
-                              'to': [str(x) for x in (getattr(m, 'to', None) or [])][:10], 'error': str(err)[:300]})
+                              'to': [str(x) for x in (getattr(m, 'to', None) or [])][:10], 'error': explain(err)[:300]})
             v['items'] = items[-50:]
             v['count'] = int(v.get('count') or 0) + len(msgs)
             v['last'] = now.isoformat(timespec='seconds')
@@ -193,7 +283,7 @@ def record_failure(msgs, err):
                 from ZeoFlow.models import FlowNotification
                 for u in _fallback_users():
                     FlowNotification.objects.create(recipient=u, title='E-mails are not being sent',
-                                                    message=f'The mail server refused an e-mail ("{str(getattr(msgs[0], "subject", "") or "")[:80]}"): {str(err)[:200]}. '
+                                                    message=f'The mail server refused an e-mail ("{str(getattr(msgs[0], "subject", "") or "")[:80]}"): {explain(err)[:200]}. '
                                                             'Check Settings › E-mail configuration – the failed e-mails are listed there.')
     except Exception:
         log.exception('could not record a failed e-mail of %s', schema)

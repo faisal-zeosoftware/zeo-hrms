@@ -100,6 +100,14 @@ def check_celery():
             waiting = queue_lengths()
             n = waiting.get('celery') or 0
             detail = ', '.join(f'{q}: {c}' for q, c in waiting.items()) + ' waiting' if waiting else ', '.join(sorted(r))[:200]
+            try:   # v1.107.2 (QA 10/16 – cloud) the companies whose bulk jobs wait for their share (zeo/fair.py)
+                from zeo.fair import bulk_state
+                fs = bulk_state()
+                held = {k: v for k, v in (fs.get('companies') or {}).items() if v.get('waiting')}
+                if held:
+                    detail += '; set aside for their share: ' + ', '.join(f'{k} {v["waiting"]}' for k, v in sorted(held.items(), key=lambda kv: -kv[1]['waiting'])[:5])
+            except Exception:   # noqa: BLE001
+                pass
             bad, warn = getattr(settings, 'ZEO_QUEUE_BAD', 500), getattr(settings, 'ZEO_QUEUE_WARN', 100)
             if n > bad:
                 return _c('celery', 'Background jobs (Celery)', 'bad', _t('{0} jobs waiting – scheduled jobs are late', n), detail)

@@ -17,7 +17,7 @@ USER = settings.AUTH_USER_MODEL
 
 KINDS = (('odoo', 'Odoo'), ('zoho_books', 'Zoho Books'), ('zoho_inventory', 'Zoho Inventory'), ('bc', 'Microsoft Dynamics 365 Business Central'),
          ('sage300', 'Sage 300'), ('rest', 'Other software (REST API and webhooks)'),
-         ('adept_asp', 'UAE e-invoicing – Adept ASP Connector'))   # v1.104.0
+         ('adept_asp', 'UAE e-invoicing – Adepxa (Adept ASP Connector)'))   # v1.104.0; v1.107.10 named Adepxa
 MODES = (('handoff', 'Hand-off – continues in the other system'), ('copy', 'Copy – ZEO carries on too'))
 LINK_STATES = (('queued', 'Waiting to send'), ('sending', 'Sending'), ('sent', 'Sent'), ('failed', 'Failed – will be tried again'),
                ('stopped', 'Stopped – needs attention'), ('cancelled', 'Cancelled'), ('received', 'Received from the other system'))

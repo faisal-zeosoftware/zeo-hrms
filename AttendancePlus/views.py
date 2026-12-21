@@ -185,6 +185,24 @@ class DeviceViewSet(APViewSet):
     branch_field = 'branch_id'
     hr_only_read = True
 
+    @action(detail=False, methods=['get'])
+    def unknown(self, request):
+        """v1.107.2 (QA 7/16) devices that call ZEO but are not registered (or are switched off) – their punches wait on the device
+        and come in once it is registered here"""
+        from django.conf import settings as _st
+        from django.db import connection as _c
+        rows = S.unknown_devices(_c.schema_name, cloud=bool(getattr(_st, 'ZEO_CLOUD', False)))
+        return Response({'devices': rows, 'help': tr('Register the serial number on Attendance › Devices (or switch the device on): '
+                                                     'the device then sends every punch it keeps.')})
+
+    def perform_create(self, serializer):
+        super().perform_create(serializer)
+        S.forget_unknown_device(serializer.instance.serial_number)
+
+    def perform_update(self, serializer):
+        super().perform_update(serializer)
+        S.forget_unknown_device(serializer.instance.serial_number)
+
     @action(detail=True, methods=['post'])
     def new_key(self, request, pk=None):
         d = self.get_object()
@@ -875,6 +893,11 @@ class ADMSView(TokenView):
         d = M.Device.objects.filter(serial_number=sn, is_active=True).first() if sn else None
         if d:
             S.device_seen(d, S.client_ip(request))
+        elif sn:   # v1.107.2 (QA 7/16) a device of this company that is switched off: noted for the Devices screen
+            from django.db import connection as _c
+            body = request.body if request.method == 'POST' else b''
+            lines = body.count(b'\n') + (1 if body and not body.endswith(b'\n') else 0) if (request.query_params.get('table') or '').upper() == 'ATTLOG' else 0
+            S.note_unknown_device(sn, S.client_ip(request), lines, schema=_c.schema_name)
         return d
 
 
@@ -1115,7 +1138,7 @@ class KioskPinsView(_V149):
         keys = {k.employee_id: k for k in M.EmployeeKey.objects.all()}
         now = E.now()
         rows = []
-        for e in qs.order_by('emp_code')[:500]:
+        for e in qs.order_by('emp_code', 'pk')[:500]:
             k = keys.get(e.pk)
             rows.append({'id': e.pk, 'code': e.emp_code, 'name': ' '.join(x for x in (e.emp_first_name, e.emp_last_name) if x), 'has_login': bool(e.users_id),
                          'has_pin': bool(k and k.pin_hash), 'locked': bool(k and k.locked_until and k.locked_until > now)})

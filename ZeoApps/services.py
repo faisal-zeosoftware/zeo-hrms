@@ -240,6 +240,11 @@ def _core_active(key):
 def is_active(key):
     """Is the app active in the current company? (HRMS / Projects: yes unless switched off.)"""
     try:
+        # v1.107.10 (QA 13) no company in the public schema (Choose a company, its demo progress box): no app is on – it was asked
+        # 16 times a minute there and each time logged a traceback ("relation ZeoApps_appstate does not exist")
+        from django.db import connection as _cn
+        if getattr(_cn, 'schema_name', '') == 'public':
+            return False
         if key in CORE:
             s = _core_active(key)
             if s is None and key == 'payroll':   # v1.23.0: companies from before the split – Payroll as HR
@@ -252,7 +257,11 @@ def is_active(key):
             from zeo import reqcache
             return reqcache.get('app-active', 'hse', HSESettings.activated, models=('ZeoHSE.HSESettings',))
         return kit(key).activated()
-    except Exception:
+    except Exception as e:
+        # v1.107.10 (QA 13) a company still being made (Create company, its progress page) has no app tables yet: off, one line, no traceback
+        if 'does not exist' in str(e):
+            log.info('app state %s: the company has no app tables yet (%s)', key, getattr(_cn, 'schema_name', ''))
+            return False
         log.exception('app state %s', key)
         return False
 
@@ -310,6 +319,9 @@ def state(key):
         out.update(industry=code, industry_label=labels.get(code, ''), industry_source='company')
     # switched off before: activating again keeps the industry it had (unless another one is chosen)
     out['previous'] = previous_industry(key) if not out['active'] else ''
+    if not out['active'] and (out['previous'] or sug):   # v1.107.2 (QA suggestion): the card of an app not active yet showed the
+        ind = out['previous'] or sug                       # default of its settings row ("General (no VAT)") while activating it
+        out.update(industry=ind, industry_label=labels.get(ind, ind))   # offers the suggested industry (UAE – IFRS chart, VAT 5 %)
     out['roles'] = role_groups(key)
     out['links'] = links_of(key)
     # v1.67.3 (apps): what the app needs, what activating it brings with it now and the active apps that need it
@@ -687,9 +699,31 @@ def activate(key, industry=None, user=None):
             row.save(update_fields=['currency'])
     except Exception:
         log.exception('currency of %s', key)
+    try:   # v1.107.2 (G5) Asset Management and Accounting connect by themselves: depreciation, disposals and new asset cards go to the books
+        if key in ('assets', 'accounting') or {'assets', 'accounting'} & set(need or ()):
+            assets_in_books()
+    except Exception:
+        log.exception('assets in the books')
     if need:
         added = dict(added or {}, **{'with': [BY_KEY[d][2] for d in need]})
     return added
+
+
+def assets_in_books():
+    """v1.107.2 (G5): when Asset Management and Accounting become both used (one of them is activated), Accounting's feature "Fixed assets
+    in the books" is switched on. Before, it stayed off: depreciation runs were "posted" and assets disposed with nothing in the ledger,
+    and "Post to the books" was not offered. A company that keeps its asset postings elsewhere switches it off again in Accounting ›
+    Features. True when it was switched on now."""
+    if not (is_active('assets') and is_active('accounting')):
+        return False
+    from zeo.appkit.engine import REGISTRY
+    from zeo.appkit import features as FT
+    ledger = next((a for a in REGISTRY.values() if a.slug == 'zeo-ledger'), None)
+    if ledger is None or FT.on(ledger, 'asset_gl'):
+        return False
+    FT.save(ledger, {'asset_gl': True})
+    FT.forget()
+    return True
 
 
 def _never_set_up(key):

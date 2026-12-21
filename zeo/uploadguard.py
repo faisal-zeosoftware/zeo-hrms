@@ -38,6 +38,37 @@ FAMILY = {
 }
 LIMIT = {'pdf': 30, 'png': 15, 'jpeg': 15, 'gif': 15, 'webp': 15, 'bmp': 15, 'tiff': 30, 'heic': 15, 'zip': 300, 'ole': 30, 'text': 50,
          'rtf': 30, 'mp3': 30, 'wav': 50, 'ogg': 30, 'ebml': 200, 'mp4': 200, 'aac': 30, 'amr': 30, 'svg': 2}
+MACRO = {'xlsm': 'xlsx', 'xltm': 'xltx', 'xlsb': 'xlsx', 'docm': 'docx', 'dotm': 'dotx', 'pptm': 'pptx', 'potm': 'potx', 'ppsm': 'ppsx'}
+
+
+def _svg_active(f):
+    import re as _re
+    try:
+        f.seek(0)
+        raw = f.read(2 * MB)
+        f.seek(0)
+    except Exception:   # noqa: BLE001
+        return False
+    t = (raw if isinstance(raw, bytes) else str(raw).encode()).decode('utf-8', 'ignore').lower()
+    return bool(_re.search(r'<script|javascript:|\son[a-z]+\s*=|<foreignobject|<iframe|<embed|<object', t))
+
+
+def _has_macros(f):
+    import zipfile
+    try:
+        f.seek(0)
+        with zipfile.ZipFile(f) as z:
+            bad = any(n.lower().endswith('vbaproject.bin') for n in z.namelist())
+        f.seek(0)
+        return bad
+    except Exception:   # noqa: BLE001
+        try:
+            f.seek(0)
+        except Exception:   # noqa: BLE001
+            pass
+        return False
+
+
 def limit_mb(family):
     """v1.106.17 (QA 14 documents): the largest file of a kind, in MB – a server can raise it in .env, e.g.
     ZEO_UPLOAD_LIMITS=pdf=100,tiff=100 (long scanned contracts and drawings were refused above 30 MB; nginx lets the Document Center
@@ -183,10 +214,41 @@ def _clamd_path():
     return v
 
 
+_SEEN_KEY = 'zeo:clamav:seen'
+
+
+def _required():
+    """v1.107.2 (N8): must every file be scanned? ZEO_CLAMAV_REQUIRED=true, or ClamAV answered on this server in the last 7 days
+    (it is installed and has stopped) – then a file that cannot be scanned is refused instead of being saved unscanned."""
+    v = str(getattr(settings, 'ZEO_CLAMAV_REQUIRED', '') or os.environ.get('ZEO_CLAMAV_REQUIRED', '')).strip().lower()
+    if v in ('1', 'true', 'yes', 'on'):
+        return True
+    if v in ('0', 'false', 'no', 'off'):
+        return False
+    if str(getattr(settings, 'ZEO_CLAMAV', 'auto') or 'auto').lower() in ('off', 'false', '0', 'no'):
+        return False
+    try:
+        from django.core.cache import cache
+        return bool(cache.get(_SEEN_KEY))
+    except Exception:   # noqa: BLE001
+        return False
+
+
+def _seen():
+    try:
+        from django.core.cache import cache
+        cache.set(_SEEN_KEY, 1, 7 * 24 * 3600)
+    except Exception:   # noqa: BLE001
+        pass
+
+
 def scan(f):
     """(clean, result) with ClamAV's INSTREAM over its unix socket; (True, 'not scanned') without ClamAV."""
     path = _clamd_path()
     if not path:
+        if _required():
+            log.warning('ClamAV is required but its socket was not found')
+            return None, 'the virus scan is not running'
         return True, 'not scanned'
     try:
         s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -209,6 +271,7 @@ def scan(f):
         s.close()
         f.seek(0)
         text = res.rstrip(b'\x00').decode('utf-8', 'replace')
+        _seen()
         if text.endswith('FOUND'):
             return False, text.split(':', 1)[-1].replace('FOUND', '').strip()
         return True, text
@@ -218,6 +281,8 @@ def scan(f):
             f.seek(0)
         except Exception:
             pass
+        if _required():   # v1.107.2 (N8): installed and stopped – refused, not saved unscanned
+            return None, 'the virus scan is not running'
         return True, f'not scanned ({e})'
 
 
@@ -243,6 +308,8 @@ def check(f, field=''):
     size = getattr(f, 'size', 0) or 0
     if ext in BLOCKED:
         raise Refused(_t('“{0}”: files of this kind (.{1}) cannot be uploaded.', name, ext))
+    if ext in MACRO:   # v1.107.2 (N15): Office files with macros run code when opened
+        raise Refused(_t('“{0}” has macros (.{1}) – save it as .{2} (without macros) and upload that.', name, ext, MACRO[ext]))
     head = _head(f)
     fam = sniff(head)
     if fam == 'program' and ext == 'xls' and head[:2] not in (b'MZ', b'#!') and head[:4] != b'\x7fELF':
@@ -262,8 +329,15 @@ def check(f, field=''):
     lim = limit_mb(want)
     if size > lim * MB:
         raise Refused(_t('“{0}” is larger than {1} MB.', name, lim))
+    if want == 'svg' and _svg_active(f):   # v1.107.2 (N15): a drawing with script or links that run – opened in a browser it runs
+        raise Refused(_t('“{0}” is a drawing with script in it – save it as PNG or PDF and upload that.', name))
+    if want == 'zip' and ext in ('xlsx', 'docx', 'pptx') and _has_macros(f):
+        raise Refused(_t('“{0}” has macros – save it again without macros and upload it.', name))
     if _company_scans():
         clean, res = scan(f)
+        if clean is None:
+            raise Refused(_t('“{0}” could not be checked for viruses – the virus scan of the server is not running. Try again in a few '
+                             'minutes; if it goes on, tell your administrator.', name))
         if not clean:
             raise Refused(_t('“{0}” was refused by the virus scan ({1}).', name, res))
     return want

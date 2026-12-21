@@ -359,6 +359,35 @@ class Entry(models.Model):
         ordering = ['-date', '-id']
         verbose_name_plural = 'entries'
 
+    def delete(self, *args, **kwargs):
+        """v1.107.2 (test finding 6b): a draft deleted while waiting for approval leaves no request in My Approvals"""
+        if self.approval == 'pending':
+            try:
+                from django.utils import timezone as _tz
+                from ZeoFlow.models import ApprovalRequest
+                from ZeoFlow import registry as _FR
+                for rq in ApprovalRequest.objects.filter(model=_FR.model_key(type(self)), object_id=str(self.pk), status='pending'):
+                    rq.status, rq.decided_at = 'cancelled', _tz.now()
+                    rq.note = (rq.note + '\n' if rq.note else '') + 'The journal entry was deleted.'
+                    rq.save(update_fields=['status', 'decided_at', 'note'])
+                    rq.steps.filter(status__in=('waiting', 'pending')).update(status='skipped')
+            except Exception:   # noqa: BLE001 – ZEO Flow not installed
+                pass
+        return super().delete(*args, **kwargs)
+
+    def on_approval_decision(self, status, req=None):
+        """v1.107.2 (test finding 5): a ZEO Flow decision sets the entry's approval, whatever the flow's status field"""
+        if self.status != 'draft' or self.approval != 'pending':
+            return
+        from django.utils import timezone as _tz
+        who = None
+        if req is not None and status == 'approved':
+            st = req.steps.filter(status='approved').order_by('-decided_at').first() if hasattr(req, 'steps') else None
+            who = getattr(st, 'approver', None)
+        self.approval = status
+        self.approved_by, self.approved_at = (who, _tz.now()) if status == 'approved' else (None, None)
+        type(self).objects.filter(pk=self.pk).update(approval=self.approval, approved_by=self.approved_by, approved_at=self.approved_at)
+
     def __str__(self):
         return self.number or f'Draft {self.pk}'
 
@@ -483,6 +512,9 @@ class DocumentLine(DocRowFields):   # v1.86.0 (#222) item, section, note and tex
     tax = models.ForeignKey(Tax, null=True, blank=True, on_delete=models.PROTECT, related_name='+')
     net = models.DecimalField(default=0, **MONEY)
     vat = models.DecimalField(default=0, **MONEY)
+    # v1.107.3 the VAT as charged on the documents this line sums up (a POS shift: its receipts, each a simplified tax invoice).
+    # calc_doc keeps it instead of working VAT out again on the summed net, so the VAT return shows the VAT the customers were charged.
+    fixed_vat = models.DecimalField('VAT as charged', null=True, blank=True, **MONEY)
     cost_centre = models.ForeignKey(CostCentre, null=True, blank=True, on_delete=models.SET_NULL, related_name='+')
     dims = models.JSONField(default=dict, blank=True)   # v1.83.1 {dimension type code: value code} – goes to the entry line
 

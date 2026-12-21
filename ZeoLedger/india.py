@@ -10,6 +10,7 @@
     technical services 2 %, rent 10 % / 2 %, commission 2 %, interest 10 %, purchase of goods 0.1 % (above ₹50 lakh); TCS on invoices at the rate set.
 """
 import hashlib
+import re
 from collections import defaultdict
 from decimal import Decimal
 
@@ -32,7 +33,16 @@ B2CL_LIMIT = Decimal(100000)   # GSTR-1 table 5: inter-state B2C invoices above 
 
 
 def _gstin(p):
-    return (getattr(p, 'tax_id', '') or getattr(p, 'trn', '') or '').strip().upper()
+    # v1.107.2 (QA 13) only a GSTIN (15 characters: state code, PAN, entity, Z, check) – a partner's other tax number ("WHOLESALE VENDOR 6",
+    # a UAE TRN) went into the e-invoice as the buyer's GSTIN and its first two letters as the state
+    g = re.sub(r'\s', '', (getattr(p, 'tax_id', '') or getattr(p, 'trn', '') or '')).upper()
+    return g if re.fullmatch(r'\d{2}[A-Z]{5}\d{4}[A-Z][1-9A-Z]Z[0-9A-Z]', g) else ''
+
+
+def _hsn(product):
+    """v1.107.2 the HSN / SAC of an item: its HS code (Masters › Items › HS code) – the e-invoice and GSTR-1 looked for a field that items
+    do not have and fell back to the tax's default only (every Indian invoice line "no HSN / SAC code")"""
+    return (getattr(product, 'hsn_code', '') or getattr(product, 'hsn', '') or re.sub(r'\D', '', getattr(product, 'hs_code', '') or '')[:8] or '')
 
 
 def place_of_supply(doc):
@@ -139,7 +149,7 @@ def gstr1(d0, d1):
         sign = -1 if d.kind == 'credit' else 1
         exported = any(ln.tax_id and ln.tax.export for ln in d.lines.select_related('tax'))
         for ln in d.lines.select_related('tax', 'product'):
-            code = (getattr(ln.product, 'hsn_code', '') or getattr(ln.product, 'hsn', '') or (ln.tax.hsn if ln.tax_id else '') or '')
+            code = (_hsn(ln.product) or (ln.tax.hsn if ln.tax_id else '') or '')
             k = (code, ln.tax.rate if ln.tax_id else D0)
             hsn[k]['qty'] += Decimal(ln.qty) * sign
             hsn[k]['taxable'] += Decimal(ln.net) * sign
@@ -215,6 +225,58 @@ def fy_of(d):
     return f'{y}-{str(y + 1)[-2:]}'
 
 
+def _pin(*texts):
+    import re
+    for t in texts:
+        m = re.search(r'(?<!\d)([1-9]\d{5})(?!\d)', str(t or ''))
+        if m:
+            return m.group(1)
+    return ''
+
+
+def _seller():
+    """v1.107.2 the company's legal name and address (the company master: address lines, city, PIN code)"""
+    from django.db import connection
+    t = getattr(connection, 'tenant', None)
+    try:   # the company of the schema (the connection's tenant is not always the company: jobs, schema_context)
+        from UserManagement.models import company as _C
+        t = _C.objects.filter(schema_name=connection.schema_name).first() or t
+    except Exception:   # noqa: BLE001
+        pass
+    a1, a2, city = (getattr(t, 'address_line1', '') or ''), (getattr(t, 'address_line2', '') or ''), (getattr(t, 'city', '') or '')
+    return {'name': (getattr(t, 'name', '') or '').strip(), 'addr1': a1 or city, 'addr2': a2, 'loc': city or a1, 'pin': _pin(getattr(t, 'pincode', ''), a2, a1)}
+
+
+def _buyer(p):
+    lines = [x.strip() for x in str(getattr(p, 'address', '') or '').replace(',', '\n').splitlines() if x.strip()]
+    city = (getattr(p, 'city', '') or '').strip()
+    return {'addr1': (lines[0] if lines else city), 'addr2': ', '.join(lines[1:3]), 'loc': city or (lines[-1] if lines else ''),
+            'pin': _pin(getattr(p, 'address', ''), city)}
+
+
+def _addr(a):
+    out = {'Addr1': (a.get('addr1') or '')[:100], 'Loc': (a.get('loc') or '')[:50]}
+    if a.get('addr2'):
+        out['Addr2'] = a['addr2'][:100]
+    if a.get('pin'):
+        out['Pin'] = int(a['pin'])
+    return out
+
+
+def _abroad(p):
+    c = str(getattr(p, 'country', '') or '').strip().lower()
+    return bool(c) and c not in ('in', 'ind', 'india', 'bharat')
+
+
+def _buyer_dtls(doc, p, g, st):
+    """v1.107.2 (QA 13) the buyer: a buyer abroad is state 96 (other country) with PIN 999999 as the IRP asks; an unregistered Indian buyer
+    takes the place of supply as its state (it was empty)"""
+    if not g and _abroad(p):
+        return dict({'Gstin': 'URP', 'LglNm': str(p), 'Pos': '96', 'Stcd': '96'}, **dict(_addr(_buyer(p)), Pin=999999))
+    pos = place_of_supply(doc) or st.gst_state
+    return dict({'Gstin': g or 'URP', 'LglNm': str(p), 'Pos': pos, 'Stcd': (g[:2] if g else pos)}, **_addr(_buyer(p)))
+
+
 def einvoice_json(doc):
     st = S.settings()
     p = doc.partner
@@ -224,18 +286,21 @@ def einvoice_json(doc):
     for i, ln in enumerate(doc.lines.select_related('tax', 'product'), 1):
         rate = Decimal(ln.tax.rate) if ln.tax_id else D0
         tax = Decimal(ln.vat)
-        hsn = (getattr(ln.product, 'hsn_code', '') or getattr(ln.product, 'hsn', '') or (ln.tax.hsn if ln.tax_id else '') or '')
+        hsn = (_hsn(ln.product) or (ln.tax.hsn if ln.tax_id else '') or '')
         items.append({'SlNo': str(i), 'PrdDesc': (ln.description or str(ln.product or ''))[:300], 'IsServc': 'Y' if hsn.startswith('99') else 'N', 'HsnCd': hsn,
                       'Qty': float(ln.qty), 'Unit': 'NOS', 'UnitPrice': float(ln.price), 'TotAmt': float(r2(Decimal(ln.qty) * Decimal(ln.price))),
                       'Discount': float(r2(Decimal(ln.qty) * Decimal(ln.price) - Decimal(ln.net))), 'AssAmt': float(ln.net), 'GstRt': float(rate),
                       'IgstAmt': 0 if intra else float(tax), 'CgstAmt': float(tax - r2(tax / 2)) if intra else 0, 'SgstAmt': float(r2(tax / 2)) if intra else 0,
                       'TotItemVal': float(Decimal(ln.net) + tax)})
     vat = Decimal(doc.vat)
-    return {'Version': '1.1', 'TranDtls': {'TaxSch': 'GST', 'SupTyp': 'EXPWOP' if any(ln.tax_id and ln.tax.export for ln in doc.lines.select_related('tax')) else 'B2B',
+    exp = any(ln.tax_id and ln.tax.export for ln in doc.lines.select_related('tax')) or (not g and _abroad(p))
+    return {'Version': '1.1', 'TranDtls': {'TaxSch': 'GST', 'SupTyp': ('EXPWP' if vat else 'EXPWOP') if exp else 'B2B',
                                            'RegRev': 'N'},
             'DocDtls': {'Typ': 'CRN' if doc.kind == 'credit' else 'INV', 'No': doc.number, 'Dt': doc.date.strftime('%d/%m/%Y')},
-            'SellerDtls': {'Gstin': st.trn, 'LglNm': S.company_name() if hasattr(S, 'company_name') else '', 'Stcd': st.gst_state},
-            'BuyerDtls': {'Gstin': g or 'URP', 'LglNm': str(p), 'Pos': place_of_supply(doc) or st.gst_state, 'Stcd': (g[:2] if g else place_of_supply(doc))},
+            # v1.107.2 (QA 13) the seller's legal name and the address of both parties, which the IRP requires (INV-01 v1.1): the
+            # seller's name was always empty (S.company_name did not exist) and Addr1 / Loc / Pin were missing – the IRP refused every JSON
+            'SellerDtls': dict({'Gstin': st.trn, 'LglNm': _seller()['name'], 'Stcd': st.gst_state}, **_addr(_seller())),
+            'BuyerDtls': _buyer_dtls(doc, p, g, st),
             'ItemList': items,
             'ValDtls': {'AssVal': float(doc.net), 'IgstVal': 0 if intra else float(vat), 'CgstVal': float(vat - r2(vat / 2)) if intra else 0,
                         'SgstVal': float(r2(vat / 2)) if intra else 0, 'TotInvVal': float(doc.total)}}
@@ -250,8 +315,16 @@ def einvoice_problems(doc):
         out.append('The GST state of the business is missing (Accounting › Setup).')
     if not doc.number:
         out.append('Post the invoice first.')
+    se = _seller()   # v1.107.2 the IRP needs the seller's name and address with its PIN code, and the buyer's address
+    if not se['name'] or not se['addr1'] or not se['pin']:
+        out.append('The company address with its 6-digit PIN code is missing (Settings › Company).')
+    export = any(ln.tax_id and ln.tax.export for ln in doc.lines.select_related('tax'))
+    if _gstin(doc.partner) and not export:
+        b = _buyer(doc.partner)
+        if not b['addr1'] or not b['pin']:
+            out.append(f'The address of {doc.partner} with its 6-digit PIN code is missing (the business partner).')
     for ln in doc.lines.select_related('tax', 'product'):
-        if not (getattr(ln.product, 'hsn_code', '') or getattr(ln.product, 'hsn', '') or (ln.tax.hsn if ln.tax_id else '')):
+        if not (_hsn(ln.product) or (ln.tax.hsn if ln.tax_id else '')):
             out.append(f'Line {ln.description or ln.product}: no HSN / SAC code.')
             break
     return out

@@ -49,13 +49,13 @@ def _family(p):
     return cp, [cp.pk] + list(type(p).objects.filter(parent_id=cp.pk).values_list('pk', flat=True))
 
 
-def _balance(pids, st):
+def _balance(pids, st, on=None):
     S = _S()
     open_ = overdue = D0
     oldest = 0
     for pid in pids:
         if S.ledger_on():
-            b = S.call('ZeoLedger', 'partner_balance', partner_id=pid, sale=True)
+            b = S.call('ZeoLedger', 'partner_balance', partner_id=pid, sale=True, on=on)   # v1.107.10 as on the order date
             open_ += Decimal(str(b['open'])) + (D0 if st.credit_pdc_reduces else Decimal(str(b.get('pdc') or 0)))
             overdue += Decimal(str(b['overdue']))
             oldest = max(oldest, int(b['oldest_overdue_days'] or 0))
@@ -86,7 +86,9 @@ def check(o, amount=None):
     if st.credit_control == 'off' or _made_in() == 'connected':   # v1.89.0 (#192) no customer balance in ZEO; v1.106.13 ZEO tax invoices count (H12)
         return out
     lim = limit_of(cp)
-    open_, overdue, oldest = _balance(fam if lim is not None or len(fam) > 1 else [p.pk], st)
+    on = getattr(o, 'date', None)
+    on = on if (on and on < timezone.localdate()) else None   # v1.107.10 a back-dated order: its own date, not today
+    open_, overdue, oldest = _balance(fam if lim is not None or len(fam) > 1 else [p.pk], st, on)
     others = Order.objects.filter(partner_id__in=fam, status__in=OPEN_ORDERS).exclude(pk=o.pk).exclude(kind='blanket')   # a blanket order is not owed – its call-offs are
     this = Decimal(amount) if amount is not None else (o.total - o.invoiced if o.status not in ('quote', 'sent', 'approval') else o.total)
     if getattr(o, 'kind', '') == 'blanket':

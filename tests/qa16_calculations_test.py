@@ -270,7 +270,10 @@ def ledger():
     assets = GLAccount.objects.filter(type='asset', is_heading=False, control='').exclude(pk=getattr(S.account('receivable'), 'pk', None))
     fa = (assets.filter(name__iregex=r'equipment|furniture|vehicle|fixed|machinery').order_by('code').first()
           or assets.exclude(name__iregex=r'suspense|bank|cash|vat').order_by('-code').first())
-    bank = Journal.objects.filter(kind='bank', account__isnull=False).filter(currency__in=['', base]).first()
+    # v1.107.2 (QA 1) a bank whose reconciliation is not locked past 2010: the entries of the quiet year are refused on a reconciled
+    # bank (correctly) and the whole suite stopped on a company with reconciled statements
+    _locked = Journal.objects.filter(recon_locked__gte=date(2010, 1, 1)).values('account_id')   # the lock is on the bank's account
+    bank = Journal.objects.filter(kind='bank', account__isnull=False).filter(currency__in=['', base]).exclude(account_id__in=_locked).first()
     if not (eq and fa and bank and gen) or EntryLine.objects.filter(date__lte=date(2010, 12, 31)).exists():
         check('zakat (skipped – the company has entries before 2011 or no equity / asset account)', True)
     else:

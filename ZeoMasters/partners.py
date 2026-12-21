@@ -424,6 +424,18 @@ def possible_match(ext, o):
         x = P.objects.filter(search_keys__contains=k + ' ', merged_into__isnull=True).order_by('pk').first()
         if x and s > score:
             best, score, why = x, s, {'m': 'phone', 'e': 'e-mail', 'i': 'ID number', 't': 'tax number', 'l': 'trade licence'}[k[0]]
+    # v1.107.2 (zeobooks test B3) the same company name: a CRM account, project customer, tenant … typed with another phone or e-mail
+    # made a second partner with the same name and no warning (4 pairs in one test company)
+    if best is None:
+        name = ''
+        for ef, pf, tmap in ext.fields:
+            if pf == 'name':
+                name = str(_ext_val(o, ef) or '')
+        n = alnum(name)
+        if len(n) >= 4:
+            for x in P.objects.filter(name__iexact=name.strip(), merged_into__isnull=True, kind='company').order_by('pk')[:5]:
+                if alnum(x.name) == n:
+                    return x, 'name'
     return best, why
 
 

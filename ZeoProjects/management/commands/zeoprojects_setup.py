@@ -88,8 +88,10 @@ class Command(BaseCommand):
                                       ('medium', 240, 2 * day, True), ('low', day, 5 * day, True)):
                 SLATarget.objects.create(policy=pol, priority=pr, response_minutes=resp, resolution_minutes=res, business_hours=bh)
             made.append('SLA policy')
+        fix = []
         if s.default_sla_id is None:
             s.default_sla = pol
+            fix.append('default_sla')
         teams = {}
         for name in TEAMS:
             teams[name], c = SupportTeam.objects.get_or_create(name=name)
@@ -97,7 +99,9 @@ class Command(BaseCommand):
                 made.append(f'team {name}')
         if s.default_team_id is None:
             s.default_team = teams['ERP']
-        s.save()
+            fix.append('default_team')
+        if fix or s.pk is None:   # v1.107.2: saved only when a default was missing
+            s.save()
         for name, dev in CATEGORIES:
             _, c = IssueCategory.objects.get_or_create(name=name, defaults={'needs_development': dev,
                                                                             'default_team': teams['Development'] if dev else (teams['Infrastructure'] if name == 'Infrastructure' else None)})

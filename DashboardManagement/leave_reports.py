@@ -159,7 +159,8 @@ REPORTS = {
     'leave-by-month': ('Leave taken by category and month', 'Leave & attendance', 'Approved leave days of each employee by leave category, one column per month, with the total.', r_leave_by_month, 'year', VIEW),
     'leave-credits': ('Leave grants and anniversary credits', 'Leave & attendance', 'Days given by HR (leave grants) and the extra days credited on service anniversaries, in the period.', r_leave_credits, 'year', VIEW + ['view_emp_leave_balance']),
     'leave-lop': ('Unpaid leave (loss of pay) by month', 'Leave & attendance', 'Unpaid leave days of each employee by month – unpaid leave types, days the approver did not approve and days over the balance taken as unpaid – with the part-paid days (pay steps below 100 %).', r_leave_lop, 'year', VIEW),
-    'leave-bradford': ('Bradford factor', 'Leave & attendance', 'S² × D of the unplanned leave (sick and casual leave) in the period: S = separate spells, D = days. 125 and above: watch; 500 and above: high.', r_leave_bradford, 'year', VIEW),
+    # v1.107.15 (QA 12) its name told apart from 'bradford' (both were "Bradford factor")
+    'leave-bradford': ('Bradford factor – in the period', 'Leave & attendance', 'S² × D of the unplanned leave (sick and casual leave) in the period: S = separate spells, D = days. 125 and above: watch; 500 and above: high.', r_leave_bradford, 'year', VIEW),
 }
 REPORT_MODELS = {'leave-by-month': {'EmpManagement.emp_master'}, 'leave-credits': {'EmpManagement.emp_master'},
                  'leave-lop': {'EmpManagement.emp_master'}, 'leave-bradford': {'EmpManagement.emp_master'}}

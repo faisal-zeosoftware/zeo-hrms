@@ -17,7 +17,7 @@ def _opt_model():
 
 
 def options(structure):
-    out = {'salary_period': 'window', 'pay_next_month': False}
+    out = {'salary_period': 'window', 'pay_next_month': False, **OT_DEFAULTS}
     if structure is None or not getattr(structure, 'pk', None):
         return out
     sid = getattr(structure, '_v16712_base_pk', None) or structure.pk   # a dated version keeps the rule's own options
@@ -27,7 +27,53 @@ def options(structure):
         o = None
     if o:
         out.update(salary_period=o.salary_period, pay_next_month=o.pay_next_month)
+        out.update(ot_basis=o.ot_basis or 'basic', ot_hours_basis=o.ot_hours_basis or 'planned',
+                   ot_components=[c for c in (o.ot_components or '').split(',') if c.strip()],
+                   ot_fixed_days=float(o.ot_fixed_days or 30), ot_hours_per_day=float(o.ot_hours_per_day or 8))
     return out
+
+
+# v1.107.2 (F-07/F-20): overtime rate basis of a payroll rule
+OT_DEFAULTS = {'ot_basis': 'basic', 'ot_components': [], 'ot_hours_basis': 'planned', 'ot_fixed_days': 30.0, 'ot_hours_per_day': 8.0}
+
+
+def save_overtime(structure_id, data):
+    """data: any of ot_basis, ot_components (list or comma text of component codes), ot_hours_basis, ot_fixed_days,
+    ot_hours_per_day → the saved option row; ValueError with a message for a wrong value"""
+    from decimal import Decimal, InvalidOperation
+    M = _opt_model()
+    o, _ = M.objects.get_or_create(structure_id=structure_id)
+    if 'ot_basis' in data:
+        if data['ot_basis'] not in ('basic', 'selected'):
+            raise ValueError('Choose basic salary only or basic + chosen components.')
+        o.ot_basis = data['ot_basis']
+    if 'ot_components' in data:
+        v = data['ot_components']
+        codes = v if isinstance(v, (list, tuple)) else str(v or '').split(',')
+        codes = [str(c).strip() for c in codes if str(c).strip()]
+        SC = apps.get_model('PayrollManagement', 'SalaryComponent')
+        known = set(SC.objects.filter(code__in=codes).values_list('code', flat=True))
+        bad = [c for c in codes if c not in known]
+        if bad:
+            raise ValueError('Unknown component code(s): ' + ', '.join(bad))
+        o.ot_components = ','.join(dict.fromkeys(codes))[:500]
+    if 'ot_hours_basis' in data:
+        if data['ot_hours_basis'] not in ('planned', 'fixed'):
+            raise ValueError('Choose the planned hours of the month or fixed days × hours.')
+        o.ot_hours_basis = data['ot_hours_basis']
+    for k, lo, hi in (('ot_fixed_days', 1, 31), ('ot_hours_per_day', 1, 24)):
+        if k in data and data[k] not in ('', None):
+            try:
+                d = Decimal(str(data[k]))
+            except InvalidOperation:
+                raise ValueError(f'{k}: give a number.')
+            if not (lo <= d <= hi):
+                raise ValueError(f'{k}: between {lo} and {hi}.')
+            setattr(o, k, d)
+    if o.ot_basis == 'selected' and not o.ot_components:
+        raise ValueError('Choose at least one component to add to the basic salary, or use basic salary only.')
+    o.save()
+    return o
 
 
 def save_options(structure_id, salary_period=None, pay_next_month=None):

@@ -84,7 +84,7 @@ def due(p=None, today=None):
     from .legalhold import held_ids   # v1.61.0 held employees are not due
     done |= held_ids()
     out = []
-    for e in E.objects.filter(is_active=False).exclude(pk__in=done).order_by('emp_code')[:5000]:
+    for e in E.objects.filter(is_active=False).exclude(pk__in=done).order_by('emp_code', 'pk')[:5000]:
         d = left_on(e)
         if d is None:
             continue

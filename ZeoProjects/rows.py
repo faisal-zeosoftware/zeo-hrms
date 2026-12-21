@@ -267,7 +267,7 @@ def equipment_row(x, detail=False):
     if detail:
         r['tickets'] = [ticket_row(t) for t in x.tickets.select_related('customer', 'contact', 'product', 'category', 'contract',
                                                                          'team', 'assigned_to', 'requester_employee', 'site',
-                                                                         'equipment').order_by('-created_at')[:50]]
+                                                                         'equipment').order_by('-created_at', '-pk')[:50]]
         r['files'] = [{'id': f.pk, 'name': f.name, 'size': f.size, 'url': f.file.url if f.file else ''} for f in x.files.all()]
         r['contracts'] = [c.number for c in S.equipment_contracts(x)]
         r['in_use'] = x.tickets.exists()

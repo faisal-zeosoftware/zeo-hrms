@@ -514,13 +514,13 @@ def r_work_history(request, p):
     from .models import Contact
     rec = []
     if p.customer:
-        rec = [c.email for c in Contact.objects.filter(customer_id=p.customer, is_active=True).exclude(email='').order_by('-is_primary', 'name')[:5]]
+        rec = [c.email for c in Contact.objects.filter(customer_id=p.customer, is_active=True).exclude(email='').order_by('-is_primary', 'name', 'pk')[:5]]
     summary = data['summary']
     return {'columns': cols, 'rows': data['entries'],
             'totals': {'date': 'Total', 'hours': data['total_hours'],
                        'description': ' · '.join(f"{H.KIND_LABEL[k]} {v:g} h" for k, v in summary.items())},
             'summary': {'hours': summary, 'amc': data['amc'], 'tickets': len(data['tickets']), 'tasks': len(data['tasks'])},
-            'options': {'contracts': [{'id': c.id, 'name': f'{c.number} – {c.customer.name}'} for c in cq.order_by('-start_date')[:200]],
+            'options': {'contracts': [{'id': c.id, 'name': f'{c.number} – {c.customer.name}'} for c in cq.order_by('-start_date', '-pk')[:200]],
                         'projects': [{'id': x.id, 'name': x.title} for x in pq[:300]], 'recipients': rec},
             'can_send': any(A.can(request, k) for k in ('ticket_manage', 'project_edit', 'customer_edit', 'amc_edit')) or A.is_admin(request)}
 
@@ -614,7 +614,7 @@ def weekly_summary(request=None):
              f"  Active contracts: {a['active']} · ending in 30 / 60 / 90 days: {a['expiring_30']} / {a['expiring_60']} / {a['expiring_90']}",
              f"  Renewals pending: {a['renewals_pending']} · expired, not renewed: {a['expired']}",
              f"  Hours used / included: {a['hours_used']:.0f} / {a['hours_included']:.0f}", '']
-    late_list = list(late.select_related('customer', 'assigned_to').order_by('resolution_due')[:10])
+    late_list = list(late.select_related('customer', 'assigned_to').order_by('resolution_due', 'pk')[:10])
     if late_list:
         lines.append('PAST SLA')
         lines += [f"  {t.number} {t.subject[:60]} – {t.customer.name if t.customer_id else 'Internal'} – "

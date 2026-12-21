@@ -67,6 +67,49 @@ def _words(q):
     return [w for w in re.findall(r'[\w؀-ۿ]+', str(q or '').lower()) if len(w) > 2 and w not in stop]
 
 
+# v1.107.2 (QA 14): apps whose screens are not built on the app kit (HSE, the Projects & support desk) – the agent finds their screens
+# through the ZEO Developer record registry and works through the same screen API as the user, with the screen's own rights
+OTHER_APPS = ('ZeoHSE', 'ZeoProjects')
+AUTO_FIELDS = ('id', 'number', 'status', 'created_at', 'updated_at', 'created_by', 'updated_by', 'reported_by', 'reported_at', 'owner')
+
+
+def _other_screens():
+    try:
+        from ZeoDeveloper.appdata import routes, known
+        from ZeoApps.services import active_keys
+        on = set(active_keys())
+    except Exception:   # noqa: BLE001
+        return []
+    out = []
+    for key, r in routes().items():
+        lbl = key.split('.')[0]
+        if lbl not in OTHER_APPS or not r.get('list'):
+            continue
+        if {'ZeoHSE': 'hse', 'ZeoProjects': 'projects'}[lbl] not in on:
+            continue
+        m = known(key)
+        if m is not None:
+            out.append((key, m, r))
+    return out
+
+
+def _other_fields(key, m):
+    from ZeoDeveloper.appdata import registry, visible_fields
+    vis = {f.name for f in visible_fields(m)}
+    req = {f.name for f in m._meta.concrete_fields if not f.null and not f.blank and not f.has_default()}
+    out = []
+    for d in registry().fields_of(key, with_related=False):
+        if d['key'] not in vis or d['key'] in AUTO_FIELDS or d.get('many'):
+            continue
+        f = {'name': d['key'], 'label': d.get('label'), 'type': d.get('type'), 'required': d['key'] in req}
+        if d.get('choices'):
+            f['choices'] = [c['value'] for c in d['choices']]
+        if d.get('link'):
+            f['link'] = d['link']
+        out.append(f)
+    return out
+
+
 class AppsTools:
     """Mixed into agent.AgentTools (self.request, self.r, self.lang, self.seen, self._make, self._need, ToolError)."""
 
@@ -104,8 +147,20 @@ class AppsTools:
                 score = sum(2 if w in (r.get('label', '') + ' ' + r.get('plural', '')).lower() else 1 for w in ws if w in text)
                 if score:
                     hits.append((score, a, r))
+        others = []
+        for key, m, rt in _other_screens():   # v1.107.2 HSE and Projects screens
+            lab, plu = str(m._meta.verbose_name).lower(), str(m._meta.verbose_name_plural).lower()
+            text = f'{key.lower()} {lab} {plu} {"hse safety" if key.startswith("ZeoHSE") else "projects support"}'
+            score = sum(2 if w in f'{lab} {plu}' else 1 for w in ws if w in text)
+            if score:
+                others.append((score, key, m))
         hits.sort(key=lambda x: -x[0])
+        others.sort(key=lambda x: -x[0])
         out = []
+        for _, key, m in others[:3]:
+            self.seen.setdefault('screen', set()).add((key, 'record'))
+            out.append({'app': key, 'app_title': key.split('.')[0].replace('Zeo', ''), 'kind': 'record', 'label': str(m._meta.verbose_name).capitalize(),
+                        'can_create': True, 'fields': _other_fields(key, m), 'actions': []})
         for _, a, r in hits[:6]:
             self.seen.setdefault('screen', set()).add((a.slug, r['kind']))
             out.append({'app': a.slug, 'app_title': a.title, 'kind': r['kind'], 'label': r['label'], 'can_create': bool(r.get('can_create')),
@@ -176,8 +231,44 @@ class AppsTools:
             raise self.ToolError(tr('The record {0} was not found by find_records in this prompt – look it up first (never guess an id).', id_, lang=self.lang))
         return self._api('get', f'/{a.slug}/api/r/{kind}/{id_}/'), id_
 
+    def _other(self, app):
+        key = str(app or '')
+        hit = next(((k, m, r) for k, m, r in _other_screens() if k.lower() == key.lower()), None)
+        if hit is None:
+            raise self.ToolError(tr('There is no active app "{0}" for the agent – look it up with list_screens.', app, lang=self.lang))
+        return hit
+
+    def _other_values(self, key, m, values):
+        flds = {f['name']: f for f in _other_fields(key, m)}
+        clean = {}
+        for k, v in (values or {}).items():
+            f = flds.get(k)
+            if f is None:
+                raise self.ToolError(tr('{0} has no field "{1}" you may fill in.', str(m._meta.verbose_name), k, lang=self.lang))
+            if f.get('choices') and v not in (None, '') and v not in f['choices']:
+                raise self.ToolError(tr('{0} must be one of: {1}.', f.get('label') or k, ', '.join(f['choices']), lang=self.lang))
+            clean[k] = v
+        return clean, flds
+
+    def _draft_other(self, app, values):
+        key, m, rt = self._other(app)
+        clean, flds = self._other_values(key, m, values)
+        miss = [f['label'] or n for n, f in flds.items() if f.get('required') and clean.get(n) in (None, '')]
+        if miss:
+            raise self.ToolError(tr('Still needed: {0} – ask the user.', ', '.join(miss), lang=self.lang))
+        name = next((str(clean[k]) for k in ('title', 'name', 'subject', 'description') if clean.get(k)), '')[:60]
+        label = str(m._meta.verbose_name)
+        title = tr('New {0}', tr(label, lang=self.lang).lower(), lang=self.lang) + (f' – {name}' if name else '')
+        steps = [{'method': 'post', 'path': rt['list'], 'label': title, 'data': clean, 'show': ', '.join(f'{k}: {v}' for k, v in clean.items())[:500]}]
+        if rt.get('detail'):
+            steps[0]['undo'] = {'method': 'delete', 'path': rt['detail'].replace('{pk}', '{id0}')}
+        note_ = tr('Made on Confirm with the screen\'s own number and checks; Undo deletes it again while its screen allows that.', lang=self.lang)
+        return self._make('record', title, note_, steps, posts=False, undoable=bool(rt.get('detail')), undo_note=note_)
+
     def t_draft_record(self, app, kind, values):
         self._need('create_drafts')
+        if '.' in str(app or ''):   # v1.107.2 HSE / Projects screens (list_screens gives "ZeoHSE.observation")
+            return self._draft_other(app, values)
         a, r = self._meta(app, kind)
         if not r.get('can_create'):
             raise self.ToolError(tr('You may not add {0}, so the agent may not either.', tr(r.get('plural') or kind, lang=self.lang).lower(), lang=self.lang))
@@ -187,10 +278,12 @@ class AppsTools:
             raise self.ToolError(tr('Still needed: {0} – ask the user.', ', '.join(miss), lang=self.lang))
         name = next((str(clean[k]) for k in ('title', 'name', 'subject', 'description') if clean.get(k)), '')
         title = tr('New {0}', tr(r['label'], lang=self.lang).lower(), lang=self.lang) + (f' – {name}' if name else '') + f' ({tr(a.title, lang=self.lang)})'
+        # v1.107.2 (QA 14) Undo deletes the new record through its screen (the screen's own rule decides whether it may still go)
         steps = [{'method': 'post', 'path': f'/{a.slug}/api/r/{kind}/', 'label': title, 'data': clean,
-                  'show': ', '.join(f'{k}: {v}' for k, v in clean.items())[:500]}]
-        note_ = tr('Made on Confirm with the screen\'s own number and checks; corrected or deleted on its screen afterwards.', lang=self.lang)
-        return self._make('record', title, note_, steps, posts=False, undoable=False, undo_note=note_)
+                  'show': ', '.join(f'{k}: {v}' for k, v in clean.items())[:500],
+                  'undo': {'method': 'delete', 'path': f'/{a.slug}/api/r/{kind}/{{id0}}/'}}]
+        note_ = tr('Made on Confirm with the screen\'s own number and checks; Undo deletes it again while its screen allows that.', lang=self.lang)
+        return self._make('record', title, note_, steps, posts=False, undoable=True, undo_note=note_)
 
     def t_update_record(self, app, kind, id, values):
         self._need('create_drafts')
@@ -203,9 +296,11 @@ class AppsTools:
             raise self.ToolError(tr('Say what to change.', lang=self.lang))
         title = tr('Change {0} {1}', tr(r['label'], lang=self.lang).lower(), rec.get('_title') or pk, lang=self.lang)
         show = '; '.join(f'{k}: {rec.get(k + "_label") or rec.get(k)} → {v}' for k, v in clean.items())[:500]
-        steps = [{'method': 'patch', 'path': f'/{a.slug}/api/r/{kind}/{pk}/', 'label': title, 'data': clean, 'show': show}]
-        return self._make('record_change', title, show, steps, posts=False, undoable=False,
-                          undo_note=tr('Changed back on the record\'s screen; its history keeps the old values.', lang=self.lang))
+        old = {k: rec.get(k) for k in clean}   # v1.107.2 (QA 14) Undo puts these values back through the screen
+        steps = [{'method': 'patch', 'path': f'/{a.slug}/api/r/{kind}/{pk}/', 'label': title, 'data': clean, 'show': show,
+                  'undo': {'method': 'patch', 'path': f'/{a.slug}/api/r/{kind}/{pk}/', 'data': old}}]
+        return self._make('record_change', title, show, steps, posts=False, undoable=True,
+                          undo_note=tr('Undo puts the old values back; the record\'s history keeps both.', lang=self.lang))
 
     def t_record_action(self, app, kind, id, action, values=None):
         self._need('confirm')

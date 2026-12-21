@@ -69,7 +69,8 @@ def _build(run, lines, jdate, ref, undo=False, user=None, label=''):
     if not lines:
         return None
     n = JournalBatch.objects.filter(source='payroll_pay', source_id__startswith=f'{run.pk}-').count() + 1
-    period = f'{run.get_month_display()} {run.year}' + (f' – {run.name}' if run.name else '')
+    mon = f'{run.get_month_display()} {run.year}'   # v1.107.10 the run's own name usually starts with its month: "December 2026 – December 2026 – …"
+    period = run.name if run.name and str(run.name).startswith(mon) else mon + (f' – {run.name}' if run.name else '')
     lbl = label or (tr('Salary payment undone – {0}', period) if undo else tr('Salaries paid – {0}', period))
     b = Builder('payroll_pay', f'{run.pk}-{n}', lbl, jdate, (ref or f'Salaries {run.year}-{run.month:02d}')[:120])
     st = b.st
@@ -175,3 +176,43 @@ def on_run_paid(run, user=None):
         pass
     jdate = run.payment_date or _zt_today()
     return on_marked(run, ls, jdate.isoformat(), ref or f'Salaries {run.year}-{run.month:02d}', user=user)
+
+
+def on_settlement_paid(s, user=None):
+    """v1.107.2 (G8): a final settlement set to Paid made no journal – its approval journal credits "Final settlement payable" and the
+    payable stayed open while the bank never showed the payment (the payroll run got its payments journal in 1.106.9, the settlement did
+    not). Paid: Dr Final settlement payable / Cr the bank (Payroll › Loan and advance settings, 1010 by default), dated the day paid,
+    reference = the payment reference. Once per settlement (source 'settlement_pay'). A negative net (the employee owes) posts nothing."""
+    from ZeoAccounting.services import Builder, Refused, q2, book_settings
+    from ZeoAccounting.models import JournalBatch
+    if s.status != 'paid' or q2(s.net or 0) <= 0:
+        return None
+    if JournalBatch.objects.filter(source='settlement_pay', source_id=str(s.pk)).exclude(status__in=('cancelled', 'reversed')).exists():
+        return None
+    if not JournalBatch.objects.filter(source='settlement', source_id=str(s.pk)).exclude(status__in=('cancelled', 'reversed')).exists():
+        return None   # the settlement journal itself is not built (Accounting not used, or "build the journal" off)
+    e = M('EmpManagement', 'emp_master').objects.filter(pk=s.employee_id).first()
+    dept, branch = (e.emp_dept_id_id, e.emp_branch_id_id) if e else (None, None)
+    b = Builder('settlement_pay', str(s.pk), tr('Final settlement paid – {0}', s.number or s.pk), s.paid_on or _zt_today(),
+                (s.payment_ref or s.number or f'Settlement {s.pk}')[:120])
+    if e:
+        b.dims.emps[e.pk] = e
+    st = book_settings()
+    amt = q2(s.net)
+    acct, lvl = b.accts.find('payable', 'settlement', 'debit', e and e.pk, dept, branch, st.settlement_payable_account)
+    b.add(acct, tr('Final settlement payable'), amt, 'debit', e and e.pk, dept, branch, cost=False, level=lvl, group='net')
+    pa, pl = b.accts.find('payable', 'paid_bank_transfer', 'credit', e and e.pk, dept, branch, _bank_default())
+    b.add(pa, tr('Paid by {0}', tr('bank transfer')), amt, 'credit', e and e.pk, dept, branch, cost=False, level=pl, group='m_bank')
+    b.extra = {'settlement': s.pk}
+    try:
+        bt = b.save(user)
+    except Refused:
+        return None
+    try:
+        from django.db import transaction as _tx
+        from ZeoAccounting import services as _AS
+        if bt.status == 'ready' and _AS.zeo_books() and _AS.settings().connector not in ('odoo', 'zoho'):
+            _tx.on_commit(lambda pk=bt.pk: _AS._ledger_quiet(pk, user))
+    except Exception:
+        pass
+    return bt

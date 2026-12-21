@@ -423,6 +423,12 @@ def run(job, schema, branches, read=True, own_thread=True):
                     skipped.append({'path': path, 'why': N('More than {0} files in one zip.', MAX_FILES)})
                     continue
                 data = z.read(info)
+                # v1.107.2 (N9): each file of the zip gets the same check as a single upload – its real type and the virus scan. An
+                # .exe renamed .pdf was offered as a document "to review"; the invoice attachments refuse it.
+                why = _file_problem(base, data)
+                if why:
+                    skipped.append({'path': path, 'why': why})
+                    continue
                 i = len(files)
                 with open(os.path.join(folder, f'{i:05d}{ext}'), 'wb') as out:
                     out.write(data)
@@ -460,6 +466,21 @@ def run(job, schema, branches, read=True, own_thread=True):
             except Exception:
                 pass
             close_old_connections()
+
+
+def _file_problem(name, data):
+    """the reason a file of the zip is not taken (a program, not its real type, a virus, the scan not running), else ''"""
+    try:
+        import io
+        from django.core.files.uploadedfile import SimpleUploadedFile
+        from zeo import uploadguard as UG
+        f = SimpleUploadedFile(name, data)
+        f.seek(0)
+        UG.check(f)
+        return ''
+    except Exception as e:   # noqa: BLE001 – Refused carries the reason a person reads
+        msg = str(getattr(e, 'message', '') or e)
+        return msg[:300] if msg else N('Not accepted by the file check.')
 
 
 def counts(rows):

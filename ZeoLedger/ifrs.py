@@ -59,6 +59,7 @@ def opening_lines(batch):
     """the lines and the problems of the batch (an unknown account or dimension value, a control account)"""
     out, problems = [], []
     tps = {t.code for t in DM.types()}
+    missing_dims = {}
     for i, r in enumerate(batch.rows or [], start=1):
         code = str(r.get('code') or '').strip()
         if not code:
@@ -77,7 +78,10 @@ def opening_lines(batch):
         for k, v in dims.items():
             t = DM.type_of(k) if k in tps else None
             if t is None:
-                problems.append(f'Row {i} ({code}): "{k}" is not a dimension.')
+                # v1.107.2 (G15): said once for the batch, with what to do (it was repeated on every row, with no hint)
+                if k not in missing_dims:
+                    missing_dims[k] = i
+                continue
             elif DM.find_value(t, v) is None:
                 problems.append(f'Row {i} ({code}): {k} "{v}" is not a value of this dimension.')
         if dr and cr:
@@ -100,6 +104,11 @@ def opening_lines(batch):
             v = r2(abs(Decimal(str(amt_c))))
             x['currency'], x['amount_currency'] = cur, (v if dr else -v)
         out.append(x)
+    for k, first in missing_dims.items():
+        have = ', '.join(sorted(tps)) or 'none yet'
+        problems.insert(0, f'The old account codes have a segment "{k}" (first on row {first}), but "{k}" is not a dimension. '
+                           f'Add a dimension with the code {k} (Accounting › Dimensions) and its values, or take {k} out of the '
+                           f'segments of this batch so the accounts are read without it. Dimensions now: {have}.')
     return out, problems
 
 

@@ -689,8 +689,8 @@ UAE_COMPONENTS = [   # v1.26.0 – name, code, payroll category
     ('Other Allowance', 'OTHER', 'other_allowance'),
 ]
 DEFAULT_FORMULA_COMPONENTS = [   # v1.67.22 – name, code, payroll category, formula, description
-    ('Overtime', 'OT', 'overtime', 'basic_salary / standard_hours * ot_weighted_hours',
-     'Approved overtime: basic wage per planned hour × hours × rate of the overtime policy'),
+    ('Overtime', 'OT', 'overtime', 'ot_hourly_rate * ot_weighted_hours',   # v1.107.9: payroll rule basis, else the company method (Payroll controls)
+     'Approved overtime: hourly rate (payroll rule, or the method in Payroll controls) × hours × rate of the overtime policy'),
     ('Expense reimbursement', 'EXPREIMB', 'variable', 'expense_reimbursement_amount',
      'Approved expense reports set to be paid with the payroll'),
     ('Leave encashment', 'LVENC', 'leave_encashment', 'leave_encashment_amount', 'Approved leave encashment'),

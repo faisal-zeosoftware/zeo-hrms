@@ -485,8 +485,8 @@ R(Reg('formula', FormulaTemplate, 'Quantity formula', 'Quantity formulas', 'Buil
 
 # ====================================================================== bookings
 def bk_check(o, request, old):
-    if o.end <= o.start:
-        raise AppError('The end is before the start.', 'end')
+    if o.end <= o.start:   # v1.107.15 an end equal to the start was called "before the start"
+        raise AppError('The end must be later than the start.', 'end')
     if o.status != 'cancelled':
         other = Booking.objects.filter(resource__iexact=o.resource, start__lt=o.end, end__gt=o.start).exclude(status='cancelled').exclude(pk=o.pk).select_related('job').first()
         if other is not None:

@@ -63,7 +63,9 @@ def user_branches(request):
         c = ctx(request)
         if getattr(c, 'pick', None):   # v1.62.0 ui: the top-bar branch selection
             return c.branches
-        return None if c.admin else (c.branches or [])
+        # F2: c.branches None = every branch the rights allow (no Branch Permission row, no linked employee) – it was read as
+        # "no branch at all", so a new HR user saw an empty Branch list on + New Employee
+        return None if c.admin else c.branches
     except Exception:
         return []
 
@@ -169,6 +171,11 @@ def doc_type(kind, create=True):
     return t
 
 
+def _docno(v):
+    """F7: a document number compared without spaces, dashes and case."""
+    return re.sub(r'[^A-Z0-9]', '', str(v or '').upper())
+
+
 def sync_documents(ident, emp, user=None):
     """Keep one Emp_Documents row per identity document (passport, visa, Emirates ID, labour card) so the existing
     expiry alerts, the daily expiry job and the Documents report keep working. Idempotent; never raises – a number
@@ -199,11 +206,14 @@ def sync_documents(ident, emp, user=None):
             t = doc_type(kind)
             types = [t] + [x for x in doc_types_for(kind) if x.pk != t.pk]
             doc = Doc.objects.filter(pk=links.get(kind), emp_id_id=emp.pk).first() if links.get(kind) else None
-            if doc is not None and doc.emp_doc_number.upper() != num.upper():
+            key = _docno(num)   # F7: '784-1986-…' and '7841986…', or a trailing space, are the same number – not a new document
+            if doc is not None and _docno(doc.emp_doc_number) != key:
                 doc = None   # renewed: a new number gets its own document, the old one is kept (inactive)
             if doc is None:
-                doc = Doc.objects.filter(emp_id_id=emp.pk, emp_doc_number__iexact=num, document_type__in=types).first()
-            clash = Doc.objects.filter(emp_doc_number__iexact=num).exclude(pk=doc.pk if doc else None).select_related('emp_id', 'document_type').first()
+                doc = next((d for d in Doc.objects.filter(emp_id_id=emp.pk, document_type__in=types).order_by('-is_active', '-pk')
+                            if _docno(d.emp_doc_number) == key), None)
+            clash = next((d for d in Doc.objects.exclude(pk=doc.pk if doc else None).select_related('emp_id', 'document_type')
+                          .filter(emp_doc_number__icontains=key[-4:]) if _docno(d.emp_doc_number) == key), None)
             if clash is not None:
                 if clash.emp_id_id != emp.pk:
                     msg = f'{tname} number {num} is already on a document of employee {emp_label(clash.emp_id)} – the document list was not updated. Check the number.'
@@ -563,11 +573,22 @@ def refresh_probation(emp, info, today=None):
             else:
                 info.confirmed_on = end
             changed += ['probation_status', 'confirmed_on', 'status']
+    # v1.107.2 (zeobooks test B5) a confirmation date typed on the Job form (past, nobody decided the probation, no extension):
+    # "Probation ends" and "Confirmed on" kept the old automatic date while the Job tab showed the new one
+    conf = getattr(emp, 'emp_date_of_confirmation', None)
+    if info.probation_status == 'confirmed' and not info.decided_by_id and conf and conf <= today and (conf != info.confirmed_on or conf != info.probation_end_date) \
+            and not ProbationExtension.objects.filter(employee_id=emp.pk).exists():
+        if info.confirmed_on != conf:
+            info.confirmed_on = conf
+            changed.append('confirmed_on')
+        if info.probation_end_date != conf:
+            info.probation_end_date = conf
+            changed.append('probation_end_date')
     if info.status == 'on_notice' and info.date_of_leaving and info.date_of_leaving < today:
         info.status = _final_status(info)
         changed.append('status')
     if changed:
-        info.save(update_fields=changed + ['updated_at'])
+        info.save(update_fields=list(dict.fromkeys(changed)) + ['updated_at'])
     fill_confirmation(emp, info)   # v1.67.12 (effective, item 62)
     return info
 
@@ -956,8 +977,14 @@ def timeline(emp, types=None, date_from=None, date_to=None):
     if RL is not None and 'org' in types and apps.is_installed('OrgStructure'):
         eo = M('OrgStructure', 'EmployeeOrg').objects.filter(employee_id=emp.pk).first()
         if eo:
+            try:   # v1.107.14 (QA 6/16) Field access on the organisation history too
+                from Chatter.tracking import current_request as _cr
+                from AccessControl.fieldaccess import for_model as _fm
+                _ohide = frozenset(_fm(M('OrgStructure', 'EmployeeOrg'), _cr())[0] or ()) if _cr() is not None else frozenset()
+            except Exception:   # noqa: BLE001
+                _ohide = frozenset()
             for lg in RL.objects.filter(model='OrgStructure.employeeorg', object_id=str(eo.pk)).exclude(action='deleted'):
-                ch = lg.changes or {}
+                ch = {k: v for k, v in (lg.changes or {}).items() if k not in _ohide and k.removesuffix('_id') not in _ohide}
                 desc = '; '.join(f'{v.get("label", k)}: {v.get("old") or "–"} → {v.get("new") or "–"}' for k, v in ch.items() if isinstance(v, dict))
                 add('org', lg.at, 'Organisation details changed' if lg.action == 'updated' else 'Organisation details set', desc, lg.user_name)
     if RL is not None and 'field' in types:
@@ -966,9 +993,21 @@ def timeline(emp, types=None, date_from=None, date_to=None):
         if ident:
             keys.append(('EmployeeProfile.employeeidentity', str(ident.pk), 'UAE identity'))
         keys.append(('EmployeeProfile.employmentinfo', str(info.pk), 'Employment'))
+        try:   # v1.107.14 (QA 6/16 on 1.107.13) the fields hidden from the user (Settings › Field access) leave the history too
+            from Chatter.tracking import current_request
+            from AccessControl.fieldaccess import for_model
+            _rq = current_request()
+        except Exception:   # noqa: BLE001
+            _rq = for_model = None
         for model, oid, label in keys:
+            _hide = frozenset()
+            if _rq is not None and for_model is not None:
+                try:
+                    _hide = frozenset(for_model(apps.get_model(model), _rq)[0] or ())
+                except Exception:   # noqa: BLE001
+                    _hide = frozenset()
             for lg in RL.objects.filter(model=model, object_id=oid, action='updated'):
-                ch = {k: v for k, v in (lg.changes or {}).items() if isinstance(v, dict)}
+                ch = {k: v for k, v in (lg.changes or {}).items() if isinstance(v, dict) and k not in _hide and k.removesuffix('_id') not in _hide}
                 if not ch:
                     continue
                 desc = '; '.join(f'{v.get("label", k)}: {v.get("old") if v.get("old") not in (None, "") else "–"} → {v.get("new") if v.get("new") not in (None, "") else "–"}' for k, v in ch.items())
@@ -1183,6 +1222,9 @@ def _country_groups(groups):
         'wps_agent': ('wps', f"{lb['wps']} agent ID", {}),
         'route_code': (None, lb['routing_code'] if not ae else None, {}),
     }
+    if cp['pack'] == 'IN':   # v1.107.10 (QA 13) India pays by IFSC + account number: the 9-digit UAE routing code took no IFSC
+        fix['route_code'] = ('_off', None, {})
+        fix['wps_agent'] = (None, 'IFSC code', {'placeholder': 'e.g. HDFC0000123 – 11 characters'})
     if not ae:   # UAE-only fields and captions
         fix.update({'labour_card_no': ('_off', None, {}), 'labour_card_issue_date': ('_off', None, {}), 'labour_card_expiry_date': ('_off', None, {}),
                     'work_permit_no': ('work_permit', lb['work_permit_no'], {}), 'work_permit_expiry_date': ('work_permit', lb['work_permit_expiry'], {}),

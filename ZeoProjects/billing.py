@@ -929,7 +929,9 @@ def collections(request, A, q):
             rows = [r for r in rows if r['stage'] in ('pi_created', 'pi_sent')]
         else:
             rows = [r for r in rows if r['stage'] in stage.split(',')]
-    rows.sort(key=lambda r: (-(r['overdue_days'] or 0), r['next_followup'] or '9999', r['due_date'] or '9999', r['label']))
+    # v1.107.15 (QA 13 by hand on 1.107.14): a planned AMC line has no due date yet – the label (dd/mm/yyyy) decided the order and January 2027
+    # came before November and December 2026; the planned date of the line comes next to the due date
+    rows.sort(key=lambda r: (-(r['overdue_days'] or 0), r['next_followup'] or '9999', r['due_date'] or r.get('planned_date') or '9999', r['label']))
     return {'totals': {k: {'count': v['count'], 'amount': str(r2(v['amount']))} for k, v in totals.items()}, 'items': rows,
             'currency': S.settings().currency, 'invoices_made_in': S.settings().invoices_made_in}
 

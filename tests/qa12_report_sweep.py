@@ -159,6 +159,10 @@ for key in keys:
                     continue
                 sums = {k2: round(sum(num(x.get(k2)) or 0 for x in got), 2) for k2 in {k for x in got for k in x if num(x.get(k)) is not None}}
                 ok = abs(len(got) - val) < 0.011 or any(abs(abs(v2) - abs(val)) < 0.011 for v2 in sums.values())
+                # v1.107.14 an opening or closing balance drills to a ledger: it is the first / last running balance, not a sum
+                if not ok and got and (ck in ('opening', 'closing', 'balance') or d['report'] in ('inv-ledger', 'gl-general-ledger')):   # v1.107.15 a ledger: its last line
+                    edge = got[0] if ck == 'opening' else got[-1]
+                    ok = any(abs(abs(num(v_) or 0) - abs(val)) < 0.011 for k_, v_ in edge.items() if not k_.startswith('_') and num(v_) is not None)
                 if not ok:
                     dbad.append((ck, val, d['report'], len(got), d.get('f'), {k2: v2 for k2, v2 in list(sums.items())[:6]}))
         rec['drills'] = drills

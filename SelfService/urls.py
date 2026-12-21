@@ -46,6 +46,7 @@ urlpatterns = [
     path('api/announcements/stats/', v.AnnouncementStatsView.as_view()),
     path('api/announcements/<int:pk>/stats/', v.AnnouncementStatsView.as_view()),
     path('api/announcements/<int:pk>/read/', v.AnnouncementReadView.as_view()),
+    path('api/announcements/<int:pk>/remind/', v.AnnouncementRemindView.as_view()),   # v1.107.2 (QA 8/16) remind those who have not read it
     path('api/announcements/<int:pk>/attachment/', v.AnnouncementFileView.as_view()),
     # payslips and documents
     path('api/payslips/', v.MyPayslipsView.as_view()),

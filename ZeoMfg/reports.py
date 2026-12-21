@@ -67,7 +67,7 @@ def mfg_reports(a, page):
     def yield_spc(run):
         from . import gaps2 as G2
         from ZeoMasters.models import Product
-        ids = ProductionOrder.objects.filter(status__in=('done', 'closed'), kind='standard').values_list('product_id', flat=True).distinct()
+        ids = ProductionOrder.objects.filter(status__in=('done', 'closed'), kind='standard').order_by().values_list('product_id', flat=True).distinct()
         rows = []
         for p in Product.objects.filter(pk__in=list(ids)).order_by('name'):
             r = G2.spc(p)
@@ -80,7 +80,7 @@ def mfg_reports(a, page):
     def yield_lot(run):
         from . import gaps2 as G2
         from ZeoMasters.models import Product
-        ids = ProductionOrder.objects.filter(status__in=('done', 'closed')).values_list('product_id', flat=True).distinct()
+        ids = ProductionOrder.objects.filter(status__in=('done', 'closed')).order_by().values_list('product_id', flat=True).distinct()
         rows = []
         for p in Product.objects.filter(pk__in=list(ids)).order_by('name'):
             rows += [{'item': str(p), 'component': x['component'], 'lot': x['lot'], 'batches': x['batches'], 'yield': f(x['yield'])} for x in G2.yield_by_lot(p)]
@@ -171,7 +171,7 @@ def mfg_reports(a, page):
 
     def where_used(run):
         from ZeoMasters.models import Product
-        ids = BomLine.objects.values_list('component_id', flat=True).distinct()
+        ids = BomLine.objects.order_by().values_list('component_id', flat=True).distinct()
         items = list(Product.objects.filter(pk__in=ids).order_by('name'))
         q = qp(run)
         p_ = next((x for x in items if str(x.pk) == str(q.get('item'))), None) or (items[0] if items else None)
@@ -187,7 +187,7 @@ def mfg_reports(a, page):
         hid = _hidden(run)
         for b in Bom.objects.filter(is_active=True, outputs__isnull=False).exclude(pk__in=hid).distinct().select_related('product'):
             try:
-                c = S.rollup(b)
+                c = S.rollup(b, save=False)   # v1.107.2 (QA 12/16) a report reads the cost, it never saves it
             except S.MfgError:
                 continue
             per = Decimal(b.qty) or Decimal(1)

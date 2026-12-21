@@ -26,6 +26,7 @@ log = logging.getLogger(__name__)
 TIMEOUT = 10
 BACKOFF = [60, 300, 1800, 7200, 21600]
 MAX_FAILURES = 20
+KEEP_TRYING = datetime.timedelta(days=3)   # v1.107.2 a receiver that is down is waited for this long
 # the record types offered on the screen (any app_label.model also works)
 CHOICES = [
     ('EmpManagement.emp_master', 'Employee'), ('calendars.employee_leave_request', 'Leave request'),
@@ -231,11 +232,23 @@ def deliver(delivery_id):
         h.failures = 0
     else:
         d.status = 'failed'
-        d.next_try = now + datetime.timedelta(seconds=BACKOFF[d.tries - 1]) if d.tries <= len(BACKOFF) else None
+        # v1.107.2 (QA 7/16) after the 5 quick tries a delivery is tried every 6 hours for 3 days (it was given up after 8½ hours: a
+        # receiver down over a weekend lost every event of the weekend)
+        if d.tries <= len(BACKOFF):
+            d.next_try = now + datetime.timedelta(seconds=BACKOFF[d.tries - 1])
+        else:
+            d.next_try = now + datetime.timedelta(seconds=BACKOFF[-1]) if d.at and d.at > now - KEEP_TRYING else None
         h.failures = (h.failures or 0) + 1
+        # v1.107.2 (QA 7/16) 20 failed calls in a row switched the webhook off – 30 punches during a 1-minute outage were enough; the
+        # events after that were not even recorded and the failed ones were never sent again, also when the receiver was back. Now it is
+        # switched off only when it has failed for 3 days (and 20 calls); until then every event is kept and sent when the receiver answers.
         if h.failures >= MAX_FAILURES:
-            h.active = False
-            forget()
+            from .models import WebhookDelivery
+            last_ok = WebhookDelivery.objects.filter(webhook=h, status='sent').order_by('-id').values_list('id', flat=True).first() or 0
+            first_bad = WebhookDelivery.objects.filter(webhook=h, status='failed', id__gt=last_ok).order_by('id').values_list('at', flat=True).first()
+            if first_bad is not None and first_bad < now - KEEP_TRYING:
+                h.active = False
+                forget()
     d.save(update_fields=['tries', 'code', 'response', 'status', 'next_try'])
     h.last_status, h.last_at = (f'{d.code or "error"} {"sent" if ok else "failed"}')[:120], now
     h.save(update_fields=['last_status', 'last_at', 'failures', 'active'])
@@ -258,6 +271,13 @@ def retry_due():
         deliver(d.pk)
         n += 1
     return n
+
+
+def resume(h):
+    """v1.107.2 (QA 7/16) a webhook switched on again: its deliveries of the last 3 days that were not sent go out at the next run"""
+    from .models import WebhookDelivery
+    now = timezone.now()
+    return WebhookDelivery.objects.filter(webhook=h, status='failed', at__gte=now - KEEP_TRYING).update(next_try=now)
 
 
 def test(h):

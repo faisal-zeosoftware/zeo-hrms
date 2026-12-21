@@ -167,9 +167,10 @@ def _t(el, path):
 
 def _dec(v):
     try:
-        return Decimal(str(v).strip().replace(',', '')) if str(v or '').strip() else D0
+        d = Decimal(str(v).strip().replace(',', '')) if str(v or '').strip() else D0
     except InvalidOperation:
         return D0
+    return d if d.is_finite() else D0   # v1.107.2 (QA 7/16) "NaN" / "Infinity" in an e-invoice were kept as numbers
 
 
 def parse_ubl(xml):
@@ -238,6 +239,10 @@ def receive_einvoice(xml, source='upload', ei=None):
         ei.save(update_fields=['status', 'problems'])
         return ei
     match_order(ei)
+    bad = [str(n) for n, x in enumerate(ei.lines or [], 1) if _dec(x.get('qty')) <= 0]   # v1.107.2 (QA 7/16) a quantity that cannot be read
+    if bad:
+        ei.problems = list(ei.problems or []) + [f'Line {", ".join(bad)}: the quantity cannot be read (0) – check the e-invoice with the supplier.']
+        ei.save(update_fields=['problems'])
     return ei
 
 

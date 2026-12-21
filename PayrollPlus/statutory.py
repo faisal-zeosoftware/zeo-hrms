@@ -175,6 +175,8 @@ def compute(scheme, employee, rows=None, national=None):
         base = _d(scheme.min_base)
     if not _gp and scheme.max_base is not None and base > _d(scheme.max_base):
         base = _d(scheme.max_base)
+    elif scheme.max_base is None and (scheme.country or '') == 'BH' and (scheme.authority or '').strip().upper() == 'SIO' and base > Decimal('4000'):
+        base = Decimal('4000')   # v1.107.10 (QA 13) a Bahrain company made before the ceiling was in its pack: the SIO wage is at most BHD 4,000
     if _gp:
         # v1.62.3: old law (joined before 31/10/2023) 5 % / 12.5 %, salary 1,000–50,000; new law the scheme's rates, the
         # employer 15 % from a contribution salary of AED 20,000 (Payroll › Legal rates)

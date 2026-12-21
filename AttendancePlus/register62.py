@@ -96,7 +96,7 @@ def overtime_rows(request, g):
         qs = qs.filter(employee_id=int(g['employee']))
     if g.get('type'):
         qs = qs.filter(ot_type=g['type'])
-    rows = list(qs.order_by('-date', 'employee__emp_code')[:3000])
+    rows = list(qs.order_by('-date', 'employee__emp_code', 'pk')[:3000])
     dec = {(d.employee_id, d.date, d.ot_type): d for d in OvertimeDecision.objects.filter(date__range=(d0, d1))}
     days = {(a['employee_id'], a['date']): a for a in AttendanceDay.objects.filter(date__range=(d0, d1), employee_id__in={r.employee_id for r in rows})
             .values('employee_id', 'date', 'ot_rate', 'night_minutes')}
@@ -210,19 +210,47 @@ class OvertimeView(APIView):
         t = str(d.get('ot_type') or 'NORMAL').upper()
         if t not in dict(OT.OT_TYPE_CHOICES):
             err['ot_type'] = [tr('Choose the kind of day.')]
+        # 1.107.10 (F-33, Dunefield 1.107.9 test): "Normal day" overtime on the employee's rest day or a public holiday was saved and
+        # paid at the normal rate (1.25 instead of the rest-day / holiday rate). The kind of day must match the employee's calendar.
+        if not err and t == 'NORMAL':
+            try:
+                from calendars.utils import get_employee_weekend_days, get_employee_holidays
+                if day in set(get_employee_holidays(e, day, day) or []):
+                    err['ot_type'] = [tr('{0:%d/%m/%Y} is a public holiday for {1} – choose Public holiday.', day, _person(e))]
+                elif day.strftime('%A') in set(get_employee_weekend_days(e, day) or []):
+                    err['ot_type'] = [tr('{0:%d/%m/%Y} is a rest day for {1} – choose Rest day.', day, _person(e))]
+            except Exception:   # noqa: BLE001 – the calendar check never blocks an entry by failing
+                import logging
+                logging.getLogger(__name__).exception('overtime kind-of-day check')
         if not err and OT.objects.filter(employee=e, date=day, ot_type=t).exists():
             err['date'] = [tr('{0} already has {1} overtime on this day – change or approve that row.', _person(e), tr(OT_LABEL.get(t, t)).lower())]
+        late = None   # 1.107.7 (F-32): overtime of a month already paid – "Add to <month> salary" (AttendancePlus.late_ot)
         if not err:
             try:
-                P = M('PayrollManagement', 'Payslip')
-                if P.objects.filter(employee_id=e.pk, payroll_run__year=day.year, payroll_run__month=day.month).exists():
+                from . import late_ot
+                from LeavePolicy.paid_period import KEY, CHOICE
+                late = late_ot.closed_payslip(e, day)
+                if late is not None:
+                    if str(d.get(KEY) or '') != CHOICE:
+                        return Response(late_ot.ask(e, day, late, hours, t), status=409)
+                elif late_ot.any_payslip(e, day):   # a payroll of the month made but not processed yet – as before
                     err['date'] = [tr('The payroll of this month is already made for the employee – enter the overtime in the next month.')]
-            except Exception:   # noqa: BLE001
-                pass
+            except Exception:   # noqa: BLE001 – if the check itself fails, refuse as before rather than record unpaid overtime
+                import logging
+                logging.getLogger(__name__).exception('late overtime check')
+                late = None
+                err['date'] = [tr('The payroll of this month is already made for the employee – enter the overtime in the next month.')]
         if err:
             return Response(err, status=400)
         o = OT.objects.create(employee=e, date=day, ot_type=t, slab='OT', hours=hours, approved=True, approved_by=request.user,
                               source='MANUAL', created_by=request.user)
+        if late is not None:
+            try:
+                from . import late_ot
+                late_ot.write_arrear(o, late, user_id=request.user.pk)
+            except Exception:   # noqa: BLE001
+                import logging
+                logging.getLogger(__name__).exception('late overtime arrear')
         note = str(d.get('note') or '').strip()
         if note:
             OvertimeDecision.objects.update_or_create(employee_id=e.pk, date=day, ot_type=t, defaults={
@@ -280,22 +308,70 @@ class OvertimeActionView(APIView):
             return Response({'detail': tr('Only the reporting manager or HR can decide on this overtime.')}, status=403)
         if o.source == 'MANUAL':
             return Response({'detail': tr('Overtime entered by HR is already approved.')}, status=400)
+        # v1.107.3 (QA 8/16 follow-up): nobody decides on their own overtime (HR and the company administrator included)
+        if o.employee.users_id and o.employee.users_id == request.user.pk:
+            return Response({'detail': tr('You cannot approve or reject your own overtime – your reporting manager or HR does.')}, status=403)
+        # v1.107.3: overtime of a month whose payroll is made is paid (or about to be) – it is no longer approved or rejected
+        P = M('PayrollManagement', 'Payslip')
+        late = None
+        if P.objects.filter(employee_id=o.employee_id, payroll_run__year=o.date.year, payroll_run__month=o.date.month).exists():
+            # v1.107.14 (H6): overtime that reached the list after its month was paid (the attendance of an imported month is worked
+            # out after the approver looked) waited for approval for ever – Approve was refused. It is now approved like overtime
+            # keyed in late (1.107.7, F-32): "Add to <first open month> salary" pays it there as an arrear line
+            if action == 'approve' and not o.approved:
+                try:
+                    from . import late_ot
+                    from LeavePolicy.paid_period import KEY, CHOICE
+                    late = late_ot.closed_payslip(o.employee, o.date)
+                    if late is not None and str(request.data.get(KEY) or '') != CHOICE:
+                        return Response(late_ot.ask(o.employee, o.date, late, o.hours, o.ot_type or 'NORMAL'), status=409)
+                except Exception:   # noqa: BLE001 – if the check fails, refuse as before
+                    import logging
+                    logging.getLogger(__name__).exception('late overtime approval check')
+                    late = None
+            if late is None:
+                return Response({'detail': tr('The payroll of {0} is already made for this employee – the overtime can no longer be changed.',
+                                              f'{MONTHS[o.date.month - 1]} {o.date.year}')}, status=400)
+        rejected = OvertimeDecision.objects.filter(employee_id=o.employee_id, date=o.date, ot_type=o.ot_type or '', status='rejected').first()
+        label = f'{hm(o.hours)} h {tr(OT_LABEL.get(o.ot_type or "NORMAL", "")).lower()} overtime on {o.date:%d/%m/%Y}'
         if action == 'approve':
+            if o.approved:
+                return Response({'detail': tr('This overtime is already approved.')}, status=400)
             o.approved, o.approved_by = True, request.user
             o.save(update_fields=['approved', 'approved_by'])
             OvertimeDecision.objects.filter(employee_id=o.employee_id, date=o.date, ot_type=o.ot_type or '').delete()
+            if late is not None:   # v1.107.14 (H6): paid with the first open month
+                try:
+                    from . import late_ot
+                    late_ot.write_arrear(o, late, user_id=request.user.pk)
+                except Exception:   # noqa: BLE001
+                    import logging
+                    logging.getLogger(__name__).exception('late overtime arrear')
+            _tell(o.employee, 'Overtime approved', f'Your {label} is approved.')
             return Response({'detail': tr('Overtime approved.')})
         if action == 'reject':
             note = (request.data.get('note') or '').strip()
             if not note:
                 return Response({'note': [tr('Say why the overtime is rejected.')]}, status=400)
+            if rejected is not None and not o.approved and rejected.hours >= o.hours:   # more hours later = asked again
+                return Response({'detail': tr('This overtime is already rejected.')}, status=400)
             if o.approved:
                 o.approved, o.approved_by = False, None
                 o.save(update_fields=['approved', 'approved_by'])
             OvertimeDecision.objects.update_or_create(employee_id=o.employee_id, date=o.date, ot_type=o.ot_type or '',
                                                       defaults={'hours': o.hours, 'status': 'rejected', 'note': note[:255], 'by_id': request.user.pk})
+            _tell(o.employee, 'Overtime rejected', f'Your {label} is rejected: {note}')
             return Response({'detail': tr('Overtime rejected.')})
         return Response({'detail': tr('Unknown action.')}, status=400)
+
+
+def _tell(emp, title, message):
+    """v1.107.3: the employee hears of the decision on their overtime (bell, phone and – when the company sends e-mails – e-mail)."""
+    try:
+        from zeo.module_helpers import notify
+        notify(employee=emp, title=title, message=message, notification_type='attendance')
+    except Exception:   # noqa: BLE001 – a notice never stops the decision
+        pass
 
 
 # ------------------------------------------------------------------ late in / early out requests

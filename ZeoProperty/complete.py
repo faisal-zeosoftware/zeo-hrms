@@ -1370,7 +1370,7 @@ def reading_saver(o, request, creating, old):
         raise AppError(f'The reading is below the previous one ({o.previous}).', 'reading')
     o.consumption = o.reading - o.previous
     o.amount = money(o.consumption * (m.tariff or 0))
-    last = list(m.readings.exclude(pk=o.pk).order_by('-read_on')[:3])
+    last = list(m.readings.exclude(pk=o.pk).order_by('-read_on', '-pk')[:3])
     avg = (sum(x.consumption for x in last) / len(last)) if last else None
     o.unusual = bool(avg and avg > 0 and o.consumption > avg * Decimal('1.5'))
     if not o.read_by_id and request is not None:
@@ -1888,7 +1888,7 @@ def my_work2(request):
         out.append({'title': 'Portal requests', 'kind': 'portal_request', 'rows': [{'id': x.pk, 'title': f'{x.number} {x.get_kind_display()}', 'sub': (x.party.name if x.party_id else (x.owner.name if x.owner_id else '')), 'badge': d(x.wanted_on) if x.wanted_on else 'open'}
                                                                                 for x in in_branches(PortalRequest.objects.all(), request).filter(status='open').select_related('party', 'owner')[:20]]})
         out.append({'title': 'Inspections planned', 'kind': 'inspection', 'rows': [{'id': x.pk, 'title': f'{x.number} {x.get_kind_display()} {x.unit.label}', 'sub': x.tenant_name, 'badge': d(x.scheduled_on)}
-                                                                                 for x in in_branches(Inspection.objects.all(), request).filter(status='planned').select_related('unit__building').order_by('scheduled_on')[:20]]})
+                                                                                 for x in in_branches(Inspection.objects.all(), request).filter(status='planned').select_related('unit__building').order_by('scheduled_on', 'pk')[:20]]})
     return out
 
 
@@ -1933,7 +1933,9 @@ def collections(t, s):
             app.tell(managers(), f'Overdue {days} days: {b.number} {b.party.name}', f'{b.description or b.charge.name} – {cur()} {b.balance}' + (f' ({b.unit.label})' if b.unit_id else ''),
                      'bill', b.pk, b.number, PAGE + f'r/bill/{b.pk}', summary=f'Collection: {b.party.name} {cur()} {b.balance}')
             out['escalated'] += 1
-        if s.late_fee_percent and days >= (s.late_fee_grace_days or 15) and not b.late_fee_billed and b.charge.kind == 'rent' and (b.lease_id is None or b.lease.late_fee) and not b.settlement_id:
+        # v1.107.2 (QA 4/16) a grace of 0 days was read as 15 ("or 15"): 0 = from the first day overdue (never on the due day itself)
+        grace = s.late_fee_grace_days if s.late_fee_grace_days is not None else 15
+        if s.late_fee_percent and days > 0 and days >= grace and not b.late_fee_billed and b.charge.kind == 'rent' and (b.lease_id is None or b.lease.late_fee) and not b.settlement_id:
             fee = money(b.balance * s.late_fee_percent / 100)
             if fee > 0:
                 lf = make_bill(party=b.party, unit=b.unit, lease=b.lease, ch=charge('fee', 'LATE_FEE'), amount=fee, due=t + timedelta(days=7), desc=f'Late payment fee – {b.number} ({days} days)', source='late_fee', vat_percent=ZERO)

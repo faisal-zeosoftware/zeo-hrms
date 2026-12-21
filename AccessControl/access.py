@@ -42,10 +42,11 @@ PUBLIC_PATHS = (
     '/users/activate/', '/users/first-check/',   # v1.62.0 activation without e-mail, the default password's extra check
     '/cloud/api/signup/', '/cloud/api/jobs/',   # v1.23.0 ZEO Cloud sign-up (before a login exists)
     '/cloud/api/refer/', '/cloud/api/partners/apply/',   # v1.107.0 become a referrer, apply as a partner (before a login exists)
-    '/mobile/api/info/', '/mobile/api/unlock/',
+    '/mobile/api/info/', '/mobile/api/unlock/', '/mobile/api/crash/',   # v1.107.2 crash reports from the app
     '/zeo-apps/dms/s/',   # v1.70.1 Document Center: an external share link (its own token, expiry and revoke)
     '/zeo-apps/dms/p/', '/zeo-apps/dms/sign/',   # v1.73.9 Document Center: the upload link and the signing link (their own token and expiry)
     '/licence/api/enterprise-request/',   # v1.28.0 Enterprise request (sign-up page, before a login exists)   # v1.25.0 mobile app: server check, fingerprint unlock
+    '/licence/api/remote/activate/',   # v1.107.2 (QA 17) Adept's licence server: online activation from Enterprise servers (no login there)
 )
 # APIViews without a model that show company-wide data: back-office users only
 BACKOFFICE_VIEWS = {
@@ -132,6 +133,26 @@ def user_fields(model):
         _cache[key] = [f.name for f in model._meta.get_fields()
                        if isinstance(f, (ForeignKey, OneToOneField, ManyToManyField)) and f.related_model is User
                        and not f.auto_created and not any(k in f.name for k in AUDIT_WORDS)]
+    return _cache[key]
+
+
+# v1.107.10 (QA 1 by hand, B1079-07): the requests an approver may read – the approval screens of some requests (asset requests)
+# read the request list itself, and a reporting manager without the view right saw "Nothing is waiting for your approval" next to
+# "Waiting for Me 1". A request is readable by the users its approval rows name (approver, delegate), whatever their rights.
+APPROVER_REQUEST_WORDS = ('request', 'application', 'resignation', 'requisition')
+
+
+def approver_paths(model):
+    """['approvals__approver', …] – the paths from a request to the users its approval rows name (none for other models)"""
+    key = ('approver', model)
+    if key not in _cache:
+        out = []
+        name = model._meta.model_name
+        if any(w in name for w in APPROVER_REQUEST_WORDS):
+            for rel in model._meta.related_objects:
+                if rel.one_to_many and 'approv' in rel.related_model._meta.model_name:
+                    out += [f'{rel.get_accessor_name()}__{f}' for f in user_fields(rel.related_model) if f != 'acted_by']
+        _cache[key] = out
     return _cache[key]
 
 
@@ -312,6 +333,15 @@ class Ctx:
             self.pick = None
 
 
+def staff_only(request):
+    """v1.107.2 (QA 7/16) settings data an employee login must not read (every user's e-mail address, the WPS employer IDs): an
+    administrator, a staff user, or a self-service user given a template / settings right"""
+    c = ctx(request)
+    if c.admin or not getattr(request.user, 'is_ess', False):
+        return True
+    return any(('template' in q.lower() or 'setting' in q.lower()) for q in (c.qcodes or ()))
+
+
 def ctx(request):
     schema = request_schema(request) or 'public'
     c = getattr(request, '_zeo_ctx', None)
@@ -481,7 +511,12 @@ class ZeoAccess(permissions.BasePermission):
         name = model._meta.model_name
         verb = verb_for(request, view)
         if c.model_right(verb, model):   # v1.105.1 the right of THIS model's app (a POS "shift" right is not the HR shift right)
-            if verb in ('add', 'change') and not self._branch_ok(request, model, c, detail=bool(getattr(view, 'detail', False))):
+            # v1.107.2: a POST that only checks or previews (Check formula on Salary components, preview / validate actions) saves
+            # nothing – it was refused for branch users as "a new record without a branch" (You can only work with records of
+            # your own branches) when no sample employee was chosen
+            _act = str(getattr(view, 'action', '') or '')
+            _readonly_post = _act == 'formula_help' or _act.startswith(('check', 'preview', 'validate'))
+            if verb in ('add', 'change') and not _readonly_post and not self._branch_ok(request, model, c, detail=bool(getattr(view, 'detail', False))):
                 self.message = tr('You can only work with records of your own branches.')
                 return False
             if verb in ('add', 'change') and not self._location_ok(request, model, verb, detail=bool(getattr(view, 'detail', False))):
@@ -608,6 +643,12 @@ class ZeoAccess(permissions.BasePermission):
             uf = user_fields(model)
             if any(getattr(obj, f'{f}_id', None) == c.user.id for f in uf if hasattr(obj, f'{f}_id')):
                 return True
+            ml = getattr(view, 'manager_lookup', None)
+            if ml and getattr(view, 'manager_may_change', False):
+                # v1.107.2 (QA 14): the reporting manager rates the goals of their team (Goal → sheet → manager); the screen
+                # itself decides which fields the manager may change at each stage
+                if model.objects.filter(pk=obj.pk, **{ml: c.user.id}).exists():
+                    return True
             if ep is not None and c.emp:   # (approvals go through the approval rows, which name the approver)
                 if model.objects.filter(pk=obj.pk, **{f'{ep}__in' if ep else 'pk__in': [c.emp.id]}).exists():
                     return True
@@ -803,6 +844,8 @@ def _scope_queryset(request, view, qs):
         linked = True
         q |= Q(**{f: user})
     if linked:
+        for ap in approver_paths(model):   # v1.107.10 (B1079-07) the requests addressed to the user for approval
+            q |= Q(**{ap: user})
         return qs.filter(q).distinct() if q else qs.none()
     if name in CONFIDENTIAL:
         return qs.none()
@@ -1131,3 +1174,26 @@ def _cloud_account_owner(request, user):
         return Account.objects.filter(pk=int(acc), owner_id=user.pk).exists()
     except Exception:   # noqa: BLE001 – refused when it cannot be checked
         return False
+
+
+def template_recipients(request, view):
+    """v1.107.2 (security test on 1.107.1): the "From / To addresses" of the e-mail template screens (general request, resignation,
+    asset, late-in / early-out). They gave every login – also one without any right – the personal and company e-mail of every
+    employee (emp_master.objects.all(), no row rule). Now: None (refuse) unless the login may see or change the template screen;
+    the employees are those of the login's branches."""
+    from django.db.models import Q
+    c = ctx(request)
+    model = view_model(view)
+    if not (c.admin or (model is not None and (c.model_right('view', model) or c.model_right('change', model)))):
+        return None
+    Emp, _, _, _ = _models()
+
+    class _V:
+        zeo_scope = True
+    qs = scope_queryset(request, _V(), Emp.objects.all()) if not c.admin else Emp.objects.all()
+    out = []
+    for p, w in qs.filter(Q(emp_personal_email__gt='') | Q(emp_company_email__gt='')).values_list('emp_personal_email', 'emp_company_email'):
+        for x in (p, w):
+            if x:
+                out.append(x)
+    return out

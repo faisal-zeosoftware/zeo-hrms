@@ -48,10 +48,22 @@ def token(key, pk, partner_id=None):
     return signing.dumps({'s': connection.schema_name, 'k': key, 'i': int(pk), 'p': partner_id}, salt=SALT, compress=True)
 
 
-def read(tok):
+def link_days():
+    """v1.107.2 (security test on 1.107.1): a shared document link (quotation, order, invoice with its payment, RFQ reply) never expired –
+    a link forwarded years ago still opened the document and its actions. It now works ZEO_DOCLINK_DAYS days (default 120; 0 = never
+    expires, the old behaviour). Send the document again for a new link."""
+    import os
     try:
-        d = signing.loads(tok or '', salt=SALT)
-    except signing.BadSignature:
+        return max(0, int(os.environ.get('ZEO_DOCLINK_DAYS', '120')))
+    except ValueError:
+        return 120
+
+
+def read(tok):
+    days = link_days()
+    try:
+        d = signing.loads(tok or '', salt=SALT, max_age=days * 86400 if days else None)
+    except signing.BadSignature:   # SignatureExpired too: "This link is not valid" – the company sends the document again
         return None
     if d.get('s') != connection.schema_name or d.get('k') not in KINDS:
         return None

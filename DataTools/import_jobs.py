@@ -339,6 +339,9 @@ def execute(schema, token):
             ok_before, failed_before = job.get('ok_done', 0), job.get('failed_done', 0)   # the counts of the parts saved before (a job that goes on)
             job['ok'], job['failed'] = ok_before, failed_before
             first = True
+            # v1.107.2 (G8): the day / month order of the whole file, once – each part followed it
+            from .dates import detect as _detect_order
+            _ord = _detect_order((r for r in _iter_rows(schema, token) if r is not None), (job.get('extra') or {}).get('date_order'))
             it = _iter_rows(schema, token, s)
             while s < total:
                 if cache.get(_stop_key(token, schema)):
@@ -354,7 +357,7 @@ def execute(schema, token):
                 if not part:
                     break
                 body = {'endpoint': job['endpoint'], 'rows': part, 'dry_run': job['dry_run'], 'row_offset': s,
-                        **{k: v for k, v in (job.get('extra') or {}).items() if k not in ('page',)}}
+                        **{k: v for k, v in (job.get('extra') or {}).items() if k not in ('page',)}, 'date_order': _ord}
                 if job['dry_run'] and s and first:   # a check that goes on: the rows before, once
                     body['prior_rows'] = [lean(r) for r in _iter_rows(schema, token) if r is not None][:s]
                 first = False

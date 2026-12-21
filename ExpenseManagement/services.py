@@ -212,6 +212,20 @@ def has_block(violations):
     return any(v.get('level') == 'block' for v in violations or [])
 
 
+def check_department(dept_id):
+    """v1.107.17 (QA block 4): a department id is stored as a number (no foreign key) – an expense with department -1 was saved
+    and then counted under no department in the reports. Only a department of this company is taken."""
+    if dept_id in (None, ''):
+        return
+    from django.apps import apps
+    try:
+        ok = apps.get_model('OrganisationManager', 'dept_master').objects.filter(pk=int(dept_id)).exists()
+    except (TypeError, ValueError):
+        ok = False
+    if not ok:
+        raise ExpenseError(tr('Choose a department of this company.'))
+
+
 def prepare_expense(exp):
     """Fill branch / department from the employee, amounts, violations. Does not save."""
     emp = employee(exp.employee_id)
@@ -220,6 +234,8 @@ def prepare_expense(exp):
     exp.branch_id = emp.emp_branch_id_id
     if not exp.department_id:
         exp.department_id = emp.emp_dept_id_id
+    else:
+        check_department(exp.department_id)
     pol = policy_for(emp)
     compute_amounts(exp, pol)
     exp.policy_violations = check_expense(exp, pol)
@@ -328,7 +344,11 @@ def _notify(user, title, message):
 
 # ------------------------------------------------------------------ reports
 def recalc_report(report):
-    qs = report.expenses.exclude(status='rejected')
+    # v1.107.14 (manual QA on 1.107.13): a rejected report showed "AED 0.00" (every line is rejected with it), so the list and the
+    # report lost what was claimed. A rejected report keeps the amount claimed; nothing is to reimburse. Lines rejected one by one in
+    # a report that goes on are still left out of its total.
+    whole = report.status == 'rejected'
+    qs = report.expenses.all() if whole else report.expenses.exclude(status='rejected')
     report.total = money(qs.aggregate(s=Sum('amount_aed'))['s'] or ZERO)
     dates = list(qs.values_list('date', flat=True))
     if dates and not report.from_date:
@@ -336,7 +356,7 @@ def recalc_report(report):
     if dates and not report.to_date:
         report.to_date = max(dates)
     report.advance_applied = money(report.advance_lines.aggregate(s=Sum('amount'))['s'] or ZERO)
-    report.amount_to_reimburse = money(max(report.total - report.advance_applied, ZERO))
+    report.amount_to_reimburse = ZERO if whole else money(max(report.total - report.advance_applied, ZERO))
     report.save(update_fields=['total', 'from_date', 'to_date', 'advance_applied', 'amount_to_reimburse', 'updated_at'])
     return report
 
@@ -540,6 +560,12 @@ def _mark_reimbursed(report, on, reference, run_id=None):
     report.save()
     report.expenses.filter(status='approved').update(status='reimbursed')
     _settle_advances(report)
+    if not run_id:   # v1.107.2 (G10): the payment journal of a direct reimbursement (when the report is already journaled)
+        try:
+            from ZeoAccounting.services import expense_paid
+            transaction.on_commit(lambda: expense_paid(report))
+        except Exception:   # noqa: BLE001
+            pass
 
 
 def payroll_reports(employee_id, end_date=None):

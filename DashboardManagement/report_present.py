@@ -127,6 +127,10 @@ AVG_LABEL = re.compile(r'(overall|average|\bavg\b|per head|per employee|per hire
 # v1.106.16 (QA 12) an amount whose label has "rate" in it is still summed: "At today's rate (AED)" of the foreign-currency ageing showed
 # the AVERAGE customer (705.25) as its total instead of 2,115.75; "Piece rate and incentive" (an amount paid) the same
 MONEY_RATE = re.compile(r"(\bat\b[^%]*\brate\b|\brate and\b|\([A-Z]{3}\))")
+MONEY_WORDS = re.compile(r'\b(sales|returns|margin|revenue|purchases|profit|income|expenses?|debit|credit|billed|invoiced|collected|'
+                         r'budget|variance|vat|tax)\b', re.I)
+NOT_AMOUNT = re.compile(r'(qty|quantity|units|items|orders|lines|number|\bno\.|invoices|bills|documents|customers|suppliers|'
+                        r'returns? \(no|times|people|staff|visits|tickets|cases|count|ratio|\bx\b|open|used|recognitions)', re.I)
 ISO_TS = re.compile(r'^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}')
 HMS = re.compile(r'^\d{2}:\d{2}:\d{2}(\.\d+)?$')
 USERISH = re.compile(r'^[a-z][a-z0-9]*_[a-z0-9_.]+$')
@@ -183,6 +187,10 @@ def _fmt(key, label, values):
             return 'money'
     if HOURS.search(label):
         return 'hours'
+    # v1.107.2 (QA 12/16) amounts whose caption names a sum of money: "Sales", "Returns" and "Margin" of the sales reports were shown as
+    # whole numbers (12,000) beside "Net sales" 12,000.00 when the sample amounts had no fils/cents (and as 1,234.5 when they had)
+    if MONEY_WORDS.search(label) and not NOT_MONEY.search(label) and not NOT_AMOUNT.search(label):
+        return 'money'
     nums = [x for x in values if isinstance(x, (int, float)) and not isinstance(x, bool)]
     if nums and all(float(x).is_integer() for x in nums):
         return 'int'
@@ -216,6 +224,11 @@ def present(key, columns, rows, totals, request=None, has_employee=None):
             if str(key).startswith('gl-') and c['fmt'] in ('int', 'dec') and not NOT_MONEY.search(c.get('label') or '') \
                     and k not in ('items', 'days', 'periods', 'months', 'n', 'count', 'rows', 'seq', 'qty', 'quantity', 'rate', 'units', 'lines',
                                   'branches', 'number', 'year', 'week', 'month', 'to_sort', 'ratio'):
+                c['fmt'] = 'money'
+            # v1.107.2 (merge check of QA 12) the POS reports: "Total", "Average bill", "Discounts" and the cash columns are amounts too –
+            # Sales by store showed Total 57,813 and Average bill 97 beside Before VAT 55,059.71
+            if str(key).startswith('pos-') and k in ('total', 'average_bill', 'discount', 'amount', 'expected', 'counted', 'over_short',
+                                                      'initial', 'balance', 'per_cover', 'spend', 'unit_margin', 'net', 'vat', 'sales'):
                 c['fmt'] = 'money'
             # v1.106.13 (QA 13) the age buckets of a customer / supplier ageing are amounts – their label says "days" ("1-30 days"),
             # so they were shown as whole numbers or plain decimals beside the money columns (3,402.00 | -2719.5 | 0)

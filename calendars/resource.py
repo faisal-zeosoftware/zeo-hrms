@@ -163,6 +163,17 @@ class EmployeeOpenBalanceResource(resources.ModelResource):
 
         # Return None because we handled saving manually
         return None
+def _punch_time(v):
+    """v1.107.2 (G17): a punch time as people type it – 8:00, 08:00, 8:00:00, 8:00 AM, 17.30 (only HH:MM:SS was read)"""
+    s = str(v).strip().upper().replace('.', ':')
+    for fmt in ("%H:%M:%S", "%H:%M", "%I:%M %p", "%I:%M:%S %p", "%I:%M%p"):
+        try:
+            return datetime.strptime(s, fmt).time()
+        except ValueError:
+            continue
+    raise ValueError(f'"{v}" is not a time – write it as 08:00 or 17:30')
+
+
 class MonthlyAttendanceResource(resources.ModelResource):
     class Meta:
         model = Attendance
@@ -229,7 +240,7 @@ class MonthlyAttendanceResource(resources.ModelResource):
 
                     if check_in_time:
                         if isinstance(check_in_time, str):
-                            check_in = datetime.strptime(check_in_time.strip(), "%H:%M:%S").time()
+                            check_in = _punch_time(check_in_time)
                         elif isinstance(check_in_time, time):
                             check_in = check_in_time
                         else:
@@ -237,7 +248,7 @@ class MonthlyAttendanceResource(resources.ModelResource):
 
                     if check_out_time:
                         if isinstance(check_out_time, str):
-                            check_out = datetime.strptime(check_out_time.strip(), "%H:%M:%S").time()
+                            check_out = _punch_time(check_out_time)
                         elif isinstance(check_out_time, time):
                             check_out = check_out_time
                         else:

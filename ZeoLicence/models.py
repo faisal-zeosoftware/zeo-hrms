@@ -19,6 +19,11 @@ class Installation(models.Model):
     """One row: the ID of this installation (shown in Settings → Licence, written into the licence by Adept)."""
     installation_id = models.CharField(max_length=40, unique=True)
     created_at = models.DateTimeField(auto_now_add=True)
+    # v1.107.2 (QA 17) what Adept's licence server answered last (online activation / renewal and the newest ZEO version)
+    online_checked_at = models.DateTimeField(null=True, blank=True)
+    online_error = models.CharField(max_length=300, blank=True)
+    latest_version = models.CharField(max_length=30, blank=True)
+    latest_notes = models.CharField(max_length=300, blank=True, help_text='Where the release notes of the newest version are')
 
     @classmethod
     def current(cls):
@@ -35,6 +40,10 @@ class LicenceFile(models.Model):
     valid_until = models.DateField(null=True, blank=True)
     uploaded_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True, related_name='+')
     uploaded_at = models.DateTimeField(auto_now_add=True)
+    # v1.107.2 (QA 17, L-02) the machine code of the server the file was first used on – a licence issued before 1.107.2 has no
+    # machine code inside, so a copy of the database on another server is recognised by this
+    machine = models.CharField(max_length=20, blank=True)
+    how = models.CharField(max_length=10, blank=True, default='upload', help_text='upload / online')
 
     class Meta:
         ordering = ['-id']
@@ -76,8 +85,31 @@ class IssuedLicence(models.Model):
     # v1.106.17 ZEO Books support from the client's own servers: '' allowed while the licence is valid, 'allow', 'block'
     support = models.CharField(max_length=6, blank=True, default='')
     support_customer_id = models.PositiveIntegerField(null=True, blank=True)
+    machine = models.CharField(max_length=20, blank=True, help_text='v1.107.2 the machine code of the client server (from its server code)')
     issued_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True, related_name='+')
     issued_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ['-id']
+
+
+class SupportAccess(models.Model):
+    """v1.107.2 (QA 17, L-06) Adept remote support on a client's own server – only with the client's consent, for a limited time,
+    every grant, sign-in and end written down. The client's server administrator grants it (Settings → Licence or
+    `manage.py zeo_support_access grant`); ZEO opens the Adept support sign-in with a one-time password that the administrator
+    passes to Adept; it closes by itself at the end time or when the administrator ends it."""
+    STATES = [('open', 'Open'), ('ended', 'Ended'), ('expired', 'Expired')]
+    user = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True, related_name='+',
+                             help_text='the Adept support sign-in on this server')
+    reason = models.CharField(max_length=300)
+    granted_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True, related_name='+')
+    granted_by_name = models.CharField(max_length=150, blank=True)
+    granted_at = models.DateTimeField(auto_now_add=True)
+    until = models.DateTimeField()
+    state = models.CharField(max_length=8, choices=STATES, default='open')
+    ended_at = models.DateTimeField(null=True, blank=True)
+    ended_by_name = models.CharField(max_length=150, blank=True)
+    log = models.JSONField(default=list, blank=True, help_text='[{at, what, ip}] grant, sign-ins, end')
 
     class Meta:
         ordering = ['-id']

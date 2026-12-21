@@ -129,6 +129,10 @@ def wants(question, cq, uploads=()):
         return False
     if uploads and re.search(r'\b(?:bill|invoice|receipt|expense|quote|quotation|po|purchase order|order)\b|فاتورة|مصروف|إيصال|طلب', q + ' ' + raw):
         return True
+    if not re.search(r'\b(?:expenses?|journal|bills?|payments?|receipts?|invoices?|quotations?|quotes?|sales orders?|petty cash)\b', q) and wants_screen(q):
+        # v1.107.2 (QA 14): a do-sentence naming a screen of another app ("Create a CRM lead … phone 0501234567", "Add a new work
+        # order …", "Log an HSE incident … today") went to the questions – the digits, "today" or the verb "create" sent it there
+        return True
     if re.search(_HR_STAYS + r'|\bpayslips?\b|\bcertificates?\b|\bnoc\b', q) and not re.search(
             r'\b(?:expenses?|journal|bills?|supplier|vendor|invoices?|quotations?|quotes?|petty cash|sales order|delivery)\b', q):
         return False   # v1.106.9 (Ask ZEO check) "Download my payslip as PDF", "Make a payment request for my advance" are self-service, not accounting
@@ -159,13 +163,20 @@ def wants_screen(q):
         return False
     if re.match(r'^(?:please\s+)?open\b', q) and not re.match(r'^(?:please\s+)?open\s+(?:a|an|new|one)\b', q):
         return False   # "Open production orders" asks for the open ones – a question, not "open a new one"
+    # v1.107.2 (QA 14) everyday words for a screen's name ("purchase requisition" is the screen "Purchase request")
+    q = re.sub(r'\brequisitions?\b', 'request', q)
+    q = re.sub(r'\b(?:job orders?|service orders?)\b', 'work order', q)
     try:
-        from .agent_apps import _active_apps
+        from .agent_apps import _active_apps, _other_screens
         for a in _active_apps():
             for r in a.regs.values():
                 for w in {str(r.label).lower(), str(r.plural).lower()}:
                     if len(w) > 3 and re.search(r'\b' + re.escape(w) + r'\b', q):
                         return True
+        for _k, m, _r in _other_screens():   # v1.107.2 HSE and Projects screens
+            for w in {str(m._meta.verbose_name).lower(), str(m._meta.verbose_name_plural).lower()}:
+                if len(w) > 3 and re.search(r'\b' + re.escape(w) + r'\b', q):
+                    return True
     except Exception:   # noqa: BLE001
         return False
     return bool(re.search(r'\b[A-Z]{2,4}-\d{3,}\b', q.upper()) and re.match(r'^(?:please\s+)?(?:assign|approve|reject|start|close|finish|complete|cancel|reopen|hold|change|update|set|mark|move)\b', q))
@@ -234,6 +245,10 @@ TOOL_SPECS = [
     {'name': 'open_documents', 'description': 'The open (unpaid) bills of a supplier or invoices of a customer, oldest first, with their id and open amount.',
      'input_schema': {'type': 'object', 'properties': {'partner_id': {'type': 'integer'}, 'kind': {'type': 'string', 'enum': ['bill', 'invoice']}},
                       'required': ['partner_id', 'kind']}},
+    {'name': 'read_uploaded_sheet', 'description': 'Read the rows of an Excel or CSV file the user uploaded (a list of leads, items, '
+     'contacts, assets …): the column names and up to 200 rows. Then find the screen with list_screens and make one draft_record per row '
+     '– the user confirms each card.',
+     'input_schema': {'type': 'object', 'properties': {'upload_id': {'type': 'integer'}}, 'required': ['upload_id']}},
     {'name': 'read_uploaded_bill', 'description': 'Read a supplier bill or receipt the user uploaded (PDF, photo, Word, Excel): the supplier found, its '
      'number and date, the lines and VAT. Then look up the accounts and taxes and make the bill with draft_supplier_bill.',
      'input_schema': {'type': 'object', 'properties': {'upload_id': {'type': 'integer'}}, 'required': ['upload_id']}},
@@ -391,7 +406,7 @@ class AgentTools(AppsTools, SalesTools):
         rows = []
         for s, p in cands:
             self.seen['partner'].add(p.pk)
-            docs = Document.objects.filter(partner=p).values_list('kind', flat=True).distinct()
+            docs = Document.objects.filter(partner=p).order_by().values_list('kind', flat=True).distinct()
             roles_ = set(getattr(p, 'roles', None) or [])
             is_sup = 'supplier' in roles_ or any(k in ('bill', 'debit') for k in docs)
             is_cus = 'customer' in roles_ or any(k in ('invoice', 'credit') for k in docs)
@@ -428,6 +443,23 @@ class AgentTools(AppsTools, SalesTools):
             self.seen['doc'].add(d.pk)
         return {'documents': [{'id': d.pk, 'number': d.number, 'date': str(d.date), 'due': str(d.due_date or ''), 'total': float(d.total),
                                'open': float(d.balance)} for d in docs]}
+
+    def t_read_uploaded_sheet(self, upload_id):
+        """v1.107.2 (QA 14) the rows of an uploaded sheet, for drafts of records of another app (a preview card each)"""
+        self._need('uploads')
+        uid = self._id('upload', upload_id, 'uploaded file')
+        from .models import Upload
+        from .aiwork import _read_table, _shield
+        u = Upload.objects.get(pk=uid, user=self.request.user)
+        if u.kind != 'spreadsheet':
+            raise ToolError(tr('{0} is not an Excel or CSV file.', u.name, lang=self.lang))
+        hdr, data = _read_table(u)
+        if not hdr or not data:
+            raise ToolError(tr('{0} has no rows.', u.name, lang=self.lang))
+        sh = _shield(self.c)
+        rows = [{h: sh.protect(v, h) for h, v in zip(hdr, r)} for r in data[:200]]
+        return {'file': u.name, 'columns': hdr, 'rows': rows, 'rows_in_file': len(data),
+                **({'note': tr('Only the first 200 rows are read – load the rest with Settings › Data workbook.', lang=self.lang)} if len(data) > 200 else {})}
 
     def t_read_uploaded_bill(self, upload_id):
         self._need('uploads')
@@ -934,4 +966,4 @@ def after_fail(request, ch, err):
 
 def waiting_for(request):
     """Changes waiting for approval that this user may approve."""
-    return [ch for ch in Change.objects.filter(state='approval').order_by('created_at')[:200] if can_approve(request, ch)]
+    return [ch for ch in Change.objects.filter(state='approval').order_by('created_at', 'pk')[:200] if can_approve(request, ch)]

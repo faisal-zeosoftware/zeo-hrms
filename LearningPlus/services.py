@@ -150,6 +150,12 @@ def save_attendance(session, rows):
     return {'saved': saved, 'percent': sync_attendance(session.id)}
 
 
+def _half_up(x):
+    """v1.107.2 (QA 4/16) a whole % rounded half up, as every other figure (round() rounds half to even)"""
+    from decimal import Decimal, ROUND_HALF_UP
+    return int(Decimal(str(x)).quantize(Decimal('1'), rounding=ROUND_HALF_UP))
+
+
 def sync_attendance(session_id):
     """attendance % = days present / training days on the sheet (distinct dates marked for the session)."""
     m = _lm()
@@ -163,7 +169,7 @@ def sync_attendance(session_id):
             present[r.nomination_id] += 1
     out = {}
     for nom in m.Nomination.objects.filter(session_id=session_id, id__in={r.nomination_id for r in rows}).select_related('session__course'):
-        pct = int(round(present[nom.id] * 100 / len(dates)))
+        pct = _half_up(present[nom.id] * 100 / len(dates))   # v1.107.2 (QA 4/16) half up (round() gave 12 for 12.5 %)
         res, _ = m.ParticipantResult.objects.get_or_create(nomination=nom)
         res.attendance_percent, res.attended = pct, pct > 0
         res.evaluate()
@@ -249,7 +255,7 @@ def course_progress(employee_id, course_id):
     quiz_ok = all(prog.get(q.id) and prog[q.id].passed for q in quizzes)
     scores = [prog[q.id].score for q in quizzes if prog.get(q.id) and prog[q.id].score is not None]
     return {'modules': len(mods), 'completed': done, 'percent': int(done * 100 / len(mods)) if mods else 0,
-            'quiz_ok': quiz_ok, 'score': int(round(sum(scores) / len(scores))) if scores else None,
+            'quiz_ok': quiz_ok, 'score': _half_up(sum(scores) / len(scores)) if scores else None,
             'minutes': sum(md.duration_minutes for md in mods), 'minutes_done': sum(md.duration_minutes for md in mods if prog.get(md.id) and prog[md.id].status == 'completed'),
             'items': [{'id': md.id, 'title': md.title, 'order': md.order, 'content_type': md.content_type, 'url': md.url,
                        'file': md.file.url if md.file else None, 'duration_minutes': md.duration_minutes,

@@ -146,8 +146,21 @@ class MetaView(APIView):
     def get(self, request):
         from django.contrib.auth.models import Group
         from UserManagement.models import CustomUser
-        users = [{'id': u.pk, 'label': u.username, 'email': u.email or ''}
-                 for u in CustomUser.objects.filter(tenants__schema_name=connection.schema_name, is_active=True).order_by('username').distinct()[:500]]
+        # v1.107.2 (QA): the approver / escalation lists showed logins ("E0002") – now the employee's name with the login
+        names = {}
+        try:
+            from EmpManagement.models import emp_master
+            for uid, f, l in emp_master.objects.filter(users__isnull=False).values_list('users_id', 'emp_first_name', 'emp_last_name'):
+                names[uid] = ' '.join(x for x in (f, l) if x)
+        except Exception:   # noqa: BLE001
+            pass
+
+        def _label(u):
+            n = names.get(u.pk) or ' '.join(x for x in (getattr(u, 'first_name', ''), getattr(u, 'last_name', '')) if x)
+            return f'{n} ({u.username})' if n and n.strip().lower() != (u.username or '').lower() else u.username
+        users = sorted(({'id': u.pk, 'label': _label(u), 'email': u.email or ''}
+                        for u in CustomUser.objects.filter(tenants__schema_name=connection.schema_name, is_active=True).order_by('username').distinct()[:500]),
+                       key=lambda x: x['label'].lower())
         from ZeoApps import groupscope   # v1.62.0 isolation: the groups of this company only (every company's were listed)
         roles = sorted(({'id': g.pk, 'label': groupscope.label(g)} for g in Group.objects.filter(pk__in=groupscope.visible_ids())), key=lambda r: r['label'].lower())
         return Response({

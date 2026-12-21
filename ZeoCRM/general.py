@@ -1545,7 +1545,7 @@ def setup(app, MANAGE, VIEW, can_work, PAGE, SALES):
                           for c in cmp_.filter(sla_breached=True).exclude(status__in=('resolved', 'closed', 'cancelled')).select_related('account', 'owner')[:8]]},
                 {'title': 'Contracts ending soon', 'kind': 'contract',
                  'rows': [{'id': c.pk, 'title': f'{c.number} {c.title}', 'sub': f'{c.account.name} · ends {c.end:%d/%m/%Y}', 'badge': f'{(c.end - t).days} d'}
-                          for c in ctr.filter(status='active', end__isnull=False, end__lte=t + timedelta(days=60)).select_related('account').order_by('end')[:8]]},
+                          for c in ctr.filter(status='active', end__isnull=False, end__lte=t + timedelta(days=60)).select_related('account').order_by('end', 'pk')[:8]]},
             ]
         except Exception:   # noqa: BLE001
             log.exception('release 2 dashboard')

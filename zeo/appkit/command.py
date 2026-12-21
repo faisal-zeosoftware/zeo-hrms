@@ -40,8 +40,14 @@ def make_command(label):
             ts = get_tenant_model().objects.exclude(schema_name='public')
             if o.get('schema'):
                 ts = ts.filter(schema_name=o['schema'])
+            nothing = not (o.get('roles') or o.get('activate') or o.get('industry') or o.get('daily'))
             for t in ts:
                 with schema_context(t.schema_name):
+                    if nothing:   # v1.107.2: a status line instead of no output at all
+                        s = app.settings()
+                        self.stdout.write(f'{t.schema_name}: {app.title} ' + (
+                            f'active since {s.activated_at:%Y-%m-%d} ({getattr(s, "industry", "") or "general"})' if s.activated_at else 'not active'))
+                        continue
                     if o.get('roles'):
                         self.stdout.write(f'{t.schema_name}: groups {", ".join(make_roles(app))}')
                     if o.get('activate') or o.get('industry'):
@@ -56,4 +62,6 @@ def make_command(label):
                             self.stdout.write(f'{t.schema_name}: daily {app.daily()}')
                         except Exception as e:
                             self.stderr.write(f'{t.schema_name}: daily failed {e}')
+            if nothing:
+                self.stdout.write('Nothing changed. Add --roles, --activate [--industry …] or --daily.')
     return Command

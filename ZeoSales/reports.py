@@ -1,7 +1,66 @@
 """v1.77.0 Sales reports in the report centre: sales by customer, item, salesperson and month (with margin), backorders, to invoice,
 quotation conversion, price rules used, commissions."""
+import contextvars as _cv
+import types as _types
 from collections import defaultdict
 from decimal import Decimal
+
+# v1.107.10 (QA 6/16 on 1.107.9): a salesperson whose rights are "own quotations and orders" saw in the Sales reports every order of
+# the branch – sales, cost and margin by customer, item, month and salesperson, quotation conversion of the colleagues – while the
+# Orders list showed only their own. While a Sales report runs for such a user, orders, their lines and returns keep to the orders
+# the Orders list shows them (OWN_ORDERS = their ids; None = every order the branch allows).
+OWN_ORDERS = _cv.ContextVar('zeo_sales_own_orders', default=None)
+_PATCHED = set()
+
+
+def _install_own_scope():
+    from .models import Order, OrderLine, Return
+    for model, path in ((Order, 'pk'), (OrderLine, 'order_id'), (Return, 'order_id')):
+        if model in _PATCHED:
+            continue
+        _PATCHED.add(model)
+        for mgr in model._meta.managers:
+            orig = mgr.get_queryset
+
+            def get_queryset(self, _orig=orig, _path=path):
+                qs = _orig()
+                ids = OWN_ORDERS.get()
+                if ids is not None:
+                    qs = qs.filter(**{f'{_path}__in': ids})
+                return qs
+            mgr.get_queryset = _types.MethodType(get_queryset, mgr)
+
+
+def own_scoped(a, fn):
+    """fn(run) with the orders limited to the user's own when the Orders list limits them (see OWN_ORDERS)"""
+    def run_(run, *args, **kw):
+        req = getattr(run, 'request', None)
+        reg = getattr(a, 'regs', {}).get('order') if req is not None else None
+        ids = None
+        if reg is not None and OWN_ORDERS.get() is None:
+            try:
+                restricted = not reg.views_all(req)
+                if not restricted and reg.scope_fn is not None:   # the Orders list's own rule (own_orders: a salesperson's own orders,
+                    base = reg.model.objects.all()                # "sees only own customers")
+                    restricted = str(reg.scope_fn(base, req).query) != str(base.query)
+                if restricted:
+                    ids = list(reg.scope(req).values_list('pk', flat=True))
+            except Exception:   # noqa: BLE001 – a report without a user (scheduled, e-mailed) keeps its rows
+                ids = None
+        if ids is None:
+            return fn(run, *args, **kw)
+        _install_own_scope()
+        tok = OWN_ORDERS.set(ids)
+        try:
+            return fn(run, *args, **kw)
+        finally:
+            OWN_ORDERS.reset(tok)
+    run_.__name__ = getattr(fn, '__name__', 'report')
+    try:
+        run_.__dict__.update(getattr(fn, '__dict__', {}) or {})
+    except Exception:   # noqa: BLE001
+        pass
+    return run_
 
 
 def sales_reports(a, page):
@@ -38,7 +97,7 @@ def sales_reports(a, page):
                 if ln is None or not ln.qty or not q:
                     continue
                 out.append({'order': r.order, 'date': r.date, 'line': ln, 'qty': q,
-                            'net': (ln.net / ln.qty * q) if r.refund else Decimal(0), 'cost': (ln.unit_cost * q) if r.restock else Decimal(0)})
+                            'net': (ln.net / ln.qty * q) if r.refund else Decimal(0), 'cost': round(ln.unit_cost * q, 2) if r.restock else Decimal(0)})   # v1.107.15 to the cent, as the order's cost
         return out
 
     def by(key, label):
@@ -74,7 +133,7 @@ def sales_reports(a, page):
             k = str(ln.product or ln.description)
             agg[k]['qty'] += ln.qty
             agg[k]['sales'] += ln.net
-            agg[k]['cost'] += ln.qty * ln.unit_cost
+            agg[k]['cost'] += round(ln.qty * ln.unit_cost, 2)   # v1.107.15 (QA 12) each line to the cent, as the order's cost and the COGS (1,372.730001 → 1,372.73)
         for x in returned(run):
             ln = x['line']
             k = str(ln.product or ln.description)
@@ -221,7 +280,7 @@ def sales_reports(a, page):
         cands = Partner.objects.filter(pk__in=pids | heads, parent__isnull=True)
         if only is None:
             cands = cands | Partner.objects.filter(credit_limit__gt=0, parent__isnull=True)
-        for p in cands:
+        for p in cands.order_by('name', 'pk'):   # v1.107.2 (QA 10/16) the same order after a restore (no order before: as stored)
             cp, fam = CR._family(p)
             if cp.pk != p.pk:
                 continue
@@ -387,6 +446,8 @@ def sales_reports(a, page):
     def consignment(run):
         rows = []
         for o in Order.objects.filter(consignment_warehouse__isnull=False).exclude(status__in=('quote', 'sent', 'lost', 'cancelled')).select_related('partner'):
+            if not S.consigned(o):   # v1.107.14 the order's own warehouse is no consignment
+                continue
             for ln in o.lines.filter(optional=False, is_service=False):
                 at = ln.delivered - ln.used - ln.returned
                 rows.append({'customer': str(o.partner), 'order': o.number, 'item': ln.description, 'sent': f(ln.delivered), 'used': f(ln.used), 'at_customer': f(at),

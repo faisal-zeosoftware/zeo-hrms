@@ -20,7 +20,7 @@ def _company_today():
 
 USER = settings.AUTH_USER_MODEL
 EMP = 'EmpManagement.emp_master'
-MONEY = dict(max_digits=14, decimal_places=2)
+MONEY = dict(max_digits=18, decimal_places=3)   # v1.107.2 (QA 4/16) 3 places: KWD, OMR, BHD (the company's precision rounds it)
 
 ROLES = (
     ('prop_manager', 'Property manager'), ('prop_leasing', 'Leasing officer'), ('prop_sales', 'Sales officer'),
@@ -505,7 +505,9 @@ class Bill(models.Model):
 
     def save(self, *a, **kw):   # v1.70.5: the invoice date is the day the record is issued
         if self.status in ('issued', 'part_paid', 'paid') and not self.invoice_date:
-            self.invoice_date = _company_today()
+            # v1.107.2 (QA 12/16) sample data: the business day of the row that issued it (a lease activated in the demo months)
+            from zeo.tz import business_day
+            self.invoice_date = business_day() or _company_today()
             if kw.get('update_fields') is not None:
                 kw['update_fields'] = list(set(kw['update_fields']) | {'invoice_date'})
         super().save(*a, **kw)

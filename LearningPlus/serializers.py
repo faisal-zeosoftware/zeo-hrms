@@ -94,6 +94,16 @@ class TrainerSerializer(IdRefMixin, serializers.ModelSerializer):
         d = super().to_representation(instance)
         st = d.get('stats') or {}
         d['avg_rating'], d['sessions_count'] = st.get('avg_rating'), st.get('sessions')
+        req = (self.context or {}).get('request')
+        if req is not None:   # v1.107.15 (QA 6/16 on 1.107.14) a trainer's rates are for HR – every member could read them
+            try:
+                from .access import is_hr
+                if not is_hr(req):
+                    for k in ('rate_per_hour', 'rate_per_day'):
+                        d.pop(k, None)
+            except Exception:   # noqa: BLE001
+                for k in ('rate_per_hour', 'rate_per_day'):
+                    d.pop(k, None)
         return d
 
     def validate(self, attrs):

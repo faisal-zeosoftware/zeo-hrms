@@ -49,8 +49,9 @@ def tenants_changed(sender, instance, action, reverse, pk_set, **kwargs):
         return
     users = [instance] if not reverse else list(CustomUser.objects.filter(pk__in=pk_set))
     active = CustomUser.objects.filter(is_active=True).exclude(is_ess=True).filter(tenants__isnull=False).distinct()
+    active = active.exclude(username='adept-support')   # v1.107.2 Adept's support sign-in is not a licensed user
     for u in users:
-        if u.is_ess or active.filter(pk=u.pk).exists():
+        if u.is_ess or u.username == 'adept-support' or active.filter(pk=u.pk).exists():
             continue
         try:
             check_add('users', active.count())

@@ -105,9 +105,11 @@ def invite(partner, schema, reset=False):
     roles = role_names(partner)
     what = ' and '.join(x for x in (('your orders, invoices, statement and prices' if 'customer' in roles else ''),
                                     ('our purchase orders, your shipping notices and invoices' if 'supplier' in roles else '')) if x) or 'your documents with us'
-    app.send_mail([email], _msg('Your portal login'),   # v1.106.16 (QA 11) in English and Arabic
-                  _msg('Dear {0},\n\nYou can now see your documents with us in our portal.\n\nAddress: {1}\nCompany code: {2}\nUser name: {3}\n'
-                       'Password: {4}\n\nPlease keep it safe.\n', partner.name, _portal_url(), schema, user.username, password or '-'))
+    from zeo.mailguard import essential   # v1.107.14 (QA as a user) a login / code e-mail goes even when the company's e-mails are switched off
+    with essential():
+        app.send_mail([email], _msg('Your portal login'),   # v1.106.16 (QA 11) in English and Arabic
+                      _msg('Dear {0},\n\nYou can now see your documents with us in our portal.\n\nAddress: {1}\nCompany code: {2}\nUser name: {3}\n'
+                           'Password: {4}\n\nPlease keep it safe.\n', partner.name, _portal_url(), schema, user.username, password or '-'))
     return user.username, password
 
 
@@ -258,7 +260,7 @@ class InvoicesView(TradeBase):
                 for x in TaxInvoice.objects.filter(partner=request.tp_partner).exclude(status='cancelled').order_by('-date', '-id')[:300]]
         try:
             from ZeoLedger.models import Document
-            for x in Document.objects.filter(partner=request.tp_partner, kind__in=('invoice', 'credit')).exclude(status__in=('draft', 'cancelled')).order_by('-date')[:300]:
+            for x in Document.objects.filter(partner=request.tp_partner, kind__in=('invoice', 'credit')).exclude(status__in=('draft', 'cancelled')).order_by('-date', '-pk')[:300]:
                 rows.append({'id': -x.pk, 'number': x.number, 'kind': x.get_kind_display(), 'date': _d(x.date), 'due': _d(x.due_date), 'total': float(x.total),
                              'paid': float(x.total - x.balance), 'open': float(x.balance), 'currency': x.currency or ''})
         except Exception:   # noqa: BLE001

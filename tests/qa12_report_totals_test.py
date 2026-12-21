@@ -306,6 +306,34 @@ if pl2:
         check(f'Sales by customer: net sales = the sales revenue account {rev_codes} of the P&L', near(sn, rev, 0.05), (sn, round(rev, 2)))
         check(f'Sales by customer: cost = the cost of goods sold account {cogs_codes} of the P&L', near(sc, cogs, 0.05), (sc, round(cogs, 2)))
 
+# ---------------------------------------------------------------- 12. HR reports: departments, designations, categories, documents, assets, leave
+connection.set_schema(S)
+from EmpManagement.models import emp_master as _E, Emp_Documents as _ED
+from OrganisationManager.models import Asset as _A, AssetAllocation as _AA, dept_master as _DM, desgntn_master as _DS, ctgry_master as _CT
+from calendars.models import employee_leave_request as _LR, emp_leave_balance as _LB
+_act = _E.objects.filter(is_active=True)
+_want = {'departments': (_DM, 'dept_name', 'emp_dept_id'), 'designations': (_DS, 'desgntn_job_title', 'emp_desgntn_id'),
+         'categories': (_CT, 'ctgry_title', 'emp_ctgry_id')}
+_counts = {k: {getattr(o, nf): _act.filter(**{ef: o.pk}).count() for o in m.objects.all()} for k, (m, nf, ef) in _want.items()}
+_docs, _assets = _ED.objects.count(), _A.objects.count()
+_alloc = _AA.objects.filter(assigned_date__lte=d1).count()
+_lv = _LR.objects.filter(start_date__lte=d1, end_date__gte=d0).count()
+connection.set_schema_to_public()
+for k in _want:
+    r_ = rep(k)
+    if r_ is None:
+        check(f'{k} runs', False, 'no answer'); continue
+    got = {x['name']: x['employees'] for x in r_['rows']}
+    bad = {n: (got.get(n), v) for n, v in _counts[k].items() if got.get(n) != v}
+    check(f'{k.capitalize()}: employees of each = the active employees in it ({len(got)})', not bad, bad)
+    check(f'{k.capitalize()}: total = the active employees with one', r_['totals'].get('employees') == sum(_counts[k].values()),
+          (r_['totals'].get('employees'), sum(_counts[k].values())))
+for k, want, what in (('documents', _docs, 'employee documents'), ('assets', _assets, 'assets'), ('leave', _lv, 'leave requests of the period')):
+    r_ = rep(k)
+    check(f'{k.capitalize()}: rows = the {what}', r_ is not None and r_['count'] == want, (r_ and r_['count'], want))
+r_ = rep('asset-transactions')
+check('Asset transactions: rows = the asset allocations to the date', r_ is not None and r_['count'] == _alloc, (r_ and r_['count'], _alloc))
+
 print(f"\n{sum(1 for r in RES if r['ok'])} / {len(RES)} checks passed")
 if os.environ.get('OUT'):
     json.dump(RES, open(os.environ['OUT'], 'w'), indent=1)

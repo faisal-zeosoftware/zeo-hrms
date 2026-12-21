@@ -62,7 +62,9 @@ def more(a, page, codes, mgr):
                  ('failed', 'Failed', 'number'), ('fail_pct', 'Failed %', 'number'), ('avg', 'Average value', 'number')], rows, {'no_totals': ('fail_pct', 'avg')})
 
     def planned_actual(run):
-        rows = FL.planned_vs_actual(run.date_from, run.date_to)
+        # v1.107.2 (QA 12/16) the employees of the branches picked (each branch showed every employee: the branches added up to 4 × the company)
+        emps = run.all_employees.values('id') if getattr(run, 'branches', None) is not None and hasattr(run, 'all_employees') else None
+        rows = FL.planned_vs_actual(run.date_from, run.date_to, emps)
         return ([('employee', 'Employee', 'text'), ('planned', 'Planned (hours)', 'number'), ('attendance', 'Attendance (hours)', 'number'),
                  ('timesheets', 'Timesheets (hours)', 'number'), ('difference', 'Attendance − planned', 'number'), ('pct', 'Attendance % of planned', 'number')],
                 rows, {'no_totals': ('pct',)})

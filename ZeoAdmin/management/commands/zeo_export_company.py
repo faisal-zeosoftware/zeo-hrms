@@ -179,7 +179,8 @@ def _pg_tool(name):
     return name
 
 
-def export_company(schema, out, passwords=True, files=True, stdout=None):
+def export_company(schema, out, passwords=True, files=True, stdout=None, db_params=None):
+    """v1.107.2 db_params: the connection of an own database (ZEO Cloud Premium) – the caller pins 'default' to it too"""
     say = (lambda s: stdout.write(s)) if stdout else (lambda s: None)
     if not SAFE.match(schema or '') or schema in ('public', 'zeo_template'):
         raise CommandError('Give the schema of a company (python manage.py zeo_export_company --list).')
@@ -353,7 +354,7 @@ def export_company(schema, out, passwords=True, files=True, stdout=None):
         if os.path.exists(p):
             version = open(p).read().strip()
             break
-    db = settings.DATABASES['default']
+    db = db_params or settings.DATABASES['default']
     work = tempfile.mkdtemp(prefix='zeoexp')
     try:
         say(f'Company {comp["name"]} ({schema}): {len(tables)} tables, {sum(counts.values()):,} rows, {len(users)} logins')
@@ -427,6 +428,7 @@ class Command(BaseCommand):
         p.add_argument('--no-passwords', action='store_true', help='leave the password hashes out (the users set a new password)')
         p.add_argument('--no-files', action='store_true', help='leave the uploaded files out')
         p.add_argument('--list', action='store_true')
+        p.add_argument('--db', default='', help='v1.107.2 ZEO Cloud: the own database (key) the company lives in – the way from ZEO Cloud to on-premise')
 
     def handle(self, *a, **o):
         if o['list']:
@@ -437,4 +439,13 @@ class Command(BaseCommand):
                     self.stdout.write(f'{s:40} {n}')
             return
         out = o['out'] or f'{o["schema"]}-{datetime.now():%Y%m%d-%H%M}.zeoc'
-        export_company(o['schema'], out, passwords=not o['no_passwords'], files=not o['no_files'], stdout=self.stdout)
+        if o.get('db'):   # v1.107.2 a ZEO Cloud company in an own database
+            from django.conf import settings as _s
+            from ZeoCloud import dbrouting
+            params = dbrouting.params_of(o['db'], _s.DATABASES['default'])
+            if params is None:
+                raise CommandError(f'No own database {o["db"]}.')
+            with dbrouting.pin(o['db']):
+                export_company(o['schema'], out, passwords=not o['no_passwords'], files=not o['no_files'], stdout=self.stdout, db_params=params)
+        else:
+            export_company(o['schema'], out, passwords=not o['no_passwords'], files=not o['no_files'], stdout=self.stdout)

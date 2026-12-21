@@ -407,7 +407,8 @@ def _emp_pairs():
 
 
 def _backup(apply, data):
-    """Everything the migration changes, kept in FormSetting 'backup:unify:<timestamp>' (to undo by hand)."""
+    """Everything the migration changes, kept in FormSetting 'backup:unify:<timestamp>' (to undo by hand).
+    v1.107.2: no backup when nothing changes (a second run used to add an empty backup each time)."""
     if not apply:
         return ''
     from .models import FormSetting
@@ -597,7 +598,9 @@ def _unify(report, backup, pairs, apply, purge_merged):
                         AssetCustomField.objects.filter(custom_field=a['field']).delete()
                     else:
                         pairs[a['form']][0].objects.filter(emp_custom_field=a['field']).first().delete()
-        report['backup'] = _backup(apply, backup)
+        changed = (report['moved'] or report['merged'] or report['aliased'] or report['purged']
+                   or report['values_moved'] or report['values_copied_to_builtin'])
+        report['backup'] = _backup(apply, backup) if changed else ''
 
 
 def _mark_alias(form, name, b):

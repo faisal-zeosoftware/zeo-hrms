@@ -360,7 +360,7 @@ class HistoryView(Base):
         if u and str(u).isdigit():
             qs = qs.filter(conversation__user_id=int(u))
         rows = []
-        for m in qs.order_by('-created_at')[:300]:
+        for m in qs.order_by('-created_at', '-pk')[:300]:
             ans = Message.objects.filter(conversation_id=m.conversation_id, role='assistant', created_at__gte=m.created_at).order_by('created_at').first()
             use = AskUsage.objects.filter(message_id=ans.pk).first() if ans else None   # v1.106.17 time and cost per question
             rows.append({'at': m.created_at.isoformat(), 'user': m.conversation.user.username, 'question': m.text, 'intent': ans.intent if ans else '',

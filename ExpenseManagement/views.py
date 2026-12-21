@@ -339,6 +339,13 @@ class CostCenterSerializer(serializers.ModelSerializer):
         d = apps.get_model('OrganisationManager', 'dept_master').objects.filter(pk=o.department_id).first() if o.department_id else None
         return d.dept_name if d else ''
 
+    def validate_department_id(self, v):   # v1.107.17 (QA block 4): only a department of this company
+        try:
+            S.check_department(v)
+        except S.ExpenseError as e:
+            raise serializers.ValidationError(e.message)
+        return v
+
 
 class CostCenterViewSet(Base, viewsets.ModelViewSet):
     queryset = CostCenter.objects.all()

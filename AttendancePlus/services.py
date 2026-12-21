@@ -240,6 +240,33 @@ def _keep(device, pin, when, status, reason, detail='', ts=None):
         return False
 
 
+def _keep_many(device, items):
+    """v1.107.2 (QA 7/16) the punches of PINs no employee has, kept in a few statements: one by one, 3,000 lines of a device with 400
+    unknown PINs took 19 s – longer than a device waits, so it sent the batch again and again. Returns how many are kept."""
+    from django.db.models import F as _F
+    rows = {}
+    for pin, when, status, ts in items:
+        txt = (when.strftime('%Y-%m-%d %H:%M:%S') if isinstance(when, datetime) else str(when or '').strip())[:40]
+        rows[(str(pin or '').strip()[:64], txt)] = (ts, str(status or '')[:20])
+    try:
+        old = {}
+        keys = list(rows)
+        for i in range(0, len(keys), 500):
+            part = keys[i:i + 500]
+            for pk, pin, txt in M.UnmatchedPunch.objects.filter(device=device, pin__in={k[0] for k in part}, time_text__in={k[1] for k in part}) \
+                    .values_list('pk', 'pin', 'time_text'):
+                old[(pin, txt)] = pk
+        new = [M.UnmatchedPunch(device=device, pin=pin, time_text=txt, ts=ts, status_key=st, reason='no_employee')
+               for (pin, txt), (ts, st) in rows.items() if (pin, txt) not in old]
+        M.UnmatchedPunch.objects.bulk_create(new, batch_size=500, ignore_conflicts=True)
+        if old:
+            M.UnmatchedPunch.objects.filter(pk__in=list(old.values())).update(seen=_F('seen') + 1, reason='no_employee', detail='')
+        return len(items)
+    except Exception:   # noqa: BLE001 – one by one, as before
+        log.exception('unmatched punches kept one by one')
+        return sum(int(_keep(device, pin, when, status, 'no_employee', ts=ts)) for pin, when, status, ts in items)
+
+
 def device_punches(device, rows, ip=''):
     """rows: [(pin, local datetime text / datetime, status_key or kind)] → result counts. Idempotent.
     v1.106.13 (QA 7/16): a punch of a PIN no employee has, with a time that cannot be read, or that fails is kept (UnmatchedPunch) and
@@ -258,6 +285,7 @@ def device_punches(device, rows, ip=''):
         log.exception('replay of unmatched punches')
     touched = set()
     pins = {}
+    nobody = []
     for pin, when, status in rows:
         out['received'] += 1
         key = str(pin).strip()
@@ -273,7 +301,7 @@ def device_punches(device, rows, ip=''):
         ts = E.as_aware(ts)
         if not e:
             out['unknown_employee'] += 1
-            out['kept'] += int(_keep(device, pin, when, status, 'no_employee', ts=ts))
+            nobody.append((pin, when, status, ts))   # v1.107.2 kept together after the loop
             continue
         try:
             p, created = E.add_punch(e, ts, _kind_of(device, status), 'device', device=device, device_ref=device.serial_number, ip=ip,
@@ -287,6 +315,8 @@ def device_punches(device, rows, ip=''):
             touched.add((e.id, p.work_date))
         else:
             out['duplicates'] += 1
+    if nobody:
+        out['kept'] += _keep_many(device, nobody)
     for emp_id, day in touched:
         E.recompute_day(emp_id, day)
     if out['saved']:
@@ -312,7 +342,7 @@ def replay_unmatched(device=None, pins=None, limit=2000):
         e = employee_for_pin(pin)
         if not e:
             continue
-        for u in qs.filter(pin=pin).select_related('device').order_by('ts')[:limit]:
+        for u in qs.filter(pin=pin).select_related('device').order_by('ts', 'pk')[:limit]:
             try:
                 p, created = E.add_punch(e, u.ts, _kind_of(u.device, u.status_key), 'device', device=u.device,
                                          device_ref=u.device.serial_number if u.device_id else '', verified_by='device', check=False,
@@ -381,6 +411,11 @@ def find_schema_for_serial(sn):
         hit = None
     if hit:
         return hit
+    try:   # v1.107.2 (QA 7/16) a device no company registered was looked for in every company on each of its calls (every ~10 s)
+        if cache.get(f'attplus-sn-none-{sn}'):
+            return None
+    except Exception:   # noqa: BLE001
+        pass
     for schema in get_tenant_model().objects.exclude(schema_name='public').order_by('pk').values_list('schema_name', flat=True):
         if 'template' in schema:
             continue
@@ -394,7 +429,69 @@ def find_schema_for_serial(sn):
                     return schema
         except Exception:
             continue
+    try:
+        cache.set(f'attplus-sn-none-{sn}', 1, 120)
+    except Exception:   # noqa: BLE001
+        pass
     return None
+
+
+UNKNOWN_KEY = 'attplus-unknown-devices'
+
+
+def note_unknown_device(sn, ip='', lines=0, schema=''):
+    """v1.107.2 (QA 7/16 – punches from unknown devices). A ZKTeco device whose serial number no company registered (or a registered
+    device switched off) is told "Device not registered" and keeps its punches: it sends them all again once it is registered (the
+    handshake asks from the start). Before, nobody could see that such a device was calling – its people's punches were missing and
+    nobody knew why. Each such device is noted (serial number, address, first / last call, calls, punch lines offered) for 30 days and
+    listed on Attendance › Devices (GET /attendance-plus/api/devices/unknown/)."""
+    sn = str(sn or '').strip()[:64]
+    if not sn:
+        return
+    from django.core.cache import cache
+    from django.utils import timezone as _tz
+    try:
+        d = cache.get(UNKNOWN_KEY) or {}
+        now = _tz.now().isoformat(timespec='seconds')
+        e = d.get(sn) or {'serial_number': sn, 'first_call': now, 'calls': 0, 'punch_lines': 0}
+        first_today = e.get('last_call', '')[:10] != now[:10]
+        e.update(last_call=now, ip=str(ip or '')[:45], calls=int(e.get('calls') or 0) + 1, punch_lines=int(e.get('punch_lines') or 0) + int(lines or 0))
+        if schema:
+            e['company'] = schema   # a device of a company that is switched off there
+        d[sn] = e
+        if len(d) > 200:
+            d = dict(sorted(d.items(), key=lambda kv: kv[1].get('last_call', ''))[-200:])
+        cache.set(UNKNOWN_KEY, d, 30 * 86400)
+        if first_today:
+            log.warning('device %s (%s) calls but is not registered: %s punch line(s) waiting on it', sn, ip, e['punch_lines'])
+    except Exception:   # noqa: BLE001
+        log.warning('device %s calls but is not registered (not noted: %s)', sn, ip)
+
+
+def unknown_devices(schema=None, cloud=False):
+    """the unknown devices to show a company: on a server of one company every one; on a shared server (ZEO Cloud) only those switched
+    off in this company (another company's device is not shown)"""
+    from django.core.cache import cache
+    try:
+        d = cache.get(UNKNOWN_KEY) or {}
+    except Exception:   # noqa: BLE001
+        return []
+    known = set(M.Device.objects.filter(serial_number__in=list(d), is_active=True).values_list('serial_number', flat=True))
+    rows = [e for sn, e in d.items() if sn not in known and (not cloud or e.get('company') == schema)]
+    return sorted(rows, key=lambda e: e.get('last_call', ''), reverse=True)
+
+
+def forget_unknown_device(sn):
+    from django.core.cache import cache
+    try:
+        cache.delete(f'attplus-sn-none-{sn}')
+        cache.delete(f'attplus-sn-{sn}')
+        d = cache.get(UNKNOWN_KEY) or {}
+        if sn in d:
+            d.pop(sn)
+            cache.set(UNKNOWN_KEY, d, 30 * 86400)
+    except Exception:   # noqa: BLE001
+        pass
 
 
 # ----------------------------------------------------------------------------- bulk import
@@ -487,6 +584,27 @@ def import_punches(rows, commit=False, user_id=None, allowed_ids=None, on_row=No
     return out
 
 
+def _with_gap_days(touched, emps, allowed_ids):
+    """F21 fix: an imported month also covers the days that have no punch at all – absences and leave days – for every
+    active employee of the branches in the file, from the first to the last date of the file (not after today, not before
+    joining). Without this an absence stayed 'not marked' and payroll paid it."""
+    if not touched:
+        return touched
+    import datetime as _dt
+    d0, d1 = min(d for _, d in touched), min(max(d for _, d in touched), E.today())
+    branches = {e.emp_branch_id for e in emps.values() if e.id in {i for i, _ in touched}}
+    from EmpManagement.models import emp_master
+    out = set(touched)
+    for e in emp_master.objects.filter(is_active=True, emp_branch_id__in=branches).only('id', 'emp_joined_date'):
+        if allowed_ids is not None and e.id not in allowed_ids:
+            continue
+        d = max(d0, e.emp_joined_date or d0)
+        while d <= d1:
+            out.add((e.id, d))
+            d += _dt.timedelta(days=1)
+    return out
+
+
 def _import_punches(rows, commit=False, user_id=None, allowed_ids=None, on_row=None, days=None):
     from EmpManagement.models import emp_master
     rows = expand_daily(rows)   # v1.26.0
@@ -537,6 +655,12 @@ def _import_punches(rows, commit=False, user_id=None, allowed_ids=None, on_row=N
         out.append(res)
         if on_row is not None:
             on_row(res)
+    touched = _with_gap_days(touched, emps, allowed_ids)   # F21: the days without a punch (absence, leave) are worked out too
+    if commit:   # v1.107.14 (H5): the first punch may now be earlier – the day absences count from is read again
+        try:
+            E._since_cache.clear()
+        except Exception:   # noqa: BLE001
+            pass
     if days is not None:   # v1.79.1 worked out by import_punches, in the job
         days.extend(touched)
         return out
@@ -730,6 +854,12 @@ def apply_correction(cr, user):
     if cr.waive_penalty:
         rec.penalty_waived = True
         rec.save(update_fields=['penalty_waived'])
+    try:   # v1.107.2 (QA 4/16) the corrected day changes the late / early count of the period
+        from calendars.utils import recount_penalties
+        recount_penalties(e, cr.date)
+    except Exception:   # noqa: BLE001 – the correction stands; the penalties are as they were
+        import logging
+        logging.getLogger(__name__).exception('late / early penalties not recounted for %s %s', e.pk, cr.date)
     try:
         from Chatter.models import Message
         Message.objects.create(model='AttendancePlus.correctionrequest', object_id=str(cr.id), author=user,

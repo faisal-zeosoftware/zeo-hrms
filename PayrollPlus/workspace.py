@@ -209,6 +209,8 @@ def _steps(run, stats, audit, wps, journal, ctl):
             at, by = ctl.paid_at, _user(ctl.paid_by_id)
         elif k == 'posted' and journal and journal.get('done'):
             at = journal.get('posted_at')
+        if k == 'wps' and _pack_code() != 'AE':   # v1.107.14 the country's salary file, not the UAE WPS SIF
+            lab = 'Bank file made'
         out.append({'key': k, 'label': tr(lab), 'state': state, 'at': _iso(at), 'by': by or ''})
     if current is None:
         current = 'done'
@@ -345,7 +347,16 @@ class WorkspaceRunsView(_RunBase):
         brs = Br.objects.order_by('branch_name')
         if self.c.branches is not None:
             brs = brs.filter(pk__in=self.c.branches)
-        return {'branches': [{'id': b.pk, 'name': b.branch_name} for b in brs],
+        pay = {'payday': 28, 'pay_next_month': False}   # F18: the pay date saved in setup step 9, for a new run's default date
+        try:
+            from ZeoAdmin.setup_guide import company_paystructure
+            from .payrules import options as _popt
+            _ps = company_paystructure()
+            if _ps is not None:
+                pay = {'payday': int(_ps.payday or 28), 'pay_next_month': bool(_popt(_ps)['pay_next_month'])}
+        except Exception:   # noqa: BLE001
+            pass
+        return {**pay, 'branches': [{'id': b.pk, 'name': b.branch_name} for b in brs],
                 'departments': [{'id': x.pk, 'name': x.dept_name} for x in D.objects.order_by('dept_name')],
                 'categories': [{'id': x.pk, 'name': x.ctgry_title} for x in C.objects.order_by('ctgry_title')],
                 'designations': [{'id': x.pk, 'name': x.desgntn_job_title} for x in G.objects.order_by('desgntn_job_title')]}
@@ -388,10 +399,44 @@ def _amounts(ps):
     return basic, allow, gross - basic - allow, Decimal(str(ps.total_deductions or 0)), er
 
 
+_IBAN_LEN = {'SA': 24, 'QA': 29, 'OM': 23, 'BH': 22, 'KW': 30, 'AE': 23}
+
+
+def _pack_code():
+    try:
+        from CountryPack.services import current_pack
+        return (current_pack().get('pack') or 'AE').upper()
+    except Exception:   # noqa: BLE001
+        return 'AE'
+
+
 def _bank_problem(e):
     bd = next((b for b in e.bank_details.all() if b.is_active), None)
     if bd is None:
         return tr('No active bank account')
+    # v1.107.14 (QA 13 by hand on 1.107.13): the UAE WPS rules (MoHRE person ID, routing code, 23-character IBAN) flagged every
+    # employee of a Saudi, Qatari, Omani, Bahraini, Kuwaiti or Indian company – each country is checked for what its bank file needs
+    cc = _pack_code()
+    if cc == 'IN':
+        import re as _re
+        ifsc = str(getattr(getattr(e, 'bank_extra', None), 'wps_agent', '') or '').strip().upper() or str(bd.route_code or '').strip().upper()
+        try:   # the IFSC code is kept on the bank account's extra row (Add bank account › IFSC code)
+            from django.apps import apps as _ap
+            x = _ap.get_model('EmployeeProfile', 'BankExtra').objects.filter(bank_detail_id=bd.pk).values_list('wps_agent', flat=True).first()
+            ifsc = str(x or '').strip().upper() or ifsc
+        except Exception:   # noqa: BLE001
+            pass
+        if not (bd.account_number and str(bd.account_number).strip()):
+            return tr('Bank account number missing')
+        if not _re.fullmatch(r'[A-Z]{4}0[A-Z0-9]{6}', ifsc):
+            return tr('IFSC code missing (11 characters)')
+        return ''
+    if cc != 'AE':
+        n = _IBAN_LEN.get(cc)
+        iban = str(bd.iban_number or '').replace(' ', '').upper()
+        if not iban or (n and (len(iban) != n or not iban.startswith(cc))):
+            return tr('IBAN missing ({0} characters, starting {1})', n, cc) if n else tr('IBAN missing')
+        return ''
     if not e.person_id or len(e.person_id) != 14:
         return tr('MoHRE person ID missing (14 digits)')
     if not bd.route_code or len(bd.route_code) != 9:
@@ -406,8 +451,18 @@ class WorkspaceRunView(_RunBase):
     def _run(self, pk):
         PR = M('PayrollManagement', 'PayrollRun')
         run = PR.objects.filter(pk=pk).first()
-        if run is None or not run_in_branches(self.c.branches, run):
+        if run is None:
             raise S.Refused(tr('Not found.'), status=404)
+        if not run_in_branches(self.c.branches, run):
+            # v1.107.14 (QA): a payroll approver with rights to one branch opened a run of two branches and read only "Not found."
+            try:
+                mine = set(self.c.branches or [])
+                other = sorted({b.branch_name for b in run.branch.all() if b.id not in mine}
+                               | set(run.payslips.exclude(employee__emp_branch_id__in=mine).values_list('employee__emp_branch_id__branch_name', flat=True)))
+            except Exception:   # noqa: BLE001
+                other = []
+            raise S.Refused(tr('This payroll run includes branches you have no rights to ({0}). An administrator gives them in Settings › Branch '
+                               'permissions.', ', '.join(x for x in other if x) or tr('other branches')), status=403)
         return run
 
     def get(self, request, pk):
@@ -437,7 +492,29 @@ class WorkspaceRunView(_RunBase):
         tot = defaultdict(lambda: ZERO)
         rows = []
         flags = defaultdict(list)
-        ex = {k: [] for k in ('joiners', 'leavers', 'unpaid', 'no_basic', 'zero_net', 'bank', 'salary_change', 'held')}
+        ex = {k: [] for k in ('joiners', 'leavers', 'unpaid', 'no_basic', 'zero_net', 'bank', 'salary_change', 'held', 'loan_unpaid')}
+        # v1.107.14 (manual test) a loan approved but not marked paid out is still deducted (Payroll rules › "deduct after payout" off):
+        # the instalment went to the loan account while the payout journal was never made – the loan account showed -1,000
+        try:
+            _LA = apps.get_model('PayrollManagement', 'LoanApplication')
+            unpaid_loans = defaultdict(list)
+            for ln in _LA.objects.filter(employee_id__in=[s.employee_id for s in slips], status='Approved', disbursement_date__isnull=True):
+                unpaid_loans[ln.employee_id].append(ln)
+        except LookupError:
+            unpaid_loans = {}
+        # v1.107.15 (QA 21) the same for a salary advance: one approved and recovered in payroll but never paid out (Advance requests ›
+        # Pay out) credited "salary advances receivable" with no debit – the account showed -2,995 after the first run
+        unpaid_advs = defaultdict(list)
+        try:
+            _AS = apps.get_model('PayrollManagement', 'AdvanceSalaryRequest')
+            _AT = apps.get_model('PayrollPlus', 'AdvanceTerms')
+            _advs = list(_AS.objects.filter(employee_id__in=[s.employee_id for s in slips], status__in=('Approved', 'Paused', 'Deducted')))
+            _paid = {t.advance_id for t in _AT.objects.filter(advance_id__in=[a.pk for a in _advs]) if (t.payout or {}).get('date')}
+            for a in _advs:
+                if a.pk not in _paid:
+                    unpaid_advs[a.employee_id].append(a)
+        except LookupError:
+            pass
         m_start = date(run.year, run.month, 1)
         m_end = date(run.year, run.month, calendar.monthrange(run.year, run.month)[1])
         try:
@@ -477,6 +554,14 @@ class WorkspaceRunView(_RunBase):
             bp = _bank_problem(e)
             if bp:
                 ex['bank'].append({**item, 'detail': bp}); flags[ps.pk].append('bank')
+            if unpaid_loans.get(e.pk) and any(pc.component.payroll_category == 'loan' and Decimal(str(pc.amount or 0)) > 0 for pc in ps.components.all()):
+                ex['loan_unpaid'].append({**item, 'detail': tr('{0} is deducted but not paid out – Loans – balances and schedule › Pay out', ', '.join(
+                    ln.document_number or str(ln.pk) for ln in unpaid_loans[e.pk]))}); flags[ps.pk].append('loan_unpaid')
+            if unpaid_advs.get(e.pk) and any(pc.component.payroll_category == 'advance_salary' and Decimal(str(pc.amount or 0)) > 0 for pc in ps.components.all()):
+                ex['loan_unpaid'].append({**item, 'detail': tr('{0} is deducted but not paid out – Advance requests › Pay out', ', '.join(
+                    a.document_number or str(a.pk) for a in unpaid_advs[e.pk]))})
+                if 'loan_unpaid' not in flags[ps.pk]:
+                    flags[ps.pk].append('loan_unpaid')
             pp = prev_slips.get(e.pk)
             full = lambda x: (x.days_worked or 0) >= (x.total_working_days or 0) and not any((y.leave_type.type or '') == 'unpaid' for y in x.leave_details.all())
             if pp is not None and full(ps) and full(pp):
@@ -492,6 +577,10 @@ class WorkspaceRunView(_RunBase):
             st = (ps.status or '').lower()
             if st == 'rejected':
                 sl, sk = tr('Rejected'), 'rejected'
+            elif st in ('approved', 'paid') and not steps and str(run.status or '').lower() not in ('approved', 'paid'):
+                # v1.107.10 (QA 14): with no payslip approvers the payslips are marked approved when calculated – the run showed every
+                # payslip as "Approved" while the run itself was only calculated and still needed approval
+                sl, sk = tr('Calculated'), 'draft'
             elif st in ('approved', 'paid'):
                 sl, sk = (tr('Paid') if str(run.status).lower() == 'paid' else tr('Approved')), 'approved'
             elif pend is not None and ps.confirm_status:
@@ -535,8 +624,9 @@ class WorkspaceRunView(_RunBase):
                  'employer_cost': d2(tot['gross'] + tot['er'])}
         titles = {'joiners': tr('New joiners'), 'leavers': tr('Leavers in the month'), 'unpaid': tr('Unpaid leave / absence'),
                   'no_basic': tr('No basic salary'), 'zero_net': tr('Zero or negative net pay'), 'bank': tr('Missing IBAN / bank details for WPS'),
-                  'salary_change': tr('Salary changed since last month'), 'held': tr('Payslips rejected / on hold')}
-        sev = {'zero_net': 'error', 'no_basic': 'error', 'bank': 'warning', 'held': 'warning'}
+                  'salary_change': tr('Salary changed since last month'), 'held': tr('Payslips rejected / on hold'),
+                  'loan_unpaid': tr('Loans and advances deducted but not paid out')}
+        sev = {'zero_net': 'error', 'no_basic': 'error', 'bank': 'warning', 'held': 'warning', 'loan_unpaid': 'warning'}
         exceptions = [{'key': k, 'title': titles[k], 'severity': sev.get(k, 'info'), 'count': len(v), 'items': v} for k, v in ex.items()]
 
         # ---- AI auditor
@@ -585,6 +675,27 @@ class WorkspaceRunView(_RunBase):
                 _miss = [e for e in _miss if not _settlement_pays_salary(e, _ps)]
             except Exception:   # noqa: BLE001
                 pass
+            try:   # v1.107.14 an employee not employed in the month (left before it, or joins after it) gets no payslip on purpose – the run
+                import calendar as _cal   # said "1 employees of this run have no payslip yet – the calculation stopped before them"
+                from PayrollManagement.signals import last_working_day as _lwd_of
+                _pe = date(run.year, run.month, _cal.monthrange(run.year, run.month)[1])
+                _miss = [e for e in _miss if not ((e.emp_joined_date and e.emp_joined_date > _pe) or ((_lwd_of(e) or _pe) < _ps))]
+            except Exception:   # noqa: BLE001
+                pass
+            # v1.107.14 (QA 13 by hand): employees left out because their salary of the month was paid outside ZEO (Setup guide › Salary
+            # paid up to) were reported as "the calculation stopped before them – Continue calculation", which changes nothing
+            outside = []
+            try:
+                from PayrollPlus.golive import paid_outside, paid_up_to
+                outside = [e for e in _miss if paid_outside(run, e)]
+            except Exception:   # noqa: BLE001
+                outside = []
+            if outside:
+                _miss = [e for e in _miss if e not in outside]
+                _upto = max((paid_up_to(e.pk) for e in outside if paid_up_to(e.pk)), default=None)
+                row['paid_outside'] = {'count': len(outside), 'up_to': _iso(_upto),
+                                       'text': tr('{0} employee(s) of this run are left out: their salary up to {1} was paid outside ZEO (Setup guide › Employees › Salary paid up to).',
+                                                  len(outside), _upto.strftime('%d/%m/%Y') if _upto else '')}
             missing = len(_miss)
         row['missing_payslips'] = missing
         ctl = S.control_for(run)
@@ -598,6 +709,7 @@ class WorkspaceRunView(_RunBase):
                          'tiles': tiles, 'reasons': reasons, 'exceptions': exceptions, 'payslips': rows, 'audit': audit,
                          'gate': {'state': gate_state, 'message': tr(gate_msg) if gate_msg else ''}, 'approvals': progress,
                          'my_pending_approvals': my_pending, 'actions': actions, 'control': control,
+                         'currency': _company_currency(),   # v1.107.10 (QA 13) the run page showed AED in every country
                          'history': self._history(run, slips, appr_by_slip, audit)})
 
     # -------------------------------------------------------------- what this user can do now
@@ -607,7 +719,10 @@ class WorkspaceRunView(_RunBase):
         ctl = S.control_for(run)
         me = self.request.user.pk
         prepared_by_me = bool(sod and ctl and ctl.prepared_by_id == me)
-        approved_by_me = bool(sod and ctl and ctl.approved_by_id == me)
+        # v1.107.14 (manual test on 1.107.13): the approver is kept from paying only when a third payroll user exists (S.three_way, as the
+        # server rule of v1.106.9) – with two payroll users the screen said "somebody else must release the payment" to the approver while
+        # the preparer may not pay either: the run could never be paid
+        approved_by_me = bool(sod and ctl and ctl.approved_by_id == me and S.three_way())
         unconfirmed = [p.pk for p in slips if not p.confirm_status and (p.status or '').lower() not in ('approved', 'paid')]
         pending = row.get('pending_approvals', 0)
         out = []
@@ -660,9 +775,16 @@ class WorkspaceRunView(_RunBase):
             st == 'processed' and not pending and not unconfirmed and gate_state == 'ok' and not prepared_by_me,
             approve_reason + (S._sod_hint() if prepared_by_me and not pending and not unconfirmed else ''), primary=st == 'processed' and not pending and not unconfirmed)
         add('undo_approval', tr('Undo the approval'), can_change, st == 'approved', '')
-        add('wps', tr('Make the WPS file') if not row['wps'].get('done') else tr('Download the WPS file again'),
-            self.can({'view_wps', 'export_wps', 'add_wps'}), st in ('approved', 'paid'),
-            '' if st in ('approved', 'paid') else tr('Approve the run before the WPS file is made.'), primary=st == 'approved' and not row['wps'].get('done'))
+        if _pack_code() == 'AE':
+            add('wps', tr('Make the WPS file') if not row['wps'].get('done') else tr('Download the WPS file again'),
+                self.can({'view_wps', 'export_wps', 'add_wps'}), st in ('approved', 'paid'),
+                '' if st in ('approved', 'paid') else tr('Approve the run before the WPS file is made.'), primary=st == 'approved' and not row['wps'].get('done'))
+        else:
+            # v1.107.14 (QA 13 by hand): outside the UAE "Make the WPS file" opened the UAE WPS page, which says the SIF file is used only
+            # by UAE companies – the salary file of the country (Mudad, the bank's bulk transfer file) is made under Payments › By method
+            add('wps', tr('Make the bank file'), self.can({'view_wps', 'export_wps', 'add_wps'}), st in ('approved', 'paid'),
+                '' if st in ('approved', 'paid') else tr('Approve the run before the bank file is made.'), primary=st == 'approved' and not row['wps'].get('done'),
+                to='payments')
         pay_reason = ''
         if st == 'paid':
             pass   # v1.67.19: a paid run has nothing to mark – its next step is the journal (it said "Mark as paid … Approve the run first")
@@ -671,7 +793,8 @@ class WorkspaceRunView(_RunBase):
         elif approved_by_me:
             pay_reason = tr('You approved this payroll run – somebody else must release the payment (segregation of duties).')
         # v1.67.19: the segregation reason is shown as the next step (it was hidden: the step counted as ready)
-        add('pay', tr('Mark as paid and release the payslips'), can_change and not prepared_by_me and not approved_by_me,
+        add('pay', tr('Mark as paid'),   # v1.107.14 (QA): payslips reach employees at approval (SelfService.released_q), not at payment
+            can_change and not prepared_by_me and not approved_by_me,
             st == 'approved' and not prepared_by_me and not approved_by_me,
             (pay_reason + S._sod_hint()) if pay_reason else ('' if st in ('approved', 'paid') else tr('Approve the run first.')),
             primary=st == 'approved' and bool(row['wps'].get('done')))
@@ -892,7 +1015,7 @@ class WorkspaceSalariesView(Base):
                          'components': comps, 'last_change': _iso(changed.date() if hasattr(changed, 'date') else changed) if changed else None,
                          'no_salary': not comps})
         return Response({'rows': rows, 'totals': {k: d2(v) for k, v in tot.items()}, 'employees': len(rows),
-                         'without_salary': sum(1 for r in rows if r['no_salary']),
+                         'without_salary': sum(1 for r in rows if r['no_salary']), 'currency': _company_currency(),   # v1.107.10
                          'can_edit': self.can({'add_employeesalarystructure', 'change_employeesalarystructure'})})
 
 
@@ -1004,3 +1127,12 @@ def _audit_summary(a):
 
 
 from AccessControl.access import in_my_locations as _in_locs   # v1.106.9 location-level restriction on the branch-filtered employee lists
+
+
+def _company_currency():
+    """v1.107.10 (QA 13) the company's currency code for the run page (SAR, QAR, INR …); AED when it cannot be told"""
+    try:
+        from CountryPack.services import company_currency_code
+        return company_currency_code() or 'AED'
+    except Exception:   # noqa: BLE001
+        return 'AED'

@@ -21,6 +21,8 @@ from calendars .models import emp_leave_balance
 class SalaryComponentSerializer(serializers.ModelSerializer):
     # v1.73.7: the payroll category is a key of Payroll › Payroll categories (the 21 system ones or the company's own)
     payroll_category = serializers.CharField(max_length=50, required=False, default='basic')
+    # v1.107.14 (manual test) a component is kept per branch: the template picker listed "Basic" twice – the branch tells them apart
+    branch_name = serializers.CharField(source='branch.branch_name', read_only=True, default='')
 
     class Meta:
         model = SalaryComponent
@@ -125,7 +127,12 @@ class EmpBulkuploadSalaryStructureSerializer(serializers.ModelSerializer):
         model = EmployeeSalaryStructure
         fields = '__all__'
 
-class LoanApplicationSerializer(serializers.ModelSerializer):
+from zeo.module_helpers import ServerSetFields as _ServerSetFields   # v1.107.17
+
+
+class LoanApplicationSerializer(_ServerSetFields, serializers.ModelSerializer):
+    # v1.107.17 (QA block 4): status, EMI and balance of a new loan are worked out here (amount / months), not taken from the client
+    server_set_on_create = ('status', 'remaining_balance', 'emi_amount', 'approved_on', 'disbursement_date')
     # v1.67.11 (loans, item 112): the guarantor (an employee) and the employee's written consent to the monthly deduction
     # (Decree-Law 33/2021 Art. 25(1)(a)) – kept in PayrollPlus.LoanTerms (no new column in this core app)
     guarantor = serializers.IntegerField(required=False, allow_null=True, write_only=True)
@@ -263,7 +270,7 @@ class LoanApplicationSerializer(serializers.ModelSerializer):
 
         # ---------------- REPORTING MANAGER ----------------
         if approval_type == 'reporting_manager':
-            if not getattr(employee, "emp_reporting_manager", None):
+            if __import__('LeavePolicy.approvers', fromlist=['pick']).pick(getattr(employee, 'emp_reporting_manager', None), employee)[0] is None:   # v1.107.2: no reporting manager → branch HR → company HR → administrator (as leave), refused only when there is no one
                 raise serializers.ValidationError({
                     "employee": "This employee does not have a reporting manager assigned."
                 })
@@ -1971,13 +1978,21 @@ class SIFSerializer(serializers.Serializer):
             sif_data.append(row)
         return sif_data, total_salary, skipped_employees
     
-class AdvanceSalaryRequestSerializer(serializers.ModelSerializer):
+class AdvanceSalaryRequestSerializer(_ServerSetFields, serializers.ModelSerializer):
+    # v1.107.17 (QA block 6): a new advance waits for its approval steps (status not from the client)
     currency_details = serializers.SerializerMethodField()
     # v1.67.11 (loans, item 115): the number of monthly instalments (PayrollPlus.AdvanceTerms)
     instalments = serializers.IntegerField(required=False, allow_null=True, write_only=True, min_value=1, max_value=24)
     class Meta:
         model = AdvanceSalaryRequest
         fields = '__all__'
+
+    def validate_requested_on(self, value):
+        """v1.107.10 (G5): the day the employee asked may not be in the future."""
+        import datetime as _dt
+        if value and value > _dt.date.today():
+            raise serializers.ValidationError('The request date cannot be in the future.')
+        return value
 
     def _v16711_check(self, data):
         """v1.67.11 (loans, item 115): % of the wage, one advance a month, instalments, not for leavers (on a new request; the amount
@@ -1991,13 +2006,17 @@ class AdvanceSalaryRequestSerializer(serializers.ModelSerializer):
         if emp is None:
             return data
         if self.instance is None:
-            probs = L.check_advance(emp, data.get('requested_amount') or 0, n or 1)
+            # v1.107.14: "one advance a month" goes by the month of Requested on (the advance's own month), not the day keyed in
+            probs = L.check_advance(emp, data.get('requested_amount') or 0, n or 1, on=data.get('requested_on'))
         else:
             if n is None:
                 n = L.adv_terms(self.instance.pk).instalments or 1
+            _on = data.get('requested_on', self.instance.requested_on) or self.instance.created_at
+            # an edit that moves the advance to another month is checked against that month too
+            _moved = 'requested_on' in data and L._as_day(data.get('requested_on')) != L._as_day(self.instance.requested_on)
             probs = {k: v for k, v in L.check_advance(emp, data.get('requested_amount', self.instance.requested_amount), n,
-                                                      exclude_pk=self.instance.pk).items() if k in ('requested_amount', 'instalments')
-                     and not (k == 'requested_amount' and 'One salary advance a month' in v)}
+                                                      exclude_pk=self.instance.pk, on=_on).items() if k in ('requested_amount', 'instalments')
+                     and not (k == 'requested_amount' and 'One salary advance a month' in v and not _moved)}
         if probs:
             raise serializers.ValidationError(probs)
         self._v16711 = {'instalments': int(n or 1)}
@@ -2062,7 +2081,7 @@ class AdvanceSalaryRequestSerializer(serializers.ModelSerializer):
 
         # ---------------- REPORTING MANAGER ----------------
         if approval_type == 'reporting_manager':
-            if not employee.emp_reporting_manager:
+            if __import__('LeavePolicy.approvers', fromlist=['pick']).pick(getattr(employee, 'emp_reporting_manager', None), employee)[0] is None:   # v1.107.2: no reporting manager → branch HR → company HR → administrator (as leave), refused only when there is no one
                 raise serializers.ValidationError({
                     "employee": "This employee does not have a reporting manager assigned."
                 })
@@ -2359,6 +2378,24 @@ class PayslipCommonWorkflowSerializer(serializers.ModelSerializer):
         if instance.approver:  
             rep['approver'] = instance.approver.username 
         return rep
+def _may_approve_payslips(user):
+    """v1.107.2 (F-02): the approver's own login may approve payslips in the current company"""
+    try:
+        if user.is_superuser:
+            return True
+        from tenant_users.tenants.models import UserTenantPermissions
+        from django.contrib.auth.models import Permission
+        utp = UserTenantPermissions.objects.filter(profile=user).first()
+        if utp is None:
+            return False
+        if utp.is_superuser:
+            return True
+        gids = list(utp.groups.values_list('id', flat=True))
+        return Permission.objects.filter(group__id__in=gids, codename='change_payslipapproval').exists()
+    except Exception:   # noqa: BLE001 – never block saving on a lookup error
+        return True
+
+
 class PayslipApprovalWorkflowSerializer(serializers.ModelSerializer):
     levels = PayslipCommonWorkflowSerializer(many=True,source='payslip_levels')
     # created_by = serializers.HiddenField(default=serializers.CurrentUserDefault())
@@ -2366,6 +2403,21 @@ class PayslipApprovalWorkflowSerializer(serializers.ModelSerializer):
     class Meta:
         model = PayslipApprovalWorkflow
         fields = '__all__'
+
+    def validate(self, attrs):
+        # v1.107.2 (F-02): an approver whose groups lack the payslip-approval right was accepted – the run then waited for ever
+        # ("You do not have permission to change payslip approval" when that user pressed Approve). Refused when saving, naming
+        # the user and the right to give.
+        bad = []
+        for lv in attrs.get('payslip_levels') or []:
+            u = lv.get('approver')
+            if u is not None and not _may_approve_payslips(u):
+                bad.append(f"{lv.get('level')}: {getattr(u, 'username', u)}")
+        if bad:
+            raise serializers.ValidationError({'levels': 'These approvers cannot approve payslips – give their group the right '
+                                               '"Can change payslip approval" (e.g. the Payroll Manager group), or choose another user. '
+                                               'Level ' + '; level '.join(bad)})
+        return attrs
 
     def to_representation(self, instance):
         rep = super().to_representation(instance)
@@ -2478,6 +2530,17 @@ class AirTicketAllocationSerializer(serializers.ModelSerializer):
     class Meta:
         model = AirTicketAllocation
         fields = '__all__'
+        extra_kwargs = {'remaining_amount': {'required': False, 'allow_null': True}}
+
+    def validate(self, attrs):
+        # F23: 'Amount Left' left empty means the full amount (as its help says) – it was saved as 0, the allocation showed
+        # 'Used' and the employee could not ask for the ticket
+        if self.instance is None and attrs.get('remaining_amount') in (None, '') or (self.instance is None and not attrs.get('remaining_amount') and attrs.get('amount')):
+            attrs['remaining_amount'] = attrs.get('amount') or 0
+        elif 'remaining_amount' in attrs and attrs['remaining_amount'] is None:
+            attrs['remaining_amount'] = (self.instance.amount if self.instance else attrs.get('amount')) or 0
+        return super().validate(attrs)
+
     def to_representation(self, instance):
         rep = super(AirTicketAllocationSerializer, self).to_representation(instance)
         if instance.policy:  
@@ -2489,6 +2552,11 @@ class AirTicketRequestSerializer(serializers.ModelSerializer):
     class Meta:
         model = AirTicketRequest
         fields = '__all__'
+        # v1.107.2 (QA 14) no allocation: say why instead of "This field may not be null"
+        extra_kwargs = {'allocation': {'error_messages': {
+            'null': 'You have no air ticket entitlement to use yet – HR gives it under Payroll › Air tickets (by your air ticket policy).',
+            'required': 'You have no air ticket entitlement to use yet – HR gives it under Payroll › Air tickets (by your air ticket policy).',
+            'does_not_exist': 'This air ticket entitlement was not found – choose one of your own entitlements.'}}}
     def to_representation(self, instance):
         rep = super().to_representation(instance)
 
@@ -2573,7 +2641,7 @@ class AirTicketRequestSerializer(serializers.ModelSerializer):
 
         # ✅ Reporting manager check
         if workflow.approval_type == 'reporting_manager':
-            if not getattr(employee, 'emp_reporting_manager', None):
+            if __import__('LeavePolicy.approvers', fromlist=['pick']).pick(getattr(employee, 'emp_reporting_manager', None), employee)[0] is None:   # v1.107.2: no reporting manager → branch HR → company HR → administrator (as leave), refused only when there is no one
                 raise serializers.ValidationError({
                     "employee": "This employee does not have a reporting manager assigned."
                 })

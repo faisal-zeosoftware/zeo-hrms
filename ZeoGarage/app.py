@@ -333,6 +333,8 @@ def _tech(request, f):
 
 def a_start(o, request, f):
     t = _tech(request, f)
+    if t is None and not f.i('technician'):   # v1.107.10 "Technician (empty: me)" left empty by someone who is not a technician: say so
+        raise AppError('You are not set up as a technician – choose the technician (Garage › Technicians).', 'technician')
     run(lambda: S.clock_on(o, t))
     return {'message': f'{t} clocked on {o.number}.'}
 
@@ -554,6 +556,9 @@ R(Reg('job', Job, 'Job card', 'Job cards', 'Workshop',
                    fields=(('event', 'Message', 'choice:checkin=Checked in|estimate=Estimate|approved=Approved|parts=Waiting for parts|ready=Ready for pickup|delivered=Thank you|feedback=Feedback', True),)),
                Act('cancel', 'Cancel', a_cancel, w(*OPEN, roles=MGR), style='danger', fields=(('reason', 'Why', 'text', True),))],
       help='The job card from check-in to delivery: inspection, estimate and approval, technicians and clocks, parts, quality check, invoice and delivery.'))
+# v1.107.15 (QA 13 by hand on 1.107.14): picking the vehicle on a new job card left Customer empty and the form refused "Customer required",
+# though job_defaults takes the customer from the vehicle (the vehicle is required) – the register fills it
+app.regs['job'].filled = ('customer',)
 R(Reg('line', JobLine, 'Work / part', 'Work and parts', 'Workshop',
       cols=('kind', 'service', 'product', 'description', 'qty', 'price', 'discount', 'net', 'payer', 'technician', 'issued', 'status'),
       form=('job', 'kind', 'service', 'product', 'description', 'qty', 'price', 'discount', 'tax_code', 'payer', 'technician', 'status'), manage=MGR, view=VIEW, create=TECH,

@@ -12,7 +12,7 @@ from decimal import Decimal, ROUND_HALF_UP
 
 from django.db.models import F as models_F, Q, Sum
 
-from zeo.appkit.engine import Act, AppError, Reg, add_months, d, emp_name, now, today, user_name
+from zeo.appkit.engine import Act, AppError, Reg, add_months, d, emp_name, now, today, user_name, when_text
 
 from .models import (INTEREST, Activity, AssignmentRule, Campaign, Competitor, Contact, Lead, LeadScoreRule, LostReason, Opportunity, Pipeline, Quotation,
                      QuotationLine, SalesOrder, SalesOrderLine, SalesTarget, Source, Territory)
@@ -209,6 +209,11 @@ def setup(app, MANAGE, VIEW, can_work, PAGE, auto_assign, first_contact, norm_ph
             o.value = o.budget_max
 
     def lead_check(o, request, old):
+        if old is None and not app.any(request, *MANAGE) and app.my_emp(request) is None:
+            # v1.107.2 (test finding 4): an agent sees only the leads where he is the agent; without an employee record the lead was saved
+            # with no agent and the next screen said "Not found."
+            raise AppError('Your login is not linked to an employee, so you could not see this lead after saving it. Ask the administrator to '
+                           'link your login to an employee (Settings › Company › Employee Directory › Login).', 'owner')
         s = app.settings()
         force = str(request.data.get('force_duplicate', '')).lower() in ('1', 'true', 'yes')
         if s.duplicate_check and not force and (old is None or old.email != o.email or old.phone != o.phone):
@@ -219,7 +224,7 @@ def setup(app, MANAGE, VIEW, can_work, PAGE, auto_assign, first_contact, norm_ph
                 ph = norm_phone(o.phone)
                 dup = next((x for x in Lead.objects.filter(phone__endswith=ph[-2:]).exclude(pk=o.pk)[:2000] if norm_phone(x.phone) == ph), None)
             if dup is not None:
-                raise AppError(f'{dup.name} ({dup.number}) already has this e-mail or phone ({"contact" if isinstance(dup, Contact) else "lead"}). Open it, or save again to keep both.',
+                raise AppError(f'{dup.name} ({dup.number}) already has this e-mail or phone ({"contact" if isinstance(dup, Contact) else "lead"}). Open it, or use the button below to keep both.',
                                'email', data={'duplicate': {'id': dup.pk, 'number': dup.number, 'name': dup.name, 'kind': 'contact' if isinstance(dup, Contact) else 'lead'}})
 
     def lead_saver(o, request, creating, old):
@@ -236,7 +241,7 @@ def setup(app, MANAGE, VIEW, can_work, PAGE, auto_assign, first_contact, norm_ph
         o.save()
         if creating and o.owner_id and o.owner.users_id:
             app.todo(o.owner.users, f'New lead: {o.name}', 'lead', o.pk, f'{o.number} {o.name}', PAGE + f'r/lead/{o.pk}',
-                     f'Contact {o.name} {o.phone or o.email} before {d(o.first_contact_due) or "soon"}.')
+                     f'Contact {o.name} {o.phone or o.email} before {when_text(o.first_contact_due) or "soon"}.')
         elif old and old.owner_id != o.owner_id and o.owner_id and o.owner.users_id:
             app.todo(o.owner.users, f'Lead assigned: {o.name}', 'lead', o.pk, f'{o.number} {o.name}', PAGE + f'r/lead/{o.pk}')
         return o
@@ -294,10 +299,22 @@ def setup(app, MANAGE, VIEW, can_work, PAGE, auto_assign, first_contact, norm_ph
         acc = f.obj('account', Account, False, 'Account')
         if acc is None and o.company_name and not f.b('no_account'):
             acc = Account.objects.filter(name__iexact=o.company_name, is_active=True).first()
+            # v1.107.14 a company already in Business partners (a customer of Sales / Accounting with no CRM account yet) is that
+            # partner: converting the lead of "Gulf Contracting Company LLC" made a second partner of the same name (BP-00011 next to
+            # BP-00003), so the quotation and the invoices of the deal went to a new, empty customer
+            same = None
+            if acc is None:
+                from django.apps import apps as _apps
+                P = _apps.get_model('ZeoMasters', 'Partner')
+                hits = list(P.objects.filter(name__iexact=o.company_name.strip(), kind='company', merged_into__isnull=True)
+                            .exclude(status='archived').values_list('pk', flat=True)[:2])
+                if len(hits) == 1:
+                    same = hits[0]
+                    acc = Account.objects.filter(partner_id=same, is_active=True).first()
             if acc is None:
                 acc = Account.objects.create(number=app.next_number('account', 'ACC'), name=o.company_name, kind='prospect', city=o.city, country=o.country,
-                                             phone=o.phone, email=o.email, owner=o.owner, branch_id=o.branch_id)
-                app.event('account', acc.pk, f'Created from lead {o.number}', request.user)
+                                             phone=o.phone, email=o.email, owner=o.owner, branch_id=o.branch_id, **({'partner_id': same} if same else {}))
+                app.event('account', acc.pk, f'Created from lead {o.number}' + (' for the business partner of the same name' if same else ''), request.user)
         c = Contact.objects.filter(email__iexact=o.email, is_active=True).first() if o.email else None
         if c is None:
             c = Contact.objects.create(number=app.next_number('contact', 'CON'), name=o.name, company_name=o.company_name, email=o.email, phone=o.phone,
@@ -310,9 +327,9 @@ def setup(app, MANAGE, VIEW, can_work, PAGE, auto_assign, first_contact, norm_ph
         opp = None
         if not f.b('contact_only'):
             opp = Opportunity(number=app.next_number('opportunity', 'OPP'), title=f.s('title') or (o.interest or f'{o.company_name or o.name} – enquiry')[:150],
-                              contact=c, account=acc, pipeline=pipe, owner=o.owner, value=o.value, source=o.source, campaign=o.campaign, territory=o.territory,
+                              contact=c, account=acc, pipeline=pipe, owner=o.owner, value=f.n('value') or o.value, source=o.source, campaign=o.campaign, territory=o.territory,
                               requirements=o.requirements, interest=(o.interest_kind if o.interest_kind != 'other' else ('service' if pipe.kind == 'service' else 'other')),
-                              lead=o, branch_id=o.branch_id, expected_close=f.dt('expected_close'), budget_max=o.budget_max, bedrooms=o.bedrooms, unit_id=o.unit_id)
+                              lead=o, branch_id=o.branch_id, expected_close=f.dt('expected_close') or o.expected_close, budget_max=o.budget_max, bedrooms=o.bedrooms, unit_id=o.unit_id)
             opp.stage = pipe.stages.filter(is_active=True, is_won=False, is_lost=False).order_by('order').first()
             opp.first_contacted_at = o.first_contacted_at
             opp.industry = pipe.industry or o.industry   # v1.67.27 industry and the values of the industry fields
@@ -368,7 +385,8 @@ def setup(app, MANAGE, VIEW, can_work, PAGE, auto_assign, first_contact, norm_ph
                         fields=(('rating', 'Rating', 'choice:hot=Hot|warm=Warm|cold=Cold', True), ('note', 'Note', 'text', False))),
                     Act('convert', 'Convert to contact + opportunity', a_lead_convert, lambda o, r: lead_open(o) and can_work(o, r), style='primary',
                         fields=(('pipeline', 'Pipeline (empty: the first one)', 'opt:pipelines', False), ('title', 'Opportunity title (empty: what the lead is interested in)', 'text', False),   # v1.106.5
-                                ('expected_close', 'Expected close', 'date', False),
+                                ('expected_close', 'Expected close (empty: the lead\'s expected closing date)', 'date', False),
+                                ('value', 'Expected value (empty: the lead\'s value)', 'number', False),   # v1.107.10 (1.107.9 manual test, finding 6)
                                 ('account', 'Existing account (else made from the company name)', 'opt:accounts', False), ('no_account', 'Do not make an account', 'bool', False),
                                 ('contact_only', 'Contact only – no opportunity', 'bool', False))),
                     Act('nurture', 'Nurture (not now)', a_lead_nurture, lambda o, r: o.status in ('new', 'working', 'qualified') and can_work(o, r), fields=(('note', 'Note', 'text', False),)),

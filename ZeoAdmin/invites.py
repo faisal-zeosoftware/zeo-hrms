@@ -29,8 +29,100 @@ def _hash(secret):
     return hashlib.sha256(secret.encode()).hexdigest()
 
 
+_LOCAL = ('localhost', '127.0.0.1', '0.0.0.0', '[::1]')
+
+
+def _host(u):
+    return (u or '').split('//')[-1].split('/')[0].split(':')[0].lower()
+
+
+def _request_origin():
+    """v1.107.10 (Bug07_12 #5) the address the user is working on – the browser's Origin (or Referer) when it is the server's own host or a
+    trusted origin, else the address the request came in on"""
+    try:
+        from Chatter.tracking import current_request
+        req = current_request()
+    except Exception:   # noqa: BLE001
+        req = None
+    if req is None:
+        return ''
+    trusted = {_host(x) for x in list(getattr(settings, 'CSRF_TRUSTED_ORIGINS', []) or []) + list(getattr(settings, 'CORS_ALLOWED_ORIGINS', []) or [])}
+    try:
+        own = _host(req.get_host())
+    except Exception:   # noqa: BLE001
+        own = ''
+    for h in ('HTTP_ORIGIN', 'HTTP_REFERER'):
+        v = (req.META.get(h) or '').strip()
+        if v.startswith(('http://', 'https://')):
+            o = '/'.join(v.split('/')[:3])
+            if _host(o) and (_host(o) == own or _host(o) in trusted):
+                return o.rstrip('/')
+    try:
+        return req.build_absolute_uri('/').rstrip('/')
+    except Exception:   # noqa: BLE001
+        return ''
+
+
+def _trusted_base(base_url):
+    """v1.107.15 (QA 6/16 on 1.107.14) an address handed in (the Origin header of the setup guide) is used – and remembered for the
+    company's background e-mails since 1.107.14 – only when it is the server's own host or a trusted origin, as _request_origin does"""
+    b = (base_url or '').strip().rstrip('/')
+    if not b.startswith(('http://', 'https://')):
+        return ''
+    b = '/'.join(b.split('/')[:3])
+    trusted = {_host(x) for x in list(getattr(settings, 'CSRF_TRUSTED_ORIGINS', []) or []) + list(getattr(settings, 'CORS_ALLOWED_ORIGINS', []) or [])}
+    own = ''
+    try:
+        from Chatter.tracking import current_request
+        req = current_request()
+        own = _host(req.get_host()) if req is not None else ''
+    except Exception:   # noqa: BLE001
+        own = ''
+    return b if _host(b) and (_host(b) == own or _host(b) in trusted) else ''
+
+
 def app_url(base_url=''):
-    return ((getattr(settings, 'ZEO_APP_URL', '') or base_url or '').rstrip('/'))
+    """The web app's address for the links in e-mails. v1.107.10 (Bug07_12 #5): an empty ZEO_APP_URL gave a link without an address
+    ("/set-password?t=…" – clicking it did nothing in the mail program), and ZEO_APP_URL left at http://localhost from the template sent
+    users to their own computer: the address the user works on is used then."""
+    conf = (getattr(settings, 'ZEO_APP_URL', '') or '').rstrip('/')
+    if conf and _host(conf) not in _LOCAL:
+        return conf
+    live = _trusted_base(base_url) or _request_origin()
+    if live:
+        _remember(live)
+    else:
+        live = _remembered()   # v1.107.14: a background job (workflow e-mail, reminder) has no request – the address last in use
+    if live and (_host(live) not in _LOCAL or not conf):
+        return live
+    return conf or live
+
+
+_SEEN_KEY = 'app_url_seen'
+
+
+def _remember(url):
+    """v1.107.14 (retest): the address users work on, kept per company so e-mails sent by background jobs link to it too
+    (with ZEO_APP_URL empty, workflow e-mails linked to "/main-sidebar/…" – no address, nothing happened on a click)"""
+    try:
+        from django.core.cache import cache
+        ck = f'zeo:{connection.schema_name}:{_SEEN_KEY}'
+        if cache.get(ck) == url:
+            return
+        O = apps.get_model('ZeoApps', 'CompanyOption')
+        O.objects.update_or_create(key=_SEEN_KEY, defaults={'value': {'url': url}})
+        cache.set(ck, url, 3600)
+    except Exception:   # noqa: BLE001 – remembering never stops a link
+        pass
+
+
+def _remembered():
+    try:
+        O = apps.get_model('ZeoApps', 'CompanyOption')
+        o = O.objects.filter(key=_SEEN_KEY).first()
+        return ((o.value or {}).get('url') or '').rstrip('/') if o else ''
+    except Exception:   # noqa: BLE001
+        return ''
 
 
 def make(user, employee=None, by=None, base_url=''):
@@ -45,6 +137,8 @@ def make(user, employee=None, by=None, base_url=''):
     return f'{app_url(base_url)}/set-password?t={token}', inv
 
 
+@essential_mail   # v1.107.10 every sign-in link is essential (the setup guide's "Send sign-in links" was blocked while
+#                   the company's e-mails were still switched off – reported as sent, and the earlier links stopped working)
 def send(user, employee=None, by=None, base_url=''):
     url, inv = make(user, employee, by, base_url)
     if not inv.email:

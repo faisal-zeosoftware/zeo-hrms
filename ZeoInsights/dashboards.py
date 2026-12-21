@@ -63,6 +63,14 @@ def report_data(request, key, params):
     return r.data, ''
 
 
+def _dp():
+    try:
+        from zeo.money import places
+        return max(2, places())
+    except Exception:   # noqa: BLE001
+        return 2
+
+
 def _num(v):
     return float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) else 0.0
 
@@ -88,7 +96,7 @@ def card_data(request, card, rng=None, drill=None):
     out['value_label'] = f"Total {cols[vcol]['label']}" if vcol else 'Number'
 
     def measure(rs):
-        return round(sum(_num(r.get(vcol)) for r in rs), 2) if vcol else len(rs)
+        return round(sum(_num(r.get(vcol)) for r in rs), _dp()) if vcol else len(rs)   # v1.107.2 the currency's decimals (KWD 3)
 
     view = out['view']
     if drill is not None and (drill == '*' or view in ('number', 'table')):
@@ -146,7 +154,7 @@ def card_data(request, card, rng=None, drill=None):
         pairs.sort(key=lambda p: -p[1])
         top = {'donut': 6, 'progress': 7}.get(view, 12)   # v1.73.4: a donut reads best with few slices
         if len(pairs) > top:
-            rest = round(sum(v for _, v in pairs[top - 1:]), 2)
+            rest = round(sum(v for _, v in pairs[top - 1:]), _dp())
             for k2, _ in pairs[top - 1:]:   # v1.73.5: "Other" can be drilled too
                 buckets.setdefault(tr('Other'), []).extend(buckets.pop(k2, []))
             pairs = pairs[:top - 1] + [(tr('Other'), rest)]

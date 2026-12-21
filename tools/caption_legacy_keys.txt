@@ -1,0 +1,66 @@
+# v1.107.2 keys of the Arabic pack with an old misspelling, kept so text already saved with it (e.g. a leave type named
+# "Compansatory Leave") is still translated; the corrected key is in the pack too. tools/caption_spellcheck.py skips these.
+Add Programming Langauge
+Add programming langauge
+Are you sure you want to delete the selected Document Request Approvel Level ?
+Are you sure you want to delete this Late In Ealry Out request?
+Asset Transation Report
+Bulk Upload Documnet
+Bulk upload documnet
+Categary
+Comapany Name
+Compansatory Leave
+Compansatory Leave Request
+Create Document Request Approvel Level
+Create Resigantion Request
+Create document request approvel level
+Create resigantion request
+Deaprtment Updated
+Document Approvel Level
+Document Aprroval level
+Document Expried Template
+Document Request Approvel Level deleted successfully
+Document approvel level
+Edit Assign Weeke offs
+Edit Document Approvel Level
+Edit assign weeke offs
+Edit document approvel level
+Employee work Experiance
+Employee work experiance
+Enter All feilds
+Enter Permenent Address
+Enter work Experiance
+Error deleting Late In Ealry Out request:
+Error deleting Validation Polciy:
+Error during Document Rquest type registration:
+Error fetching catogeries:
+Error fetching catogories:
+Error updating Adv Salary Requset:
+Failed to delete Late In Ealry Out request. Please try again.
+Feild Name
+Feild Name is required.
+Feild name
+Genearal Master Custom Report
+Issed Date
+Issed date
+Leave Acrrual
+Leave Aprroval Level
+Leave Aprrovals
+Missing schema or Documnet Request Type ID
+Permenent Address
+Permenent Address is required.
+Permenent address
+Please Select Your Catogory
+Preffix
+Preffix is required.
+Request sent successfuly completed
+Select Employee Langauge
+Select catogory
+Select employee langauge
+Total Experiance
+Total experiance
+Uplaod File
+Uplaod file
+salary Component deleted succesfull
+serach
+✅ Late In Ealry Out request deleted successfully!

@@ -781,9 +781,9 @@ def register(REPORTS, REPORT_MODELS):
         'leave-on-day': ('Daily leave status', 'Leave & attendance', 'Who is on leave on a day – approved and waiting – with the leave type and the day back.',
                          r_leave_on_day, None, ['view_employee_leave_request']),
         'expected-hours': ('Expected vs worked hours', 'Leave & attendance', 'Per employee: the planned shift hours against the hours worked, the difference, '
-                           'overtime, late and absence.', r_expected_hours, 'month', ['view_attendancereport']),
+                           'overtime, late and absence.', r_expected_hours, 'month', ['view_attendancereport', 'view_attendance']),   # v1.107.14 (QA) as the menu
         'office-remote': ('Office vs remote', 'Leave & attendance', 'Per employee: days in the office, from home (approved), on duty outside and outside the '
-                          'geofence.', r_office_remote, 'month', ['view_attendancereport']),
+                          'geofence.', r_office_remote, 'month', ['view_attendancereport', 'view_attendance']),   # v1.107.14 (QA) as the menu
         'helpdesk-sla': ('HR helpdesk SLA', 'HR operations', 'Every HR helpdesk question with its first answer and solution against the category\'s hours.',
                          r_helpdesk_sla, 'month', ['view_hrticket']),
         'helpdesk-trend': ('HR helpdesk trends', 'HR operations', 'Per month: questions received and solved, answered and solved on time, average hours and '

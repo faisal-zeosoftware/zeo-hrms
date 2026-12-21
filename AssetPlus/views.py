@@ -1856,6 +1856,21 @@ class ClearanceView(Base, APIView):
         return self.get(request, emp_id)
 
 
+def _my_asset_asks(e):
+    """v1.107.10 (QA 14): an asset asked for in Self service › My requests › Asset did not show under My Assets › My requests."""
+    try:
+        from django.apps import apps as _apps
+        AR = _apps.get_model('OrganisationManager', 'AssetRequest')
+    except Exception:   # noqa: BLE001
+        return []
+    out = []
+    for r in AR.objects.filter(employee_id=e.pk).select_related('asset_type', 'requested_asset').order_by('-id')[:20]:
+        out.append({'id': r.pk, 'number': r.document_number, 'asset': r.requested_asset.name if r.requested_asset_id else r.asset_type.name,
+                    'what': tr('Asked for: {0}', r.reason or '–')[:160], 'status': r.status, 'status_label': tr(r.get_status_display()),
+                    'date': r.request_date.date().isoformat() if r.request_date else None})
+    return out
+
+
 class MyAssetsView(Base, APIView):
     """Self-service home: assets with me, receipts to confirm, my requests and my deductions."""
 
@@ -1888,12 +1903,13 @@ class MyAssetsView(Base, APIView):
             'employee': S.person(e), 'assets': assets, 'pending_ack': sum(1 for x in assets if x['ack_status'] == 'pending'),
             'transfers': [transfer_row(t) for t in AssetTransfer.objects.filter(Q(from_employee_id=e.pk) | Q(to_employee_id=e.pk))[:20]],
             'returns': [return_row(r) for r in AssetReturn.objects.filter(employee_id=e.pk)[:20]],
+            'asks': _my_asset_asks(e),   # v1.107.10 (QA 14) the assets asked for in My requests › Asset
             'damages': [incident_row(request, d, 'damage') for d in AssetDamage.objects.filter(employee_id=e.pk)[:20]],
             'losses': [incident_row(request, d, 'loss') for d in AssetLoss.objects.filter(employee_id=e.pk)[:20]],
             'recoveries': [{'month': dstr(i.month), 'amount': num(i.amount), 'status': i.status, 'status_label': i.get_status_display()}
                            for i in RecoveryInstalment.objects.filter(employee_id=e.pk)],
             'past': [{'asset_id': a.asset_id, 'name': a.asset.name, 'assigned_date': dstr(a.assigned_date), 'returned_date': dstr(a.returned_date)}
-                     for a in S.Allocation().objects.filter(employee_id=e.pk, returned_date__isnull=False).select_related('asset').order_by('-returned_date')[:20]],
+                     for a in S.Allocation().objects.filter(employee_id=e.pk, returned_date__isnull=False).select_related('asset').order_by('-returned_date', '-pk')[:20]],
         })
 
 

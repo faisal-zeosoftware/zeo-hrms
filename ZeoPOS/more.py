@@ -16,7 +16,7 @@ from zeo.appkit.engine import today
 
 from .models import (Brand, CashMove, InvoiceRequest, MenuSchedule, PayMethod, Prompt, QuickKeyPage, Reservation, Sale, SaleLine, Shift, Store,
                      StoreItem, Table)
-from .services import (D0, POSError, _hook, audit, dec, must, on_hand, own_invoice, r2, settings, store_price, tax_of)
+from .services import (D0, POSError, _hook, audit, dec, must, on_hand, own_invoice, r2, settings, store_price, tax_for, tax_of)
 
 log = logging.getLogger(__name__)
 
@@ -279,7 +279,7 @@ def open_orders(customer_id=None, q=''):
     used = set(Sale.objects.exclude(sales_order='').exclude(status='void').values_list('sales_order', flat=True))
     return [{'id': o.pk, 'number': o.number or o.quote_number, 'customer': o.partner.name, 'customer_id': o.partner_id, 'date': o.date.isoformat(),
              'status': o.get_status_display(), 'total': float(o.total), 'reference': o.reference}
-            for o in qs.order_by('-date')[:40] if (o.number or o.quote_number) not in used]
+            for o in qs.order_by('-date', '-pk')[:40] if (o.number or o.quote_number) not in used]
 
 
 def order_lines(order_id, store, register=None):
@@ -298,7 +298,7 @@ def order_lines(order_id, store, register=None):
         if price is None:
             price = getattr(ln, 'unit_price', 0)
         disc = getattr(ln, 'discount_pct', None) or getattr(ln, 'discount', None) or 0
-        t, rate = tax_of(ln.product)
+        t, rate = tax_for(ln.product)
         # the order's price is before VAT; the till's prices include VAT when the settings say so
         from .services import inclusive
         p = dec(price) * (1 + rate / 100) if inclusive(register) else dec(price)

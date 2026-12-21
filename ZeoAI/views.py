@@ -299,7 +299,7 @@ class CandidateView(Base):
             return Response({'detail': tr('Not found.')}, status=404)
         cv = RC.extract(RC.cv_text(c))
         out = {'candidate': {'id': c.id, 'name': f'{c.first_name} {c.last_name}'.strip(), 'email': c.email, 'has_cv': bool(c.cv)}, 'extracted': cv, 'summary': RC.summary(c, cv), 'matches': []}
-        jobs = Job.objects.filter(pk=self.i('job')) if self.i('job') else Job.objects.filter(status__in=('open', 'published')).order_by('-created_at')[:8]
+        jobs = Job.objects.filter(pk=self.i('job')) if self.i('job') else Job.objects.filter(status__in=('open', 'published')).order_by('-created_at', '-pk')[:8]
         for j in jobs:
             m = RC.match(c, j, cv)
             out['matches'].append({'job_id': j.id, 'job': j.title, 'score': m['score'], 'reasons': m['reasons'], 'missing': m['missing']})
@@ -480,13 +480,13 @@ class LookupsView(Base):
         if self.c.branches is not None:
             q = _in_locs(q.filter(emp_branch_id__in=self.c.branches))   # v1.106.9 and the user's locations
         emps = [{'id': e.id, 'code': e.emp_code, 'name': f'{e.emp_first_name} {e.emp_last_name or ""}'.strip(), 'department': getattr(e.emp_dept_id, 'dept_name', '') if e.emp_dept_id_id else '',
-                 'designation': getattr(e.emp_desgntn_id, 'desgntn_job_title', '') if e.emp_desgntn_id_id else '', 'branch_id': e.emp_branch_id_id, 'department_id': e.emp_dept_id_id} for e in q.order_by('emp_first_name')[:500]]
+                 'designation': getattr(e.emp_desgntn_id, 'desgntn_job_title', '') if e.emp_desgntn_id_id else '', 'branch_id': e.emp_branch_id_id, 'department_id': e.emp_dept_id_id} for e in q.order_by('emp_first_name', 'pk')[:500]]
         B = M('OrganisationManager', 'brnch_mstr')
         bq = B.objects.filter(br_is_active=True) if self.c.branches is None else B.objects.filter(pk__in=self.c.branches)
         branches = [{'id': b.id, 'name': b.branch_name} for b in bq.order_by('branch_name')]
         depts = [{'id': d.id, 'name': d.dept_name} for d in M('OrganisationManager', 'dept_master').objects.order_by('dept_name')]
         desg = [{'id': d.id, 'name': d.desgntn_job_title} for d in M('OrganisationManager', 'desgntn_master').objects.order_by('desgntn_job_title')]
-        jobs = [{'id': j.id, 'title': f'{j.job_code} – {j.title}', 'status': j.status} for j in M('RecruitmentManagement', 'JobOpening').objects.exclude(status__in=('closed', 'cancelled')).order_by('-created_at')[:50]]
+        jobs = [{'id': j.id, 'title': f'{j.job_code} – {j.title}', 'status': j.status} for j in M('RecruitmentManagement', 'JobOpening').objects.exclude(status__in=('closed', 'cancelled')).order_by('-created_at', '-pk')[:50]]
         shifts = [{'id': s.id, 'name': s.name} for s in M('calendars', 'Shift').objects.all()[:50]]
         return Response({'employees': emps, 'branches': branches, 'departments': depts, 'designations': desg, 'jobs': jobs, 'shifts': shifts,
                          'rights': {'payroll': self.can(PAYROLL), 'attendance': self.can(ATTEND) or self.is_manager(), 'recruitment': self.can(RECRUIT), 'performance': self.can(PERF) or self.is_manager(), 'workforce': self.can(WORK) or self.is_manager(), 'admin': self.c.admin}})

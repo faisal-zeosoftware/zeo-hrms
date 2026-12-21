@@ -27,7 +27,18 @@ with schema_context(S):
     from calendars.models import leave_type, employee_leave_request, Attendance
     from calendars.workdays import holiday_dates, weekend_names, working_days
     from calendars.utils import get_attendance_summary
-    e = emp_master.objects.order_by('pk').first()
+    # v1.107.2 (QA 1) an employee whose days come from the weekend and holiday calendars only: a shift roster, override or pattern
+    # makes a weekend day a working day (correctly) – the expected figures here are worked out from the calendars alone
+    from calendars.workdays import day as _day
+
+    def _plain(x):
+        for a0, n in ((D(2026, 12, 1), 31), (D(2026, 3, 1), 31)):
+            for i in range(n):
+                if getattr(_day(x, a0 + dt.timedelta(days=i)), 'source', '') in ('roster', 'override', 'pattern'):
+                    return False
+        return True
+    e = next((x for x in emp_master.objects.order_by('pk')[:40] if _plain(x)), None) or emp_master.objects.order_by('pk').first()
+    print('HOL employee', e, '(plain calendars)' if _plain(e) else '(has shifts in the months tested)')
     hol = set(holiday_dates(e, D(2026, 1, 1), D(2026, 12, 31)))
     wk = weekend_names(e, D(2026, 12, 1))
 

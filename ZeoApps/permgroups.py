@@ -55,6 +55,21 @@ def _active_apps():
     return out
 
 
+_FIX = (('applicablity critirea', 'leave applicability criteria'), ('critirea', 'criteria'), ('applicablity', 'applicability'),
+        ('permenent', 'permanent'), ('relegion', 'religion'))
+
+
+def _words(nice):
+    """F4: a model without a verbose name showed its code ("Applicablity_critirea", "Assign_holiday") – words, typos fixed."""
+    t = str(nice or '').replace('_', ' ').strip()
+    low = t.lower()
+    for a, b in _FIX:
+        low = low.replace(a, b)
+    if low != t.lower():
+        t = low
+    return t[:1].upper() + t[1:]
+
+
 def catalogue():
     act = _active_apps()
     titles = {a[0]: a[2] for a in S.APPS}
@@ -76,7 +91,7 @@ def catalogue():
                 nice = str(mc._meta.verbose_name)
             except LookupError:
                 nice = model
-            m = a[(label, model)] = {'key': f'{label}.{model}', 'label': nice[:1].upper() + nice[1:], 'rights': {}, 'other': []}
+            m = a[(label, model)] = {'key': f'{label}.{model}', 'label': _words(nice), 'rights': {}, 'other': []}
         verb = p.codename.split('_', 1)[0]
         if verb in VERBS and p.codename == f'{verb}_{model}':
             m['rights'][verb] = p.pk

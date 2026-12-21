@@ -219,10 +219,16 @@ class CustomTokenObtainPairSerializer(TokenObtainPairSerializer):
         else:
             user = CustomUser.objects.filter(username=username_or_email).first()
 
+        from ZeoCloud import security as _gsec   # v1.107.10 (QA 6/16): an unknown or switched-off login locks like a real one
+        if user is None or not user.is_active:
+            _gm = _gsec.ghost_locked(username_or_email)
+            if _gm:
+                raise serializers.ValidationError(f"Too many wrong tries – try again in {_gm} minute(s).")
         if user:
             # Check if the user is active, if not, prevent login
             if not user.is_active:
                 if not user.check_password(password):   # v1.106.13 said only to someone who knows the password
+                    _gsec.ghost_fail(username_or_email)
                     raise serializers.ValidationError(SIGNIN_WRONG)
                 raise serializers.ValidationError("Your account is deactivated. Please contact support.")
             from ZeoCloud import sso as _sso   # v1.54.0 the company signs in with its identity provider only
@@ -254,6 +260,8 @@ class CustomTokenObtainPairSerializer(TokenObtainPairSerializer):
                 if _ok:
                     self.user = user
                     _sec.login_ok(user)
+                    from ZeoLicence import support_access as _sa   # v1.107.2 (QA 17, L-06) Adept support: only while granted; logged
+                    _sa.on_login(user, self.context.get("request"))
                     from ZeoCloud import netguard as _ng   # v1.61.0 the company's networks
                     _rq = self.context.get("request")
                     if _ng.refused_everywhere(user, _ng.client_ip(_rq)):
@@ -317,6 +325,7 @@ class CustomTokenObtainPairSerializer(TokenObtainPairSerializer):
                 raise serializers.ValidationError(SIGNIN_WRONG)
         else:
             _no_user_delay(password)   # v1.106.13 (security test) "User not found" told which e-mail addresses have an account
+            _gsec.ghost_fail(username_or_email)
             raise serializers.ValidationError(SIGNIN_WRONG)
 
         return super().validate(attrs)
@@ -648,12 +657,19 @@ class ValidateCredentialsSerializer(serializers.Serializer):
             user = _dir.first_login(username_or_email, password)
             if user is not None:
                 return {"user_id": user.id}
+        from ZeoCloud import security as _gsec   # v1.107.10 (QA 6/16): an unknown or switched-off login locks like a real one
+        if user is None or not user.is_active:
+            _gm = _gsec.ghost_locked(username_or_email)
+            if _gm:
+                raise serializers.ValidationError(f"Too many wrong tries – try again in {_gm} minute(s).")
         if user is None:
             _no_user_delay(password)   # v1.106.13 (security test) no hint whether the account exists
+            _gsec.ghost_fail(username_or_email)
             raise serializers.ValidationError(SIGNIN_WRONG)
 
         if not user.is_active:
             if not user.check_password(password):
+                _gsec.ghost_fail(username_or_email)
                 raise serializers.ValidationError(SIGNIN_WRONG)
             raise serializers.ValidationError("User is deactivated")
 
@@ -742,7 +758,7 @@ class UserAllocatedCompanySerializer(CompanySerializer):
         """v1.62.0 speed: the companies in which this login has any inbox row, read once per response (the top bar's
         company menu asked 3 queries per branch and 3 per company – ~500 queries for a 42-company login)."""
         schemas = self._zmemo(('inbox_schemas', user.pk), lambda: set(
-            UserNotificationInbox.objects.filter(user=user).values_list('schema_name', flat=True).distinct()))
+            UserNotificationInbox.objects.filter(user=user).order_by().values_list('schema_name', flat=True).distinct()))
         return schema_name in schemas
 
     def get_branches(self, obj):

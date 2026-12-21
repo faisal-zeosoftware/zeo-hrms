@@ -285,7 +285,7 @@ def op_list(sub, *, email, all_tickets=False, state=''):
             qs = qs.exclude(stage__in=('resolved', 'closed', 'cancelled'))
         elif state == 'closed':
             qs = qs.filter(stage__in=('resolved', 'closed', 'cancelled'))
-        return [_row_json(t) for t in qs.order_by('-created_at')[:300]]
+        return [_row_json(t) for t in qs.order_by('-created_at', '-pk')[:300]]
 
 
 def _one(sub, pk, email, all_tickets):
@@ -337,7 +337,16 @@ def files_in(items):
         raw = base64.b64decode(x.get('data') or '')
         if len(raw) > MAX_FILE_MB * 1024 * 1024:
             raise SupportError(f'{x.get("name")} is larger than {MAX_FILE_MB} MB.', field='files')
-        out.append(ContentFile(raw, name=str(x.get('name') or 'file')[:200]))
+        cf = ContentFile(raw, name=str(x.get('name') or 'file')[:200])
+        # v1.107.2 (security test on 1.107.1): the files of an Enterprise installation's ticket came in as base64 and were saved on
+        # Adept's server without the upload check every screen has (programs, web pages, a type that is not what its name says)
+        from zeo import uploadguard
+        try:
+            uploadguard.check(cf, 'files')
+        except uploadguard.Refused as e:
+            raise SupportError(str(e), field='files') from e
+        cf.seek(0)
+        out.append(cf)
     return out
 
 
@@ -357,7 +366,7 @@ def remote_call(op, payload, files=()):
             continue
     if not text:
         raise SupportError('Support tickets need a valid ZEO Books licence.', 403)
-    body = json.dumps({'op': op, 'licence_id': lic.get('licence_id'), 'installation_id': st.get('installation_id'),
+    body = json.dumps({'op': op, 'licence_id': lic.get('licence_id'), 'installation_id': L.installation_id(),   # v1.107.2 the ID alone (status shows ID/machine)
                        'payload': payload, 'files': _files_out(files)})
     ts = str(int(time.time()))
     req = urllib.request.Request(remote_url() + '/cloud/api/support/remote/', data=body.encode(), method='POST',

@@ -189,7 +189,9 @@ class ResignationsView(APIView):
             from django.utils.dateparse import parse_date
             d0 = parse_date(str(data['resigned_on']))
             if d0:
-                data['last_working_date'] = (d0 + timedelta(days=int(data['notice_period']))).isoformat()
+                # v1.107.10 (manual QA on 1.107.9): the day the notice is given counts (as in the register's "x of y days", v1.106.9) – a
+                # 30-day notice from 13 December ends on 11 January; it ended on 12 January and showed "31 of 30 days", one day paid extra
+                data['last_working_date'] = (d0 + timedelta(days=max(int(data['notice_period']) - 1, 0))).isoformat()
         for k in [k for k, v in data.items() if v in ('', None)]:
             data.pop(k)
         v = EmployeeResignationViewset()

@@ -171,10 +171,20 @@ def _me_state():
         return out
     em = (u.email or '').strip().lower()
     cands = []
-    for e in employees().filter(users__isnull=True).order_by('emp_code')[:500]:
+    for e in employees().filter(users__isnull=True).order_by('emp_code', 'pk')[:500]:
         mail = (e.emp_personal_email or e.emp_company_email or '').strip().lower()
         cands.append({'id': e.pk, 'code': e.emp_code, 'name': f'{e.emp_first_name or ""} {e.emp_last_name or ""}'.strip(), 'email': mail, 'match': bool(em) and mail == em})
     cands.sort(key=lambda c: not c['match'])
+    # v1.107.10: when no row can be picked, say why (before: the button was greyed out without a word)
+    pick_note = ''
+    if not cands:
+        taken = employees().filter(users__isnull=False).count()
+        if taken:
+            pick_note = tr('Every employee already has a login of their own ({0}). If one of them is you, unlink that login in '
+                           'Settings › Users or on your employee page (Login › Unlink) and your row can be picked here; '
+                           'otherwise create your employee record.', taken)
+        else:
+            pick_note = tr('There are no employees yet – import the employees first, or create your employee record.')
     opts = {}
     for key, label, field_ in (('branch', 'OrganisationManager.brnch_mstr', 'branch_name'), ('department', 'OrganisationManager.dept_master', 'dept_name'),
                                ('designation', 'OrganisationManager.desgntn_master', 'desgntn_job_title'), ('category', 'OrganisationManager.ctgry_master', 'ctgry_title')):
@@ -192,7 +202,7 @@ def _me_state():
     except Exception:   # noqa: BLE001
         pass
     from zeo.tz import today as _t
-    out.update({'candidates': cands, 'options': opts,
+    out.update({'candidates': cands, 'pick_note': pick_note, 'options': opts,
                 'prefill': {'first': _uname(u)[0], 'last': _uname(u)[1], 'email': u.email or '', 'joined': _t().isoformat(), 'code': code,
                             'branch': first_('branch'), 'department': first_('department'), 'designation': first_('designation'), 'category': first_('category')}})
     return out
@@ -261,6 +271,13 @@ def employees():
     return E.objects.filter(Q(is_active=True) | Q(is_active__isnull=True))
 
 
+def no_manager_count():
+    """v1.107.10: employees without a manager, counted the same way in step 10 (approvals) and step 11 (employees) – one
+    employee without a manager is the head of the company, so only the others are a gap (before: step 10 counted the head too)."""
+    E = employees()
+    return max(0, E.filter(emp_reporting_manager__isnull=True, emp_reports_to__isnull=True).count() - 1) if E.exists() else 0
+
+
 def feat(key):
     """v1.75.1 Settings › Features of HRMS: is the feature on (a company made before 1.75.1 has every feature on)"""
     try:
@@ -306,6 +323,8 @@ def company_paystructure(create=False):
 
 
 # ====================================================================== steps
+BIG_DAYS = 60   # v1.107.10 (QA): step 11 names the employees with more annual leave than this (joining-date balances)
+
 STEPS = [
     # key, number, title, stage, can skip, optional
     ('start', 1, 'Country, industry, apps', 'Company', False, False),
@@ -449,7 +468,7 @@ def s_company():
                   help='Applied to every branch; an employment type can have its own.'),
             field('notice_days', 'Notice period (days)', pol.get('notice_days', notice_default), 'number', purple=True, help='The default notice of a resignation.'),
             field('contract_type', 'Contract type', pol.get('contract_type', 'unlimited'), 'select', CONTRACTS, purple=True,
-                  help='The default MOHRE contract type of a new employee.'),
+                  help='The default MOHRE contract type of a new employee.' if is_ae() else 'The default contract type of a new employee.'),
             field('salary_days', 'Salary days per month', salary_days or 0, 'select', [(30, '30 days (fixed)'), (0, 'Calendar days of the month')], purple=True,
                   help='The daily rate: monthly salary ÷ these days.'),
         ],
@@ -457,7 +476,10 @@ def s_company():
         'checks': [
             chk('legal_name', (p and p.legal_name) or getattr(c, 'name', ''), 'Enter the legal name.'),
             chk('licence', p and p.licence_no, 'Enter the trade licence number.', level='warn'),
-            chk('wps_id', not payroll_on() or getattr(c, 'employer_unique_id', ''), 'Enter the WPS employer ID – the bank file needs it.' if is_ae() else 'Enter the employer ID of the bank file.'),
+            # v1.107.2 (QA 13) India has no wage protection file: the employer ID is a warning there, not a block of go-live (an
+            # Indian company could not go live without a 13-digit "employer ID" its bank file never uses)
+            chk('wps_id', not payroll_on() or getattr(c, 'employer_unique_id', ''), 'Enter the WPS employer ID – the bank file needs it.' if is_ae() else 'Enter the employer ID of the bank file.',
+                level='warn' if pack().get('pack') == 'IN' else 'block'),
             chk('wps_routing', not payroll_on() or not is_ae() or _routing_ok(c), 'Enter the bank routing code of the salary account – the WPS file needs it.'),   # v1.106.9 gap 12
             chk('policies', pol.get('notice_days') is not None and pol.get('contract_type'), 'Set the probation, notice period and salary days, then save.'),
         ],
@@ -504,6 +526,8 @@ def save_company(v, user):
         eid = (v.get('employer_unique_id') or '').strip()
         if eid and is_ae() and (not eid.isdigit() or len(eid) != 13):
             raise GuideError(tr('The WPS employer ID has 13 digits.'), {'employer_unique_id': 'Invalid.'})
+        if len(eid) > 13:   # v1.107.2 (QA 13) say which field – a longer ID gave "A text is longer than its field allows"
+            raise GuideError(tr('The employer ID of the bank file has at most 13 characters.'), {'employer_unique_id': tr('At most 13 characters.')})
         c.employer_unique_id = eid
         c.save(update_fields=['employer_unique_id'])
     g = guide()
@@ -561,7 +585,7 @@ def s_branches():
         'checks': [
             chk('branch', rows, 'Add at least one branch.', MS + 'settings/branch-master'),
             chk('state', not missing_state, tr('Give every branch its emirate: {0}.', ', '.join(missing_state)) if is_ae() else tr('Give every branch its state: {0}.', ', '.join(missing_state)), MS + 'settings/branch-master', 'warn'),
-            chk('wps', not payroll_on() or not missing_wps, tr('WPS employer ID missing: {0}.', ', '.join(missing_wps)), MS + 'salary-options/payroll-controls', 'warn' if not is_ae() else 'block'),
+            chk('wps', not payroll_on() or not missing_wps or pack().get('pack') == 'IN', tr('WPS employer ID missing: {0}.', ', '.join(missing_wps)), MS + 'salary-options/payroll-controls', 'warn' if not is_ae() else 'block'),   # v1.107.2 no WPS in India
         ],
     }
 
@@ -596,6 +620,11 @@ def s_numbering():
         'template': 'numbering',
         'checks': [
             chk('pattern', not problems, ' '.join(problems) or 'Pattern is fine.'),
+            # v1.107.10 (manual test) the preview showed LV-HO-2026-00001 while leave and loans kept their old prefixes
+            # (AUH-LEA-0001, ZEO-LOA-0001): the pattern is used only once "Use this pattern for every document type" is ticked
+            chk('active', bool(P.active), 'This pattern is in use for every document type.' if P.active else
+                'Not in use yet – documents keep the prefixes of Document numbering until "Use this pattern for every document type" is ticked.',
+                None, 'warn'),
             chk('employee_code', ec is not None and ec.enabled, 'Set the employee code pattern before the employee import.', MS + 'employee-master-tools/code-numbering', 'warn'),
         ],
     }
@@ -731,6 +760,18 @@ def eid_holidays(year):
             if any(w in (h.description or '').lower() for w in EID_WORDS)]
 
 
+def eid_coming(today=None):
+    """v1.107.14 (QA): the Eid holidays still to come in the next twelve months (this year's and next year's). A company set up in
+    December was asked to confirm the Eids of the year that had passed, and the coming year's dates were never offered."""
+    today = today or _zt_today()
+    return [h for h in eid_holidays(today.year) + eid_holidays(today.year + 1)
+            if h.end_date and h.end_date >= today and h.start_date <= today + datetime.timedelta(days=366)]
+
+
+def eid_confirmed(g, years):
+    return set(x for y in years for x in (g.eid or {}).get(str(y), {}).get('confirmed', []))
+
+
 def s_time():
     year = _zt_today().year
     W = M('calendars', 'weekend_calendar')
@@ -741,12 +782,17 @@ def s_time():
     rule = R.objects.filter(scope='company', is_active=True).order_by('priority').first() if R else None
     Dev = M('AttendancePlus', 'Device') if has('AttendancePlus.Device') else None
     g = guide()
-    conf = set((g.eid or {}).get(str(year), {}).get('confirmed', []))
-    eids = eid_holidays(year)
+    conf = eid_confirmed(g, (year, year + 1))
+    eids = eid_coming()   # v1.107.14 (QA): the coming twelve months, not the calendar year (was eid_holidays(year))
     pend = [h for h in eids if h.pk not in conf]
     return {
         'fills': ['Holidays and weekend of the country', 'Moving holidays (Eid) marked to confirm', 'Late, early and overtime rules'],
         'fields': [
+            # v1.107.2 (QA): a company without devices or attendance entry – every working day without a punch was "absent"
+            field('recorded', 'Attendance', 'no' if not _att_recorded() else 'yes', 'select',
+                  [('yes', 'We record attendance'), ('no', 'We do not record attendance')], purple=True,
+                  help='Record (devices, the mobile app or HR entry): a working day without a punch is absent and unpaid. '
+                       'Do not record: nobody is marked absent for a missing punch – only leave counts as absence.'),
             field('weekend', 'Weekend', ' and '.join(tr(d.title()) for d in off) or tr('Not set'), readonly=True, help='Settings › Weekend calendar.'),
             field('start', 'Working hours from', rule.default_start.strftime('%H:%M') if rule and rule.default_start else '09:00', 'time'),
             field('end', 'Working hours to', rule.default_end.strftime('%H:%M') if rule and rule.default_end else '18:00', 'time'),
@@ -767,7 +813,7 @@ def s_time():
             chk('weekend', off, 'Set the weekend.', MS + 'settings/weekcalendar'),
             chk('hours', rule is not None, 'Save the working hours (an attendance rule for the company is made).', MS + 'attendance-plus/rules'),
             chk('holidays', H.objects.filter(start_date__year=year).exists(), tr('Load the public holidays of {0}.', year), MS + 'settings/holiday-calendar'),
-            chk('eid', not pend, tr('Confirm the Eid dates of {0}: {1}.', year, ', '.join(h.description for h in pend[:4])), None, 'warn'),
+            chk('eid', not pend, tr('Confirm the dates of the coming Eid holidays: {0}.', ', '.join(h.description for h in pend[:4])), None, 'warn'),
         ] + _v1626_time_checks(),
     }
 
@@ -838,9 +884,20 @@ def _time(v, label):
         raise GuideError(tr('{0}: enter a time (HH:MM).', tr(label)))
 
 
+def _att_recorded():
+    try:
+        from AttendancePlus.engine import attendance_recorded
+        return attendance_recorded()
+    except Exception:   # noqa: BLE001
+        return True
+
+
 def save_time(v, user):
     if not has('AttendancePlus.AttendanceRule'):
         return
+    if v.get('recorded') in ('yes', 'no'):   # v1.107.2
+        from AttendancePlus.engine import set_attendance_recorded
+        set_attendance_recorded(v['recorded'] == 'yes', user)
     R = M('AttendancePlus', 'AttendanceRule')
     rule = R.objects.filter(scope='company', is_active=True).order_by('priority').first()
     if rule is None:
@@ -938,10 +995,18 @@ def act_confirm_eid(v, user):
         ids.append(h.pk)
     g = guide()
     eid = dict(g.eid or {})
-    eid[str(year)] = {'confirmed': ids, 'at': timezone.now().isoformat(), 'by': getattr(user, 'pk', None)}
+    # v1.107.14 (QA): kept under each holiday's own year (the step now lists this year's and next year's coming Eids); the dates
+    # confirmed before stay confirmed, and the reminders already sent are kept
+    yrs = {}
+    for h in H.objects.filter(pk__in=ids):
+        yrs.setdefault(h.start_date.year, []).append(h.pk)
+    for y, hs in yrs.items():
+        old = dict(eid.get(str(y)) or {})
+        old.update({'confirmed': sorted(set(old.get('confirmed', [])) | set(hs)), 'at': timezone.now().isoformat(), 'by': getattr(user, 'pk', None)})
+        eid[str(y)] = old
     g.eid = eid
     g.save(update_fields=['eid', 'updated_at'])
-    return tr('{0} Eid holidays confirmed for {1}.', len(ids), year)
+    return tr('{0} Eid holidays confirmed for {1}.', len(ids), ', '.join(str(y) for y in sorted(yrs)) or year)
 
 
 # ---------------------------------------------------------------------- 7 shifts
@@ -952,7 +1017,7 @@ def s_shifts():
                 'links': [link('HR features', 'settings/hr-features')], 'checks': []}
     S = M('calendars', 'Shift')
     rows = [[s.name, f"{s.start_time.strftime('%H:%M') if s.start_time else ''} – {s.end_time.strftime('%H:%M') if s.end_time else ''}",
-             str(s.break_duration or '')] for s in S.objects.order_by('name')[:30]]
+             str(s.break_duration or '')] for s in S.objects.order_by('name', 'pk')[:30]]
     Sch = M('calendars', 'EmployeeShiftSchedule')
     sch = list(Sch.objects.order_by('-id')[:30])
     R = M('ShiftPlanner', 'RosterPeriod') if has('ShiftPlanner.RosterPeriod') else None
@@ -986,6 +1051,14 @@ def s_leave():
         annual = p.lines.filter(leave_type_id__in=LT.objects.filter(leave_category__in=__import__('LeavePolicy.categories', fromlist=['x']).keys_like('annual')).values('id')).first() if hasattr(p, 'lines') else None
         rows.append([p.name, ', '.join(names) or (tr('Every category') if p.is_default else '–'), f'{annual.days_per_year} {tr("days")}' if annual else '–'])
     missing = [c.ctgry_title for c in cats if c.pk not in covered] if not default else []
+    # v1.107.2 (zeobooks test B6) a category with employees that no policy names silently gets the default policy: a new site
+    # category ("Field and site staff") fell under the Office policy while the Labour policy named only "Field / Site Staff"
+    by_default, dname = [], ''
+    if default:
+        from django.db.models import Count
+        counts = dict(employees().filter(emp_ctgry_id__isnull=False).values_list('emp_ctgry_id').annotate(n=Count('pk')))
+        dname = next((p.name for p in pols if p.is_default), '')
+        by_default = [f'{c.ctgry_title} ({counts[c.pk]})' for c in cats if c.pk not in covered and counts.get(c.pk)]
     Bal = M('calendars', 'emp_leave_balance')
     return {
         # v1.106.13 (QA 13) DIFC and ADGM are UAE free zones – a Saudi, Indian or Qatari company was told about them
@@ -1000,7 +1073,9 @@ def s_leave():
             chk('types', LT.objects.exists(), 'Load the leave types.', MS + 'leave-options/leave-setup'),
             chk('policy', pols, 'Add a leave policy.', MS + 'leave-options/leave-policies'),
             chk('categories', not missing, tr('No leave policy for: {0}.', ', '.join(missing)), MS + 'leave-options/leave-policies'),
-            chk('opening', Bal.objects.exists() or not employees().exists(), 'Import the opening leave balances (or start them from today) – step 11.', None, 'warn'),
+            chk('default_only', not by_default, tr('No policy names these categories, so their employees get the default policy {0}: {1} – add them to the right policy (e.g. Labour) or confirm.', dname if default else '', ', '.join(by_default)),
+                MS + 'leave-options/leave-policies', 'warn'),
+            chk('opening', Bal.objects.exists() or not employees().exists(), 'Choose how leave balances start (import or from the joining date) – step 11.', None, 'warn'),
         ] + _leave_one_home(),
     }
 
@@ -1067,6 +1142,10 @@ def s_payroll():
                   help='Each group with its own cut-off or pay date (office staff, labour …): Payroll › Setup › Payroll rules.'),
             field('bank_file', 'Bank file', BANK_FILES.get(pk, 'Bank upload'), readonly=True, purple=True),
             field('payslip_language', 'Payslip', s.payslip_language if s else 'reader', 'select', M('PayrollPlus', 'PayrollPlusSettings').PAYSLIP_LANG if s else []),
+            # v1.107.5 (F-27): asked here – a joiner on the 10th of a 31-day month is paid 22/31 (share) or 22/30 (days employed)
+            field('part_month', 'Joiners and leavers (part months)', getattr(s, 'part_month', 'share') if s else 'share', 'select',
+                  [('share', 'Share of the calendar month (22 of 31 days)'), ('days', 'Days employed (22 of 30 days)')],
+                  help='How a joiner or leaver is paid for a part month. Example: a joiner on 10 August works 22 days.'),
             field('statutory', 'Statutory schemes', tr('{0} schemes', stat), readonly=True),
             # v1.67.19: the payroll audit (fixed rules, no outside service) before a run is approved – off for a new company
             field('require_audit', 'Require the payroll audit before approval', _audit_required(), 'check',
@@ -1164,6 +1243,15 @@ def save_payroll(v, user):
     if s is not None and v.get('payslip_language') in ('reader', 'en', 'en_ar'):
         s.payslip_language = v['payslip_language']
         s.save(update_fields=['payslip_language', 'updated_at'])
+    if s is not None and v.get('part_month') in ('share', 'days') and getattr(s, 'part_month', None) != v['part_month']:   # v1.107.5 (F-27)
+        s.part_month = v['part_month']
+        s.save(update_fields=['part_month', 'updated_at'])
+    if v.get('part_month') in ('share', 'days'):   # v1.107.15 (QA 21) the final settlement pays a leaver's last month by the same answer
+        try:
+            from PayrollPlus.eos_settings import follow_part_month
+            follow_part_month(v['part_month'], cur_user())
+        except Exception:   # noqa: BLE001
+            log.exception('setup guide: settlement part month')
     if 'require_audit' in v:   # v1.67.19
         try:
             a = M('ZeoAI', 'AIAssistantSettings').get()
@@ -1277,6 +1365,20 @@ def approval_rows():
     return rows, missing
 
 
+def payslip_branch_gap():
+    """1.107.6 (F-31): branches whose payslips are approved by nobody while another branch has payslip approval levels –
+    e.g. a branch added after the levels were set up. Their payslips were approved as made ("Auto Approval")."""
+    try:
+        W = M('PayrollManagement', 'PayslipApprovalWorkflow')
+        B = M('OrganisationManager', 'brnch_mstr')
+        if not W.objects.exclude(approval_type='no_approval').exists():
+            return []
+        covered = set(W.objects.exclude(approval_type='no_approval').values_list('branch__id', flat=True))
+        return [b.branch_name for b in B.objects.order_by('id') if b.pk not in covered]
+    except Exception:   # noqa: BLE001
+        return []
+
+
 def s_approvals():
     rows, missing = approval_rows()
     s = pp_settings()
@@ -1286,9 +1388,9 @@ def s_approvals():
         refused = [] if mode else [(tr(k), v) for k, v in _missing()]   # v1.88.0 (#203): with no approval by default nothing is refused
     except Exception:
         refused, mode = [], False
+    _gap = payslip_branch_gap()
     try:   # v1.56.1 the standard chains route requests to the reporting manager
-        from EmpManagement.models import emp_master as _E
-        no_mgr = _E.objects.filter(is_active=True, emp_reporting_manager__isnull=True).count()
+        no_mgr = no_manager_count()   # v1.107.10: the same count as step 11
     except Exception:
         no_mgr = 0
     hier = feat('approvals')
@@ -1315,6 +1417,10 @@ def s_approvals():
                 chk('no_chain', not refused, tr('Some request types have no set-up yet: {0} – use "Make these No approval" or open HR settings › HR features.',
                                                 '; '.join(f'{k} ({", ".join(v)})' for k, v in refused)), None),
                 chk('segregation', not payroll_on() or (s and s.segregation), 'Payroll approver is not the preparer: switch on the control.', MS + 'salary-options/payroll-controls', 'warn'),
+                # v1.107.2 (QA suggestion): said only in the step's text – now also a warning that Go live lists and must be accepted
+                chk('auto_approved', False, tr('No one approves requests: leave, loans, advances, air tickets and other requests are approved as they '
+                                                      'are made, also for employees with a reporting manager. Switch on the approval hierarchy if managers should approve.'),
+                    MS + 'settings/hr-features', 'warn'),
             ],
         }
     return {
@@ -1332,15 +1438,26 @@ def s_approvals():
                     {'key': 'preview_chains', 'label': tr('Show what changes'),
                      'help': tr('Choose No approval or Reporting manager for a request type above, then see what changes – nothing is saved.')},
                     {'key': 'standard_chains', 'label': tr('Apply the chosen chains'),
-                     'help': tr('Only the request types with a choice change; "Keep as it is" leaves the chains. Approval levels: open the screen of the type.')}],
+                     'help': tr('Only the request types with a choice change; "Keep as it is" leaves the chains. Approval levels: open the screen of the type.')},
+                    # v1.107.2: a new company starts with the reporting manager approving leave, loans, advances and air tickets – a
+                    # small company (owner and a few staff) turns every approval off with one click
+                    {'key': 'all_no_approval', 'label': tr('No Approval for Every Request'),
+                     'help': tr('For a small company: every request is approved as it is made. You can choose approvers again later.')}],
         'links': [link('Payroll controls', 'salary-options/payroll-controls'), link('Out of office (delegation)', 'settings/out-of-office')],
         'checks': [
             chk('no_chain', not refused, tr('Requests are refused or sent to the reporting manager because these have no chain: {0} – use "Make these No approval".',
                                             '; '.join(f'{k} ({", ".join(v)})' for k, v in refused)), None),
             chk('chains', not missing, tr('No approval chain set up yet: {0}.', ', '.join(missing)), None, 'warn'),
-            chk('no_manager', not no_mgr, (tr('1 employee has no reporting manager – the reporting manager approves the requests, so they are refused until one is set.') if no_mgr == 1 else tr('{0} employees have no reporting manager – the reporting manager approves their requests, so their requests are refused until one is set.', no_mgr)),
+            chk('payslip_branches', not _gap, tr('Payslips of {0} are approved by nobody – the payroll approval levels cover other branches only. Add the branch in Payroll › Approval Levels.', ', '.join(_gap)), MS + 'salary-options/payroll-approval-level', 'warn'),
+            # v1.107.2: a request of an employee without a reporting manager goes to branch HR → company HR → administrator (not refused)
+            chk('no_manager', not no_mgr, (tr('1 employee has no reporting manager – HR approves the requests until one is set.') if no_mgr == 1 else tr('{0} employees have no reporting manager – HR approves their requests until one is set.', no_mgr)),
                 MS + 'sub-sidebar/employee-master', 'warn'),
             chk('segregation', not payroll_on() or (s and s.segregation), 'Payroll approver is not the preparer: switch on the control.', MS + 'salary-options/payroll-controls', 'warn'),
+            # v1.107.10 (manual QA on 1.107.9): the control was ticked, yet the preparer approved his own run – it applies only when a second
+            # user has payroll rights, which nothing said; the administrator thought the runs were checked by someone else
+            chk('sod_one_user', not payroll_on() or not (s and s.segregation) or _payroll_users_n() > 1,
+                tr('"The preparer cannot approve" is on but only one user has payroll rights, so it does not apply yet – give a second user '
+                   'payroll approval rights (Settings › Users).'), MS + 'settings/user-master', 'warn'),
         ],
     }
 
@@ -1366,9 +1483,9 @@ def act_standard_chains(v, user):
 
 def _chain_fields():
     """v1.88.0 (#203) one choice per request type (default: keep as it is) with what it is now"""
-    from .approval_defaults import CHOICES, KIND_LABEL, current
+    from .approval_defaults import KIND_LABEL, all_choices, current
     out = []
-    for i, (label, wf, _) in enumerate(CHOICES):
+    for i, (label, wf, _) in enumerate(all_choices()):   # v1.107.10 (B1079-06) expense reports too
         if not has(wf):
             continue
         cur = current(label)
@@ -1380,9 +1497,9 @@ def _chain_fields():
 
 
 def _chosen(v):
-    from .approval_defaults import CHOICES
+    from .approval_defaults import all_choices
     out = {}
-    for i, (label, _, _) in enumerate(CHOICES):
+    for i, (label, _, _) in enumerate(all_choices()):
         k = (v or {}).get(f'chain_{i}')
         if k in ('no_approval', 'reporting_manager'):
             out[label] = k
@@ -1401,6 +1518,14 @@ def act_make_no_approval(v, user):
     from .approval_defaults import make_no_approval
     before, added = make_no_approval(user)
     return tr('"No approval" for: {0}. New types and branches get "No approval" from now on.', '; '.join(f'{tr(k)} ({", ".join(x)})' for k, x in before) or tr('nothing missing'))
+
+
+def act_all_no_approval(v, user):
+    """v1.107.2: every request type "No approval" (a small company) – types and branches made later too"""
+    from .approval_defaults import all_choices, apply_choices, set_no_approval_mode
+    set_no_approval_mode(user)
+    apply_choices({l: 'no_approval' for l, _w, _e in all_choices()}, user)
+    return tr('Every request is approved as it is made. Choose approvers here again when your company needs them.')
 
 
 def save_approvals(v, user):
@@ -1425,22 +1550,30 @@ def s_employees():
     n = E.count()
     no_cat = E.filter(emp_ctgry_id__isnull=True).count() if n else 0
     # v1.105.4: one employee without a manager is the head of the company – only the others are a gap
-    no_mgr = max(0, E.filter(emp_reporting_manager__isnull=True, emp_reports_to__isnull=True).count() - 1) if n else 0
+    no_mgr = no_manager_count() if n else 0   # v1.107.10: shared with step 10
     iban = 0
     try:
         BD = M('EmpManagement', 'EmployeeBankDetail')
         if n:
-            have = BD.objects.filter(is_active=True).exclude(iban_number__isnull=True).exclude(iban_number='').values('employee_id')
+            if pack().get('pack') == 'IN':   # v1.107.2 (QA 13) India pays to an account number and IFSC – there is no IBAN
+                have = BD.objects.filter(is_active=True).exclude(account_number='').values('employee_id')
+            else:
+                have = BD.objects.filter(is_active=True).exclude(iban_number__isnull=True).exclude(iban_number='').values('employee_id')
             iban = E.exclude(pk__in=have).count()
     except Exception:
         log.exception('setup guide: iban')
     # v1.106.13 (H6) the WPS file leaves out an employee paid by bank without the 14-digit MOHRE person ID – said only when the file was made
     no_pid = 0
+    bad_pid = []
     try:
         if n and payroll_on() and is_ae():
             import re as _re
             paid_by_bank = E.filter(bank_details__is_active=True).distinct()
-            no_pid = sum(1 for _pk, x in paid_by_bank.values_list('pk', 'person_id') if not _re.fullmatch(r'\d{14}', str(x or '').strip()))   # v1.106.16 (K1) per employee: .distinct() on the ID alone counted all the empty IDs as one
+            _pids = list(paid_by_bank.values_list('emp_code', 'person_id'))
+            no_pid = sum(1 for _c, x in _pids if not str(x or '').strip())   # v1.106.16 (K1) per employee: .distinct() on the ID alone counted all the empty IDs as one
+            # v1.107.15 (QA 21) an ID that is there but not 14 digits (e.g. "1000234567890N") is put in the WPS file as typed – it was
+            # counted as "no MOHRE person ID … the WPS file leaves them out", which was not so; it is now its own warning with the codes
+            bad_pid = [c for c, x in _pids if str(x or '').strip() and not _re.fullmatch(r'\d{14}', str(x).strip())]
     except Exception:
         log.exception('setup guide: person id')
     s = pp_settings()
@@ -1452,6 +1585,38 @@ def s_employees():
         _opening = Bal.objects.exclude(balance=0)
     loans = M('PayrollManagement', 'LoanApplication').objects.filter(status__in=['approved', 'Approved', 'disbursed']).count()
     golive = s.paid_up_to if s else None
+    # v1.107.2 (QA, agreed 06 Dec 2026): how leave balances start is a choice made once, before Go live – imported balances or ZEO
+    # calculating from each joining date. A mix (some employees imported, the others calculated) gave back-dated credits to some only.
+    from LeavePolicy.leave_rules import leave_start_mode
+    lmode = leave_start_mode()
+    no_open = []
+    if lmode == 'import' and n:
+        have = set(_opening.values_list('employee_id', flat=True))
+        no_open = [f'{a} {b or ""}'.strip() for pk, a, b in E.values_list('pk', 'emp_first_name', 'emp_last_name') if pk not in have]
+    big = []   # v1.107.10 (QA): joining-date balances above BIG_DAYS of annual leave (leave taken before ZEO is not known)
+    if lmode in ('joining', 'import') and n:   # v1.107.14 (QA): imported balances too – a 90 typed for 9 was not named
+        try:
+            big = [f'{a} {b or ""} ({float(d):g})'.strip() for a, b, d in Bal.objects.filter(
+                employee__in=E, leave_type__name__iregex=r'^annual', balance__gt=BIG_DAYS).order_by('-balance')
+                .values_list('employee__emp_first_name', 'employee__emp_last_name', 'balance')]
+        except Exception:   # noqa: BLE001
+            big = []
+    # v1.107.15 (QA 1 again on 1.107.14, B10714-01): "Calculate from the joining date" goes back at most FIRST_CATCH_UP months (5 years)
+    # – an employee who joined 01/03/2019 was credited from 12/2021 only (42.5 days), with no word here: the help said "from the joining
+    # date". The employees who joined before the limit are named, until the leave earned before it is in their balance.
+    old, floor = [], None
+    if lmode == 'joining' and n:
+        try:
+            from LeavePolicy.leave_rules import FIRST_CATCH_UP, add_months
+            from zeo.tz import today as _zt_today
+            floor = add_months(_zt_today().replace(day=1), -FIRST_CATCH_UP)
+            done_ = set(M('LeavePolicy', 'LeaveLedger').objects.filter(kind__in=('opening', 'adjustment'))
+                        .values_list('employee_id', flat=True))
+            old = [f'{a} {b or ""} ({j:%d/%m/%Y})'.strip() for pk, a, b, j in E.filter(emp_joined_date__lt=floor).order_by('emp_joined_date')
+                   .values_list('pk', 'emp_first_name', 'emp_last_name', 'emp_joined_date') if pk not in done_]
+        except Exception:   # noqa: BLE001
+            log.exception('setup guide: leave before the catch-up limit')
+            old = []
     return {
         'fills': ['Employee codes from the numbering rule', 'Documents with expiry dates', 'Manager from the reporting line'],
         'counts': {'employees': n, 'no_category': no_cat, 'no_manager': no_mgr, 'no_iban': iban, 'no_person_id': no_pid},
@@ -1459,31 +1624,69 @@ def s_employees():
             field('paid_up_to', 'Salary paid up to', iso(golive), 'date', purple=True,
                   help='Months up to this date were paid outside ZEO: payroll runs for them leave everybody out. Empty = no salary paid before ZEO.'),
             # v1.67.19: balance rows are made for every employee (0 days) – an IMPORT is an opening entry in the leave ledger
+            field('leave_start', 'How leave balances start', lmode or '', 'select',
+                  [('', '– Choose –'), ('import', 'Import opening balances'), ('joining', 'Calculate from the joining date')], purple=True,
+                  help='Import: the balances of the old system are imported (Leave balance › Adjust balances › Import); ZEO adds nothing before Go live and an '
+                       'employee left out of the import starts at 0. Joining date: ZEO calculates every employee\'s leave from the joining '
+                       'date, at most the last 5 years, as if no leave was taken before ZEO (right for new staff; for staff who took leave, import the balances or '
+                       'correct them in Leave balances) – check the result before Go live; do not import balances too.'),
             field('balances', 'Opening leave balances', tr('Imported – {0} employees', _opening.values('employee_id').distinct().count()) if _opening.exists() else tr('Not imported'), readonly=True),
             field('golive_rows', 'Employee exceptions (paid up to, unpaid days, gratuity start)', tr('{0} employees', G.objects.count()) if G else '0', readonly=True, purple=True),
             field('loans', 'Open loans and advances', tr('Imported – {0} loans', loans) if loans else tr('None'), readonly=True),
         ],
-        'links': [link('Employees (import)', 'sub-sidebar/employee-master'), link('Leave balances', 'leave-options/leave-balance'),
+        'links': [link('Employees (import)', 'sub-sidebar/employee-master'), link('Leave balances (import)', 'leave-options/leave-balance-list'),
                   link('Loans', 'salary-options/loans')],
         'template': 'golive',
         'me': _me_state(),   # v1.80.4 (#213) the administrator's own employee record
         'checks': [
-            chk('me', me_linked(), 'Link your user to your employee record – create it or pick your row (step 11).', None, 'block'),
+            chk('me', me_linked(), 'Link your user to your employee record – create it or pick your row (step 11).', None,
+                'warn' if getattr(cur_user(), 'is_superuser', False) else 'block'),   # v1.107.3 (F-04)
             chk('employees', n, 'Import the employees.', MS + 'sub-sidebar/employee-master'),
             chk('category', no_cat == 0, (tr('1 employee has no category.') if no_cat == 1 else tr('{0} employees have no category.', no_cat)), MS + 'sub-sidebar/employee-master'),
             chk('manager', no_mgr == 0, (tr('1 employee has no reporting manager.') if no_mgr == 1 else tr('{0} employees have no reporting manager.', no_mgr)), MS + 'sub-sidebar/employee-master', 'warn'),
-            chk('iban', not payroll_on() or iban == 0, tr('1 employee without IBAN.') if iban == 1 else tr('{0} employees without IBAN.', iban),
+            chk('iban', not payroll_on() or iban == 0, (tr('1 employee without IBAN.') if iban == 1 else tr('{0} employees without IBAN.', iban)) if pack().get('pack') != 'IN'
+                else (tr('1 employee without a bank account.') if iban == 1 else tr('{0} employees without a bank account.', iban)),
                 MS + 'sub-sidebar/employee-master', 'warn'),   # v1.106.7 singular
             chk('person_id', no_pid == 0, tr('1 employee paid through WPS has no MOHRE person ID (14 digits) – the WPS file leaves them out.') if no_pid == 1
                 else tr('{0} employees paid through WPS have no MOHRE person ID (14 digits) – the WPS file leaves them out.', no_pid),
                 MS + 'sub-sidebar/employee-master', 'warn'),   # v1.106.13 (H6)
+            chk('person_id_format', not bad_pid, (tr('The MOHRE person ID of {0} is not 14 digits – check it on the labour card; the bank may refuse the WPS file.', ', '.join(bad_pid[:10]))
+                if len(bad_pid) == 1 else tr('The MOHRE person IDs of {0} employees are not 14 digits ({1}) – check them on the labour card; the bank may refuse the WPS file.',
+                                            len(bad_pid), ', '.join(bad_pid[:10]) + (' …' if len(bad_pid) > 10 else ''))),
+                MS + 'sub-sidebar/employee-master', 'warn'),   # v1.107.15 (QA 21)
             chk('paid_up_to', not payroll_on() or (s and s.paid_up_to) or 'paid_none' in (guide().policies or {}),
                 'Set "Salary paid up to" – or save it empty when no salary was paid before ZEO.', None, 'warn'),
+            # v1.107.2: the choice is required (Go live cannot close without it)
+            chk('leave_start', lmode or not n, 'Choose how leave balances start: import the opening balances, or calculate them from the joining date.'),
+            chk('leave_no_opening', not no_open, (tr('{0} employees have no imported opening balance and start at 0: {1}.', len(no_open), ', '.join(no_open[:15]) + (' …' if len(no_open) > 15 else ''))
+                                                  if no_open else ''), MS + 'leave-options/leave-balance-list', 'warn'),
+            # v1.107.10 (QA): "joining date" assumes no leave was taken before ZEO – a supervisor with 6 years of service had 150 days of annual
+            # leave, and his final settlement paid them (AED 28,096). The big balances are named so HR checks them before Go live.
+            chk('leave_big', not big, (((tr('1 employee has more than {0} days of annual leave calculated from the joining date (leave taken before ZEO '
+                                             'is not known) – check them in Leave balances: {1}.', BIG_DAYS, big[0]) if len(big) == 1   # v1.107.14 "1 employees have"
+                                          else tr('{0} employees have more than {1} days of annual leave calculated from the joining date (leave taken before ZEO '
+                                                  'is not known) – check them in Leave balances: {2}.', len(big), BIG_DAYS, ', '.join(big[:10]) + (' …' if len(big) > 10 else '')))
+                                         if lmode == 'joining' else
+                                         tr('{0} employees have more than {1} days of annual leave after the import – check the opening balances: {2}.',
+                                            len(big), BIG_DAYS, ', '.join(big[:10]) + (' …' if len(big) > 10 else '')))
+                                        if big else ''), MS + 'leave-options/leave-balance-list', 'warn'),
+            chk('leave_old', not old, ((tr('1 employee joined before {0} – leave is calculated from {0} only (the last 5 years); add the leave earned '
+                                          'before it in Leave balances: {1}.', f'{floor:%m/%Y}', old[0]) if len(old) == 1
+                                       else tr('{0} employees joined before {1} – leave is calculated from {1} only (the last 5 years); add the leave '
+                                               'earned before it in Leave balances: {2}.', len(old), f'{floor:%m/%Y}', ', '.join(old[:10]) + (' …' if len(old) > 10 else '')))
+                                      if old else ''), MS + 'leave-options/leave-balance-list', 'warn'),
+            chk('leave_mixed', not (lmode == 'joining' and _opening.exists()), tr('Leave balances are calculated from the joining date, but opening balances were '
+                                                                                   'imported too – the imported days come on top. Remove the import or choose "Import opening balances".'),
+                MS + 'leave-options/leave-balance-list', 'warn'),
         ],
     }
 
 
 def save_employees(v, user):
+    if v.get('leave_start') in ('import', 'joining'):   # v1.107.2
+        from LeavePolicy.leave_rules import set_leave_start_mode
+        set_leave_start_mode(v['leave_start'], user)
+        # v1.107.10 "Calculate from the joining date" credits the earned leave at once (set_leave_start_mode runs the catch-up)
     s = pp_settings()
     if s is None:
         return
@@ -1508,16 +1711,31 @@ def s_users():
     U = get_user_model()
     c = company()
     users = U.objects.filter(tenants=c, is_active=True).distinct() if c else U.objects.none()
-    staff = users.filter(is_ess=False)
+    try:   # v1.107.14 (B10713-04): and the self-service logins given HR / payroll rights later (Sara, HR manager, was not listed)
+        from tenant_users.permissions.models import UserTenantPermissions as _UTP
+        staff = users.filter(Q(is_ess=False) | Q(pk__in=_UTP.objects.filter(groups__isnull=False).values('profile_id'))).distinct()
+    except Exception:   # noqa: BLE001
+        staff = users.filter(is_ess=False)
     E = employees()
     linked = E.exclude(users__isnull=True).count()
     I = M('ZeoAdmin', 'SignInInvite')
     pending = I.objects.filter(used_at__isnull=True, expires_at__gt=timezone.now()).count()
     rows = []
-    for u in staff.order_by('username')[:30]:
-        groups = ', '.join(u.groups.values_list('name', flat=True)[:3]) if hasattr(u, 'groups') else ''
-        rows.append([u.get_full_name() or u.username, groups or ('Administrator' if u.is_superuser else '–'), u.email or ''])
+    for u in staff.order_by('username', 'pk')[:30]:
+        groups = ''
+        try:   # v1.107.14 (B10713-04): the company's groups are on the user's company permissions (u.groups was always empty)
+            from tenant_users.permissions.models import UserTenantPermissions as _UTP
+            _p = _UTP.objects.filter(profile=u).first()
+            groups = ', '.join(_p.groups.values_list('name', flat=True)[:3]) if _p else ''
+        except Exception:   # noqa: BLE001
+            groups = ', '.join(u.groups.values_list('name', flat=True)[:3]) if hasattr(u, 'groups') else ''
+        _e = E.filter(users=u).first()
+        _name = ' '.join(x for x in (getattr(_e, 'emp_first_name', ''), getattr(_e, 'emp_last_name', '')) if x) if _e else ''
+        rows.append([_name or u.get_full_name() or u.username, groups or ('Administrator' if u.is_superuser else '–'), u.email or ''])
     no_login = E.filter(users__isnull=True).count()
+    # v1.107.10 (B1079-10); v1.107.14 (B10713-04): every login of the company – an employee given a self-service login first and HR
+    # or payroll rights later stays "self-service" and was never named (the check looks at the rights itself)
+    one_branch = _own_branch_only(users)
     no_mail = E.filter(users__isnull=True).filter(Q(emp_personal_email__isnull=True) | Q(emp_personal_email=''), Q(emp_company_email__isnull=True) | Q(emp_company_email='')).count()
     return {
         'fills': ['Role groups of every active app', 'Manager rights from the reporting line', 'Mobile app QR code for employees'],
@@ -1529,15 +1747,52 @@ def s_users():
         'checks': [
             chk('admin', staff.exists(), 'Add the HR and payroll users.', MS + 'settings/user-master'),
             chk('ess', no_login == 0 or pending, tr('{0} employees have no login yet – send the sign-in links.', no_login), None, 'warn'),
-            chk('email', no_mail == 0, tr('{0} employees have no e-mail – add one to send them a link.', no_mail), MS + 'sub-sidebar/employee-master', 'warn'),
+            # v1.107.15 (manual test) "1 employees have no e-mail" – the singular as on the IBAN line above
+            chk('email', no_mail == 0, tr('1 employee has no e-mail – add one to send a link.') if no_mail == 1 else
+                tr('{0} employees have no e-mail – add one to send them a link.', no_mail), MS + 'sub-sidebar/employee-master', 'warn'),
+            chk('branches', not one_branch, tr('{0} see(s) only their own branch (their login is linked to an employee and has no branch '
+                                               'access) – give them the branches they look after in Users & Rights › Branch Permissions, '
+                                               'or payroll runs and requests of the other branches stay hidden from them.', ', '.join(one_branch)),
+                MS + 'settings/branch-permissions', 'warn'),
         ],
     }
+
+
+def _own_branch_only(staff):
+    """v1.107.10 (QA 1 by hand, B1079-10): HR / payroll users (rights, not administrators) whose login is linked to an employee and has
+    no branch access row see only the employee's branch – an HR manager of a company with a Dubai branch saw no payroll run.
+    [names] when the company has more than one branch."""
+    try:
+        B = M('OrganisationManager', 'brnch_mstr')
+        if B.objects.count() < 2:
+            return []
+        UBA = M('OrganisationManager', 'UserBranchAccess')
+        from ZeoApps.adminbranches import every_branch
+        from tenant_users.permissions.models import UserTenantPermissions as UTP
+        out = []
+        for u in staff.filter(is_superuser=False)[:200]:
+            emp = employees().filter(users=u).first()
+            if emp is None or UBA.objects.filter(user=u).exists() or every_branch(u):
+                continue
+            utp = UTP.objects.filter(profile=u).first()
+            if utp is None or utp.is_superuser or not utp.groups.filter(permissions__isnull=False).exists():
+                continue
+            name = ' '.join(x for x in (emp.emp_first_name, emp.emp_last_name) if x) or u.get_full_name() or u.username
+            out.append(name)
+        return out
+    except Exception:   # noqa: BLE001
+        log.exception('setup guide: own-branch users')
+        return []
 
 
 def act_invite(v, user, base_url=''):
     from . import invites
     n, skipped = invites.invite_employees(user, base_url)
-    return tr('{0} sign-in links sent; {1} employees without e-mail skipped.', n, skipped)
+    # v1.107.15 (manual test) "1 employees without e-mail skipped" – singular and plural, and no "0 … skipped"
+    sent = tr('1 sign-in link sent') if n == 1 else tr('{0} sign-in links sent', n)
+    if not skipped:
+        return sent + '.'
+    return sent + '; ' + (tr('1 employee without e-mail skipped.') if skipped == 1 else tr('{0} employees without e-mail skipped.', skipped))
 
 
 # ---------------------------------------------------------------------- 13 modules
@@ -1586,8 +1841,22 @@ def save_modules(v, user):
 
 
 # ---------------------------------------------------------------------- 14 communication
+def _mail_off():   # v1.107.10 (QA 19, B-02)
+    try:
+        from zeo.mailguard import is_mail_off
+        return is_mail_off()
+    except Exception:   # noqa: BLE001
+        return False
+
+
 def s_communication():
     LT = M('SelfService', 'LetterTemplate') if has('SelfService.LetterTemplate') else None
+    if LT is not None:   # v1.107.10 (QA): "ZEO fills in standard letter templates" – they were made only when HR letters was opened ("0 templates")
+        try:
+            from SelfService.letters import ensure_templates
+            ensure_templates()
+        except Exception:   # noqa: BLE001
+            pass
     letters = list(LT.objects.filter(is_active=True)) if LT else []
     unsigned = [x.title for x in letters if not (x.signatory_name or '').strip()]
     p = profile()
@@ -1606,7 +1875,9 @@ def s_communication():
                   link('Announcements', 'general-sidebar/announcement-master'), link('E-mail configuration', 'settings/email-configuration'),
                   link('Document expiry e-mails', 'settings/doc-exp-emailtemplate')],
         'checks': [
-            chk('mail', mail_ok, 'Send a test e-mail and check it arrives.', MS + 'settings/email-configuration', 'warn'),
+            chk('mail', mail_ok and not _mail_off(), 'Send a test e-mail and check it arrives.' if not _mail_off() else
+                'The e-mails of this company are switched off – switch them on in E-mail configuration, then send a test e-mail.',
+                MS + 'settings/email-configuration', 'warn'),
             chk('signatory', (p and p.signatory_name) or (letters and not unsigned), 'Enter the signatory of the letters.', None, 'warn'),
         ],
     }
@@ -1623,18 +1894,45 @@ def act_test_mail(v, user):
     to = (v.get('test_to') or getattr(user, 'email', '') or '').strip()
     if '@' not in to:
         raise GuideError(tr('Enter an e-mail address.'))
+    import os
+    from django.conf import settings as dj
     from django.core.mail import send_mail
+    from zeo.mailguard import _company_server, essential, is_mail_off, is_neutralized
+    if is_neutralized():   # v1.107.10 (B1079-03b): a neutralized test copy sends nothing – it said "Test e-mail sent" all the same
+        raise GuideError(tr('This company is a test copy with e-mails switched off for good (neutralized) – no e-mail was sent. Test the mail server in the live company.'))
+    # v1.107.10 (manual QA on 1.107.9): with no mail server at all the test was printed in the server log and reported as
+    # sent (and marked go-live ready)
+    real = getattr(dj, 'ZEO_REAL_EMAIL_BACKEND', '') or ''
+    if real.endswith('console.EmailBackend') and not os.environ.get('ZEO_EMAIL_BACKEND') and _company_server() is None:
+        raise GuideError(tr('No mail server is set up – add one in Settings › E-mail configuration (tick Active), then send the test again.'))
     try:
-        from django.conf import settings as dj
-        send_mail(tr('ZEO Books test e-mail'), tr('The e-mail of ZEO works. You can close this message.'), getattr(dj, 'DEFAULT_FROM_EMAIL', None), [to], fail_silently=False)
+        # v1.107.10 (QA 1 by hand): the test e-mail goes even while the company's e-mails are switched off (a new company starts so) –
+        # it was held back by the switch and the step still said "Test e-mail sent"; the step tests the mail server, not the switch
+        with essential():
+            send_mail(tr('ZEO Books test e-mail'), tr('The e-mail of ZEO works. You can close this message.'), getattr(dj, 'DEFAULT_FROM_EMAIL', None), [to], fail_silently=False)
     except Exception as e:
         raise GuideError(tr('The e-mail could not be sent: {0}', str(e)[:160]))
+    mark_test_mail_ok()
+    if is_mail_off():   # v1.107.10 say that the other e-mails still wait for the switch
+        return tr('Test e-mail sent to {0}. The other e-mails of the company are switched off – switch them on in Settings › E-mail configuration ("Send e-mails from this company") when you are ready.', to)
+    return tr('Test e-mail sent to {0}.', to)
+
+
+def _payroll_users_n():
+    try:
+        from PayrollPlus.services import _payroll_users
+        return _payroll_users()
+    except Exception:   # noqa: BLE001
+        return 2
+
+
+def mark_test_mail_ok():
+    """v1.107.10 a test e-mail that went out (setup guide or Settings › E-mail configuration) clears the go-live warning"""
     g = guide()
     pol = dict(g.policies or {})
     pol['test_mail_ok'] = timezone.now().isoformat()
     g.policies = pol
     g.save(update_fields=['policies', 'updated_at'])
-    return tr('Test e-mail sent to {0}.', to)
 
 
 # ---------------------------------------------------------------------- 15 go live
@@ -1705,7 +2003,28 @@ def go_live(v, user, force=False):
     g.live_at, g.live_by_id = timezone.now(), getattr(user, 'pk', None)
     g.save()
     mark(g, 'golive', 'done', user)
-    return tr('ZEO is live. Open warnings stay on the Home checklist.')
+    # v1.107.2 (G6): the leave earned before going live is credited now, from the earliest joining month (never twice); before,
+    # nothing was credited until the scheduled job ran, and leave entered for the past months was refused for a balance of 0
+    msg = tr('ZEO is live. Open warnings stay on the Home checklist.')
+    try:
+        from django.db import transaction as _tx
+        from LeavePolicy.leave_rules import catch_up
+        with _tx.atomic():
+            cu = catch_up(user_id=getattr(user, 'pk', None))
+        if cu.get('months'):
+            msg += ' ' + tr('Leave earned before today was credited for {0} months.', len(cu['months']))
+    except Exception:   # noqa: BLE001 – going live never fails on this
+        import logging
+        logging.getLogger(__name__).exception('leave catch-up at go-live')
+    try:   # v1.107.14 (QA): the yearly entitlements (sick leave …) of the running leave year from the go-live day
+        from django.db import transaction as _tx
+        from LeavePolicy.engine import grant_yearly_now
+        with _tx.atomic():
+            grant_yearly_now(user_id=getattr(user, 'pk', None))
+    except Exception:   # noqa: BLE001
+        import logging
+        logging.getLogger(__name__).exception('yearly leave grants at go-live')
+    return msg
 
 
 STATE = {'start': s_start, 'company': s_company, 'branches': s_branches, 'numbering': s_numbering, 'organisation': s_organisation,
@@ -1713,7 +2032,7 @@ STATE = {'start': s_start, 'company': s_company, 'branches': s_branches, 'number
          'users': s_users, 'modules': s_modules, 'communication': s_communication, 'golive': s_golive}
 SAVE = {'start': save_start, 'company': save_company, 'numbering': save_numbering, 'time': save_time, 'payroll': save_payroll,
         'approvals': save_approvals, 'employees': save_employees, 'modules': save_modules, 'communication': save_communication}
-ACTIONS = {'standard_chains': act_standard_chains, 'preview_chains': act_preview_chains, 'make_no_approval': act_make_no_approval, 'country_defaults': act_country_defaults, 'load_org': act_load_org, 'load_time': act_load_time, 'confirm_eid': act_confirm_eid, 'load_leave': act_load_leave,
+ACTIONS = {'all_no_approval': act_all_no_approval, 'standard_chains': act_standard_chains, 'preview_chains': act_preview_chains, 'make_no_approval': act_make_no_approval, 'country_defaults': act_country_defaults, 'load_org': act_load_org, 'load_time': act_load_time, 'confirm_eid': act_confirm_eid, 'load_leave': act_load_leave,
            'invite': act_invite, 'test_mail': act_test_mail, 'link_me': act_link_me, 'create_me': act_create_me}
 
 
@@ -1793,7 +2112,9 @@ def post(key, data, user, base_url=''):
     v = data.get('values') or {}
     g = guide()
     # v1.80.4 (#213): the administrator's own employee record is mandatory – step 11 cannot be completed, nor go-live forced, without it
-    if ((key == 'employees' and action in ('complete', 'next')) or (key == 'golive' and action in ('go_live', 'complete'))) and not me_linked():
+    # v1.107.3 (F-04): not for a system administrator (the partner's support login has no employee record in the client company)
+    if ((key == 'employees' and action in ('complete', 'next')) or (key == 'golive' and action in ('go_live', 'complete'))) and not me_linked() \
+            and not getattr(user, 'is_superuser', False):
         raise GuideError(tr('Link your user to your employee record first (step 11 › Your employee record).'))
     msg = ''
     if action == 'skip':

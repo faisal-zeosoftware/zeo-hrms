@@ -394,6 +394,46 @@ def under_6m_days(emp, line, lwd):
 FIRST_CATCH_UP = 60   # v1.106.11 months the first catch-up of a company may go back (to the earliest joining date)
 
 
+# v1.107.2 (QA, agreed 06 Dec 2026): how the leave balances of a company start – chosen once in the setup guide (step 11)
+START_KEY = 'leave_start'
+
+
+def leave_start_mode():
+    """'import' (opening balances are imported; nothing is made up before Go live), 'joining' (calculated from each joining date) or
+    '' (not chosen – a company made before 1.107.2 keeps the rule of 1.106.9)"""
+    try:
+        from django.apps import apps as _apps
+        r = _apps.get_model('ZeoApps', 'CompanyOption').objects.filter(key=START_KEY).first()
+        m = ((r.value or {}) if r else {}).get('mode')
+        return m if m in ('import', 'joining') else ''
+    except Exception:   # noqa: BLE001
+        return ''
+
+
+def set_leave_start_mode(mode, user=None):
+    from django.apps import apps as _apps
+    from django.db import connection, transaction
+    from django.utils import timezone
+    before = leave_start_mode()
+    _apps.get_model('ZeoApps', 'CompanyOption').objects.update_or_create(
+        key=START_KEY, defaults={'value': {'mode': mode, 'at': timezone.now().isoformat(), 'by': getattr(user, 'email', '') or ''}})
+    # v1.107.10 (QA): the balances from the joining date were made only by the night job – HR was told to check them before Go live
+    # and saw 0 for everybody until the next day. The catch-up runs now (in the background when the job queue is up).
+    if mode == 'joining' and before != 'joining':
+        schema = connection.schema_name
+
+        def go():
+            try:
+                from .tasks import catch_up_company
+                catch_up_company.delay(schema)
+            except Exception:   # no job queue: now
+                try:
+                    catch_up()
+                except Exception:
+                    log.exception('leave catch-up after "joining date" failed')
+        transaction.on_commit(go)
+
+
 def catch_up(today=None, dry=False, user_id=None):
     """Months whose monthly accrual did not run (server down on the 1st) are credited on the next run of the leave jobs: every month
     after the newest month credited in this company up to last month (at most `catch_up_max_months`). The accrual skips what is
@@ -417,7 +457,10 @@ def catch_up(today=None, dry=False, user_id=None):
         # v1.106.9 (bulk test gap 10): a new company that has never credited leave and has no opening balances – its employees joined
         # before go-live had 0 days until someone ran the accrual month by month. It starts from the earliest joining month (at most
         # catch_up_max_months back). A company with opening balances keeps the rule above (no history is made up over them).
-        if LeaveLedger.objects.filter(kind__in=('accrual', 'opening')).exists():
+        mode = leave_start_mode()
+        if mode == 'import':   # v1.107.2: imported balances – no history is made up; the accrual starts with the first month after Go live
+            return {'months': [], 'count': 0}
+        if LeaveLedger.objects.filter(kind='accrual').exists() or (mode != 'joining' and LeaveLedger.objects.filter(kind='opening').exists()):
             return {'months': [], 'count': 0}
         from EmpManagement.models import emp_master
         first = emp_master.objects.filter(emp_joined_date__isnull=False, emp_joined_date__lte=last).order_by('emp_joined_date') \
@@ -442,9 +485,20 @@ def catch_up(today=None, dry=False, user_id=None):
         m_end = date(d.year, d.month, _cal.monthrange(d.year, d.month)[1])
         if m_end > last or len(months) >= limit:
             break
-        res = engine.run_accrual(m_end, user_id=user_id, preview=dry)
+        with engine.catching_up():   # v1.107.10 (QA19-L01) no encashment requests for the made-up years
+            res = engine.run_accrual(m_end, user_id=user_id, preview=dry)
         months.append(res['month'])
         cnt += res['count']
+        # v1.107.2 (QA): a catch-up over a leave-year end never closed that year – the carry-forward limit, lapse and encashment
+        # of the daily job on the 1st did not run, so an employee who joined 01/01/2025 got 49 days of annual leave in Dec 2026
+        # (22 of 2025 kept in full) instead of 15 carried + 2026. The year is closed after its last month is credited, as on the 1st.
+        nxt = m_end + timedelta(days=1)
+        if nxt <= today:
+            from .models import LeavePolicy
+            ids = list(LeavePolicy.objects.filter(active=True, leave_year_start=nxt.month).values_list('pk', flat=True))
+            if ids:
+                with engine.catching_up():
+                    cnt += len(engine.run_year_end(m_end, user_id=user_id, preview=dry, policy_ids=ids)['lines'])
     return {'months': months, 'count': cnt}
 
 

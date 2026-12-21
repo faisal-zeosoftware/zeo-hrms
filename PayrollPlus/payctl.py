@@ -993,6 +993,8 @@ def create_revision(data, user=None):
         raise Refused(tr('Check the marked fields.'), problems=bad)
     if not lines:
         raise Refused(tr('Change at least one amount.'), problems={'lines': tr('Change at least one amount.')})
+    if getattr(user, 'pk', None) and getattr(e, 'users_id', None) == user.pk:   # F22: nobody revises their own pay
+        raise Refused(tr('You cannot revise your own salary. Ask another payroll or HR user to raise it.'))
     if SalaryRevisionRequest.objects.filter(employee_id=e.pk, status='pending').exists():
         raise Refused(tr('A salary revision of this employee is already waiting for approval.'))
     with transaction.atomic():

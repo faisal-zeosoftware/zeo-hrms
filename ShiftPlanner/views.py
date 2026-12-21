@@ -366,7 +366,7 @@ class ShiftMasterView(Base):
         from calendars.models import Shift, ShiftPattern
         rules = {x.shift_id: x for x in ShiftRule.objects.all()}
         n = names()
-        used = set(RosterEntry.objects.values_list('shift_id', flat=True).distinct())
+        used = set(RosterEntry.objects.order_by().values_list('shift_id', flat=True).distinct())
         rows = []
         for s in Shift.objects.order_by('name'):
             rule = rules.get(s.pk)
@@ -1387,7 +1387,7 @@ class MyScheduleView(Base):
         shifts, n = S.shifts_by_id(), names()
         opens = [open_row(o, self.r, shifts, n) for o in OpenShift.objects.filter(status='open', date__gte=_zt_today(), branch_id=emp.emp_branch_id_id)
                  .prefetch_related('claims') if _eligible(o, emp)]
-        mine = ShiftRequest.objects.filter(Q(employee_id=emp.pk) | Q(swap_employee_id=emp.pk)).order_by('-created_at')[:30]
+        mine = ShiftRequest.objects.filter(Q(employee_id=emp.pk) | Q(swap_employee_id=emp.pk)).order_by('-created_at', '-pk')[:30]
         return Response({'employee': {'id': emp.pk, 'code': emp.emp_code, 'name': person(emp)}, 'from': a, 'to': b,
                          'days': day_rows(emp, a, b, shifts=shifts),
                          'open_shifts': opens,

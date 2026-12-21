@@ -106,9 +106,14 @@ def parse_cbuae(text):
     """[(ISO code, AED per 1 unit)] and [names not recognised] from the Central Bank's day table (HTML rows of name … rate, or JSON)"""
     out, unknown = [], []
     s = (text or '').strip()
+    if not s:   # v1.107.2 (QA 7/16) an empty page ('' is "in" every text: it was read as JSON and the run stopped with a server error)
+        return out, unknown
     if s[:1] in '[{':
         import json
-        data = json.loads(s)
+        try:
+            data = json.loads(s)
+        except ValueError:   # v1.107.2 a broken answer stopped the daily run (JSONDecodeError) – now the page "could not be read"
+            raise S.LedgerError('The UAE Central Bank\'s page could not be read (the answer is not complete). Try again later, or enter the rates on Accounting › Exchange rates.')
         items = data if isinstance(data, list) else (data.get('rates') or data.get('data') or data.get('items') or [])
         for it in items:
             if not isinstance(it, dict):
@@ -182,6 +187,14 @@ HEAD = {'currency': ('currency', 'code', 'currency code', 'ccy', 'العملة')
         'rate_type': ('type', 'rate type', 'kind', 'النوع'), 'rate': ('rate', 'exchange rate', 'aed', 'value', 'السعر', 'سعر الصرف')}
 
 
+def _row_date(v, default_date):
+    """v1.107.2 (QA 4/16) the date of a row: empty → the import's date; not readable → kept as typed, so the import reports it"""
+    if v in (None, '') or not str(v).strip():
+        return default_date.isoformat()
+    d = _date(v)
+    return d.isoformat() if d else str(v).strip()
+
+
 def file_rows(name, data, default_date, default_type):
     from DocCapture.reader import sheet_rows
     rows = sheet_rows(name or 'rates.xlsx', data)
@@ -200,7 +213,7 @@ def file_rows(name, data, default_date, default_type):
         g = lambda k: r[cols[k]] if k in cols and cols[k] < len(r) else ''   # noqa: E731
         if not any(str(c or '').strip() for c in r):
             continue
-        out.append({'currency': code_of(str(g('currency'))) or str(g('currency')).strip().upper(), 'date': (_date(g('date')) or default_date).isoformat(),
+        out.append({'currency': code_of(str(g('currency'))) or str(g('currency')).strip().upper(), 'date': _row_date(g('date'), default_date),
                     'rate_type': TYPES.get(str(g('rate_type') or '').strip().lower(), str(g('rate_type') or '').strip().lower() or default_type),
                     'rate': str(g('rate')).replace(',', '').strip(), 'result': ''})
     must(out, 'No rates were found under the header row.')
@@ -219,7 +232,13 @@ def apply(imp, user=None):
     n, bad, kept = 0, 0, 0
     for x in imp.rows:
         c = (x.get('currency') or '').strip().upper()
-        d_ = _date(x.get('date')) or imp.date
+        # v1.107.2 (QA 4/16) a date that cannot be read (31/02/2031) was saved silently under the import's own date – the rate of another
+        # day; the import date stands in only for a row without a date
+        raw_d = str(x.get('date') or '').strip()
+        d_ = _date(raw_d) if raw_d else imp.date
+        if d_ is None:
+            x['result'], bad = f'{raw_d} is not a date', bad + 1
+            continue
         t = TYPES.get(str(x.get('rate_type') or '').strip().lower(), '') or imp.rate_type
         r = _num(x.get('rate'))
         if not re.fullmatch(r'[A-Z]{3}', c) or (known and c not in known):
@@ -289,7 +308,7 @@ def run_daily(now=None, fetch=None):
     """the scheduled import of the Central Bank rates when the set-up asks for it – {day: result}"""
     if not S.settings().cbuae_auto:
         return {}
-    out = {}
+    out, empty = {}, []
     for day in _days_to_import(now or timezone.now()):
         imp = FxImport.objects.filter(source='cbuae', date=day, auto=True).exclude(status='done').first() or FxImport.objects.create(source='cbuae', date=day, auto=True)
         try:
@@ -301,6 +320,19 @@ def run_daily(now=None, fetch=None):
             imp.status, imp.message = ('done' if 'has no rates for this day' in e.message else 'failed'), e.message[:2000]
             imp.save(update_fields=['status', 'message'])
             out[day.isoformat()] = 'failed: ' + e.message
+            if 'has no rates for this day' in e.message:
+                empty.append(imp)
             if 'could not be read' in e.message:
                 break   # the page is not reachable now – the next run tries these days again
+    # v1.107.2 (QA 7/16) "no rates" on every day of the run is not a week of holidays: the page changed or answered an error page
+    # ("Service Unavailable") – each day was marked done and never fetched again, so the company kept using old rates without a word.
+    # Such days stay open (tried again next run) unless another day of the last week did get rates.
+    if empty and not FxImport.objects.filter(source='cbuae', status='done', rows__0__isnull=False,
+                                             date__gte=min(i.date for i in empty) - timedelta(days=7)).exists():
+        note = ('No rates on the Central Bank\'s page for any day of the last week – the page may have changed or is not answering. '
+                'ZEO tries again; meanwhile enter the rates on Accounting › Exchange rates.')
+        for imp in empty:
+            imp.status, imp.message = 'failed', note
+            imp.save(update_fields=['status', 'message'])
+            out[imp.date.isoformat()] = 'failed: ' + note
     return out

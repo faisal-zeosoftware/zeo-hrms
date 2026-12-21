@@ -306,7 +306,7 @@ def undo(request, ch):
                     if not u:
                         continue
                     try:
-                        apicall.call(request, u['method'], _fill(u['path'], ids), _fill(u.get('data'), ids))
+                        apicall.call(request, u['method'], _fill(u['path'], ids), _fill(u.get('data'), ids), undo=True)
                     except apicall.ApiError as e:
                         raise Refused(tr('Nothing was undone. {0}: {1}', s.get('label') or s['path'], e.detail), e.status if e.status < 500 else 400)
     except ObjectDoesNotExist:

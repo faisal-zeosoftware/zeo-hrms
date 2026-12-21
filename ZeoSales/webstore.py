@@ -142,21 +142,60 @@ def _normal(store, x):
             'note': x.get('note') or '', 'currency': x.get('currency') or ''}
 
 
-def fetch_orders(store):
+PAGES = 40   # v1.107.2 at most 40 pages a run (2,000 WooCommerce / 10,000 Shopify orders); the rest the next run
+
+
+def _changed(x):
+    """the time the store last changed the order (WooCommerce date_modified, Shopify updated_at) – text, compared as text"""
+    return str(x.get('date_modified') or x.get('updated_at') or x.get('date_created') or x.get('created_at') or '')[:19]
+
+
+def fetch_orders(store, since=None):
+    """v1.107.2 (QA 7/16) every page of the orders changed since the last run. Before: one page of 50 orders "created after" the last run,
+    and the run time became the new start – after a day the store was not reached (or a sale with 120 orders) 70 orders were never
+    brought in; an order paid after the run (pending → processing) was created before it and was never brought in either.
+    Returns (orders, complete): complete is False when the page limit stopped the reading."""
     if store.platform == 'amazon':   # v1.96.0 (#246) Amazon Selling Partner API
         from . import intl as I
-        return I.amazon_orders(store)
+        return I.amazon_orders(store), True
     if store.platform == 'marketplace':
-        return []
+        return [], True
+    since = since if since is not None else store.last_order_sync
+    out = []
     if store.platform == 'woocommerce':
-        p = {'per_page': 50, 'orderby': 'date', 'order': 'asc', 'status': 'processing,completed,on-hold'}
-        if store.last_order_sync:
-            p['after'] = store.last_order_sync.isoformat()
-        return call(store, 'GET', 'orders', params=p) or []
-    p = {'status': 'any', 'limit': 50}
-    if store.last_order_sync:
-        p['created_at_min'] = store.last_order_sync.isoformat()
-    return (call(store, 'GET', 'orders', params=p) or {}).get('orders', [])
+        p = {'per_page': 100, 'orderby': 'date', 'order': 'asc', 'status': 'processing,completed,on-hold'}
+        if since:
+            p['modified_after'] = since.isoformat()
+        for page in range(1, PAGES + 1):
+            rows = call(store, 'GET', 'orders', params={**p, 'page': page}) or []
+            must(isinstance(rows, list), 'WooCommerce did not send a list of orders.')
+            out += rows
+            if len(rows) < p['per_page']:
+                return out, True
+        return out, False
+    p = {'status': 'any', 'limit': 250}   # since_id: by id, ascending
+    if since:
+        p['updated_at_min'] = since.isoformat()
+    last = 0
+    for _ in range(PAGES):
+        rows = (call(store, 'GET', 'orders', params={**p, 'since_id': last}) or {}).get('orders', [])
+        out += rows
+        if len(rows) < p['limit']:
+            return out, True
+        last = max(int(r.get('id') or 0) for r in rows)
+    return out, False
+
+
+def _num(v, what, line):
+    """v1.107.2 a number of a store order line, or a message naming the line"""
+    from decimal import InvalidOperation
+    try:
+        d = Decimal(str(v))
+    except (InvalidOperation, ValueError):
+        d = None
+    if d is None or not d.is_finite() or d < 0 or (what == 'quantity' and d == 0):
+        raise StoreError(f'line {line.get("sku") or line.get("name") or ""}: the {what} "{v}" is not a number ZEO can use.')
+    return d
 
 
 @transaction.atomic
@@ -175,7 +214,7 @@ def bring_order(store, x, user=None):
     unknown = []
     for l in n['lines']:
         p = _item(l['sku'], l['name'])
-        ln = OrderLine(order=o, product=p, description=(l['name'] or l['sku'])[:255], qty=Decimal(str(l['qty'])), price=Decimal(str(l['price'] or 0)))
+        ln = OrderLine(order=o, product=p, description=(l['name'] or l['sku'])[:255], qty=_num(l['qty'], 'quantity', l), price=_num(l['price'] or 0, 'price', l))
         if p is None:
             unknown.append(l['sku'] or l['name'])
         else:
@@ -200,15 +239,46 @@ def bring_order(store, x, user=None):
 
 
 def pull_orders(store, user=None):
+    """v1.107.2 (QA 7/16) one order that cannot be read (a quantity "two", a line without a price …) no longer stops the run: it is
+    noted and tried again next time, the orders after it come in (before, the run stopped at it with a server error – every later
+    order of the store waited behind it for ever). The next run starts at the earliest order not brought in (10 minutes back for
+    orders the store saves late); orders already in ZEO are skipped by their store id."""
+    import datetime as _dt
     must(store.is_active, f'{store} is switched off.')
-    made, notes = [], []
-    for x in fetch_orders(store):
-        o, msg = bring_order(store, x, user)
+    started = timezone.now()
+    orders, complete = fetch_orders(store)
+    made, notes, failed = [], [], []
+    for x in orders:
+        try:
+            o, msg = bring_order(store, x, user)
+        except StoreError as e:
+            o, msg = None, None
+            failed.append(x); notes.append(f'#{(x or {}).get("number") or (x or {}).get("name") or (x or {}).get("id")}: {e.message}')
+        except Exception as e:   # noqa: BLE001
+            import logging
+            logging.getLogger('zeo.webstore').exception('store order %s of %s', (x or {}).get('id'), store.pk)
+            o, msg = None, None
+            failed.append(x); notes.append(f'#{(x or {}).get("number") or (x or {}).get("name") or (x or {}).get("id")}: cannot be read ({type(e).__name__}) – tried again next time')
         if o is not None:
             made.append(o)
             notes.append(f'{o.reference}: {msg}')
-    store.last_order_sync = timezone.now()
-    store.last_result = (f'{len(made)} order(s) brought in' + ('; ' + '; '.join(notes) if notes else ''))[:255]
+    cursor = started - _dt.timedelta(minutes=10)
+    if not complete and orders:   # the page limit: go on from the last order read
+        last = max(_changed(x) for x in orders)
+        try:
+            cursor = min(cursor, timezone.make_aware(_dt.datetime.fromisoformat(last)) if 'T' in last else cursor)
+        except ValueError:
+            pass
+    for x in failed:
+        try:
+            t = _dt.datetime.fromisoformat(_changed(x))
+            t = timezone.make_aware(t) if timezone.is_naive(t) else t
+            cursor = min(cursor, t - _dt.timedelta(seconds=1))
+        except ValueError:
+            pass
+    store.last_order_sync = cursor
+    head = f'{len(made)} order(s) brought in' + (f', {len(failed)} not (tried again next time)' if failed else '')
+    store.last_result = (head + ('; ' + '; '.join(notes) if notes else ''))[:255]
     store.save(update_fields=['last_order_sync', 'last_result'])
     return made, notes
 
@@ -242,11 +312,15 @@ def remote_products(store):
                 break
             page += 1
         return out
-    js = call(store, 'GET', 'products', params={'limit': 250}) or {}
-    out = []
-    for pr in js.get('products', []):
-        for v in pr.get('variants', []):
-            out.append({'id': pr['id'], 'sku': v.get('sku') or '', 'variation': v['id'], 'inventory_item_id': v.get('inventory_item_id')})
+    out, last = [], 0
+    for _ in range(PAGES):   # v1.107.2 (QA 7/16) every page – only the first 250 products had their stock sent
+        prods = (call(store, 'GET', 'products', params={'limit': 250, 'since_id': last}) or {}).get('products', [])
+        for pr in prods:
+            for v in pr.get('variants', []):
+                out.append({'id': pr['id'], 'sku': v.get('sku') or '', 'variation': v['id'], 'inventory_item_id': v.get('inventory_item_id')})
+        if len(prods) < 250:
+            break
+        last = max(int(pr.get('id') or 0) for pr in prods)
     return out
 
 
@@ -296,5 +370,10 @@ def sync_all():
             n += 1
         except StoreError as e:
             st.last_result = e.message[:255]
+            st.save(update_fields=['last_result'])
+        except Exception as e:   # noqa: BLE001  v1.107.2 one store's error no longer stops the others
+            import logging
+            logging.getLogger('zeo.webstore').exception('store sync %s', st.pk)
+            st.last_result = f'The run stopped: {type(e).__name__} – see the server log.'[:255]
             st.save(update_fields=['last_result'])
     return n

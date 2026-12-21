@@ -349,7 +349,7 @@ def post_disposal(dsp, user=None):
     if Entry.objects.filter(source='assets', source_ref=f'DSP{dsp.pk}', status='posted').exists():
         return None
     Card, _ = _assets_app()
-    card = Card.objects.filter(hr_asset_id=dsp.asset_id).select_related('category').first() if Card else None
+    card = Card.objects.select_for_update(of=('self',)).filter(hr_asset_id=dsp.asset_id).select_related('category').first() if Card else None   # v1.107.15 locked, as a revaluation
     if card is None or not card.category.capitalise:
         return None
     cat = _cat_accounts(card.category)
@@ -444,7 +444,10 @@ def post_revaluation(rv, user=None):
     must(rv.status == 'draft', 'Only a draft is posted.')
     Card, _ = _assets_app()
     must(Card is not None, 'Asset Management is not installed.')
-    card = Card.objects.filter(pk=rv.card_id).select_related('category').first()
+    # v1.107.15 (run 14 on 1.107.14, two users posting at once): the asset is locked while its book value is read and moved. Two
+    # revaluations of FIT-0001 (9 June to 9,000, 9 September to 12,000) posted 0.1 s apart both started from the book value before
+    # either (357.77): September booked a surplus of 11,642.23 instead of 3,000 and June's change was lost from the card
+    card = Card.objects.select_for_update(of=('self',)).filter(pk=rv.card_id).select_related('category').first()
     must(card is not None, 'Choose the asset.')
     must(card.status != 'disposed', f'{card} is disposed.')
     # v1.106.13 (QA 13) as a disposal: the cost must be in the books first – a revaluation of a card whose cost never reached the ledger
@@ -943,6 +946,93 @@ def consolidate(g, d0, d1, user=None, currency=None, equity=None):
     return _consolidate(g, d0, d1, user, gcur, eq_mode)
 
 
+def _inv_code(role, default):
+    """a stock account of the current company (Inventory › Setup › Accounts) as its group chart code"""
+    code = default
+    try:
+        from ZeoInventory import services as IS
+        a = IS.account(role)
+        code = getattr(a, 'code', None) or (str(a) if a else default)
+    except Exception:   # noqa: BLE001
+        pass
+    acc = GLAccount.objects.filter(code=code).first()
+    return (acc.group_code or acc.code) if acc else code
+
+
+def _group_goods(members, d0, d1, data, elim, grp_sales, rates_of, notes):
+    """v1.107.2 (G13): a group sale of goods was eliminated only on the seller's revenue; its counterpart went to "Translation reserve and
+    inter-company difference", the cost stayed in the cost of sales and the profit stayed in the buyer's stock. Now, for each company that
+    delivered goods to another company of the group in the period (Inventory deliveries with a group link, cost on "Inter-company cost of
+    sales"): Dr revenue (as before) / Cr cost of sales (the transfer price of what the buyer used or sold on) / Cr the buyer's stock (the
+    unrealised profit – the seller's margin on what the buyer still holds at the end of the period)."""
+    schemas = [str(m.get('schema') or '').strip() for m in members if str(m.get('schema') or '').strip()]
+    SD = djapps.get_model('ZeoInventory', 'StockDoc') if djapps.is_installed('ZeoInventory') else None
+    if SD is None:
+        return
+    for seller in schemas:
+        R = grp_sales.get(seller, D0)
+        if R <= 0:
+            continue
+        with schema_context(seller):
+            try:
+                with transaction.atomic():
+                    buyers = set(SD.objects.filter(kind='delivery', status='posted', ic_link__isnull=False, date__range=(d0, d1),
+                                                   ic_link__other_schema__in=schemas).values_list('ic_link__other_schema', flat=True))
+            except Exception:   # noqa: BLE001 – no inventory in this company
+                continue
+            if not buyers:
+                continue
+            cogs = _inv_code('ic_cogs', '5070')
+        C = data.get(cogs, {}).get('vals', {}).get(seller, D0)   # translated, debit
+        if C <= 0:
+            continue
+        held, total = D0, D0
+        inv = None
+        for buyer in buyers:
+            with schema_context(buyer):
+                inv = inv or _inv_code('inventory', '1400')
+                IC = djapps.get_model('ZeoInventory', 'InterCompany')
+                from ZeoInventory.services import on_hand
+                try:
+                    with transaction.atomic():
+                        pids = set(IC.objects.filter(other_schema=seller).values_list('partner_id', flat=True))
+                        rec = defaultdict(lambda: [D0, D0])   # product: [qty, value]
+                        for ln in (djapps.get_model('ZeoInventory', 'StockDocLine').objects
+                                   .filter(doc__kind='receipt', doc__status='posted', doc__partner_id__in=pids, doc__date__range=(d0, d1))
+                                   .select_related('product')):
+                            q = Decimal(ln.base_qty or ln.qty or 0)
+                            v = q * Decimal(ln.base_cost or ln.unit_cost or 0)
+                            rec[ln.product_id][0] += q
+                            rec[ln.product_id][1] += v
+                        b_held = b_total = D0
+                        for pid, (q, v) in rec.items():
+                            if q <= 0:
+                                continue
+                            left = max(D0, min(q, on_hand(pid, on=d1)))
+                            b_held += v * left / q
+                            b_total += v
+                        pending = SD.objects.filter(kind='receipt', status__in=('draft', 'checking', 'ready'), partner_id__in=pids).exists()
+                except Exception:   # noqa: BLE001
+                    b_held = b_total = D0
+                    pending = True
+            if b_total:
+                held += b_held
+                total += b_total
+            elif pending:   # goods on the way (not received yet) are still the group's stock
+                held += 1
+                total += 1
+        share = (held / total) if total else Decimal(1)
+        margin = R - C
+        urp = r2(margin * share) if margin > 0 else D0
+        elim[cogs] -= r2(R - urp)
+        data.setdefault(cogs, {'type': 'expense', 'vals': {}})
+        if urp:
+            elim[inv] -= urp
+            data.setdefault(inv, {'type': 'asset', 'vals': {}})
+        notes.append(f'{seller}: group sales {R:,.2f} at cost {C:,.2f} – cost of sales eliminated {r2(R - urp):,.2f}, unrealised profit in the '
+                     f'buyers\' stock {urp:,.2f} ({share * 100:.0f} % of the goods still held).')
+
+
 def _consolidate(g, d0, d1, user, gcur, eq_mode):
     """rows {code, name, type, per company translated, eliminations, consolidated}; the translation reserve balances the group"""
     members = [m for m in (g.members or []) if str(m.get('schema') or '').strip()]
@@ -953,6 +1043,7 @@ def _consolidate(g, d0, d1, user, gcur, eq_mode):
     cta = D0
     cta_by = {}
     nci_elim, nci_eq, nci_pl = defaultdict(lambda: D0), D0, D0
+    grp_sales, rates_of = defaultdict(lambda: D0), {}   # v1.107.2 (G13)
     for m in members:
         sc = m['schema'].strip()
         must(user_in(user, sc), f'You do not work in {m.get("name") or sc} – it cannot be consolidated by you.')
@@ -995,6 +1086,9 @@ def _consolidate(g, d0, d1, user, gcur, eq_mode):
                 elim[code] -= t
             elif grp:   # v1.106.16 (QA 16/16) a group sale / purchase on an ordinary account: its group part is eliminated too
                 elim[code] -= r2(grp * rate)
+                if typ == 'income':   # v1.107.2 (G13) the group sales of this company, for the cost and the unrealised profit below
+                    grp_sales[sc] += -r2(grp * rate)
+        rates_of[sc] = (closing, avg)
         cta -= tr_total   # translation difference of this company: the translated trial balance no longer adds up to 0
         cta_by[sc] = -r2(tr_total)
         # v1.94.0 (#230) a company owned less than 100 %: the outside shareholders' part of its equity and profit is the non-controlling interest
@@ -1020,6 +1114,11 @@ def _consolidate(g, d0, d1, user, gcur, eq_mode):
         if cur != gcur:
             notes.append(f'{label}: {cur} → {gcur} at {closing:.6f} (closing, assets and liabilities) and {avg:.6f} (average, income and expenses); '
                          + ('equity at the rate of each posting date (historical).' if eq_mode == 'historical' else 'equity at the closing rate.'))
+    try:   # v1.107.2 (G13) goods sold inside the group: their cost and the profit still in the buyer's stock
+        _group_goods(members, d0, d1, data, elim, grp_sales, rates_of, notes)
+    except Exception:   # noqa: BLE001 – the consolidation is shown; what is left stays in the inter-company difference
+        import logging
+        logging.getLogger(__name__).exception('group goods elimination')
     with schema_context(members[0]['schema'].strip()):
         for a in GLAccount.objects.all():
             names.setdefault(a.group_code or a.code, a.name)

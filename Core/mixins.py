@@ -45,7 +45,15 @@ class BranchAccessMixin:
                     else:
                         return qs.none()
                 else:
-                    return qs.none()
+                    # F2: the same rule as the rest of ZEO (AccessControl.access, Settings › Branch permissions): no row → the
+                    # branch of the user's own employee record; no employee record → every branch the rights allow. Before,
+                    # a new back-office user saw an empty Branch list on + New Employee until a Branch Permission row was added.
+                    with schema_context(tenant.schema_name):
+                        emp = user.employees.first()
+                        if emp and emp.emp_branch_id_id:
+                            user_branch_ids = [emp.emp_branch_id_id]
+                        else:
+                            user_branch_ids = list(brnch_mstr.objects.values_list("id", flat=True))
 
         # ======================================================
         # 🎯 MULTI BRANCH QUERY PARAM SUPPORT

@@ -86,6 +86,22 @@ def is_default(s=None):
     return all(s.get(k) == DEFAULTS[k] for k in DEFAULTS if k not in ('contract_leave_days', 'show_full_emirates_id', 'journal_code'))
 
 
+def follow_part_month(part_month, user=None):
+    """v1.107.15 (QA 21): one answer for a leaver's part month. Setup guide step 9 (and Payroll controls) ask "how a joiner or leaver is
+    paid for a part month", but only the payroll run used the answer – the final settlement, which pays the last month itself and leaves
+    the employee out of the run, kept its own rule (a part month ÷ 30): a leaver on 18/01 was paid 8,000 × 18 ÷ 30 = 4,800.00 by the
+    settlement and 4,645.33 by the run with "share of the calendar month". 'share' → ÷ the days of that month ('cycle'); 'days' → ÷ 30."""
+    want = 'cycle' if part_month == 'share' else 'd30' if part_month == 'days' else None
+    if want is None or settings().get('salary_daily') == want:
+        return False
+    try:
+        save_settings({'salary_daily': want}, user)
+        return True
+    except Exception:   # noqa: BLE001 – never stops the payroll setting itself
+        log.exception('eos salary_daily from part_month')
+        return False
+
+
 def save_settings(data, user=None):
     S = _S()
     cur = settings()

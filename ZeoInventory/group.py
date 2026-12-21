@@ -93,8 +93,10 @@ def link_back(ic):
             return None
 
 
-def check_link(ic):
-    """the problems of a group company link (empty: ready)"""
+def check_link(ic, outgoing=False):
+    """the problems of a group company link (empty: ready). outgoing: for a delivery to that company – v1.107.2 (G12) only what the
+    sale needs; the warehouse for goods coming FROM that company is not asked (a company that only sells to a group company could not
+    deliver: "Choose the warehouse the goods from … come into")."""
     out = []
     if ic.other_schema == here():
         return [_t('A company cannot be its own group company.')]
@@ -105,7 +107,7 @@ def check_link(ic):
         out.append(_t('{0} has no group company pointing back at this company yet (its Inventory › Setup › Group companies).', ic))
     elif back.receive_warehouse_id is None and not back.auto_receive:
         pass
-    if ic.receive_warehouse_id is None:
+    if ic.receive_warehouse_id is None and not outgoing:
         out.append(_t('Choose the warehouse the goods from {0} come into.', ic))
     return out
 
@@ -124,7 +126,7 @@ def prepare(doc):
     ic = link_of(doc.partner_id)
     if ic is None:
         return
-    probs = check_link(ic)
+    probs = check_link(ic, outgoing=True)
     must(not probs, ' '.join(probs))
     back = link_back(ic)
     mine = {ln.product.code or str(ln.product) for ln in doc.lines.select_related('product')}
@@ -366,9 +368,9 @@ def _keys_and_reasons(cut):
     keys = set(old.values_list('costing_key', flat=True).distinct())
     why = {}
     # a later movement that points at an older one (a return of an earlier receipt, a transfer received after the cut-off)
-    for k in StockMove.objects.filter(date__gt=cut, source_move__date__lte=cut).values_list('source_move__costing_key', flat=True).distinct():
+    for k in StockMove.objects.filter(date__gt=cut, source_move__date__lte=cut).order_by().values_list('source_move__costing_key', flat=True).distinct():
         why[k] = _t('a later movement refers to an earlier one (a return or a transfer received later)')
-    for k in StockValue.objects.filter(move__date__lte=cut, valuation_date__gt=cut).values_list('costing_key', flat=True).distinct():
+    for k in StockValue.objects.filter(move__date__lte=cut, valuation_date__gt=cut).order_by().values_list('costing_key', flat=True).distinct():
         why.setdefault(k, _t('cost entries after the cut-off on earlier movements'))
     for k, q in old.filter(owner__isnull=True).values('costing_key').annotate(s=Sum('qty')).values_list('costing_key', 's'):
         if Decimal(q or 0) < 0:

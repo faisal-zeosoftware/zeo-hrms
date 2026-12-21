@@ -25,6 +25,7 @@ class Command(BaseCommand):
     def handle(self, *a, **o):
         from django.apps import apps
         schemas = o.get('schema') or [t.schema_name for t in get_tenant_model().objects.exclude(schema_name='public')]
+        found = 0
         for sch in schemas:
             with schema_context(sch):
                 try:
@@ -51,6 +52,7 @@ class Command(BaseCommand):
                     login = bool(emp.users_id and emp.users.is_active)
                     if not (active or login or loans or adv or alc):
                         continue
+                    found += 1
                     self.stdout.write(f'{sch} {st.number} {emp.emp_code}: active={active} login_on={login} open loans={loans} '
                                       f'advances={adv} open allocations={alc}')
                     if not o['apply']:
@@ -59,3 +61,5 @@ class Command(BaseCommand):
                         done = {} if o['inactive_only'] else S.close_recovered(st, None)
                         done.update(S.make_leaver_inactive(st))
                     self.stdout.write(f'  done: {done}')
+        self.stdout.write(f'{found} paid settlement(s) with something left open'   # v1.107.2: a result line
+                          + ('' if o['apply'] or not found else ' (dry run – add --apply to close them)') + '.')

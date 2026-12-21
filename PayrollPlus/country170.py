@@ -371,6 +371,9 @@ def om_savings_rate(emp, on):
     return Decimal(9) if on >= OM_SAVINGS_FROM else Decimal(0)
 
 
+BH_SIO_MAX_WAGE = Decimal('4000')   # v1.107.10 (QA 13) Bahrain: the SIO contributes on the wage up to BHD 4,000 a month
+
+
 def statutory_override(scheme, emp, rows, nat, on):
     """(base, employee, employer) for the 1.70.0 schemes, None = the scheme's own rules (statutory.compute)"""
     from .statutory import base_amount
@@ -396,6 +399,8 @@ def statutory_override(scheme, emp, rows, nat, on):
         if is_gcc_national(emp):
             return Decimal('0.00'), Decimal('0.00'), Decimal('0.00')
         b = fixed_wage(emp)
+        # v1.107.10 (QA 13) the SIO wage subject to contribution is at most BHD 4,000 a month
+        b = min(b, Decimal(str(scheme.max_base)) if scheme.max_base is not None else BH_SIO_MAX_WAGE)
         return q2(b), Decimal('0.00'), q2(b * bh_sio_eos_rate(emp, on) / 100)
     if code == 'pifss':   # v1.73.19 (item 147) the law's tiers for a Kuwait branch
         if country(emp) != 'KW':

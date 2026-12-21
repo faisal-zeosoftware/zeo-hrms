@@ -787,6 +787,19 @@ class AnnouncementFileView(Base):
         return _file(a.attachment)
 
 
+class AnnouncementRemindView(Base):
+    """v1.107.2 (QA 8/16): HR reminds everyone an announcement is for who has not opened it (a bell each)."""
+    def post(self, request, pk):
+        from django.apps import apps
+        if not S.can(request, *S.ANNOUNCE_HR):
+            return deny(tr('Only HR can send announcement reminders.'))
+        a = apps.get_model('OrganisationManager', 'Announcement').objects.filter(pk=pk).first()
+        if a is None:
+            return deny(tr('Announcement not found.'), 404)
+        from OrganisationManager.announcements import remind_unread
+        return Response({'reminded': remind_unread(a)})
+
+
 class AnnouncementStatsView(Base):
     def get(self, request, pk=None):
         from django.apps import apps
@@ -805,7 +818,7 @@ class AnnouncementStatsView(Base):
                 return deny(tr('Announcement not found.'), 404)
             return Response(S.announcement_stats(a, request))
         out = []
-        for a in anns.order_by('-created_at')[:200]:
+        for a in anns.order_by('-created_at', '-pk')[:200]:
             s = S.announcement_stats(a, request)
             s.pop('readers', None)
             s.update({'created_at': a.created_at, 'expires_at': a.expires_at, 'schedule_at': a.schedule_at})
@@ -829,10 +842,16 @@ class MyPayslipsView(Base):
         except Exception:
             _hint = ''
         _ps = S.my_payslips(emp)
+        # v1.107.15 (QA 4/16 by hand) the years that have payslips, for the year list: a January 2027 payslip approved on 20 December 2026
+        # could not be opened – the list offered this year and the three before only
+        try:
+            _years = sorted({int(y) for y in _ps.values_list('payroll_run__year', flat=True) if y}, reverse=True)
+        except Exception:   # noqa: BLE001
+            _years = []
         if str(year or '').isdigit():   # v1.106.9 (ESS check): the year chosen changed the totals only – the list kept every year
             _ps = _ps.filter(payroll_run__year=int(year))
         return Response({'payslips': [S.payslip_json(p) for p in _ps], 'ytd': S.ytd(emp, int(year) if str(year or '').isdigit() else None),
-                         'next': S.next_payslip(emp), 'password_hint': _hint})
+                         'next': S.next_payslip(emp), 'password_hint': _hint, 'years': _years})
 
 
 class MyPayslipView(Base):
@@ -949,6 +968,16 @@ class CalendarFeedView(APIView):
         from .models import CalendarFeed
         f = CalendarFeed.objects.filter(token=token).first()
         if f is None:
+            return _HttpResponse('Not found', status=404, content_type='text/plain')
+        # v1.107.2 (security test on 1.107.1): the private calendar link kept working after the login was switched off or lost the
+        # company (a leaver's phone still received the team's leave and the company calendar) – only for an active login of this company
+        try:
+            from django.db import connection as _cn
+            from UserManagement.models import CustomUser as _CU
+            _u = _CU.objects.filter(pk=f.user_id, is_active=True).first()
+            if _u is None or not _u.tenants.filter(schema_name=getattr(_cn, 'schema_name', '')).exists():
+                return _HttpResponse('Not found', status=404, content_type='text/plain')
+        except Exception:   # noqa: BLE001
             return _HttpResponse('Not found', status=404, content_type='text/plain')
         CalendarFeed.objects.filter(pk=f.pk).update(last_used=timezone.now())
         r = _HttpResponse(CF.build(f), content_type='text/calendar; charset=utf-8')

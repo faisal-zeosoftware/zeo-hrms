@@ -125562,5 +125562,371 @@
   "where": [
    "1.106.17 QA 4/16"
   ]
+ },
+ {
+  "text": "Efficiency: more than 0 and at most 200 % (100 % = the standard times).",
+  "where": [
+   "1.107.2 QA 4/16"
+  ]
+ },
+ {
+  "text": "Hours a day: more than 0 and at most 24 (one shift).",
+  "where": [
+   "1.107.2 QA 4/16"
+  ]
+ },
+ {
+  "text": "Hours a day: more than 0 and at most 24.",
+  "where": [
+   "1.107.2 QA 4/16"
+  ]
+ },
+ {
+  "text": "Days a week: 1 to 7.",
+  "where": [
+   "1.107.2 QA 4/16"
+  ]
+ },
+ {
+  "text": "Shifts: at least 1.",
+  "where": [
+   "1.107.2 QA 4/16"
+  ]
+ },
+ {
+  "text": "{0} shifts of {1} hours are more than 24 hours a day.",
+  "where": [
+   "1.107.2 QA 4/16"
+  ]
+ },
+ {
+  "text": "Ideal output per hour: 0 or more.",
+  "where": [
+   "1.107.2 QA 4/16"
+  ]
+ },
+ {
+  "text": "Rate per hour: 0 or more.",
+  "where": [
+   "1.107.2 QA 4/16"
+  ]
+ },
+ {
+  "text": "The by-products ({0}) are worth more than the batch costs ({1}) – the credit is limited to the cost, the main product costs 0; check the by-product values.",
+  "where": [
+   "1.107.2 QA 4/16"
+  ]
+ },
+ {
+  "text": "The quantity must be more than zero.",
+  "where": [
+   "1.107.2 QA 4/16"
+  ]
+ },
+ {
+  "text": "{0}: the tip cannot be below 0.",
+  "where": [
+   "1.107.2 QA 4/16"
+  ]
+ },
+ {
+  "text": "The resume date {0} is before the pause start {1}.",
+  "where": [
+   "1.107.2 QA 4/16"
+  ]
+ },
+ {
+  "text": "{0} is not a date (YYYY-MM-DD).",
+  "where": [
+   "1.107.2 QA 4/16"
+  ]
+ },
+ {
+  "text": "{0} is not a date",
+  "where": [
+   "1.107.2 QA 4/16"
+  ]
+ },
+ {
+  "text": "Calculations and rules checked on 1.107.1: costs, retention, exchange rates, POS tips, leave, loans and the 3 decimals of KWD, OMR and BHD",
+  "where": [
+   "1.107.2 QA 4/16"
+  ]
+ },
+ {
+  "text": "Three decimals in every money app",
+  "where": [
+   "1.107.2 QA 4/16"
+  ]
+ },
+ {
+  "text": "Items, maintenance, property, assets and CRM keep amounts in 3 decimals and round them in the company currency – a company in KWD, OMR or BHD can price an item at 1.255.",
+  "where": [
+   "1.107.2 QA 4/16"
+  ]
+ },
+ {
+  "text": "Manufacturing costs",
+  "where": [
+   "1.107.2 QA 4/16"
+  ]
+ },
+ {
+  "text": "A work centre needs an efficiency of 1 to 200 %, 1 to 24 hours a day and shifts within 24 hours; by-products worth more than the batch no longer give the main product a negative cost.",
+  "where": [
+   "1.107.2 QA 4/16"
+  ]
+ },
+ {
+  "text": "Retention and late fees",
+  "where": [
+   "1.107.2 QA 4/16"
+  ]
+ },
+ {
+  "text": "A retention, a retention limit or a late fee above 100 % is refused; a late fee grace of 0 days means from the first day overdue; settings are checked like the screens.",
+  "where": [
+   "1.107.2 QA 4/16"
+  ]
+ },
+ {
+  "text": "Exchange rate imports",
+  "where": [
+   "1.107.2 QA 4/16"
+  ]
+ },
+ {
+  "text": "A rate row with a date that does not exist is reported instead of being saved on another day.",
+  "where": [
+   "1.107.2 QA 4/16"
+  ]
+ },
+ {
+  "text": "POS tips",
+  "where": [
+   "1.107.2 QA 4/16"
+  ]
+ },
+ {
+  "text": "A tip below 0 is refused.",
+  "where": [
+   "1.107.2 QA 4/16"
+  ]
+ },
+ {
+  "text": "Leave and attendance",
+  "where": [
+   "1.107.2 QA 4/16"
+  ]
+ },
+ {
+  "text": "An approved leave is cancelled, not deleted (its days went on being deducted); a corrected or waived late day recounts the late penalties; the yearly leave reset runs once a day only.",
+  "where": [
+   "1.107.2 QA 4/16"
+  ]
+ },
+ {
+  "text": "Loan and advance pauses",
+  "where": [
+   "1.107.2 QA 4/16"
+  ]
+ },
+ {
+  "text": "A resume dated in the future keeps the pause until that month (payroll deducted at once); Disbursed and In Progress loans can be paused.",
+  "where": [
+   "1.107.2 QA 4/16"
+  ]
+ },
+ {
+  "text": "An approved leave is not deleted – cancel it: the days go back to the balance and to payroll.",
+  "where": [
+   "1.107.2 QA 4/16"
+  ]
+ },
+ {
+  "text": "Entered by hand on 1.107.9: VAT of exempt items, employer pension in the cost reports, the generated password and prices with 3 decimals",
+  "where": [
+   "1.107.10 QA 4/16"
+  ]
+ },
+ {
+  "text": "VAT from the item",
+  "where": [
+   "1.107.10 QA 4/16"
+  ]
+ },
+ {
+  "text": "An item whose sales tax is Exempt, Zero-rated or Out of scope now gets that VAT code on quotations, orders and purchase orders. Before, it was charged 5 % unless its e-invoice category was filled in, and purchases always took 5 %.",
+  "where": [
+   "1.107.10 QA 4/16"
+  ]
+ },
+ {
+  "text": "Employer pension in the cost reports",
+  "where": [
+   "1.107.10 QA 4/16"
+  ]
+ },
+ {
+  "text": "Payroll cost and the CEO dashboard now use the employer GPSSA share that the payroll worked out (15 % from AED 20,000). Before, they took 12.5 % of basic and allowances, so the cost was lower than on the payslip and in the payroll liability.",
+  "where": [
+   "1.107.10 QA 4/16"
+  ]
+ },
+ {
+  "text": "Generated password shown",
+  "where": [
+   "1.107.10 QA 4/16"
+  ]
+ },
+ {
+  "text": "When you make a login for an employee with \"Generate a password\", the password now stays on the screen. Before, it disappeared at once and the employee could not sign in.",
+  "where": [
+   "1.107.10 QA 4/16"
+  ]
+ },
+ {
+  "text": "Prices with 3 decimals on detail tables",
+  "where": [
+   "1.107.10 QA 4/16"
+  ]
+ },
+ {
+  "text": "A unit price of 7.125 now shows as 7.125 on the order's receive-and-bill table, and amounts in KWD, OMR or BHD keep their third decimal. Before, they were rounded to 2 decimals.",
+  "where": [
+   "1.107.10 QA 4/16"
+  ]
+ },
+ {
+  "text": "Tips on the X and Z reports",
+  "where": [
+   "1.107.10 QA 4/16"
+  ]
+ },
+ {
+  "text": "The till's X report and the Z report at closing now show the tips of the shift.",
+  "where": [
+   "1.107.10 QA 4/16"
+  ]
+ },
+ {
+  "text": "Tips",
+  "where": [
+   "1.107.10 QA 4/16"
+  ]
+ },
+ {
+  "text": "Arabic texts",
+  "where": [
+   "1.107.10 QA 4/16"
+  ]
+ },
+ {
+  "text": "Fourteen texts of recent releases showed in English in Arabic: the overtime, leave encashment and requisition messages and parts of What's new. They were outside the Arabic language pack.",
+  "where": [
+   "1.107.10 QA 4/16"
+  ]
+ },
+ {
+  "text": "Deleted leave gives the days back",
+  "where": [
+   "1.107.10 QA 4/16"
+  ]
+ },
+ {
+  "text": "An approved leave removed outside the screens (by a script or the admin) now gives its days back. Before, its past days became unpaid absences (\"No punch\") and the next payroll deducted them.",
+  "where": [
+   "1.107.10 QA 4/16"
+  ]
+ },
+ {
+  "text": "Sample data loads without refused rows again. The manager's approval of a leave that was approved when it was entered is skipped; before, it was refused (\"Nothing is waiting for approval\"): 3 rows in the simple data, 20 in the full data.",
+  "where": [
+   "1.107.10 QA 4/16"
+  ]
+ },
+ {
+  "text": "Entered by hand on 1.107.13: amounts in the company currency's decimals",
+  "where": [
+   "1.107.14 QA 4/16"
+  ]
+ },
+ {
+  "text": "Journal and voucher amounts in the company currency's decimals",
+  "where": [
+   "1.107.14 QA 4/16"
+  ]
+ },
+ {
+  "text": "A journal line, a receipt or a payment, and a voucher line in the company currency now keep to its decimals. Before, a journal of 1,234.567 in an AED company (2 decimals) was posted as typed. KWD, OMR and BHD keep 3 decimals.",
+  "where": [
+   "1.107.14 QA 4/16"
+  ]
+ },
+ {
+  "text": "Arabic for the advance date",
+  "where": [
+   "1.107.14 QA 4/16"
+  ]
+ },
+ {
+  "text": "The help of \"Requested on\" on advance requests now shows in Arabic.",
+  "where": [
+   "1.107.14 QA 4/16"
+  ]
+ },
+ {
+  "text": "The company currency has {0} decimals – type {1}.",
+  "where": [
+   "1.107.14 QA 4/16"
+  ]
+ },
+ {
+  "text": "The day the employee asked. The advance is deducted from the payroll of this month. Empty: the day it is keyed in.",
+  "where": [
+   "1.107.14 QA 4/16"
+  ]
+ },
+ {
+  "text": "Cost to company: paid gross",
+  "where": [
+   "1.107.14 QA 4/16"
+  ]
+ },
+ {
+  "text": "The \"Paid gross, last 12 months\" column of Cost to company counts only approved or paid payroll runs up to this month. Before, a January run calculated in December and not yet approved was counted as paid.",
+  "where": [
+   "1.107.14 QA 4/16"
+  ]
+ },
+ {
+  "text": "Entered by hand on 1.107.14: 3-decimal prices on order lines and next year's payslips",
+  "where": [
+   "1.107.15 QA 4/16"
+  ]
+ },
+ {
+  "text": "Prices with 3 decimals on order lines",
+  "where": [
+   "1.107.15 QA 4/16"
+  ]
+ },
+ {
+  "text": "The lines of quotations, orders and bills now show a unit price of 7.125 as 7.125. Before, they showed 7.13, while the receive-and-bill table and the PDF said 7.125. Amounts in KWD, OMR and BHD keep their third decimal there too.",
+  "where": [
+   "1.107.15 QA 4/16"
+  ]
+ },
+ {
+  "text": "My payslips: every year with a payslip",
+  "where": [
+   "1.107.15 QA 4/16"
+  ]
+ },
+ {
+  "text": "The year list on My payslips now includes each year that has a payslip. Before, a January payslip approved in December could not be opened until the new year, because the list offered this year and the three before only.",
+  "where": [
+   "1.107.15 QA 4/16"
+  ]
  }
 ]

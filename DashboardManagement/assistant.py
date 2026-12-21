@@ -196,7 +196,7 @@ def pj_tickets(request):
     from ZeoProjects import access as A
     from ZeoProjects.models import OPEN_STAGES, Ticket
     from django.utils import timezone
-    qs = A.ticket_scope(request, Ticket.objects.all()).select_related('customer', 'assigned_to', 'team', 'product').order_by('-created_at')[:2000]
+    qs = A.ticket_scope(request, Ticket.objects.all()).select_related('customer', 'assigned_to', 'team', 'product').order_by('-created_at', '-pk')[:2000]
     stages, prios = dict(Ticket._meta.get_field('stage').choices), dict(Ticket._meta.get_field('priority').choices)
     now = timezone.now()
     rows = []
@@ -772,6 +772,13 @@ def erp_pick(q, suite='', active=None):
     return None, off
 
 
+def staff_question(q):
+    """v1.107.10 (QA 14): a question about employees by department / branch – "Sales", "Purchase" or "Inventory" is then a department
+    name, not the app of that name."""
+    return bool(re.search(r'\b(employees?|staff|head ?count|workers?|people)\b', q) and re.search(r'\b(departments?|branch(es)?|how many|count|list)\b', q)
+                and not re.search(r'\b(invoices?|orders?|quotations?|bills?|stock|revenue|turnover|sold)\b', q))
+
+
 def pick_report(q, suite):
     if re.search(r'\basset tickets?\b|\bspare parts?\b', q) and suite in ('', 'assets', 'hrms', 'hr'):   # v1.80.4 (#219) – not air tickets / inventory
         try:
@@ -780,7 +787,10 @@ def pick_report(q, suite):
                 return 'ast-ticket' if re.search(r'tickets?', q) else 'ast-part'
         except Exception:   # noqa: BLE001
             pass
-    if suite in ERP_WORDS or suite in ('', 'hrms', 'hr', 'settings', 'people', 'payroll'):   # v1.80.4 (#219)
+    # v1.107.10 (QA 14): "How many employees in the Sales department?" opened the Sales app's "Sales by month" – a department named
+    # like an app (Sales, Purchase, Inventory …) is about employees when the question is about employees
+    staff_q = staff_question(q)
+    if not staff_q and (suite in ERP_WORDS or suite in ('', 'hrms', 'hr', 'settings', 'people', 'payroll')):   # v1.80.4 (#219)
         k, _app = erp_pick(q, suite)
         if k:
             return k
@@ -877,7 +887,7 @@ def ask_basic(request, question, branch, suite='', lang=None):
             return got
     key = pick_report(q, suite)
     off_note = ''
-    erp_key, erp_app = erp_pick(q, suite) if (suite in ERP_WORDS or suite in ('', 'hrms', 'hr', 'settings', 'people', 'payroll')) else (None, None)
+    erp_key, erp_app = erp_pick(q, suite) if (not staff_question(q) and (suite in ERP_WORDS or suite in ('', 'hrms', 'hr', 'settings', 'people', 'payroll'))) else (None, None)
     if key is None or key != erp_key:
         erp_key = None
     if erp_key is None and erp_app:   # v1.80.4 (#219) an app that is on may still have the report ("bills due" in Property); a looser match of another app ("balance" → Leave balance) does not count
@@ -996,6 +1006,14 @@ def ask_basic(request, question, branch, suite='', lang=None):
                                                    # v1.73.0: or the code in brackets – "Grace Mendoza (DPT-005)" is found by "dpt-005"
                                                    or any(len(x) > 3 and re.search(r'(?<![\w-])' + re.escape(x) + r'(?![\w-])', q)
                                                           for x in re.findall(r'\(([^()]+)\)', v.lower())))]
+        if not hits and col in ('branch', 'branch_name', 'location', 'work_location'):
+            # v1.107.10 (QA 14): "employees in Dubai" / "فرع دبي" did not find the branch "Dubai Branch" – the whole name was needed.
+            # A branch is also found by its own word (the name without branch / office / showroom …), when only one branch has it.
+            GEN = r'\b(branch|office|showroom|store|shop|warehouse|site|plant|factory|main|the|of|llc|l\.l\.c)\b'
+            core = {v: re.sub(r'\s+', ' ', re.sub(GEN, ' ', v.lower().split(' (')[0])).strip() for v in vals}
+            hits = [v for v, k in core.items() if len(k) > 2 and re.search(r'(?<![\w])' + re.escape(k) + r'(?![\w])', q)]
+            if len(hits) > 1:
+                hits = []
         if hits:
             where.append({'column': col, 'op': 'in', 'value': sorted(hits, key=len, reverse=True)[:5]})
     if alias_where:   # v1.80.4 (#219) the rows the alias stands for (cash and bank accounts)

@@ -318,6 +318,20 @@ def default_tax_code():
         return 'SR-P'
 
 
+def item_tax_code(product):
+    """v1.107.10 (QA 4/16) the purchase code of the item's own VAT treatment; '' = the standard code (default_tax_code). An exempt or
+    zero-rated item was bought with 5 % input VAT; an out-of-scope item takes the company's out-of-scope purchase code, else exempt (0 %)."""
+    try:
+        from ZeoMasters.items import vat_treatment
+        tr = vat_treatment(product)
+        if tr == 'SR':
+            return ''
+        t = tax_of(tr) or (tax_of('EX') if tr == 'OS' else None)
+        return t.code if t is not None else ''
+    except Exception:   # noqa: BLE001
+        return ''
+
+
 def price_line(ln):
     o = ln.order
     p = ln.product
@@ -341,6 +355,8 @@ def price_line(ln):
             ln.price = to_order_currency(ln.price, (getattr(sp, 'currency', '') or '') if sp is not None else '', o)   # v1.106.9 gap 5
             ln.price_source = price_source(sp, p)
             ln.agreement_id = sp.agreement_id if sp is not None else None
+    if not ln.tax_code and p is not None:
+        ln.tax_code = item_tax_code(p)   # v1.107.10 the item's own tax (Exempt → EX-P, Zero-rated → ZR-P) – it was always 5 %
     if not ln.tax_code:
         ln.tax_code = default_tax_code()   # v1.106.9 the company's code (was always the UAE 'SR-P')
     ln.net = r2(Decimal(ln.qty) * Decimal(ln.price) * (1 - Decimal(ln.discount or 0) / 100))
@@ -879,14 +895,14 @@ def bill(o, supplier_ref, lines=None, on=None, user=None, force=False):
         disc = 1 - Decimal(ln.discount or 0) / 100
         goods += r2(q * bp * disc)
         if stock_line(ln) and bp != Decimal(ln.price) and not periodic():   # v1.83.3.6 GRNI cleared at the order price; the difference to the price variance account
-            dl.append({'product_id': ln.product_id, 'description': ln.description, 'qty': x['qty'], 'price': ln.price, 'discount': ln.discount,
+            dl.append({'product_id': ln.product_id, 'uom_id': ln.uom_id, 'description': ln.description, 'qty': x['qty'], 'price': ln.price, 'discount': ln.discount,
                        'tax_code': ln.tax_code, 'account_code': grni()})
             var = r2(q * (bp - Decimal(ln.price)) * disc)
             var_total += var
             dl.append({'description': f'Price variance – {ln.description} ({bp:,.2f} billed, {Decimal(ln.price):,.2f} ordered)', 'qty': 1 if var > 0 else -1, 'price': abs(var),
                        'tax_code': ln.tax_code, 'account_code': settings().variance_account or '5840'})
             continue
-        dl.append({'product_id': ln.product_id, 'description': ln.description, 'qty': x['qty'], 'price': bp, 'discount': ln.discount,
+        dl.append({'product_id': ln.product_id, 'uom_id': ln.uom_id, 'description': ln.description, 'qty': x['qty'], 'price': bp, 'discount': ln.discount,
                    'tax_code': ln.tax_code, 'account_code': ln.account_code or (stock_account() if stock_line(ln) else '')})
     held = D0
     if o.retention_pct:   # v1.83.3.6 a retention held from the bill (outside VAT) on the retentions payable account
@@ -988,7 +1004,7 @@ def do_return(rt, user=None):
         picked.append((ln, q))
         if ln.product_id and ln.product.track_stock and not ln.is_service:
             stock.append(ln)
-        debit.append({'product_id': ln.product_id, 'description': f'Return: {ln.description}', 'qty': q, 'price': ln.price, 'discount': ln.discount, 'tax_code': ln.tax_code,
+        debit.append({'product_id': ln.product_id, 'uom_id': ln.uom_id, 'description': f'Return: {ln.description}', 'qty': q, 'price': ln.price, 'discount': ln.discount, 'tax_code': ln.tax_code,
                       'account_code': stock_account() if stock_line(ln) else ''})
     must(picked, 'Enter the quantities returned.')
     doc = None

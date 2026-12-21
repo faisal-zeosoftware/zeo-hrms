@@ -216,3 +216,50 @@ class CalendarFeed(models.Model):
     interviews = models.BooleanField('include interviews', default=True)
     created_at = models.DateTimeField(auto_now_add=True)
     last_used = models.DateTimeField(null=True, blank=True)
+
+
+# ------------------------------------------------------------------ F36: an approved document request of a letter type waits in HR Letters
+def _letter_type_for(name):
+    n = ''.join(ch for ch in str(name or '').lower() if ch.isalnum())
+    if 'salarytransfer' in n:
+        return 'salary_transfer'
+    if 'salary' in n and 'cert' in n:
+        return 'salary_certificate'
+    if 'experience' in n:
+        return 'experience'
+    if 'employment' in n:
+        return 'employment'
+    if 'embassy' in n:
+        return 'embassy'
+    if n.startswith('noc') or 'noobjection' in n:
+        return 'noc_travel' if 'travel' in n else ('noc_visa' if 'visa' in n else 'noc_other')
+    return None
+
+
+def _doc_request_approved(sender, instance, **kwargs):
+    """Before, approving a Document Request (e.g. a salary certificate) showed an "HR Letters" button but HR Letters › Waiting
+    stayed empty – the letter had to be keyed in again with Issue a letter. Now the approved request waits there, ready to issue."""
+    try:
+        if str(instance.status or '').lower() != 'approved' or instance.request_type_id is None:
+            return
+        lt = _letter_type_for(getattr(instance.request_type, 'type_name', ''))
+        if lt is None:
+            return
+        tag = f'Document request {instance.document_number}'
+        if LetterRequest.objects.filter(employee_id=instance.employee_id, purpose__startswith=tag).exists():
+            return
+        LetterRequest.objects.create(employee_id=instance.employee_id, branch_id=instance.branch_id, letter_type=lt, language='en',
+                                     purpose=f'{tag}: {instance.reason}'[:500], status='pending',
+                                     created_by_id=getattr(instance, 'created_by_id', None))
+    except Exception:   # noqa: BLE001 – never block the approval
+        import logging
+        logging.getLogger(__name__).exception('letter from document request failed')
+
+
+def _connect_doc_letters():
+    from django.apps import apps as _apps
+    from django.db.models.signals import post_save
+    try:
+        post_save.connect(_doc_request_approved, sender=_apps.get_model('EmpManagement', 'DocumentRequest'), dispatch_uid='f36_doc_letters')
+    except LookupError:
+        pass

@@ -454,7 +454,7 @@ def project_summary(pid, request):
         'recent_incidents': [{'id': x.pk, 'number': x.number, 'title': x.title, 'date': _local(x.occurred_at).date().isoformat(),
                               'status': x.get_status_display(), 'high_potential': x.high_potential,
                               'category': x.category.name if x.category_id and not x.category.restricted else ''}
-                             for x in inc.select_related('category').order_by('-occurred_at')[:8]],
+                             for x in inc.select_related('category').order_by('-occurred_at', '-pk')[:8]],
         'live_permit_list': [{'id': p.pk, 'number': p.number, 'type': p.permit_type.name, 'site': p.site.name, 'valid_to': p.valid_to.isoformat()}
                              for p in Permit.objects.filter(site_id__in=ids, status__in=('active', 'suspended')).select_related('permit_type', 'site')[:10]],
         'hse_staff': A.is_staff(request) or A.is_admin(request),

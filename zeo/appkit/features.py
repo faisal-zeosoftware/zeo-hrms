@@ -204,6 +204,15 @@ def hidden_regs(app):
 
 
 def hidden_fields(app, kind):
+    c = _cache()   # v1.107.2 (QA 10/16) once per request – it was worked out for every field of every row of a list
+    key = ('hidden_fields', app.slug, kind)
+    if key in c:
+        return c[key]
+    c[key] = out = _hidden_fields(app, kind)
+    return out
+
+
+def _hidden_fields(app, kind):
     s = state(app)
     out = set()
     for f in getattr(app, 'features', []):

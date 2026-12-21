@@ -31,7 +31,8 @@ from Translations.i18n import current_lang, tr
 M = apps.get_model
 MAX_ROWS = 100000   # v1.79.1 (was 5,000): longer reports are made in the background in parts
 SYNC_ROWS = 800     # v1.79.1 more rows than this: the background job (one PDF of 1,800 rows took more than the 30 s a PDF may take)
-SYNC_CELLS = 6000   # v1.106.16 or more cells (rows × columns) than this
+SYNC_CELLS = 2500   # v1.106.16 or more cells (rows × columns) than this; v1.107.2 (QA 12/16) 2,500: since every column is printed (wide
+#                     reports in column groups, 1.107.1) the allowance register of 360 × 16 took 39 s and failed with 503
 E = html.escape
 
 

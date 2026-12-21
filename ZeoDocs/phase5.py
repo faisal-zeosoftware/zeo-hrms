@@ -352,7 +352,7 @@ def smart_search(who, q, limit=20):
                 cond |= Q(current__text__iregex=loose(t))
         if not any(k in f for k in ('categories', 'employees', 'expired', 'expiring', 'draft', 'year')):
             qs = qs.filter(cond)
-    docs = S.visible_documents(who, qs.order_by('-updated_at')[:1500])
+    docs = S.visible_documents(who, qs.order_by('-updated_at', '-pk')[:1500])
     rows = []
     for d in docs:
         v = d.current

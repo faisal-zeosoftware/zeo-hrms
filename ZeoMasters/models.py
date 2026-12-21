@@ -7,7 +7,7 @@ Masters are company-wide (no branch): every branch sells the same products to th
 from django.db import models
 
 EMP = 'EmpManagement.emp_master'
-MONEY = dict(max_digits=14, decimal_places=2)
+MONEY = dict(max_digits=18, decimal_places=3)   # v1.107.2 (QA 4/16) 3 places: KWD, OMR, BHD (the company's precision rounds it)
 
 
 TAX_CATEGORIES = (('', '–'), ('S', 'S – standard rate'), ('Z', 'Z – zero rated'), ('E', 'E – exempt'), ('O', 'O – out of scope'))

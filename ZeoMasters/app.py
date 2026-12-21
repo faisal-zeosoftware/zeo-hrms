@@ -210,8 +210,15 @@ def partner_check(o, request, old):
     # v1.44.0 tax number by country, e-invoice defaults
     o.country_code = (o.country_code or '').strip().upper()[:2]
     bad = ACC.clean_tax_id(o)
-    if bad and (old is None or old.tax_id != o.tax_id or (old.country_code or '') != o.country_code):
+    # v1.107.2 (QA 5/16): compared as typed-and-tidied on both sides – clean_tax_id takes out spaces and upper-cases, so an old TRN
+    # that does not pass the check ("N/A", a name brought from a linked owner / vendor or an import) looked changed on every save:
+    # the partner could not be blocked, archived or edited at all until someone retyped it. Only a TRN that is new or changed is checked.
+    import re as _re
+    _old_t = _re.sub(r'[\s\-]', '', (old.tax_id if old is not None else '') or '').upper()
+    if bad and (old is None or _old_t != o.tax_id or (old.country_code or '') != o.country_code):
         raise AppError(bad, 'tax_id')
+    if old is not None and _old_t == o.tax_id and (old.country_code or '') == o.country_code:
+        o.tax_id = old.tax_id   # unchanged: kept exactly as it was (not rewritten in its tidied form by a save of another field)
     ACC.einvoice_defaults(o)
     force = str(request.data.get('force_duplicate', '')).lower() in ('1', 'true', 'yes')
     keys = PT.keys_of(o)
@@ -224,7 +231,7 @@ def partner_check(o, request, old):
             q |= Q(search_keys__contains=k + ' ')
         dup = Partner.objects.filter(q, merged_into__isnull=True).exclude(pk=o.pk or 0).exclude(status='archived').order_by('pk').first()
         if dup:
-            raise AppError(f'{dup.name} ({dup.number}) already has this phone, e-mail, ID or tax number. Open it, or save again to keep both '
+            raise AppError(f'{dup.name} ({dup.number}) already has this phone, e-mail, ID or tax number. Open it, or use the button below to keep both '
                            '(it will be listed under Possible duplicates).', 'email',
                            data={'duplicate': {'id': dup.pk, 'number': dup.number, 'name': dup.name}})
 
@@ -411,7 +418,7 @@ preg = app.reg(Reg(
             fields=(('reason', 'Why (shown when new business is made)', 'text', True),)),
         Act('credit_release', 'Release credit hold', a_credit_release, lambda o, r: o.credit_hold and app.any(r, *EDIT), fields=(('note', 'Note', 'text', False),)),
     ],
-    help='People and companies the business deals with – one record each, used by every app (Odoo: contacts / res.partner). '
+    help='People and companies the business deals with – one record each, used by every app. '
          'Each app keeps its own details (lease, pipeline, SLA…) in its own record.'))
 
 def address_check(o, request, old):
@@ -473,6 +480,13 @@ app.option('items', lambda: Product.objects.filter(is_active=True), item_label, 
 app.option('uoms', lambda: UOM.objects.filter(is_active=True), lambda x: f'{x.name} ({x.code})', ('code', 'name'), UOM)
 app.option('item-categories', lambda: ProductCategory.objects.filter(is_active=True), lambda x: x.name, ('code', 'name'), ProductCategory)
 app.option('tax-codes', lambda: TaxCode.objects.filter(is_active=True), str, ('code', 'name'), TaxCode)
+# v1.107.2 (test finding 1): the partner's payment terms and price book had no list ("No Match") – the Masters app had no option for them
+from .models import PaymentTerm as _PTerm, PriceBook as _PBook   # noqa: E402
+app.option('payment-terms', lambda: _PTerm.objects.filter(is_active=True), lambda x: str(x), ('code', 'name'), _PTerm)
+app.option('payment-terms-sale', lambda: _PTerm.objects.filter(is_active=True, use__in=('both', 'sale')), lambda x: str(x), ('code', 'name'))
+app.option('payment-terms-purchase', lambda: _PTerm.objects.filter(is_active=True, use__in=('both', 'purchase')), lambda x: str(x), ('code', 'name'))
+app.option('price-books', lambda: _PBook.objects.filter(is_active=True), lambda x: str(x), ('code', 'name'), _PBook)
+preg.field_options = {'payment_term': 'payment-terms-sale', 'supplier_term': 'payment-terms-purchase', 'price_book': 'price-books'}
 
 
 COST_LOCK = ('cost_price', 'standard_cost', 'valuation', 'stock_value')
@@ -529,7 +543,7 @@ def item_check(o, request, old):
                 xact_lock('item-' + f, v.upper())
                 dup = Product.objects.filter(**{f + '__iexact': v}).exclude(pk=o.pk or 0).first()
                 if dup:
-                    raise AppError(f'{dup.name} ({dup.number or dup.code}) already has this {label}. Open it, or save again to keep both.', f,
+                    raise AppError(f'{dup.name} ({dup.number or dup.code}) already has this {label}. Open it, or use the button below to keep both.', f,
                                    data={'duplicate': {'id': dup.pk, 'number': dup.number or dup.code, 'name': dup.name}})
     if o.kind == 'service':
         o.track_stock = False

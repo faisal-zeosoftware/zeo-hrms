@@ -38,6 +38,12 @@ class AppSettingsBase(models.Model):
                         kw['currency'] = cur
                 except Exception:   # noqa: BLE001
                     pass
+            try:   # v1.107.2 (QA 12/16) opening a report or a dashboard saves nothing: the defaults, not a new settings row
+                from DashboardManagement.fixed_order import active as _report_open
+                if _report_open():
+                    return cls(**kw)
+            except ImportError:
+                pass
             return cls.objects.create(**kw)
         try:
             import copy

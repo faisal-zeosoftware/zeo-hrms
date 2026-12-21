@@ -309,14 +309,15 @@ STATUTORY = {
                           '+ 0.5 % job security, + 1 % sick leave from 19/07/2026 (14.5 %). ZEO uses the rate in force for an Oman branch (v1.73.19).'},
     ],
     'BH': [
+        # v1.107.10 (QA 13) the SIO contributes on the wage up to BHD 4,000 a month (a Bahraini on BHD 12,500 paid 875.00 instead of 280.00)
         {'code': 'sio', 'name': 'SIO social insurance (Bahraini nationals)', 'authority': 'SIO', 'kind': 'percent', 'applies_to': 'nationals', 'base': 'basic_housing_transport',
-         'employee_rate': 7, 'employer_rate': 15, 'law_reference': 'Law 32/2022: employer share rises 1 % a year from 2023 to 20 % in 2028; unemployment insurance 1 % each included in the SIO return'},
+         'max_base': 4000, 'employee_rate': 7, 'employer_rate': 15, 'law_reference': 'Law 32/2022: employer share rises 1 % a year from 2023 to 20 % in 2028; unemployment insurance 1 % each included in the SIO return'},
         {'code': 'sio_eos', 'name': 'SIO end-of-service contribution (non-Bahrainis)', 'authority': 'SIO', 'kind': 'percent', 'applies_to': 'expats',
-         'base': 'basic_housing_transport', 'employee_rate': 0, 'employer_rate': 4.2,
+         'base': 'basic_housing_transport', 'max_base': 4000, 'employee_rate': 0, 'employer_rate': 4.2,
          'law_reference': 'Edict 109/2023: from 01/03/2024 the employer pays the SIO 4.2 % of the wage a month for the first 3 years of service and 8.4 % after; '
                           'the SIO pays the end-of-service award for that service. ZEO uses the fixed wage and the employee\'s service (4.2 → 8.4 %).'},
         {'code': 'sio_exp', 'name': 'SIO work injury (expatriates)', 'authority': 'SIO', 'kind': 'percent', 'applies_to': 'expats', 'base': 'basic_housing_transport',
-         'employee_rate': 1, 'employer_rate': 3, 'law_reference': 'Expatriates: employer 3 % work injury; employee 1 % unemployment insurance'},
+         'max_base': 4000, 'employee_rate': 1, 'employer_rate': 3, 'law_reference': 'Expatriates: employer 3 % work injury; employee 1 % unemployment insurance'},
     ],
     'KW': [
         {'code': 'pifss', 'name': 'PIFSS social security (Kuwaiti nationals)', 'authority': 'PIFSS', 'kind': 'percent', 'applies_to': 'nationals', 'base': 'basic_housing_transport',

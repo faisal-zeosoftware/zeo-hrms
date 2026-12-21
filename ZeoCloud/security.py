@@ -270,6 +270,20 @@ def current_sid():
         return ''
 
 
+def sign_out_phones(user, keep_device=None):
+    """v1.107.2 (security test on 1.107.1): "Sign out everywhere", an administrator's "End sign-ins", a new password and "This was not
+    me" ended the sign-ins, but a phone with fingerprint sign-in unlocked again at once (its phone key made new tokens) – a lost or
+    stolen phone stayed signed in. The phones' keys are removed too (the phone that asked keeps its own when `keep_device`)."""
+    try:
+        from ZeoMobile.models import MobileDevice
+        qs = MobileDevice.objects.filter(user=user, active=True)
+        if keep_device:
+            qs = qs.exclude(pk=keep_device)
+        return qs.update(active=False, key_hash='', biometric=False, revoked_at=timezone.now())
+    except Exception:   # noqa: BLE001 – a server without the phone app
+        return 0
+
+
 def end_other_sessions(user, reason='the password was changed'):
     """v1.62.0 a new password ends every other sign-in of the user (the one that changed it stays)."""
     from .models import LoginSession
@@ -277,7 +291,7 @@ def end_other_sessions(user, reason='the password was changed'):
     qs = LoginSession.objects.filter(user=user)
     if cur:
         qs = qs.exclude(sid=cur)
-    return revoke(qs, reason)
+    return revoke(qs, reason, lock_phones=True)
 
 
 def password_expired(user):
@@ -287,6 +301,43 @@ def password_expired(user):
     s = sec(user)
     since = s.password_changed_at or getattr(user, 'date_joined', None)
     return bool(since and since + timedelta(days=r['expiry_days']) < timezone.now())
+
+
+def _ghost_key(name):
+    return 'zeo:ghost:' + hashlib.sha256(str(name or '').strip().lower().encode()).hexdigest()[:40]
+
+
+def ghost_locked(name):
+    """v1.107.10 (QA 6/16 on 1.107.9): a login that does not exist (or is switched off) locks like a real one – before, after five wrong
+    passwords a real login answered "Too many wrong tries" and an unknown e-mail never did, so anyone could test which e-mail addresses
+    are ZEO logins. Minutes left, 0 = not locked."""
+    v = cache.get(_ghost_key(name)) or {}
+    until = v.get('until') or 0
+    left = until - time.time()
+    return int(left // 60) + 1 if left > 0 else 0
+
+
+def ghost_fail(name):
+    """v1.107.10 a wrong password for a login that does not exist: counted as for a real login with the default rules (5 tries,
+    15 minutes, or the rules of the company whose logins use the same e-mail domain)"""
+    peer = None
+    name_s = str(name or '').strip()
+    if '@' in name_s:
+        try:
+            from django.contrib.auth import get_user_model
+            peer = get_user_model().objects.filter(email__iendswith='@' + name_s.rsplit('@', 1)[1]).first()
+        except Exception:
+            peer = None
+    r = strictest(peer)
+    k = _ghost_key(name)
+    v = cache.get(k) or {}
+    n = int(v.get('failed') or 0) + 1
+    mins = int(r.get('lock_minutes') or 15)
+    if n >= int(r.get('max_failed') or 5):
+        v = {'failed': 0, 'until': time.time() + mins * 60}
+    else:
+        v = {'failed': n, 'until': v.get('until') or 0}
+    cache.set(k, v, mins * 60 + 60)
 
 
 def locked(user, s=None):
@@ -576,12 +627,26 @@ def _live_state(sid):
     return v
 
 
-def revoke(qs, reason='signed out'):
+def revoke(qs, reason='signed out', lock_phones=False):
+    """End sign-in sessions. lock_phones (v1.107.2): a phone whose session is ended this way – by the user from another sign-in,
+    by an administrator, by a new password – also loses its fingerprint / face unlock and its notifications, so a lost phone
+    cannot sign in again with the fingerprint. Ends that only time out leave the phone's unlock as it is."""
     from .models import LoginSession
-    sids = list(qs.filter(revoked_at__isnull=True).values_list('sid', flat=True))
+    rows = list(qs.filter(revoked_at__isnull=True).values_list('sid', 'user_id'))
+    sids = [s for s, _ in rows]
     LoginSession.objects.filter(sid__in=sids).update(revoked_at=timezone.now(), revoked_reason=reason[:120])
     for s in sids:
         cache.set(f'zeo:sid:{s}', 'x', CACHE_S)
+    if lock_phones and sids:
+        try:
+            from ZeoMobile.models import MobileDevice
+            gone = set(sids)
+            for d in MobileDevice.objects.filter(user_id__in={u for _, u in rows}, active=True):
+                if gone & set(d.sids or []):
+                    d.lock(reason)
+        except Exception:   # noqa: BLE001 – never stop the sign-out
+            import logging
+            logging.getLogger(__name__).exception('lock phones')
     return len(sids)
 
 

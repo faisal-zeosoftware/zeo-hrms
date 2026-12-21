@@ -18,14 +18,16 @@ def punchout_return(request, pk):
     if cat is None:
         return HttpResponse('Unknown catalogue.', status=404)
     text = request.POST.get('cxml-urlencoded') or ''
-    if not text and request.POST.get('cxml-base64'):
-        text = base64.b64decode(request.POST['cxml-base64']).decode('utf-8', 'replace')
     try:
+        if not text and request.POST.get('cxml-base64'):   # v1.107.2 (QA 7/16) text that is not base64 answered 500
+            text = base64.b64decode(request.POST['cxml-base64'], validate=False).decode('utf-8', 'replace')
         po, unknown = PI.returned_cart(cat, text)
     except PI.PurIntlError as e:
         return HttpResponse(e.message, status=400)
     except Exception:   # noqa: BLE001
-        return HttpResponse('The cart could not be read.', status=400)
+        import logging
+        logging.getLogger('zeo.punchout').exception('punch-out cart of catalogue %s', pk)
+        return HttpResponse('The cart could not be read – the punch-out session stays open: send the cart again.', status=400)
     return HttpResponse(f'<html><body><p>The cart is in ZEO as draft purchase order {po.pk} ({po.lines.count()} lines). You can close this page.</p></body></html>')
 
 

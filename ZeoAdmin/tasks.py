@@ -112,3 +112,19 @@ def history_nightly(schema=None):
         except Exception:
             log.exception('server files')
     return out
+
+
+@shared_task(ignore_result=True)
+def fair_kick():
+    """v1.107.2 (QA 10/16 – cloud) every minute: bulk jobs a company had set aside are sent again when it has a free slot
+    (zeo/fair.py – also after a worker died while it held a slot)."""
+    from zeo import fair
+    return fair.kick()
+
+
+try:   # v1.107.2 a restarted worker frees the fair-share slots of its stopped run (zeo/fair.py)
+    from celery.signals import worker_ready as _worker_ready
+    from zeo.fair import worker_started as _fair_worker_started
+    _worker_ready.connect(_fair_worker_started, weak=False)
+except Exception:   # noqa: BLE001
+    pass

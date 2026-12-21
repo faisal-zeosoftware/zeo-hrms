@@ -121,7 +121,7 @@ def check_url(url):
     try:
         infos = socket.getaddrinfo(u.hostname, u.port or 443, proto=socket.IPPROTO_TCP)
     except (socket.gaierror, UnicodeError):
-        return tr('The API address {0} cannot be found. Check the spelling.', u.hostname)
+        return tr('The API address {0} cannot be found. Check the spelling, and that this server can reach the internet (DNS).', u.hostname)
     for info in infos:
         ip = ipaddress.ip_address(info[4][0])
         if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved or ip.is_multicast or ip.is_unspecified:

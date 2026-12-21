@@ -70,6 +70,7 @@ class EmpFam_CustomFieldSerializer(serializers.ModelSerializer):
     class Meta:
         model = EmpFamily_CustomField
         fields = '__all__'
+        extra_kwargs = {'emp_custom_field': {'required': True, 'allow_null': False, 'allow_blank': False}}   # v1.107.2 (QA 7/16) an empty body made a nameless record
 
 class EmpFamSerializer(serializers.ModelSerializer):
     fam_custom_fields=Fam_CustomFieldValueSerializer(many=True, read_only=True, source='custom_field_values')
@@ -107,7 +108,8 @@ class EmpJobHistory_Udf_Serializer(serializers.ModelSerializer):
     field_values = JobHistory_CustomFieldValueSerializer(many=True, read_only=True)
     class Meta:
         model = EmpJobHistory_CustomField
-        fields = '__all__' 
+        fields = '__all__'
+        extra_kwargs = {'emp_custom_field': {'required': True, 'allow_null': False, 'allow_blank': False}}   # v1.107.2 (QA 7/16) an empty body made a nameless record 
 
 
 class EmpJobHistorySerializer(serializers.ModelSerializer):
@@ -146,7 +148,8 @@ class Emp_qf_udf_Serializer(serializers.ModelSerializer):
     field_values = Qualification_CustomFieldValueSerializer(many=True, read_only=True)
     class Meta:
         model = EmpQualification_CustomField
-        fields = '__all__' 
+        fields = '__all__'
+        extra_kwargs = {'emp_custom_field': {'required': True, 'allow_null': False, 'allow_blank': False}}   # v1.107.2 (QA 7/16) an empty body made a nameless record 
 
 class Emp_qf_Serializer(serializers.ModelSerializer):
     qualification_fields=Qualification_CustomFieldValueSerializer(many=True, read_only=True, source='custom_field_values')
@@ -190,6 +193,7 @@ class EmpDocuments_Udf_Serializer(serializers.ModelSerializer):
     class Meta:
         model = EmpDocuments_CustomField
         fields = '__all__'
+        extra_kwargs = {'emp_custom_field': {'required': True, 'allow_null': False, 'allow_blank': False}}   # v1.107.2 (QA 7/16) an empty body made a nameless record
 
 class DocumentSerializer(serializers.ModelSerializer):
     emp_id = serializers.PrimaryKeyRelatedField(queryset=emp_master.objects.all(),required=False)
@@ -584,6 +588,38 @@ def marital_code(v):
 
 
 #EMPLOYEE SERIALIZER
+def _login_link_problem(request, u):
+    """v1.107.2 (security test on 1.107.1): an HR manager linked an employee record to any login – the server's system
+    administrator, or a colleague's login, which then saw that employee's payslips and raised requests in his name. The link of a
+    login to an employee is a user-rights change: a company administrator (or a user with the right to manage user rights), a login
+    of this company, never a system administrator. '' = allowed."""
+    if request is None or getattr(request.user, 'is_superuser', False):
+        return ''
+    try:
+        from django.db import connection
+        from AccessControl.access import ctx
+        from tenant_users.tenants.models import UserTenantPermissions
+        c = ctx(request)
+        if not (c.admin or c.model_right('change', UserTenantPermissions)):
+            return 'Only a company administrator can link a login to an employee (Settings › Users or Give access).'
+        if u is None:
+            return ''
+        if u.is_superuser:
+            return 'A system administrator\'s login is not linked to an employee.'
+        try:
+            from ZeoCloud.services import is_platform_admin
+            if is_platform_admin(u):
+                return 'A system administrator\'s login is not linked to an employee.'
+        except Exception:   # noqa: BLE001
+            pass
+        sch = getattr(connection, 'schema_name', '') or ''
+        if sch and sch != 'public' and not u.tenants.filter(schema_name=sch).exists():
+            return f'The login {u.username} is not a login of this company.'
+    except Exception:   # noqa: BLE001 – when in doubt, refuse
+        return 'The login could not be checked – link it from Settings › Users.'
+    return ''
+
+
 class EmpSerializer(serializers.ModelSerializer):
     is_active = serializers.BooleanField(read_only=True)
     announcements = serializers.SerializerMethodField()
@@ -716,6 +752,15 @@ class EmpSerializer(serializers.ModelSerializer):
         if u is not None and emp_master.objects.filter(users=u).exclude(pk=getattr(inst, 'pk', None)).exists():
             other = emp_master.objects.filter(users=u).exclude(pk=getattr(inst, 'pk', None)).first()
             raise serializers.ValidationError({'users': [f'The login {u.username} already belongs to {other.emp_first_name or ""} {other.emp_last_name or ""} ({other.emp_code}).'.replace('  ', ' ')]})
+        if 'users' in attrs and (getattr(inst, 'users_id', None) if inst is not None else None) != getattr(u, 'pk', None):
+            _bad = _login_link_problem(self.context.get('request'), u)   # v1.107.2 (security test on 1.107.1)
+            if _bad:
+                try:
+                    from Translations.i18n import tr as _tr
+                    _bad = _tr(_bad) if not getattr(u, 'username', None) or u.username not in _bad else _bad
+                except Exception:   # noqa: BLE001
+                    pass
+                raise serializers.ValidationError({'users': [_bad]})
 
         def now(k):
             return attrs[k] if k in attrs else (getattr(inst, k, None) if inst is not None else None)
@@ -1113,18 +1158,18 @@ class ReqNotifySerializer(serializers.ModelSerializer):
 
 
 class EmailConfigurationSerializer(serializers.ModelSerializer):
-    email_host_password = serializers.CharField(write_only=True, required=False)
+    email_host_password = serializers.CharField(write_only=True, required=False, max_length=120)   # v1.107.2 kept encrypted (fits the column)
     class Meta:
         model = EmailConfiguration
         fields = '__all__'
     def validate(self, attrs):
         if attrs.get("is_active"):
-            if not attrs.get("email_host_user"):
+            if not attrs.get("email_host_user") and not (self.instance is not None and 'email_host_user' not in attrs and self.instance.email_host_user):   # v1.107.2 an edit keeps the saved user
                 raise serializers.ValidationError({
                     "email_host_user": "This field is required when the configuration is active."
                 })
 
-            if not attrs.get("email_host_password"):
+            if not attrs.get("email_host_password") and not (self.instance is not None and self.instance.email_host_password):   # v1.107.2 an edit keeps the saved password
                 raise serializers.ValidationError({
                     "email_host_password": "This field is required when the configuration is active."
                 })

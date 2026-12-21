@@ -27,7 +27,7 @@ def app_of(model_key):
             return t[2]
     except Exception:   # noqa: BLE001
         pass
-    return 'HRMS'
+    return 'HR and Payroll'   # v1.107.2 (QA) the app's name in the launcher (was HRMS)
 
 
 # ------------------------------------------------------------------ recent and starred

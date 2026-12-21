@@ -39,6 +39,9 @@ def _row(ps, y, m):
             'start_month': ps.payroll_start_month.isoformat() if ps.payroll_start_month else None,
             'cutoff_day': ps.cycle_end_day, 'payday': ps.payday, 'salary_days': ps.salary_calculation_type,
             'salary_period': o['salary_period'], 'pay_next_month': o['pay_next_month'], 'month': PR.describe(ps, y, m),
+            # v1.107.2 (F-07/F-20): overtime rate basis
+            'ot_basis': o['ot_basis'], 'ot_components': o['ot_components'], 'ot_hours_basis': o['ot_hours_basis'],
+            'ot_fixed_days': o['ot_fixed_days'], 'ot_hours_per_day': o['ot_hours_per_day'],
             # v1.80.2 (#217): the working week from the weekend calendar; the pay frequency (a pay calendar for the rule)
             'weekend': [tr(d) for d in PR.DAYS if d in PR.weekend_off(None, ps)], 'work_week': PR.work_week(None, ps), **PR.frequency(ps)}
 
@@ -76,6 +79,13 @@ class PayRuleOptionsView(Base):
             return Response({'salary_period': tr('Choose the whole month or the cut-off window.')}, status=400)
         nm = request.data.get('pay_next_month')
         PR.save_options(ps.pk, salary_period=sp, pay_next_month=None if nm is None else str(nm).lower() in ('1', 'true', 'yes', 'on'))
+        _ot = {k: request.data[k] for k in ('ot_basis', 'ot_components', 'ot_hours_basis', 'ot_fixed_days', 'ot_hours_per_day')
+               if k in request.data}
+        if _ot:   # v1.107.2 (F-07/F-20)
+            try:
+                PR.save_overtime(ps.pk, _ot)
+            except ValueError as e:
+                return Response({'overtime': str(e), 'detail': str(e)}, status=400)
         if 'frequency' in request.data:   # v1.80.2 (#217)
             try:
                 PR.save_frequency(ps, request.data.get('frequency'), request.data.get('first_start'), request.data.get('pay_days_after'),

@@ -361,8 +361,15 @@ def _why_rejected(r, am=None, fk=None):
             if v and str(v).strip():
                 return str(v).strip()[:500]
         AM = M(am) if am else None
-        if AM is not None and fk:
-            a = AM.objects.filter(**{fk: r}).filter(status__iexact='rejected').order_by('-id').first()
+        pairs = [(AM, fk)] if AM is not None and fk else []
+        if not pairs and r is not None:
+            # v1.107.15 (retest): the newer requests (expense reports, trips …) keep the approver's reason on their approval step –
+            # My requests showed a rejected expense report with no reason (the loan beside it had one)
+            pairs = [(rel.related_model, rel.field.name) for rel in r._meta.related_objects
+                     if rel.related_model.__name__.endswith('Approval') and getattr(rel, 'field', None) is not None
+                     and any(f.name == 'status' for f in rel.related_model._meta.fields)]
+        for AM_, fk_ in pairs:
+            a = AM_.objects.filter(**{fk_: r}).filter(status__iexact='rejected').order_by('-id').first()
             if a is not None:
                 for f in ('rejection_reason', 'note', 'comment', 'remarks'):
                     v = getattr(a, f, None)
@@ -561,7 +568,8 @@ def ess_summary(user, d_from=None, d_to=None):
 
     # payroll
     PS = M('PayrollManagement.Payslip')
-    last = PS.objects.filter(employee=emp, status__in=('Approved', 'approved', 'paid', 'Paid')).select_related('payroll_run').filter(   # v1.13.0: never drafts
+    from PayrollManagement.released import released_q   # v1.107.10 (B1079-12): and the payroll run approved
+    last = PS.objects.filter(released_q(), employee=emp).select_related('payroll_run').filter(   # v1.13.0: never drafts
         Q(payroll_run__year__lt=d_to.year) | Q(payroll_run__year=d_to.year, payroll_run__month__lte=d_to.month)).order_by('-payroll_run__year', '-payroll_run__month', '-id').first()  # v1.16.0: up to the period end
     data['payslip'] = {'id': last.id, 'period': run_name(last.payroll_run) if last.payroll_run_id else '', 'gross': last.gross_salary, 'deductions': last.total_deductions,
                        'net': last.net_salary, 'status': last.status, '_m': last._meta.label, '_id': last.id} if last else None
@@ -596,11 +604,11 @@ def ess_summary(user, d_from=None, d_to=None):
     NOM = M('LearningManagement.Nomination')
     if NOM:
         data['training'] = [{'course': n.session.course.title, 'date': n.session.start_date, 'seat': n.seat_status}
-                            for n in NOM.objects.filter(employee=emp, session__start_date__gte=today).exclude(seat_status='cancelled').select_related('session__course').order_by('session__start_date')[:5]]
+                            for n in NOM.objects.filter(employee=emp, session__start_date__gte=today).exclude(seat_status='cancelled').select_related('session__course').order_by('session__start_date', 'pk')[:5]]
     CERT = M('LearningManagement.Certificate')
     if CERT:   # v1.17.1: days left and the record (My view lists them with their expiry state)
         data['certificates'] = [{'title': c.title, 'expiry': c.expiry_date, 'status': c.status, 'days': (c.expiry_date - today).days if c.expiry_date else None,
-                                 '_m': c._meta.label, '_id': c.id} for c in CERT.objects.filter(employee=emp).order_by('-issued_on')[:6]]
+                                 '_m': c._meta.label, '_id': c.id} for c in CERT.objects.filter(employee=emp).order_by('-issued_on', '-pk')[:6]]
 
     data['tasks'] = my_tasks(user, emp, today)
     data['holidays'] = upcoming_holidays(today, emp=emp)
@@ -671,7 +679,7 @@ def announcements(n=4, emp=None):
         from OrganisationManager.announcements import announcements_for
         qs = announcements_for(emp)[:n]
     else:
-        qs = A.objects.filter(Q(expires_at__isnull=True) | Q(expires_at__gte=now)).order_by('-is_sticky', '-created_at')[:n]
+        qs = A.objects.filter(Q(expires_at__isnull=True) | Q(expires_at__gte=now)).order_by('-is_sticky', '-created_at', '-pk')[:n]
     return [{'id': a.id, 'title': a.title, 'message': (a.message or '')[:220], 'date': timezone.localtime(a.created_at).date() if a.created_at else None, 'sticky': a.is_sticky} for a in qs]
 
 
@@ -1028,7 +1036,7 @@ def employee_360(user, emp):
     NOM = M('LearningManagement.Nomination')
     if NOM:
         data['training'] = [{'course': n.session.course.title, 'date': n.session.start_date, 'seat': n.seat_status}
-                            for n in NOM.objects.filter(employee=emp).exclude(seat_status='cancelled').select_related('session__course').order_by('-session__start_date')[:5]]
+                            for n in NOM.objects.filter(employee=emp).exclude(seat_status='cancelled').select_related('session__course').order_by('-session__start_date', '-pk')[:5]]
     if is_admin(user):
         PS = M('PayrollManagement.Payslip')
         p = PS.objects.filter(employee=emp).exclude(status='rejected').exclude(payroll_run__status='pending').select_related('payroll_run').order_by('-payroll_run__year', '-payroll_run__month', '-id').first()   # v1.15.1: no drafts
@@ -1101,9 +1109,10 @@ def drill(user, metric, params, request=None):
                                                           col('hours', 'Hours', 'number'), col('late', 'Flag', 'status'), col('leave', 'Leave')], 'rows': rows}
         if metric == 'my_payslips':
             PS = M('PayrollManagement.Payslip')
+            from SelfService.services import released_q   # v1.107.10 (QA 14): only payslips of an approved run
             rows = [{'_m': p._meta.label, '_id': p.id, 'period': run_name(p.payroll_run) if p.payroll_run_id else '', 'gross': p.gross_salary, 'deductions': p.total_deductions, 'net': p.net_salary, 'status': p.status,
                      'lines': ', '.join(f"{c.component.name} {c.amount:,.0f}" for c in p.components.select_related('component') if c.component_id)}
-                    for p in PS.objects.filter(employee=emp, status__in=('Approved', 'approved', 'paid', 'Paid')).select_related('payroll_run').order_by('-payroll_run__year', '-payroll_run__month')]  # v1.13.0: approved / paid only
+                    for p in PS.objects.filter(__import__('PayrollManagement.released', fromlist=['released_q']).released_q(), employee=emp).select_related('payroll_run').order_by('-payroll_run__year', '-payroll_run__month')]  # v1.13.0: approved / paid only; v1.107.10 (B1079-12) and the run approved
             return {'title': 'My payslips', 'columns': [col('period', 'Payroll'), col('gross', 'Gross', 'money'), col('deductions', 'Deductions', 'money'), col('net', 'Net', 'money'), col('lines', 'Components')], 'rows': rows}
         if metric == 'my_leave':
             LR = M('calendars.employee_leave_request')
@@ -1291,7 +1300,11 @@ def drill(user, metric, params, request=None):
         return {'title': 'Documents expired / expiring in {0} days'.replace('{0}', str(win)), 'columns': [col('code', 'Code'), col('name', 'Employee'), col('type', 'Document'), col('number', 'Number'), col('expiry', 'Expiry', 'date'), col('days', 'Days', 'number'), col('state', 'Status', 'status')], 'rows': rows}
     if metric == 'goal_status':
         GS = M('PerformanceManagement.GoalSheet')
-        q = GS.objects.filter(employee_id__in=ids, cycle_id=params.get('cycle')).select_related('employee', 'cycle')
+        cyc = params.get('cycle')
+        if not cyc:   # v1.107.2 (QA 14): opened without a cycle the list was always empty – the latest cycle
+            last = GS.objects.filter(employee_id__in=ids).order_by('-cycle__period_to', '-cycle_id').values_list('cycle_id', flat=True).first()
+            cyc = last
+        q = GS.objects.filter(employee_id__in=ids, cycle_id=cyc).select_related('employee', 'cycle')
         if params.get('status'):
             q = q.filter(status=params['status'])
         rows = [{'_m': s._meta.label, '_id': s.id, 'employee_id': s.employee_id, 'code': s.employee.emp_code, 'name': emp_name(s.employee), 'status': s.get_status_display(), 'self_score': s.self_score,

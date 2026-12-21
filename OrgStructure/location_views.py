@@ -48,6 +48,12 @@ class LocationControlView(Base, APIView):
     def put(self, request):
         if not S.is_hr_settings(request):
             return deny(tr('Only HR administrators can change the organisation settings.'))
+        # v1.107.2 (security test on 1.107.1): a location- or branch-limited HR manager switched location control off for the whole
+        # company – and with it his own limit. Only a user who already sees every branch and location changes it.
+        from AccessControl.access import ctx as _ctx
+        _c = _ctx(request)
+        if not _c.admin and (_c.branches is not None or L.allowed_locations(request) is not None):
+            return deny(tr('Only a company administrator (or a user of every branch and location) can change location control.'))
         s = OrgSettings.get()
         d = request.data if isinstance(request.data, dict) else {}
         for k in ('location_control', 'location_required', 'location_numbering', 'location_restrict'):
@@ -117,6 +123,15 @@ class LocationAccessView(Base, APIView):
             return deny(tr('Location {0} does not exist.', bad[0]), 400)
         allowed = L.allowed_locations(request)
         if allowed is not None and any(i not in allowed for i in ids):
+            return deny(tr('You can only give access to your own locations.'))
+        # v1.107.2 (security test on 1.107.1): an empty list means "every location" – a location-limited HR manager cleared his own
+        # limit and another login's (and could change his own row). One's own row is changed by a company administrator only; a
+        # user limited to locations only gives locations, never "every location".
+        from AccessControl.access import ctx as _ctx
+        _c = _ctx(request)
+        if int(uid) == request.user.pk and not _c.admin:
+            return deny(tr('You cannot change your own location access. Ask a company administrator.'))
+        if allowed is not None and not ids:
             return deny(tr('You can only give access to your own locations.'))
         UserLocationAccess.objects.update_or_create(user_id=int(uid), defaults={'location_ids': ids, 'updated_by_id': request.user.pk})
         return Response({'ok': True, 'user_id': int(uid), 'location_ids': ids})

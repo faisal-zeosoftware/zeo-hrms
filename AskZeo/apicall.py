@@ -34,7 +34,7 @@ def _detail(data):
     return str(data or '')[:500]
 
 
-def call(request, method, path, data=None, query=None, files=None):
+def call(request, method, path, data=None, query=None, files=None, undo=False):
     """Runs the API at `path` (e.g. '/payroll/api/PayrollRun/') as request.user; returns the response data.
     Raises ApiError(status, detail) for a 4xx / 5xx answer."""
     from rest_framework.test import APIRequestFactory, force_authenticate
@@ -74,6 +74,8 @@ def call(request, method, path, data=None, query=None, files=None):
         if hasattr(request, attr):
             setattr(req, attr, getattr(request, attr))
     req.askzeo = True
+    if undo:   # v1.107.10 (QA 14): undoing what this change created – see appkit delete (only on this in-process request)
+        req.askzeo_undo = True
     from django.db import transaction
 
     class _Undo(Exception):

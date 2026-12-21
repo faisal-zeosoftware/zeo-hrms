@@ -226,7 +226,7 @@ def more_reports(a, page):
         rows = []
         # v1.105.4 one query for the period (was one per day and bay: a year of a workshop with many bays took minutes)
         aps = (Appointment.objects.filter(date__gte=run.date_from, date__lte=run.date_to, bay__is_active=True, status__in=('requested', 'confirmed'))
-               .select_related('customer', 'vehicle', 'bay').order_by('date', 'time')[:2000])
+               .select_related('customer', 'vehicle', 'bay').order_by('date', 'time', 'pk')[:2000])
         for ap in aps:
             rows.append({'date': ap.date, 'bay': str(ap.bay), 'time': ap.time.strftime('%H:%M') if ap.time else '', 'what': f'{ap.number} {ap.get_job_type_display()}',
                          'who': str(ap.customer), 'vehicle': str(ap.vehicle or ap.vehicle_text), 'status': ap.get_status_display(), '_url': f'{page}r/appointment/{ap.pk}'})

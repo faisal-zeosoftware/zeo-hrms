@@ -826,6 +826,49 @@ def apply_late_early_penalties(attendance):
             apply_penalty(employee, policy, day, f"{label} Penalty ({count} occurrences)", kind=kind)
 
 
+def recount_penalties(employee, day):
+    """v1.107.2 (QA 4/16) after a correction or a waiver the late / early count of the period changes: the penalty days recorded on the
+    daily results (payroll variable late_penalty_days) are given again in date order – before, a waived 4th lateness left the penalties on
+    the old 3rd and 6th (two half days for five late days). Penalties booked as leave requests are not recounted (no double deduction)."""
+    from calendars.models import LateComingPolicy, EarlyExitPolicy
+    try:
+        from AttendancePlus.models import AttendanceDay
+    except ImportError:
+        return
+    att_policy = get_active_policy(employee)
+    for kind, model in (('late', LateComingPolicy), ('early', EarlyExitPolicy)):
+        policy = _penalty_policy(model, employee, att_policy)
+        if not policy:
+            continue
+        leave_type = getattr(policy, 'deduct_from_leave_type', None)
+        if not leave_type:
+            emp_policy = get_employee_attendance_policy(employee)
+            leave_type = getattr(emp_policy, f'{kind}_deduct_from_leave_type', None) if emp_policy else None
+        if leave_type:
+            continue
+        start = day.replace(day=1) if getattr(policy, 'reset_monthly', True) else day.replace(month=1, day=1)
+        if getattr(policy, 'reset_monthly', True):
+            nxt = (start.replace(day=28) + timedelta(days=4)).replace(day=1)
+        else:
+            nxt = start.replace(year=start.year + 1)
+        rows = AttendanceDay.objects.filter(employee_id=employee.id, date__gte=start, date__lt=nxt, flags__has_key=f'{kind}_penalty')
+        for d in rows:
+            f = dict(d.flags or {})
+            f.pop(f'{kind}_penalty', None)
+            if kind == 'late':
+                f.pop('late_penalty', None)
+            d.flags = f
+            d.save(update_fields=['flags'])
+
+        class _Att:
+            def __init__(self, dd):
+                self.employee, self.date = employee, dd
+        flt = {'is_late': True} if kind == 'late' else {'is_early': True}
+        for dd in sorted(AttendanceDay.objects.filter(employee_id=employee.id, date__gte=start, date__lt=nxt, penalty_waived=False, **flt)
+                         .values_list('date', flat=True)):
+            apply_late_early_penalties(_Att(dd))
+
+
 def apply_penalty(employee, policy, date, reason, kind='late'):
     """
     Creates an auto-approved leave request to deduct leave balance as penalty.

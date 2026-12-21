@@ -205,6 +205,17 @@ def _tax_country(cc):
         except Exception:   # noqa: BLE001
             pass
         LedgerSettings.objects.filter(pk=s.pk).update(tax_country=cc)
+    # v1.107.2 (QA 13) the India pack: the statutory financial year 1 April – 31 March while the year is still the default and nothing was
+    # posted (an Indian company whose Accounting was activated after the company was made kept January – December)
+    s = LedgerSettings.objects.first()
+    if s is not None and cc == 'IN' and (s.fy_start_month or 1) == 1 and (s.fy_start_day or 1) == 1:
+        try:
+            from .models import Entry
+            if Entry.objects.exists():
+                return
+        except Exception:   # noqa: BLE001
+            return
+        LedgerSettings.objects.filter(pk=s.pk).update(fy_start_month=4, fy_start_day=1)
 
 
 def _gcc_tax(country, rate, p, account_out='@account:2210', account_in='@account:1350'):

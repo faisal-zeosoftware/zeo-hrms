@@ -42,8 +42,11 @@ def captions():
     out = []
     p = os.path.join(ROOT, 'i18n', 'packs', 'ar.json')
     if os.path.exists(p):
+        lf = os.path.join(HERE, 'caption_legacy_keys.txt')   # v1.107.2 old misspelt keys kept for saved data – the corrected key is there too
+        legacy = {x.rstrip('\n') for x in open(lf, encoding='utf-8') if x.strip() and not x.startswith('#')} if os.path.exists(lf) else set()
         for k in json.load(open(p, encoding='utf-8')).get('terms', {}):
-            out.append((k, 'ar.json'))
+            if k not in legacy:
+                out.append((k, 'ar.json'))
     for base, exts in ((FRONT, ('.html', '.ts')), (ROOT, ('.py',))):
         for dp, dn, fs in os.walk(base):
             dn[:] = [d for d in dn if d not in ('node_modules', 'migrations', '__pycache__', 'tests', 'tools', '.angular', 'assets', 'i18n')]

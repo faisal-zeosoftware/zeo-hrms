@@ -11,6 +11,7 @@ same rules are applied here):
     unrestricted user (company admin / all branches).
 """
 from zeo.tz import today as _zt_today   # v1.73.16 the user's / company's day, not the server's UTC day
+import re
 import logging
 from datetime import date
 
@@ -369,6 +370,12 @@ class ChangeView(Base):
             return Response({'valid': True})
         from django.db import transaction as _tx
         with _tx.atomic():
+            # v1.107.10 (QA 5/16 – two HR users on the same employee at the same moment): the employee locked and read again
+            # before the change is checked and written. Each save sends only its own section, but the employee was read at the start
+            # of the request and written back whole – the second of two saves at the same moment put back the old value of the
+            # first one's field (the city typed by one HR user lost when another saved the contact number). Now the second waits,
+            # reads the employee as the first left it and changes only its own fields.
+            emp = type(emp).objects.select_for_update().get(pk=emp.pk)
             out = S.apply_change(emp, group, rid, data, request.user, action=action)
             if clean:
                 rec_id = (out.get('id') if isinstance(out, dict) else None) or rid
@@ -568,7 +575,8 @@ IMPORT_COLUMNS = ['employee_code', 'arabic_name', 'title', 'preferred_name', 'pl
                   'labour_card_issue_date', 'labour_card_expiry_date', 'work_permit_no', 'work_permit_expiry_date', 'mohre_contract_type',
                   'mohre_contract_no', 'mohre_contract_start', 'mohre_contract_end', 'driving_licence_no', 'driving_licence_issue_date',
                   'driving_licence_expiry_date', 'driving_licence_emirate', 'driving_licence_categories',
-                  'insurance_provider', 'insurance_card_no', 'insurance_issue_date', 'insurance_expiry_date']   # v1.40.1
+                  'insurance_provider', 'insurance_card_no', 'insurance_issue_date', 'insurance_expiry_date',   # v1.40.1
+                  'mohre_person_id']   # v1.107.10 (QA): the WPS person ID – there was no way to fill it for many existing employees
 
 
 def _import_date(v):
@@ -624,9 +632,30 @@ class IdentityImportView(Base):
                 continue
             data = {}
             errors = {}
+            pid = None
             for k in IMPORT_COLUMNS[1:]:
                 v = r.get(k)
                 if v in (None, ''):
+                    continue
+                if k == 'mohre_person_id':   # v1.107.10 – on the employee record (Job › MOHRE person code), 14 characters, unique
+                    pv = str(v).strip()
+                    if pv.endswith('.0') and pv[:-2].isdigit():   # a number cell read as 1.0040000000606e+13 / "10040000000606.0"
+                        pv = pv[:-2]
+                    try:
+                        if 'e+' in pv.lower():
+                            pv = str(int(float(pv)))
+                    except ValueError:
+                        pass
+                    if not re.fullmatch(r'[A-Za-z0-9-]{14}', pv):
+                        errors['mohre_person_id'] = tr('The MOHRE person ID has 14 digits (it is on the labour card) – "{0}" has {1}.', pv, len(pv))
+                    elif Emp.objects.filter(person_id=pv).exclude(pk=emp.pk).exists():
+                        errors['mohre_person_id'] = tr('The MOHRE person ID {0} belongs to another employee.', pv)
+                    elif ('pid', pv) in seen and seen[('pid', pv)] != emp.pk:
+                        errors['mohre_person_id'] = tr('The same number is on row {0} for another employee.', seen[('pid', pv, 'row')])
+                    else:
+                        pid = pv
+                        seen[('pid', pv)] = emp.pk
+                        seen[('pid', pv, 'row')] = i
                     continue
                 if k == 'passport_country':
                     c = C.objects.filter(Q(country_name__iexact=str(v).strip()) | Q(country_code__iexact=str(v).strip())).first()
@@ -653,6 +682,8 @@ class IdentityImportView(Base):
                     if not ser.is_valid():
                         errors.update({k: (v[0] if isinstance(v, list) else v) for k, v in ser.errors.items()})
                     elif not dry:
+                        if pid and pid != (emp.person_id or ''):
+                            Emp.objects.filter(pk=emp.pk).update(person_id=pid)
                         obj = ser.save(employee_id=emp.pk, updated_by_id=request.user.pk)
                         sync = S.sync_documents(obj, emp, request.user)
                         probs = {k: v['message'] for k, v in sync.items() if v['status'] == 'problem'}

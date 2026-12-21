@@ -56,10 +56,19 @@ def _ts(d):
     return d.isoformat() if d else None
 
 
+class BadValue(Exception):
+    """v1.107.2 (QA 7/16) a value of the request ZEO cannot use – answered 400 invalidValue"""
+
+
 def _bool(v):
-    if isinstance(v, str):
+    """v1.107.2 (QA 7/16) true / false only: "active": "maybe" (or "yes", "1 ") switched the login off"""
+    if isinstance(v, bool):
+        return v
+    if isinstance(v, str) and v.strip().lower() in ('true', 'false'):
         return v.strip().lower() == 'true'
-    return bool(v)
+    if isinstance(v, int) and v in (0, 1):
+        return bool(v)
+    raise BadValue(f'"active" is true or false, not {json.dumps(v)[:40]}.')
 
 
 @method_decorator(csrf_exempt, name='dispatch')
@@ -76,15 +85,24 @@ class Base(View):
             self.body = json.loads(request.body or b'{}') if request.method in ('POST', 'PUT', 'PATCH') else {}
         except ValueError:
             return err(400, 'The request body is not JSON.', 'invalidSyntax')
+        if not isinstance(self.body, dict):   # v1.107.2 (QA 7/16) a list or a number as the body answered 500 (HTML)
+            return err(400, 'The request body is a JSON object.', 'invalidSyntax')
         try:
             return super().dispatch(request, *a, **k)
         except O.SSOError as e:
             return err(409 if 'already' in str(e) else 400, str(e))
+        except BadValue as e:
+            return err(400, str(e), 'invalidValue')
+        except Exception:   # noqa: BLE001  v1.107.2 the identity provider gets a SCIM error (it retries), not an HTML page
+            log.exception('scim %s %s', request.method, request.path)
+            return err(500, 'ZEO could not do this request now – it is logged; the provider may send it again.')
 
     # ------------------------------------------------------------ users
     def in_scope(self, u):
-        return O.domain_of(u.email) in [d.lower() for d in self.p.domains or []] and (
-            O.may_use(self.p, u)[0] or SCIMUser.objects.filter(provider=self.p, user=u).exists()) and not u.is_superuser
+        # v1.107.2 (security test on 1.107.1): a link made once kept the login in scope after it joined another company (or when it was
+        # linked through a switched-off login of another company) – SCIM changed its e-mail. Only logins whose companies are all
+        # companies of the sign-in, active or switched off.
+        return O.domain_of(u.email) in [d.lower() for d in self.p.domains or []] and O.covered(self.p, u)
 
     def user_json(self, u):
         link = SCIMUser.objects.filter(provider=self.p, user=u).first()
@@ -223,7 +241,10 @@ class UserView(Base):
         u = self.get_user(pk)
         if u is None:
             return err(404, 'User not found.')
-        for op in self.body.get('Operations') or []:
+        ops = self.body.get('Operations') or []
+        if not isinstance(ops, list) or not all(isinstance(op, dict) for op in ops):   # v1.107.2 (QA 7/16) was 500
+            return err(400, 'Operations is a list of {"op": …, "path": …, "value": …}.', 'invalidSyntax')
+        for op in ops:
             kind = str(op.get('op') or '').lower()
             path = str(op.get('path') or '')
             val = op.get('value')
@@ -340,7 +361,10 @@ class GroupView(Base):
         g = self._g(pk)
         if g is None:
             return err(404, 'Group not found.')
-        for op in self.body.get('Operations') or []:
+        ops = self.body.get('Operations') or []
+        if not isinstance(ops, list) or not all(isinstance(op, dict) for op in ops):   # v1.107.2 (QA 7/16) was 500
+            return err(400, 'Operations is a list of {"op": …, "path": …, "value": …}.', 'invalidSyntax')
+        for op in ops:
             kind = str(op.get('op') or '').lower()
             path = str(op.get('path') or '')
             val = op.get('value')

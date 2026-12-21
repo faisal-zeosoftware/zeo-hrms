@@ -225,6 +225,7 @@ class GoalViewSet(EmployeeScopedQuerysetMixin, BaseViewSet):
     employee_lookup = 'sheet__employee'
     manager_lookup = 'sheet__manager'
     self_service_actions = {'list', 'retrieve', 'create', 'update', 'partial_update', 'destroy'}
+    manager_may_change = True   # v1.107.2 the reporting manager rates the goals (fields checked in _check)
     EMPLOYEE_DRAFT_FIELDS = {'sheet', 'kpi', 'title', 'goal_type', 'weight', 'target', 'due_date'}
     EMPLOYEE_PROGRESS_FIELDS = {'progress_percent', 'progress_status', 'self_rating', 'self_comment', 'evidence'}
     MANAGER_FIELDS = {'manager_rating', 'manager_comment', 'progress_percent', 'progress_status', 'revision_note',

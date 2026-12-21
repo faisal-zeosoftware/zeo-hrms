@@ -8,4 +8,5 @@ urlpatterns = [
     path('api/devices/', V.DevicesView.as_view()),
     path('api/devices/<int:pk>/', V.DeviceView.as_view()),
     path('api/unlock/', V.UnlockView.as_view()),
+    path('api/crash/', V.CrashView.as_view()),   # v1.107.2
 ]

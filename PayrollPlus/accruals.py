@@ -354,7 +354,7 @@ def summary(date_from=None, date_to=None, emp_ids=None):
     date_from plus the go-live opening balances inside the period."""
     SC = M('PayrollManagement', 'SalaryComponent')
     sets = all_settings()
-    comps = {c.pk: c for c in SC.objects.filter(pk__in=list(sets) + list(AccrualEntry.objects.values_list('component_id', flat=True).distinct()))}
+    comps = {c.pk: c for c in SC.objects.filter(pk__in=list(sets) + list(AccrualEntry.objects.order_by().values_list('component_id', flat=True).distinct()))}
     qs = entries()
     if emp_ids is not None:
         qs = qs.filter(employee_id__in=list(emp_ids))

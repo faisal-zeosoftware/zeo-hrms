@@ -230,9 +230,32 @@ def act_json(a, today=None):
             'state': a.state, 'done_at': a.done_at, 'done_by': uname(a.done_by), 'feedback': a.feedback}
 
 
-def log_json(l):
-    return {'id': l.id, 'action': l.action, 'changes': l.changes, 'user': l.user_name or uname(l.user), 'at': l.at,
+def log_json(l, hide=frozenset()):
+    ch = l.changes
+    if hide and isinstance(ch, dict):
+        ch = {k: v for k, v in ch.items() if k not in hide and k.removesuffix('_id') not in hide}
+    return {'id': l.id, 'action': l.action, 'changes': ch, 'user': l.user_name or uname(l.user), 'at': l.at,
             'ip': l.ip, 'path': l.path, 'method': l.method}
+
+
+def hidden_in_history(request, model, obj):
+    """v1.107.14 (QA 6/16 on 1.107.13) the fields of this record hidden from the user – the register's restricted fields (a purchase
+    order's prices for store staff) and Settings › Field access: the record's history listed their old and new values"""
+    out = set()
+    try:
+        from AccessControl.fieldaccess import for_model
+        out |= set(for_model(model, request)[0] or ())
+    except Exception:   # noqa: BLE001
+        pass
+    try:
+        from zeo.appkit.engine import REGISTRY, hidden_set
+        for a in REGISTRY.values():
+            for r in a.regs.values():
+                if r.model is model:
+                    out |= set(hidden_set(r, request, obj))
+    except Exception:   # noqa: BLE001
+        pass
+    return frozenset(out)
 
 
 def def_json(d):
@@ -336,6 +359,17 @@ def save_emp_own(request, emp_id, values):
     return errors
 
 
+def _history(request, rec, q):
+    hide = hidden_in_history(request, rec.model, rec.obj)
+    out = []
+    for l in RecordLog.objects.filter(**q).select_related('user')[:300]:
+        x = log_json(l, hide)
+        if hide and l.action == 'updated' and isinstance(l.changes, dict) and l.changes and not x['changes']:
+            continue   # only hidden fields changed
+        out.append(x)
+    return out
+
+
 class RecordView(APIView):
     permission_classes = [IsAuthenticated]
 
@@ -363,7 +397,7 @@ class RecordView(APIView):
         own_f, own_v = (emp_own_fields(rec.id, is_ess(request)) if rec.key == EMP_KEY else ([], {}))
         return Response({
             'model': rec.key, 'id': rec.id, 'label': str(rec.obj)[:255] if rec.obj is not None else '',
-            'history': [log_json(l) for l in RecordLog.objects.filter(**q).select_related('user')[:300]],
+            'history': _history(request, rec, q),
             'notes': [msg_json(m) for m in Message.objects.filter(**q).select_related('author').prefetch_related('attachments')[:300]],
             'attachments': [att_json(a) for a in Attachment.objects.filter(**q).select_related('uploaded_by')],
             'activities': [act_json(a) for a in acts],
@@ -542,7 +576,11 @@ class AttachmentDetailView(APIView):
         a = Attachment.objects.filter(pk=pk).first()
         if a is None or not _att_access(request, a):
             raise Http404
-        resp = FileResponse(a.file.open('rb'), as_attachment=request.query_params.get('inline') != '1', filename=a.name)
+        try:
+            fh = a.file.open('rb')
+        except (FileNotFoundError, OSError):   # v1.107.10 (QA 6/16) the file is gone from the disk (media/ not copied): 404, not a server error
+            raise Http404
+        resp = FileResponse(fh, as_attachment=request.query_params.get('inline') != '1', filename=a.name)
         return resp
 
     def delete(self, request, pk):
@@ -1426,7 +1464,8 @@ class OrgChartView(APIView):
                         'designation': str(e.emp_desgntn_id) if e.emp_desgntn_id_id else '',
                         'department': str(e.emp_dept_id) if e.emp_dept_id_id else '',
                         'branch': str(e.emp_branch_id) if e.emp_branch_id_id else '',
-                        'email': getattr(e, 'emp_personal_email', '') or '', 'photo': photo,
+                        # v1.107.2 (security test): the company e-mail – the personal one went to every colleague ("names and roles only")
+                        'email': getattr(e, 'emp_company_email', '') or '', 'photo': photo,
                         'manager': mgr if mgr != e.id else None,
                         'dotted': dotted.get(e.id), 'assignments': seconded.get(e.id, [])})
         return Response(out)

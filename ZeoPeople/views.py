@@ -172,8 +172,10 @@ def send_otp(s):
     s.audit = (s.audit or []) + [{'at': now().isoformat(), 'what': 'code sent'}]
     s.save(update_fields=['otp', 'otp_sent_at', 'audit'])
     to = s.signer_email or (s.employee.emp_company_email or s.employee.emp_personal_email or (s.employee.users.email if s.employee.users_id else '') if s.employee_id else '')
-    sent = app.send_mail([to], _msg('Your code to sign {0}', s.title),   # v1.106.16 (QA 11) in English and Arabic
-                         _msg('Your one-time code is {0}. It is valid for 30 minutes.\n\nIf you did not ask to sign a document, ignore this e-mail.', s.otp))
+    from zeo.mailguard import essential   # v1.107.14 (QA as a user) a login / code e-mail goes even when the company's e-mails are switched off
+    with essential():
+        sent = app.send_mail([to], _msg('Your code to sign {0}', s.title),   # v1.106.16 (QA 11) in English and Arabic
+                             _msg('Your one-time code is {0}. It is valid for 30 minutes.\n\nIf you did not ask to sign a document, ignore this e-mail.', s.otp))
     return to, sent
 
 

@@ -641,6 +641,21 @@ class CloudSettings(models.Model):
     support_admins_only = models.BooleanField('only company administrators and the users they choose', default=True)
     support_email = models.CharField('support e-mail shown to customers', max_length=150, blank=True, default='info@adept-sol.com')
     support_phone = models.CharField('support phone shown to customers', max_length=40, blank=True, default='+971 55 890 9733')
+    # v1.107.2 (QA 11/16) sign-up: the e-mail is confirmed with a code before the account is made; terms and privacy policy
+    # accepted (links shown on the sign-up page); throw-away e-mail domains refused
+    signup_verify_email = models.BooleanField('sign-up confirms the e-mail with a code', default=True)
+    signup_block_disposable = models.BooleanField('sign-up refuses throw-away e-mail addresses', default=True)
+    terms_url = models.CharField('terms of service address', max_length=300, blank=True, default='')
+    privacy_url = models.CharField('privacy policy address', max_length=300, blank=True, default='')
+    # v1.107.2 (QA 11/16) life-cycle of an unpaid or cancelled account: read-only, then suspended (administrators may only export),
+    # then the companies are deleted (each kept 30 more days for a restore) – the owner is told before, with the export offered
+    readonly_days = models.PositiveSmallIntegerField('days read-only before the account is suspended', default=30)
+    suspend_days = models.PositiveSmallIntegerField('days suspended before the data is deleted', default=60)
+    cancelled_keep_days = models.PositiveSmallIntegerField('days the data of a cancelled account is kept', default=90)
+    # v1.107.2 (QA 11/16) a maintenance notice shown to every user (a new version being rolled out)
+    maintenance_text = models.CharField('maintenance notice', max_length=300, blank=True, default='')
+    maintenance_from = models.DateTimeField('notice shown from', null=True, blank=True)
+    maintenance_until = models.DateTimeField('maintenance until', null=True, blank=True)
     updated_at = models.DateTimeField(auto_now=True)
     updated_by = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, blank=True, on_delete=models.SET_NULL, related_name='+')
 
@@ -828,3 +843,34 @@ class SupportUser(models.Model):
 
     class Meta:
         unique_together = [('company', 'user')]
+
+
+# ------------------------------------------------------------------ v1.107.2 (QA 11/16) Adept support opens a customer company only with consent
+class SupportAccess(models.Model):
+    """A company administrator lets Adept support open the company for a few hours (view only, or view and change).
+    Without an active grant Adept staff cannot open a customer's company; every visit is logged and shown to the customer."""
+    company = models.ForeignKey('UserManagement.company', on_delete=models.CASCADE, related_name='+')
+    granted_by = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, blank=True, on_delete=models.SET_NULL, related_name='+')
+    reason = models.CharField(max_length=300, blank=True, default='')
+    read_only = models.BooleanField(default=True, help_text='Adept may only view (default) – or also change records')
+    starts_at = models.DateTimeField(auto_now_add=True)
+    until = models.DateTimeField()
+    ended_at = models.DateTimeField(null=True, blank=True)
+    ended_by = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, blank=True, on_delete=models.SET_NULL, related_name='+')
+
+    class Meta:
+        ordering = ['-starts_at', '-id']
+
+
+class SupportVisit(models.Model):
+    """What Adept staff opened or changed in a customer company under a SupportAccess (reads once per page per 10 minutes)."""
+    access = models.ForeignKey(SupportAccess, on_delete=models.CASCADE, related_name='visits')
+    user = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, blank=True, on_delete=models.SET_NULL, related_name='+')
+    email = models.CharField(max_length=254, blank=True, default='')
+    at = models.DateTimeField(auto_now_add=True)
+    method = models.CharField(max_length=8, default='GET')
+    path = models.CharField(max_length=300, default='')
+    status = models.PositiveSmallIntegerField(default=0)
+
+    class Meta:
+        ordering = ['-at', '-id']

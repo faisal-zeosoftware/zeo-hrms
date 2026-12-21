@@ -14,7 +14,8 @@ from .words import tokens
 HERE = os.path.dirname(__file__)
 SUITE_APP = {'': 'hrms', 'hrms': 'hrms', 'projects': 'projects', 'crm': 'crm', 'property': 'property', 'maintenance': 'maintenance',
              'assets': 'assets', 'hse': 'hse'}   # settings / common: always there
-SUITE_LABEL = {'': 'HRMS', 'hrms': 'HRMS', 'projects': 'Projects', 'crm': 'CRM', 'property': 'Property', 'maintenance': 'Maintenance',
+SUITE_LABEL = {'': 'HR and Payroll', 'hrms': 'HR and Payroll',   # v1.107.2 (QA) the app's name in the launcher (was HRMS)
+               'projects': 'Projects', 'crm': 'CRM', 'property': 'Property', 'maintenance': 'Maintenance',
                'assets': 'Asset Management', 'hse': 'HSE', 'settings': 'Settings', 'common': ''}
 
 

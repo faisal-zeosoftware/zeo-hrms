@@ -12,6 +12,7 @@ Shared tables (users, companies, accounts …) are always read and written in th
 database keeps a copy only of the rows its company tables point to, so that their foreign keys hold.
 """
 from zeo.tz import today as _zt_today   # v1.73.16 the user's / company's day, not the server's UTC day
+import contextlib
 import logging
 import os
 import re
@@ -1026,6 +1027,37 @@ def _move_many(company_ids, target, by_id, settle, own_thread=True):
 
 
 # ---------------------------------------------------------------- updates
+def migrate_all_each(stdout=None):
+    """v1.107.2 (QA 11/16) like migrate_all, but every company on its own: one that fails is reported, the others still go.
+    Returns ({own db: state}, {schema: error})."""
+    from django.core.management import call_command
+    from UserManagement.models import company
+    out, failed = {}, {}
+    for srv in DatabaseServer.objects.filter(state='ready'):
+        with dbrouting.pin(srv.key):
+            call_command('migrate_schemas', '--shared', interactive=False, verbosity=0)
+        out[srv.key] = 'shared ok'
+    schemas = list(company.objects.exclude(schema_name='public').order_by('id').values_list('schema_name', flat=True))
+    for i, sch in enumerate(schemas, 1):
+        try:
+            # v1.107.10 (QA 10/16 repeat): a company in its own database is migrated there – migrate_schemas -s checks that the schema
+            # exists in the database 'default' points at, so every own-database company failed ("Schema … does not exist") and
+            # cloud_migrate could never finish on a server with one.
+            key = where_is(sch)
+            with (dbrouting.pin(key) if key else contextlib.nullcontext()):
+                call_command('migrate_schemas', schema_name=sch, interactive=False, verbosity=0, executor='standard')
+            if stdout:
+                stdout.write(f'  [{i}/{len(schemas)}] {sch} ok')
+        except Exception as e:   # noqa: BLE001 – the next company still goes
+            log.exception('migrate %s', sch)
+            failed[sch] = str(e)[:300]
+            if stdout:
+                stdout.write(f'  [{i}/{len(schemas)}] {sch} FAILED: {str(e)[:200]}')
+    for srv in DatabaseServer.objects.filter(state='ready'):
+        sync_shared(srv.key)
+    return out, failed
+
+
 def migrate_all(stdout=None):
     """Shared migrations in every own database, company migrations in every company wherever it lives, shared rows."""
     from django.core.management import call_command

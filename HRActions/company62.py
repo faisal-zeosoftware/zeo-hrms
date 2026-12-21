@@ -118,7 +118,7 @@ class AnnouncementsView(APIView):
         comments = dict(C.objects.values('announcement_id').annotate(n=Count('id')).values_list('announcement_id', 'n'))
         now = timezone.now()
         out = []
-        for a in A.objects.prefetch_related('branches', 'department', 'designation', 'category', 'specific_employees').order_by('-is_sticky', '-created_at')[:500]:
+        for a in A.objects.prefetch_related('branches', 'department', 'designation', 'category', 'specific_employees').order_by('-is_sticky', '-created_at', '-pk')[:500]:
             pub = a.schedule_at or a.created_at
             st = 'expired' if a.expires_at and a.expires_at < now else ('scheduled' if a.schedule_at and a.schedule_at > now else 'live')
             text = ' '.join((a.message or '').split())

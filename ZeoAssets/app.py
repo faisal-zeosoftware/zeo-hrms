@@ -172,7 +172,7 @@ def card_extra(o, request):
     if fin and o.pk:
         out['depreciation'] = [{'run': ln.run.number, 'from': d(ln.run.period_from), 'to': d(ln.run.period_to), 'amount': float(ln.amount),
                                 'closing': float(ln.closing), 'status': ln.run.get_status_display()}
-                               for ln in DepreciationLine.objects.filter(card=o).select_related('run').order_by('-run__period_to')[:36]]
+                               for ln in DepreciationLine.objects.filter(card=o).select_related('run').order_by('-run__period_to', '-pk')[:36]]
         out['hr_book_value'] = float(SV.S().book_value(p, o.hr_asset)) if p is not None and o.hr_asset_id else None
     if o.mnt_asset_id and linked(app, 'ZeoMaintenance'):
         out['work_orders'] = call(app, 'ZeoMaintenance', 'asset_work_orders', o.mnt_asset_id) or []
@@ -295,8 +295,8 @@ def a_capitalise(o, request, f):
                                                                          depreciation_start=upd.get('depreciation_start') or o.depreciation_start)
         AssetCard.objects.filter(pk=o.pk).update(**upd)
         uncapitalised(o).update(capitalised=True)
-        if add and o.in_books and f.s('account').strip():   # v1.105.6 the additions into the books (from the account they were booked on)
-            SV.ledger('post_addition', AssetCard.objects.get(pk=o.pk), add, f.s('account').strip(), on, o.code, request.user)
+        if add and o.in_books and _acc(f):   # v1.105.6 the additions into the books (from the account they were booked on)
+            SV.ledger('post_addition', AssetCard.objects.get(pk=o.pk), add, _acc(f), on, o.code, request.user)
     SV.S().log_event(o.hr_asset_id, 'capitalised', f'Capitalised in Asset Management on {on:%d/%m/%Y}: cost {cur()} {cost}', request.user)
     app.event('asset', o.pk, f'Capitalised on {d(on)} – cost {cur()} {cost:,.2f}' + (f' (added {cur()} {add:,.2f})' if add else ''), request.user)
     return SV.refresh(AssetCard.objects.get(pk=o.pk))
@@ -306,6 +306,7 @@ def a_dispose(o, request, f):
     method = f.choice('method', Disposal().METHOD, None)
     if not method:
         raise AppError('Choose how the asset is disposed of.', 'method')
+    _not_before_run(o, f.dt('date') or today(), 'date')
     with SV.hr_errors():
         x = SV.S().request_disposal(o.hr_asset, request.user, method=method, disposal_date=f.dt('date'), value=f.n('value', 0),
                                     buyer=f.s('buyer') or (str(Partner().objects.filter(pk=f.i('customer')).first() or '') if f.s('customer') else ''), reason=f.s('reason'))
@@ -317,11 +318,21 @@ def a_dispose(o, request, f):
     return {'message': f'Disposal {x.number} sent for approval.'}
 
 
+def _not_before_run(o, on, field=None):
+    """v1.107.14 a disposal dated inside a period already depreciated (the December run posted up to 31/12, the asset sold on 19/12) kept
+    the depreciation of the days after it, so the loss on disposal was overstated: refused – date it after, or reverse the run"""
+    if on and o.depreciated_to and on < o.depreciated_to and o.method != 'units':
+        raise AppError(f'{o.code} is depreciated up to {o.depreciated_to:%d/%m/%Y} – date the disposal on or after it, or reverse the '
+                       f'depreciation run first.', field)
+
+
 def a_decide_disposal(approve):
     def run(o, request, f):
         x = pending(Disposal, o)
         if x is None:
             raise AppError('No disposal is waiting for approval.')
+        if approve:
+            _not_before_run(o, getattr(x, 'disposal_date', None))
         with SV.hr_errors():
             SV.S().decide_disposal(x, request.user, approve, f.s('note'))
         o = SV.refresh(o)
@@ -406,8 +417,22 @@ def a_impair(o, request, f):
     return o
 
 
+def _acc(f):
+    """v1.107.14 the account is chosen from the chart (it was a code to type: a wrong one said "set it on the asset category"); a typed code still works"""
+    v = f.s('account').strip()
+    if v.isdigit():
+        from zeo.appkit.engine import provider
+        got = provider('accounting.accounts')
+        m = got[0].model if got else None
+        if m is not None and not m.objects.filter(code=v).exists():   # the picker sends the id; a code typed by an API caller is kept
+            a = m.objects.filter(pk=int(v)).first()
+            if a is not None:
+                return a.code
+    return v
+
+
 def a_post_books(o, request, f):
-    e = SV.ledger('post_to_books', o, f.s('account').strip(), f.dt('date') or today(), request.user)
+    e = SV.ledger('post_to_books', o, _acc(f), f.dt('date') or today(), request.user)
     if e is None:
         raise AppError('Accounting\'s "Fixed assets in the books" is off.')
     AssetCard.objects.filter(pk=o.pk).update(in_books=True)
@@ -425,6 +450,7 @@ def a_partial(o, request, f):
     from .models import PartDisposal
     on, pct = f.dt('date') or today(), f.n('percent')
     method = f.s('method') or 'sale'
+    _not_before_run(o, on, 'date')
     value = SV.money(f.n('value') or 0)
     if pct is None or not (0 < pct < 100):
         raise AppError('The share is more than 0 and less than 100 % (all of it: Dispose).', 'percent')
@@ -515,7 +541,7 @@ R(Reg('asset', AssetCard, 'Asset', 'Assets', 'Assets',
                    confirm='The asset will not be depreciated until it is capitalised.'),
                Act('capitalise', 'Capitalise', a_capitalise, lambda o, r: (o.status == 'cwip' or uncapitalised(o).exists()) and app.any(r, *FIN), style='primary',
                    fields=(('date', 'Capitalisation date', 'date', True), ('depreciation_start', 'Depreciation starts', 'date', False),
-                           ('account', 'Books: account the costs were booked on (CWIP, a clearing) – empty: already on the asset account', 'text', False))),
+                           ('account', 'Books: account the costs were booked on (CWIP, a clearing) – empty: already on the asset account', 'opt:link:accounting.accounts', False))),
                Act('dispose', 'Dispose', a_dispose, lambda o, r: o.status in ('available', 'lost', 'cwip') and pending(Disposal, o) is None and app.any(r, *FIN), style='danger',
                    fields=(('method', 'Method', 'choice:sale=Sale|scrap=Scrap|donate=Donation|write_off=Write-off', True), ('date', 'Disposal date', 'date', True),
                            ('value', 'Sale value (before VAT)', 'decimal', False), ('buyer', 'Buyer', 'text', False),
@@ -529,7 +555,7 @@ R(Reg('asset', AssetCard, 'Asset', 'Assets', 'Assets',
                    fields=(('date', 'Date', 'date', True), ('value', 'Recoverable amount (the new book value)', 'decimal', True), ('reason', 'Reason', 'text', True)),
                    confirm='The book value comes down to the recoverable amount (a reversal: up to what was impaired before); depreciation goes on from it.'),
                Act('post_books', 'Post to the books', a_post_books, lambda o, r: not o.in_books and o.status != 'disposed' and SV.gl_on() and app.any(r, *FIN),
-                   fields=(('date', 'Date', 'date', True), ('account', 'Account to credit (opening balances, a clearing or supplier account) – code', 'text', True))),
+                   fields=(('date', 'Date', 'date', True), ('account', 'Account to credit (opening balances, a clearing or supplier account)', 'opt:link:accounting.accounts', True))),
                Act('mark_books', 'Already in the books', a_mark_books, lambda o, r: not o.in_books and o.status != 'disposed' and app.any(r, *FIN),
                    confirm='Only when its cost is already in the ledger (a journal or an opening balance entered there).'),
                Act('partial', 'Part disposal', a_partial, lambda o, r: o.status in ('available', 'lost', 'maintenance') and app.any(r, *MGR), style='danger',
@@ -700,8 +726,13 @@ def audit_extra(o, request):
 R(Reg('audit', Audit, 'Asset count', 'Asset counts', 'Verification',
       cols=('number', 'name', 'location', 'due_date', 'status', 'expected', 'found', 'missing', 'misplaced', 'unexpected'),
       form=('name', 'location', 'categories', 'auditors', 'due_date', 'blind', 'self_check', 'note'), number=('audit', 'AUD'), manage=COORD, view=VIEW,
+      own=(('auditors', 'emp'),),   # v1.107.10 (employee crawl) the menu shows Asset counts to everyone (an auditor may be any employee): an employee got "no access" – now the counts they are an auditor on
       search=('number', 'name'), filters=('status', 'location'), title='name', subtitle='number', edit_when=lambda o: o.status == 'draft',
       scope_fn=lambda qs, r: qs if app.any(r, *STAFF) or app.is_admin(r) else qs.filter(auditors=app.my_emp(r)),
+      # v1.107.10 (manual QA on 1.107.9): an employee named as an auditor (or anyone opening Assets › Counts) got 403 "You have no access
+      # to asset counts" – the count was only for asset roles although auditors are told to count. Now the list shows the counts the
+      # employee is an auditor of (empty for others); asset roles still see every count.
+      public=lambda r: Q(auditors=app.my_emp(r)) if app.my_emp(r) is not None else Q(pk__in=[]),
       info=('damaged', 'started_at', 'closed_at', 'closed_by'), extra=audit_extra, children=(('Lines', 'audit_line', 'audit'),),
       actions=[Act('start', 'Start counting', au_start, when(('draft',), *COORD), style='primary',
                    confirm='The list of expected assets is taken now. Auditors and holders are told.'),
@@ -1031,11 +1062,11 @@ def dashboard(request):
         out_cards.append({'label': 'Under construction', 'value': by_status.get('cwip', 0), 'link': 'r/asset?status=cwip'})
     reqs = requests_pending()
     lists = [{'title': 'Overdue returns', 'kind': 'asset', 'rows': [{'id': c.pk, 'title': f'{c.code} {c.name}', 'sub': c.holder, 'badge': d(c.due_back)}
-                                                                    for c in overdue.order_by('due_back')[:10]]},
+                                                                    for c in overdue.order_by('due_back', 'pk')[:10]]},
              {'title': 'Warranty ending in 30 days', 'kind': 'asset', 'rows': [{'id': c.pk, 'title': f'{c.code} {c.name}', 'sub': c.supplier, 'badge': d(c.warranty_end)}
-                                                                               for c in live.filter(warranty_end__gte=t, warranty_end__lte=t + timedelta(days=30)).order_by('warranty_end')[:10]]},
+                                                                               for c in live.filter(warranty_end__gte=t, warranty_end__lte=t + timedelta(days=30)).order_by('warranty_end', 'pk')[:10]]},
              {'title': 'Leases ending in 60 days', 'kind': 'asset', 'rows': [{'id': c.pk, 'title': f'{c.code} {c.name}', 'sub': c.lessor, 'badge': d(c.lease_end)}
-                                                                             for c in live.filter(ownership='leased', lease_end__lte=t + timedelta(days=60)).order_by('lease_end')[:10]]},
+                                                                             for c in live.filter(ownership='leased', lease_end__lte=t + timedelta(days=60)).order_by('lease_end', 'pk')[:10]]},
              {'title': 'Reservations starting this week', 'kind': 'reservation',
               'rows': [{'id': r.pk, 'title': f'{r.number} {r.card.code} {r.card.name}', 'sub': emp_name(r.employee), 'badge': d(r.start)}
                        for r in in_branches(Reservation.objects.all(), request).filter(status__in=('requested', 'confirmed'), start__lte=t + timedelta(days=7), end__gte=t).select_related('card', 'employee')[:10]]}]

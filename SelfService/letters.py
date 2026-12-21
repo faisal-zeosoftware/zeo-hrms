@@ -43,10 +43,8 @@ PLACEHOLDERS = [
 EN = {
     'salary_certificate': ('Salary certificate',
         'This is to certify that {title} {employee_name} (employee code {employee_code}), holder of passport number {passport_no}, '
-        'is employed with {company_name} as {designation} since {joining_date}.\n\n'
-        'The monthly salary is as follows:\nBasic salary: {currency} {basic_salary}\nHousing allowance: {currency} {housing_allowance}\n'
-        'Transport allowance: {currency} {transport_allowance}\nOther allowances: {currency} {other_allowances}\n'
-        'Total monthly salary: {currency} {gross_salary}\n\n'
+        'is employed with {company_name} as {designation} since {joining_date}, with a total monthly salary of {currency} {gross_salary} '
+        '(the salary details are shown below).\n\n'   # F35: the amounts were listed here AND in the Salary details table
         'This certificate is issued at the request of the employee for {purpose}, without any liability on the company.', True),
     'salary_transfer': ('Salary transfer letter',
         'We confirm that {title} {employee_name} (employee code {employee_code}), holder of passport number {passport_no}, '
@@ -242,7 +240,15 @@ def fill(text, vals):
     # v1.106.16 (QA 8/16): a merge field of the list with no value here (the increment figures outside a compensation cycle) prints
     # as nothing, not as "{old_basic}"; a name that is not a merge field stays as typed (templates with one cannot be saved)
     known = {k for k, _ in PLACEHOLDERS}
-    return re.sub(r'\{\{\s*(\w+)\s*\}\}|\{(\w+)\}', lambda m: str(vals.get(m.group(1) or m.group(2), '' if (m.group(1) or m.group(2)) in known else m.group(0))), text or '')
+    # v1.107.14 (manual QA): an empty value left a hole in the sentence – "holder of passport number , is employed" (HR chose "Issue
+    # anyway" with the passport missing). An empty known value prints "–", as the table of the same letter does.
+    def _val(m):
+        k = m.group(1) or m.group(2)
+        if k not in vals:
+            return '' if k in known else m.group(0)
+        s = str(vals.get(k) if vals.get(k) is not None else '')
+        return s if (s.strip() or k == 'title') else '–'   # Mr. / Ms. simply left out when the gender is not known
+    return re.sub(r'\{\{\s*(\w+)\s*\}\}|\{(\w+)\}', _val, text or '')
 
 
 # ------------------------------------------------------------------------------------------------ PDF
@@ -479,7 +485,9 @@ def issue(lr, user, note='', force=True):
             raise ValidationError({'missing_values': _tr('Not recorded for {0}: {1}. The letter would print these blank – add them to the '
                                                          'employee\'s profile first, or choose "Issue anyway".', P.person(emp), ', '.join(miss))})
     if not lr.reference_no:
-        lr.reference_no = new_reference()
+        # v1.107.10 (G6): the letter keeps the number it had while waiting (HL-DXB-2026-00001) – one number for one letter;
+        # a letter without one (issued before numbering, or the numbering switched off) gets the HRL-… reference as before
+        lr.reference_no = (getattr(lr, 'number', '') or '').strip() or new_reference()
     if not lr.verification_code:
         lr.verification_code = new_code()
     vals = values(emp, lr)

@@ -490,7 +490,7 @@ class Lead(models.Model):
 
 QUOTE_STATUS = (('draft', 'Draft'), ('approval', 'Needs approval'), ('approved', 'Approved'), ('sent', 'Sent'), ('accepted', 'Accepted'),
                 ('rejected', 'Rejected'), ('expired', 'Expired'), ('cancelled', 'Cancelled'))
-MONEY = dict(max_digits=14, decimal_places=2)
+MONEY = dict(max_digits=18, decimal_places=3)   # v1.107.2 (QA 4/16) 3 places: KWD, OMR, BHD (the company's precision rounds it)
 
 
 class DocBase(models.Model):

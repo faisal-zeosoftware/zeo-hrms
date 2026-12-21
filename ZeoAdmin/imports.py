@@ -40,7 +40,8 @@ def save_mapping(endpoint, headers, mapping, user=None, name=''):
 def remember(request, endpoint, model, res, data):
     """After a committed import: the batch (created ids) and the mapping. Returns the batch id."""
     from .models import ImportBatch
-    ids = [r['id'] for r in res.get('results', []) if r.get('ok') and r.get('id') is not None]
+    # v1.107.10 (Bug07_12 #3) a row that updated a record already on the list is not undone with the import (Undo deletes created records)
+    ids = [r['id'] for r in res.get('results', []) if r.get('ok') and r.get('id') is not None and not r.get('updated')]
     key = f'{model._meta.app_label}.{model._meta.model_name}' if model is not None else ''
     if data.get('headers') and isinstance(data.get('mapping'), dict):
         try:

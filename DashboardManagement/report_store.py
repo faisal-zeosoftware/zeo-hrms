@@ -132,7 +132,13 @@ class ReportPageView(APIView):
         m = _meta(request, token)
         if m is None:
             return Response({'detail': 'This report is no longer kept – run it again.'}, status=status.HTTP_404_NOT_FOUND)
-        fmt = 'csv' if (request.data or {}).get('format') == 'csv' else 'xlsx'
+        want = str((request.data or {}).get('format') or 'xlsx').lower()
+        if want not in ('csv', 'xlsx', 'pdf'):   # v1.107.2 (N13): a format that is not made is refused, not answered with Excel
+            return Response({'detail': 'Choose Excel, CSV or PDF.'}, status=status.HTTP_400_BAD_REQUEST)
+        if want == 'pdf' and (m.get('count') or 0) > PDF_MAX_ROWS:
+            return Response({'detail': f'A PDF holds up to {PDF_MAX_ROWS:,} rows – this report has {m["count"]:,}. Export Excel or CSV, or narrow the report.'},
+                            status=status.HTTP_400_BAD_REQUEST)
+        fmt = want
         q = (request.data or {}).get('q') or ''
         job = J.start_task(request, 'DashboardManagement.report_store:export', [], {'token': token, 'format': fmt, 'q': q, 'sort': (request.data or {}).get('sort') or '',
                                                                                    'dir': (request.data or {}).get('dir') or '', 'page': f'/main-sidebar/report-options/r/{m["key"]}'},
@@ -162,7 +168,9 @@ def export(rows, params, ctx):
         count = db.execute(f'SELECT COUNT(*) FROM r {where}', args).fetchone()[0] if where else m['count']
         ctx.set_total(count)
         cur = db.execute(f'SELECT {", ".join(f"c{i}" for i in idx)} FROM r {where} ORDER BY {order}', args)
-        if fmt == 'csv':
+        if fmt == 'pdf':   # v1.107.2 (N13): asking for PDF gave the Excel file
+            _write_pdf(out, m, labels, cur, ctx)
+        elif fmt == 'csv':
             import csv
             with open(out, 'w', encoding='utf-8-sig', newline='') as fh:
                 w = csv.writer(fh)
@@ -187,6 +195,81 @@ def export(rows, params, ctx):
     job['file'] = f'{safe}-{time.strftime("%Y-%m-%d")}.{fmt}'
     job['file_path'] = out
     return {'file': job['file'], 'rows': count, 'message': f'{m["title"]}: {count:,} rows – the {fmt.upper()} file is ready to download.'}
+
+
+PDF_MAX_ROWS = 100_000
+
+
+def _write_pdf(out, m, labels, cur, ctx):
+    """v1.107.2 (N13): every row of a long report as a landscape A4 PDF – title, date, columns sized to their text, page numbers"""
+    from reportlab.lib.pagesizes import A4, landscape
+    from reportlab.pdfgen import canvas
+    W, H = landscape(A4)
+    left, top, bottom, lh = 28, H - 40, 34, 11
+    c = canvas.Canvas(out, pagesize=(W, H))
+    n = max(1, len(labels))
+    widths = [max(4, min(40, len(str(x)))) for x in labels]
+    sample = []
+    rows_iter = iter(cur)
+    for row in rows_iter:   # the widths from the first rows
+        sample.append(row)
+        for i, v in enumerate(row[:n]):
+            widths[i] = max(widths[i], min(40, len(_pdf_text(v))))
+        if len(sample) >= 200:
+            break
+    total_w = sum(widths) or 1
+    xs, x = [], left
+    for w in widths:
+        xs.append(x)
+        x += (W - 2 * left) * w / total_w
+    maxch = [max(3, int((W - 2 * left) * w / total_w / 4.4)) for w in widths]
+    title = str(m.get('title') or 'Report')
+    page = [0]
+
+    def head():
+        page[0] += 1
+        c.setFont('Helvetica-Bold', 11)
+        c.drawString(left, H - 24, title[:120])
+        c.setFont('Helvetica', 7)
+        c.drawRightString(W - left, H - 24, f'{time.strftime("%d/%m/%Y")} · page {page[0]}')
+        c.setFont('Helvetica-Bold', 7)
+        for i, lb in enumerate(labels):
+            c.drawString(xs[i], top, str(lb)[:maxch[i]])
+        c.line(left, top - 3, W - left, top - 3)
+        c.setFont('Helvetica', 7)
+        return top - lh - 2
+
+    y = head()
+
+    def put(row):
+        nonlocal y
+        if y < bottom:
+            c.showPage()
+            y = head()
+        for i, v in enumerate(row[:n]):
+            t = _pdf_text(v)
+            if isinstance(v, (int, float)) and not isinstance(v, bool):
+                c.drawRightString(xs[i] + (W - 2 * left) * widths[i] / total_w - 4, y, t[:maxch[i]])
+            else:
+                c.drawString(xs[i], y, t[:maxch[i]])
+        y -= lh
+        ctx.row(True)
+
+    for row in sample:
+        put(row)
+    for row in rows_iter:
+        put(row)
+    c.save()
+
+
+def _pdf_text(v):
+    if v is None:
+        return ''
+    if isinstance(v, float):
+        return f'{v:,.2f}'
+    if isinstance(v, int) and not isinstance(v, bool):
+        return f'{v:,}'
+    return str(v).replace('\n', ' ')
 
 
 STORE_MB = int(os.environ.get('ZEO_REPORT_STORE_MB', '4000') or 4000)   # v1.79.3 the kept reports and files together at most (the oldest go first)

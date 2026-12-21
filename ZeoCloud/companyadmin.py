@@ -48,6 +48,11 @@ def forget(*a, **kw):
         rights.forget()
     except Exception:
         pass
+    try:   # v1.107.10: the cached "my rights" of the app start (OrganisationManager ?me=1) follows the rights version
+        from AccessControl.access import forget_rights
+        forget_rights()
+    except Exception:   # noqa: BLE001
+        pass
 
 
 def _load():

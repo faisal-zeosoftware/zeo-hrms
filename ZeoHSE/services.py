@@ -157,12 +157,25 @@ def users_with_role(role):
     return out
 
 
+def _open_todo(user, summary, model, obj_id):
+    try:
+        from Chatter.models import Activity
+        return Activity.objects.filter(model=f'ZeoHSE.{model}', object_id=str(obj_id), assigned_to=user, summary=summary[:255], state='open').exists()
+    except Exception:   # noqa: BLE001
+        return False
+
+
 def tell_users(users, subject, text, model, obj_id, label, page, summary=None):
+    """v1.107.2 (QA 17, J-03): a reminder with a to-do is e-mailed once – while the person's to-do for it is still open, the daily job
+    (and a second run of it the same day) does not send the same e-mail again. Before, an emergency plan past its review date and
+    emergency equipment overdue were e-mailed to every HSE user on each run, again and again."""
     seen = set()
     for u in users:
         if u is None or u.pk in seen:
             continue
         seen.add(u.pk)
+        if summary and _open_todo(u, summary, model, obj_id):
+            continue
         send_mail([u.email], subject, text)
         if summary:
             todo(u, summary, model, obj_id, label, page, text)

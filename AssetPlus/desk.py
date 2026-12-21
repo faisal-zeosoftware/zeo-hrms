@@ -74,10 +74,13 @@ def row(r, names, alloc, codes):
     }
 
 
-def base_qs(request, c):
+def base_qs(request, c, addressed=False):
+    """addressed (v1.107.10, QA 1 by hand, B1079-08): the requests whose steps name this user (Waiting for Me, Decided) – not cut by
+    the branches of the user's rights: a reporting manager of Head Office saw "Waiting for Me 1" and an empty list for a Dubai
+    employee's request. The top-bar branch choice still applies."""
     AR = M('OrganisationManager', 'AssetRequest')
     qs = AR.objects.select_related('employee', 'employee__emp_branch_id', 'branch', 'asset_type', 'requested_asset').prefetch_related('approvals')
-    if c.branches is not None and not c.admin:
+    if c.branches is not None and not c.admin and not addressed:
         qs = qs.filter(Q(branch_id__in=c.branches) | Q(branch__isnull=True, employee__emp_branch_id__in=c.branches))
     b = branch_ids(request)
     if b:
@@ -139,7 +142,7 @@ class DeskApprovalsView(Base, APIView):
         else:
             steps = steps.filter(mine, status='Pending')
         req_ids = list(dict.fromkeys(steps.order_by('-id').values_list('asset_request_id', flat=True)))
-        qs = base_qs(request, c).filter(pk__in=req_ids)
+        qs = base_qs(request, c, addressed=(box != 'open' and not c.admin)).filter(pk__in=req_ids)
         if box == 'open':
             qs = qs.filter(status='pending')
         reqs = list(qs)

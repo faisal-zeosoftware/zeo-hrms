@@ -182,6 +182,37 @@ def current_zone_name():
     return _ACTIVE.get() or company_zone_name()
 
 
+# v1.107.2 (QA 12/16) the business day of the sample data: a workbook row with an @date (a lease activated on 2 March 2025) runs with that
+# day as its business day, so what the action issues "today" is dated on it. Only the rules that ask for it use it (the Property invoice
+# date); every other "today" is still the real day.
+_BUSINESS_DAY = contextvars.ContextVar('zeo_business_day', default=None)
+
+
+def business_day():
+    """the business day of a sample-data row being loaded, or None (every real request)"""
+    return _BUSINESS_DAY.get()
+
+
+class as_of:
+    """with as_of(day): … – the rows of a workbook dated on day"""
+
+    def __init__(self, day):
+        if isinstance(day, str):
+            try:
+                day = date.fromisoformat(day[:10])
+            except ValueError:
+                day = None
+        self.day = day if isinstance(day, date) and not isinstance(day, datetime) else None
+
+    def __enter__(self):
+        self.token = _BUSINESS_DAY.set(self.day if self.day and self.day < today() else None)
+        return self.day
+
+    def __exit__(self, *exc):
+        _BUSINESS_DAY.reset(self.token)
+        return False
+
+
 def now():
     """the aware date-time now in the active (or the company's) zone"""
     from django.utils import timezone as djtz
@@ -239,3 +270,34 @@ def explain(user):
     if b:
         return {'timezone': '', 'effective': branch_zone_name(b), 'source': 'branch'}
     return {'timezone': '', 'effective': company_zone_name(), 'source': 'company'}
+
+
+# ------------------------------------------------------------------ v1.107.2 (QA 17, J-02) jobs run in the company's zone
+_IN_HOOK = contextvars.ContextVar('zeo_tz_in_hook', default=False)
+
+
+def on_set_tenant(conn, tenant):
+    """django-tenants calls this on every schema switch (settings.EXTRA_SET_TENANT_METHOD_PATH). Outside a request – Celery jobs,
+    management commands – Django's current time zone becomes the zone of the company whose schema is now active. Before, jobs ran
+    in the server's zone (UTC): code that uses Django's local date (timezone.localdate(), localtime()) – workflow date stamps,
+    ZeoConnect's paid-on date, inbound documents, archive dates – took the UTC day, which between 00:00 and 04:00 in the UAE (03:00
+    in Saudi Arabia) is yesterday. A request keeps the zone its middleware activated (the user's)."""
+    if _IN_HOOK.get() or _ACTIVE.get() is not None:
+        return
+    tok = _IN_HOOK.set(True)
+    try:
+        from django.utils import timezone as djtz
+        s = getattr(tenant, 'schema_name', '') or ''
+        try:
+            from django_tenants.utils import get_public_schema_name
+            public = get_public_schema_name()
+        except Exception:   # noqa: BLE001
+            public = 'public'
+        if not s or s == public:
+            djtz.deactivate()
+        else:
+            djtz.activate(zone(company_zone_name(s)) or zone(DEFAULT))
+    except Exception:   # noqa: BLE001 – never stop a schema switch
+        log.debug('job zone', exc_info=True)
+    finally:
+        _IN_HOOK.reset(tok)

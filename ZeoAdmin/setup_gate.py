@@ -239,5 +239,46 @@ class SetupGateMiddleware:
     def __call__(self, request):
         schema = getattr(connection, 'schema_name', 'public')
         if request.method in METHODS and TX.match(request.path) and schema != 'public' and blocked() and _member(request, schema):
-            return refused()
+            if not trial_allowed(request):
+                return refused()
         return self.get_response(request)
+
+
+# v1.107.2 (QA): Go live asks for "a trial payroll for the first month (status Processed)" before going live, but the payroll
+# run was refused while Go live was the only open step. When Go live is the only step left, a payroll run may be calculated
+# (POST …/PayrollRun/; Recalculate is DELETE + POST) and marked Processed – a trial. Approving, paying and every other HR
+# transaction still wait for Go live.
+TRIAL_NEW = re.compile(r'^/payroll/api/PayrollRun/$')
+TRIAL_RUN = re.compile(r'^/payroll/api/PayrollRun/\d+/$')
+# v1.107.10 (QA 19, G-01): the payroll run screen recalculates with POST /payroll-plus/api/workspace/runs/<id>/recalculate/ – it
+# was refused ("Finish the setup first – Go live") so a trial run with a mistake could not be calculated again, nor deleted.
+TRIAL_RECALC = re.compile(r'^/payroll-plus/api/workspace/runs/(\d+)/recalculate/$')
+
+
+def _run_not_final(run_id):
+    try:
+        from django.apps import apps as _apps
+        r = _apps.get_model('PayrollManagement', 'PayrollRun').objects.filter(pk=run_id).values_list('status', flat=True).first()
+        return r is not None and str(r).lower() not in ('approved', 'paid', 'released', 'closed', 'posted')
+    except Exception:   # noqa: BLE001
+        return False
+
+
+def trial_allowed(request):
+    try:
+        if [k for k, _no in state()['open']] != ['golive']:
+            return False
+        if request.method == 'POST' and TRIAL_NEW.match(request.path):
+            return True
+        m = TRIAL_RECALC.match(request.path)
+        if request.method == 'POST' and m:
+            return _run_not_final(int(m.group(1)))
+        m = TRIAL_RUN.match(request.path)
+        if request.method == 'DELETE' and m:
+            return _run_not_final(int(request.path.rstrip('/').rsplit('/', 1)[1]))
+        if request.method in ('PUT', 'PATCH') and TRIAL_RUN.match(request.path):
+            body = json.loads(request.body or b'{}')
+            return isinstance(body, dict) and set(body) <= {'status'} and body.get('status') == 'processed'
+    except Exception:   # noqa: BLE001
+        return False
+    return False

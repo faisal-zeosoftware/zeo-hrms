@@ -257,7 +257,7 @@ class ReligionMaster(models.Model):
     religion = models.CharField(max_length=200,null=True)
 
     def __str__(self):
-        return self.religion
+        return self.religion or ''   # v1.107.2 a record without a name made every screen listing it fail
 
 class LanguageSkill(models.Model):
     language = models.CharField(max_length=100,null=True,blank =True,default=None)

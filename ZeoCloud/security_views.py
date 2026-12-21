@@ -138,7 +138,7 @@ class SessionsView(APIView):
         from django.conf import settings as dj
         life = dj.SIMPLE_JWT.get('REFRESH_TOKEN_LIFETIME') or timedelta(days=14)
         rows = LoginSession.objects.filter(user=request.user, revoked_at__isnull=True, created_at__gte=timezone.now() - life)[:50]
-        recent = LoginSession.objects.filter(user=request.user, revoked_at__isnull=False).order_by('-revoked_at')[:10]
+        recent = LoginSession.objects.filter(user=request.user, revoked_at__isnull=False).order_by('-revoked_at', '-pk')[:10]
         return Response({'current_sid_end': cur[-6:] if cur else '', 'active': [S.session_json(x, cur) for x in rows],
                          'ended': [S.session_json(x, cur) for x in recent]})
 
@@ -148,13 +148,13 @@ class SessionsView(APIView):
         qs = LoginSession.objects.filter(user=request.user)
         act = request.data.get('action')
         if act == 'end':
-            n = S.revoke(qs.filter(pk=request.data.get('id')), 'signed out by the user')
+            n = S.revoke(qs.filter(pk=request.data.get('id')), 'signed out by the user', lock_phones=True)
         elif act == 'sign_out':
             n = S.revoke(qs.filter(sid=cur), 'signed out') if cur else 0
         elif act == 'end_others':
-            n = S.revoke(qs.exclude(sid=cur), 'signed out from another sign-in')
+            n = S.revoke(qs.exclude(sid=cur), 'signed out from another sign-in', lock_phones=True)
         elif act == 'end_all':
-            n = S.revoke(qs, 'signed out everywhere')
+            n = S.revoke(qs, 'signed out everywhere', lock_phones=True)
         else:
             return bad('Unknown action.')
         return Response({'ended': n})
@@ -458,7 +458,7 @@ class SignInAlertsView(APIView):
         a.save(update_fields=['status', 'answered_at'])
         ended = 0
         if ans == 'not_me':
-            ended = S.revoke(LoginSession.objects.filter(user=request.user), 'the user reported a sign-in that was not theirs')
+            ended = S.revoke(LoginSession.objects.filter(user=request.user), 'the user reported a sign-in that was not theirs', lock_phones=True)
             u = request.user
             if hasattr(u, 'must_change_password'):
                 u.must_change_password = True
@@ -506,7 +506,7 @@ class CompanyUsersView(APIView):
             LoginSecurity.objects.filter(user=u).update(failed=0, locked_until=None)
             return Response({'detail': 'Unlocked.'})
         if act == 'end_sessions':
-            n = S.revoke(LoginSession.objects.filter(sessions_q(schema, [u.pk])), f'signed out by the administrator ({request.user.get_full_name() or request.user.username})')
+            n = S.revoke(LoginSession.objects.filter(sessions_q(schema, [u.pk])), f'signed out by the administrator ({request.user.get_full_name() or request.user.username})', lock_phones=True)
             return Response({'detail': f'{n} sign-in(s) ended.'})
         if act == 'reset_2fa':
             if u.tenants.exclude(schema_name=schema).exists() and not request.user.is_superuser:
@@ -625,7 +625,7 @@ class SecurityDashboardView(APIView):
         life = timedelta(days=14)
         active = LoginSession.objects.filter(sessions_q(schema, ids), revoked_at__isnull=True, created_at__gte=now - life).select_related('user')   # v1.67.6 (setup)
         sess = [{'user': names.get(x.user_id, ''), 'ip': x.ip, 'country': x.country, 'device': S.session_json(x)['device'],
-                 'since': x.created_at, 'last_seen': x.last_seen, 'admin': _adm_here(x.user_id, schema)} for x in active.order_by('-last_seen')[:100]]
+                 'since': x.created_at, 'last_seen': x.last_seen, 'admin': _adm_here(x.user_id, schema)} for x in active.order_by('-last_seen', '-pk')[:100]]
         locked = [names.get(s.user_id, '') for s in secs.values() if s.locked_until and s.locked_until > now]
         keys, exports, admins = [], [], []
         with schema_context(schema):
@@ -768,12 +768,12 @@ class SignInsView(APIView):
             if uid:
                 ids = [i for i in ids if str(i) == str(uid)]
             qs = list(LoginSession.objects.filter(sessions_q(schema, ids), created_at__gte=since, impersonator__isnull=True)
-                      .select_related('user', 'impersonator').order_by('-created_at')[:300])
+                      .select_related('user', 'impersonator').order_by('-created_at', '-pk')[:300])
             al = {a.sid: a for a in SignInAlert.objects.filter(sid__in=[x.sid for x in qs], kind='new_signin')}
             for x in qs:
                 x._alert = al.get(x.sid)
             return Response({'rows': [signin_json(x, '', False, schema) for x in qs]})
-        qs = list(LoginSession.objects.filter(user=request.user, created_at__gte=since).select_related('impersonator').order_by('-created_at')[:200])
+        qs = list(LoginSession.objects.filter(user=request.user, created_at__gte=since).select_related('impersonator').order_by('-created_at', '-pk')[:200])
         al = {a.sid: a for a in SignInAlert.objects.filter(user=request.user, sid__in=[x.sid for x in qs], kind='new_signin')}
         for x in qs:
             x._alert = al.get(x.sid)

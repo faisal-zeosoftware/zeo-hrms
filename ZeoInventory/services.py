@@ -445,7 +445,8 @@ def validate(doc, st=None):
     for i, ln in enumerate(lines, 1):
         p = ln.product
         if not p.track_stock and p.kind not in ('goods', 'spare_part', 'consumable', 'bundle'):
-            raise InvError(f'Line {i}: {p} is not a stock item (Items › track stock).')
+            kit = f' (a component of kit {ln.note[4:].split(" ×")[0]})' if (ln.note or '').startswith('Kit ') else ''   # v1.107.14 the line came from a kit
+            raise InvError(f'Line {i}: {p}{kit} is not a stock item (Items › track stock).')
         if doc.kind == 'count':
             if ln.base_counted is None or ln.base_counted < 0:
                 raise InvError(f'Line {i}: enter the counted quantity.')
@@ -466,6 +467,12 @@ def validate(doc, st=None):
         if doc.operation_id and doc.operation.needs_lots and not (ln.lot or ln.serial):
             raise InvError(f'Line {i}: {doc.operation.name} asks for the lot or serial number of every line.')
         if tr == 'lot' and not ln.lot:
+            if doc.kind in ('delivery', 'consumption', 'transfer', 'scrap', 'return_out'):   # v1.107.2 (G2): say why no lot was picked
+                from .models import LotRecord
+                held = list(LotRecord.objects.filter(product=p, status__in=('quarantine', 'blocked', 'recalled', 'expired')).values_list('lot', 'status')[:5])
+                if held:
+                    raise InvError(f'Line {i}: {p} – no lot can be taken: ' + ', '.join(f'{l} is {st}' for l, st in held)
+                                   + '. Release a lot (Inventory › Lots › Change the quality status) or enter another lot.')
             raise InvError(f'Line {i}: {p} is tracked by lot – enter the lot.')
         if tr in ('lot', 'serial') and doc.kind in ('delivery', 'consumption', 'transfer', 'dropship') and (ln.lot or ln.serial):
             from .models import LotRecord
@@ -1349,7 +1356,7 @@ def revalue_standard(product, new_cost, on, user=None, note=''):
     # moves to standard costing, and only stock on standard costing is revalued – from the value it is held at, to the new cost
     if method_of(product, st) != 'standard':
         return made
-    keys = set(StockMove.objects.filter(product=product).values_list('costing_key', flat=True).distinct())
+    keys = set(StockMove.objects.filter(product=product).order_by().values_list('costing_key', flat=True).distinct())
 
     def _reval(k, when, amt, text):
         m = StockMove.objects.filter(costing_key=k).select_related('warehouse').order_by('-date', '-seq').first()
@@ -1390,9 +1397,28 @@ def _acc_memo(role, m, st):
     return memo[k]
 
 
+def _stock_in_opening_balances(inv_code, st):
+    """v1.107.2 (G4): True when posted opening balances (old trial balance) already hold a balance on this inventory account –
+    the opening stock document then brings in the quantities and costs only, its value is not booked a second time."""
+    memo = st.__dict__.setdefault('_zeo_open_inv', {})
+    if inv_code not in memo:
+        try:
+            from ZeoLedger.models import EntryLine
+            memo[inv_code] = EntryLine.objects.filter(entry__source='opening', entry__status='posted', account__code=inv_code).exists()
+        except Exception:   # noqa: BLE001 – no ledger app
+            memo[inv_code] = False
+    return memo[inv_code]
+
+
 def _value(m, kind, amount, vd, st, note=''):
     inv = _acc_memo('inventory', m, st)
     off_role = m.offset_role or OFFSET.get(m.kind, 'adjustment')
+    if m.kind == 'opening' and kind != 'revaluation' and _stock_in_opening_balances(inv, st):
+        # v1.107.2 (G4): Dr Inventory / Cr Inventory – the stock value is already in the opening balances; stock was doubled
+        return StockValue.objects.create(move=m, doc_id=m.doc_id, product=m.product, warehouse=m.warehouse, costing_key=m.costing_key, valuation_date=vd,
+                                         seq=next_seq(), kind=kind, amount=amount, inventory_account=inv, offset_role=off_role,
+                                         offset_account=inv, gl='pending',
+                                         note=(note or 'Value already in the opening balances')[:255])
     # v1.105.3 periodic: the opening stock is still journaled (Dr Inventory / Cr Opening balance) – it is a balance brought in, not a change of
     # the period (before: the first closing stock JV booked it as income in "change in inventory")
     gl = 'none' if st.accounting_mode == 'periodic' and m.kind != 'opening' else 'pending'
@@ -2209,7 +2235,7 @@ def close_period(up_to, user=None):
         if neg:
             raise InvError('Stock is negative at the date – ' + ', '.join(f'{r["item"]} in {r["warehouse"]} {r["qty"]:g}' for r in neg[:5])
                            + '. Post the missing receipts (or a count) first.')
-    keys = set(StockMove.objects.values_list('costing_key', flat=True).distinct())
+    keys = set(StockMove.objects.order_by().values_list('costing_key', flat=True).distinct())
     recost_keys(keys, st)
     if st.accounting_mode == 'perpetual':
         post_to_gl(st, up_to=up_to, user=user)
@@ -2222,7 +2248,7 @@ def close_period(up_to, user=None):
 
 def adjust_all(user=None):
     st = settings()
-    keys = set(StockMove.objects.values_list('costing_key', flat=True).distinct())
+    keys = set(StockMove.objects.order_by().values_list('costing_key', flat=True).distinct())
     n_before = StockValue.objects.count()
     recost_keys(keys, st)
     made = StockValue.objects.count() - n_before
@@ -3206,7 +3232,8 @@ def post_provision(on=None, user=None):
 def kpis(date_from, date_to):
     """stock turnover, days of inventory, dead stock, stock accuracy (counts), fill rate"""
     days = max((date_to - date_from).days + 1, 1)
-    cogs = -Decimal(StockMove.objects.filter(kind__in=('delivery', 'consumption', 'dropship_out'), date__gte=date_from, date__lte=date_to)
+    # v1.107.15 (QA 12) less the goods customers returned to stock (the P&L's cost of sales: 2,272.73, the note said 2,372.73)
+    cogs = -Decimal(StockMove.objects.filter(kind__in=('delivery', 'consumption', 'dropship_out', 'return_in'), date__gte=date_from, date__lte=date_to)
                     .aggregate(s=Sum('value'))['s'] or 0)   # v1.79.3 added up by the database
     v0 = sum((Decimal(str(r['value'])) for r in valuation(date_from - datetime.timedelta(days=1))), Z)
     val1 = valuation(date_to)

@@ -257,6 +257,11 @@ INDUSTRIES = {
         ('Accountant', 'Finance', OFFICE, 10000, 1, 1, 'head fin'), ('HR executive', 'Human Resources', OFFICE, 8500, 0, 1, 'head')]},
 }
 
+# v1.107.2 (QA 13) General / other – the 30th industry of the new-company form – has a demo company too (it had none: "unknown country or
+# industry"): a general services and trading business, the content of Services and consulting, the company's industry General / other
+INDUSTRIES['OTH'] = dict(INDUSTRIES['SRV'], title='General / other')
+CONTENT_OF = {'OTH': 'SRV'}   # the industry whose goods, customers and projects a General / other demo company uses
+
 # the demo companies: (key, country, industry, name, code (3 letters), branch cities)
 PLAN = [
     ('ae_con', 'AE', 'CON', 'Falcon Ridge Contracting LLC (Demo)', 'FRC', ['Dubai', 'Sharjah']),
@@ -282,9 +287,10 @@ BY_KEY = {p[0]: p for p in PLAN}
 ONE_NAME = {'CON': 'Summit Build Contracting', 'FM': 'Clearview Facility Services', 'PM': 'Keystone Property Management',
             'OG': 'Dunefield Energy Services', 'RET': 'Souq Lane Retail', 'HC': 'Crescent Care Clinic', 'MFG': 'Ironpeak Industries',
             'FIN': 'Tidewater Finance', 'EDU': 'Horizon Learning Academy', 'IT': 'Brightbyte Software',
-            'AUT': 'Speedline Auto Service', 'FNB': 'Olive Tree Kitchen', 'TRD': 'Horizon Gate Trading', 'SRV': 'Keystone Advisory Services'}
+            'AUT': 'Speedline Auto Service', 'FNB': 'Olive Tree Kitchen', 'TRD': 'Horizon Gate Trading', 'SRV': 'Keystone Advisory Services',
+            'OTH': 'Meridian General Services'}
 LEGAL = {'AE': 'LLC', 'SA': 'Co.', 'QA': 'WLL', 'OM': 'LLC', 'BH': 'WLL', 'KW': 'WLL', 'IN': 'Pvt Ltd'}
-ONE_CODE = {'CON': 'SB', 'FM': 'CV', 'PM': 'KP', 'OG': 'DE', 'RET': 'SL', 'HC': 'CC', 'MFG': 'IP', 'FIN': 'TF', 'EDU': 'HL', 'IT': 'BB', 'AUT': 'SA', 'FNB': 'OT', 'TRD': 'HG', 'SRV': 'KA'}
+ONE_CODE = {'CON': 'SB', 'FM': 'CV', 'PM': 'KP', 'OG': 'DE', 'RET': 'SL', 'HC': 'CC', 'MFG': 'IP', 'FIN': 'TF', 'EDU': 'HL', 'IT': 'BB', 'AUT': 'SA', 'FNB': 'OT', 'TRD': 'HG', 'SRV': 'KA', 'OTH': 'MG'}
 
 
 def unpack(spec):
@@ -328,7 +334,12 @@ def estimate(level, scope):
     return ESTIMATE[(level, 'one' if scope == 'one' else 'all')]
 
 
-ESTIMATE = {('simple', 'one'): '1–3', ('heavy', 'one'): '4–8', ('simple', 'all'): '12–21', ('heavy', 'all'): '29–47'}   # v1.105.4 14 companies
+# v1.107.14 (QA 10/16 retest on 1.107.13): heavy demo of one company measured 13.2 and 13.9 minutes (14,172 screen calls; the
+# merged patches of 1.107.10–1.107.13 added screens), all 15 companies 146 minutes three at a time on a 2-core server that was also
+# under test – the form promised 4–8 and 29–47. Simple was not measured again.
+# v1.107.15 (QA 10/16 retest on 1.107.14): simple measured too – one company alone 6.1 minutes (Gulf Horizon, 309 rows, a quiet
+# 2-core server), all 14 companies 41 minutes three at a time (8–10 minutes each); the form promised 1–3 and 12–21.
+ESTIMATE = {('simple', 'one'): '4–7', ('heavy', 'one'): '10–15', ('simple', 'all'): '30–45', ('heavy', 'all'): '60–150'}
 
 
 NO_EXPIRY = D(2099, 12, 31)   # Aadhaar and PAN have no expiry; the document screen needs a date
@@ -775,7 +786,10 @@ def build(spec, level, today, ctx, template_path):
                            'lv_document': _cert_pdf(f'DEMO medical certificate - {r["first"]} {r["last"]} - {a:02d}/{m:02d}/{y} - invented data') if sick else None})
             future = current and D(y, m, a) >= today
             if not future and r['mgr'] in mgrs:   # a request for days still to come waits for the manager (shows in Approvals)
+                # v1.107.10 (QA 4/16): skipped when the leave is approved already – a company with "No approval" approves the leave
+                # it is entered (1.107.9), and the manager's approval was refused: "Nothing is waiting for approval on this leave" (3 rows)
                 lv_app.append({'@month': mo, '@date': when.isoformat(), '@as': r['mgr'], '@endpoint': '/leave-policy/api/requests/{ref:' + ref + '}/approve/',
+                               '@skip_if': '{q:calendars.employee_leave_request?id={ref:' + ref + '}&status=approved}',
                                '@body': {'note': 'Approved'}, '@note': f'{r["mgr"]} approves the leave of {r["code"]}'})
         if current:
             continue
@@ -797,10 +811,16 @@ def build(spec, level, today, ctx, template_path):
             if C.get('wps'):
                 pay.append({'@month': mo, '@date': f'{mo}-{min(last, 28)}', '@endpoint': '/payroll/sif-data/',
                             '@body': {'payroll_run_id': '{ref:' + ref + '}', 'branch_ids': [branch(b)]}, '@note': f'{b}: WPS salary file {m:02d}/{y}'})
+            # v1.107.2 (QA 13) the salaries are paid: the run is set to Paid on its payment date, so the payroll journal and the salary
+            # payments journal go into the books. Before, every run stayed Approved – six months of salaries were never in the profit
+            # and loss, the bank never showed them and the payroll journals waited "Ready to post" forever.
+            pay.append({'@month': mo, '@date': f'{mo}-{min(last, 28)}', '@method': 'PATCH', '@endpoint': '/payroll/api/PayrollRun/{ref:' + ref + '}/',
+                        '@as': fin, '@body': {'status': 'paid', 'payment_date': f'{mo}-{min(last, 28):02d}'},
+                        '@note': f'{b}: {fin} releases the salaries of {m:02d}/{y} (paid)'})
     B.nsheet('Leave accrual', 'action', '', 'monthly', MA, acc, 'Leave › Accrual: run on the 1st of each month', 'Leave › Accrual')
     B.nsheet('Leave requests', 'api', '/calendars/api/emp-leave-request/', 'monthly',
              ['@month', '@ref', '@date', 'employee', 'leave_type', 'start_date', 'end_date', 'reason', 'lv_document'], lv_req, 'Leave › Requests', 'Leave › Requests')
-    B.nsheet('Leave approvals', 'action', '', 'monthly', MA, lv_app, 'Leave › Approvals: the line manager approves', 'Leave › Approvals')
+    B.nsheet('Leave approvals', 'action', '', 'monthly', MA[:2] + ['@skip_if'] + MA[2:], lv_app, 'Leave › Approvals: the line manager approves', 'Leave › Approvals')
     # after the leave of the month is approved (no punches on leave days), before the payroll
     B.nsheet('Attendance', 'job', '', 'monthly', ['@month', 'job', 'month', 'until'], att,
              'Attendance › Daily attendance: in / out punches of every working day (late arrivals, overtime of site staff)', 'Attendance')
@@ -817,6 +837,15 @@ def build(spec, level, today, ctx, template_path):
     fr, to = first.isoformat(), today.isoformat()
     only = ','.join(sorted(B.only)) if B.only else ''   # v1.105.0 the chosen apps (empty: every app)
     lm = f'{months[-1][0]}-{months[-1][1]:02d}'   # after everything else of the last month (the business flow made its records first)
+    if ind in ('SRV', 'FM', 'IT', 'OTH') and (not B.only or 'projects' in B.only):
+        # v1.107.2 (QA 13) the service flow – AMC contracts, a preventive visit every month, the instalments invoiced and paid – before the
+        # screens (their bank reconciliation would lock the payments' dates)
+        from .demo_apps import content as _content
+        _eq = [str(x) for x in (_content(ind, sub).get('equipment') or [])][:2]
+        B.nsheet('Service – AMC', 'job', '', 'monthly', ['@month', 'job', 'start', 'equipment', 'fee', 'apps'], [
+            {'@month': lm, 'job': 'demo-service', 'start': fr, 'equipment': '|'.join(_eq), 'fee': round(2500 * C.get('fx', 1), 2), 'apps': only}],
+            'Projects › AMC contracts of the service customers, a preventive visit every month (technician job, service report), the '
+            'monthly instalments invoiced and paid', 'Service')
     B.nsheet('Every screen', 'job', '', 'monthly', ['@month', 'job', 'n', 'start', 'end', 'industry', 'months', 'seed', 'apps'], [
         {'@month': lm, 'job': 'demo-screens', 'n': per, 'start': fr, 'end': to, 'seed': 7, 'apps': only},
         {'@month': lm, 'job': 'demo-documents', 'industry': ind, 'months': len(months), 'start': fr, 'seed': 11, 'apps': only},   # v1.106.13 the period's first day

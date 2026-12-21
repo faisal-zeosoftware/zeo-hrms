@@ -140,7 +140,8 @@ def _answer(request, c, conv, question, cq, for_ai, fixes, uploads, suite, branc
             AG.note(request, 'refused', text=why, conversation=conv, data={'prompt': question[:500]})
             got = howto(c, question, lang)
             if got.get('links'):
-                got['text'] = got['text'] + '\n\n_' + why + '_'
+                # v1.107.2 (QA 14): with a file the user expects it to be read – the reason comes first, then the screens
+                got['text'] = ('_' + why + '_\n\n' + got['text']) if uploads else (got['text'] + '\n\n_' + why + '_')
                 got['intent'], got['links'] = 'agent', got['links'][:4] + (got.get('agent_links') or [])
                 return got
             return {'text': why, 'source': 'check', 'intent': 'agent', 'links': AG.unavailable_links(request, c, lang)}
@@ -501,7 +502,7 @@ def howto(c, question, L):
     if other is not None:
         return other
     if sc and re.search(r'\b(my|mine|me)\b', canon(question)):   # v1.106.10 check: "… for my advance" is the employee's own – self-service / HR first
-        own = [x for x in sc if re.match(r'(my|me)\b', canon(x['label'])) or x['where'].startswith('HRMS')]
+        own = [x for x in sc if re.match(r'(my|me)\b', canon(x['label'])) or x['where'].startswith(('HRMS', 'HR and Payroll'))]
         sc = own + [x for x in sc if x not in own]
     if not sc and not gs:
         from . import product   # v1.106.9 (Ask ZEO check): "How do I install ZEO on a new server?" – the guides know it, the menu does not
@@ -552,7 +553,9 @@ def guess_suite(cq):
     if re.search(r'\bwork ?orders?\b', cq) and active('maintenance'):   # v1.80.4 (#219) "work orders by category and SLA" is Maintenance, not the Projects SLA
         return 'maintenance'
     try:   # v1.80.4 (#219) the ERP apps that are switched on – before CRM ("sales orders") and Asset Management ("stock")
-        from DashboardManagement.assistant import erp_pick
+        from DashboardManagement.assistant import erp_pick, staff_question
+        if staff_question(cq):   # v1.107.10 (QA 14): "employees in the Sales department" stays HR
+            return ''
         k, app = erp_pick(cq, '', active)
         if k:
             return app

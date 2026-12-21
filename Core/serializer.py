@@ -69,16 +69,19 @@ class LanguageSkillSerializer(serializers.ModelSerializer):
     class Meta:
         model = LanguageSkill
         fields = '__all__'
+        extra_kwargs = {'language': {'required': True, 'allow_null': False, 'allow_blank': False}}   # v1.107.2 (QA 7/16) an empty body made a nameless record
 
 class MarketingSkillSerializer(serializers.ModelSerializer):
     class Meta:
         model = MarketingSkill
         fields = '__all__'
+        extra_kwargs = {'marketing': {'required': True, 'allow_null': False, 'allow_blank': False}}   # v1.107.2 (QA 7/16) an empty body made a nameless record
 
 class ProgrammingLanguageSkillSerializer(serializers.ModelSerializer):
     class Meta:
         model = ProgrammingLanguageSkill
         fields = '__all__'
+        extra_kwargs = {'programming_language': {'required': True, 'allow_null': False, 'allow_blank': False}}   # v1.107.2 (QA 7/16) an empty body made a nameless record
 class LanguageBlkupldSerializer(serializers.ModelSerializer):
     file = serializers.FileField(write_only=True) 
     class Meta:
@@ -108,6 +111,7 @@ class ReligionMasterSerializer(serializers.ModelSerializer):
     class Meta:
         model = ReligionMaster
         fields = '__all__'
+        extra_kwargs = {'religion': {'required': True, 'allow_null': False, 'allow_blank': False}}   # v1.107.2 (QA 7/16) an empty body made a nameless record
         
 class ReligionMasterBlkupldSerializer(serializers.ModelSerializer):
     file = serializers.FileField(write_only=True) 

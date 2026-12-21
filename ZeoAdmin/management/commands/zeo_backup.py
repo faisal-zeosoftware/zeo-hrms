@@ -30,8 +30,10 @@ v1.67.1 (companies) – the backup made before a company or an own database is d
     --tag <text>        added to the folder name (backup-YYYYMMDD-HHMMSS-<tag>)
     --no-status         do not write last-backup.json (System health keeps showing the nightly backup)
 
-Restore (by hand, on purpose): stop gunicorn and Celery; createdb a new empty database; pg_restore --no-owner -d <newdb> db-default.dump;
+Restore (by hand, on purpose): stop gunicorn and Celery; createdb a new empty database; pg_restore --no-owner -d <newdb> < db-default.dump
+("<": the decrypted file is readable only by you, not by PostgreSQL's user – v1.107.2);
 point .env to it; tar xzf media.tar.gz -C <project>; start again. See INSTALL.md section 9 (the steps, tested in QA 10/16).
+v1.107.2: ONE company back to a backup, the others untouched: restore_company <schema> --from-backup <folder> (ZeoCloud/restore_backup.py).
 """
 import hashlib
 import json
@@ -308,6 +310,11 @@ class Command(BaseCommand):
                 if probs:
                     raise CommandError('The encrypted backup failed its check: ' + '; '.join(probs))
                 self.stdout.write('encrypted (AES-256-GCM)')
+            elif not o['no_encrypt']:
+                # v1.107.14 (QA 10/16 retest): a backup made without ZEO_BACKUP_KEY (a cron job without .env, a typo) was written in plain
+                # form – every company's data readable by anyone who gets the file – and said nothing about it
+                self.stdout.write(self.style.WARNING('NOT encrypted – ZEO_BACKUP_KEY is not set: anyone with this file can read every company. '
+                                                     'Set the key (zeo_backup --new-key, INSTALL.md §9) or use --no-encrypt to say you mean it.'))
         except BaseException:
             shutil.rmtree(folder, ignore_errors=True)
             raise

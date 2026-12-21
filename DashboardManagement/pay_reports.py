@@ -206,7 +206,9 @@ def r_payroll_components(run):
     for (m0, n), x in sorted(g.items(), key=lambda i: (i[0][0], i[1]['type'] == 'deduction', i[0][1].lower())):
         rows.append({'period': m0.strftime('%b %Y'), 'component': n, 'type': 'Employer contribution' if x['type'] == 'others' else nice(x['type']), 'category': nice(x['category']),
                      'employees': len(x['emps']), 'amount': round(x['amount'], 2), 'signed': round(0 if x['type'] == 'others' else -x['amount'] if x['type'] == 'deduction' else x['amount'], 2),   # v1.62.0 payroll (P1-3)
-                     '_drill': dict(drill('payroll-register', None, **{'from': m0, 'to': month_end(m0)}), nz='c_' + n)})
+                     # v1.107.2 (QA 12/16) a component paid as 0 (on every payslip, not paid this month) opens nothing: the register lists the
+                     # payslips that have an amount of it, so its line opened an empty list
+                     **({'_drill': dict(drill('payroll-register', None, **{'from': m0, 'to': month_end(m0)}), nz='c_' + n)} if round(x['amount'], 2) else {})})
     return [('period', 'Period', 'text'), ('component', 'Component', 'text'), ('type', 'Type', 'text'), ('category', 'Payroll category', 'text'),
             ('employees', 'Employees', 'number'), ('amount', 'Amount (AED)', 'number'), ('signed', 'Effect on net pay (AED)', 'number')], rows, \
         {'filters': ['period', 'type', 'component'], 'no_totals': ['amount', 'employees'],

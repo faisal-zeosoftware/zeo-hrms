@@ -33,6 +33,10 @@ class DiscoverView(Open):
         p = O.provider_for(email)
         if p is None:
             return Response({'sso': False})
+        # v1.107.2 (security test): a login of the e-mail that the sign-in may not serve (another company's login) is never sent to it
+        known = list(O.U.objects.filter(email__iexact=email))
+        if known and not any(O.may_use(p, u)[0] or (not u.is_active and O.covered(p, u)) for u in known):
+            return Response({'sso': False})
         if p.kind == 'ldap':   # Active Directory: the password is typed here and checked by the domain controller
             return Response({'sso': False, 'directory': {'name': p.name}, 'password': True})
         return Response({'sso': True, 'provider': {'id': p.pk, 'name': p.name, 'kind': p.kind}, 'password': not p.enforce})
@@ -272,7 +276,7 @@ class ProvidersView(APIView):
             return bad('Choose the companies whose users sign in with it.')
         if not set(schemas) <= mine:
             return bad('You can only choose companies of which you are an administrator.', 403)
-        domains, err = O.clean_domains(d.get('domains') if 'domains' in d else p.domains, p)
+        domains, err = O.clean_domains(d.get('domains') if 'domains' in d else p.domains, p, schemas)   # v1.107.2 the companies' own domains
         if err:
             return Response({'detail': tr(err)}, status=400)
         p.kind, p.schemas, p.domains = kind, schemas, domains

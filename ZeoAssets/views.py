@@ -128,7 +128,7 @@ class LabelsView(Base):
             qs = qs.filter(category_id=int(q['category']))
         else:
             raise AppError('Choose the assets, a location or a category to print.')
-        cards = list(qs.order_by('code')[:2000])
+        cards = list(qs.order_by('code', 'pk')[:2000])
         if not cards:
             raise AppError('No assets to print.')
         s = self.app.settings()

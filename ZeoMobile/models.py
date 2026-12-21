@@ -27,6 +27,7 @@ class MobileDevice(models.Model):
     created_at = models.DateTimeField(auto_now_add=True)
     last_seen = models.DateTimeField(default=timezone.now)
     revoked_at = models.DateTimeField(null=True, blank=True)
+    sids = models.JSONField(default=list, blank=True, help_text='v1.107.2 the sign-in sessions of this phone (the last 20)')
 
     class Meta:
         unique_together = [('user', 'uid')]
@@ -43,6 +44,18 @@ class MobileDevice(models.Model):
         key = secrets.token_urlsafe(32)
         self.key_hash = self.hash(key)
         return key
+
+    def add_sid(self, sid):
+        """v1.107.2 remember a sign-in session of this phone (ended with it when the phone is signed out remotely)."""
+        if sid and sid not in (self.sids or []):
+            self.sids = ((self.sids or []) + [sid])[-20:]
+            return True
+        return False
+
+    def lock(self, reason=''):
+        """v1.107.2 signed out remotely: no fingerprint / face unlock, no notifications, not active."""
+        self.active, self.key_hash, self.push_token, self.biometric, self.revoked_at = False, '', '', False, timezone.now()
+        self.save(update_fields=['active', 'key_hash', 'push_token', 'biometric', 'revoked_at'])
 
     def key_ok(self, key):
         return bool(self.key_hash) and secrets.compare_digest(self.key_hash, self.hash(key or ''))

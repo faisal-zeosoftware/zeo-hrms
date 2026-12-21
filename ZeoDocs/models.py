@@ -247,6 +247,7 @@ class ShareLink(models.Model):
     revoked_at = models.DateTimeField(null=True, blank=True)
     created_by_id = models.IntegerField(null=True, blank=True)
     created_at = models.DateTimeField(auto_now_add=True)
+    password = models.CharField(max_length=128, blank=True, default='', help_text='hashed; empty = no password')   # v1.107.2 (QA 8/16)
 
 
 class Activity(models.Model):

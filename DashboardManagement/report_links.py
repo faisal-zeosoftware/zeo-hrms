@@ -3,6 +3,8 @@ a row opens the bill, the order, the job, the contract, the item or the customer
 (_url) are left as they are."""
 import re
 
+from django.db.models import F   # v1.107.2
+
 from django.apps import apps
 
 APPS = {'pur-': 'purchase', 'sal-': 'sales', 'inv-': 'inventory', 'mfg-': 'mfg', 'jc-': 'jobcost'}
@@ -40,30 +42,30 @@ class _Finder:
         t = _first(v)
         if col == 'bill':
             D = _m('ZeoLedger.Document')
-            pk = self._get('bill', t, lambda: D.objects.filter(number=t).values_list('pk', flat=True).first()) if D else None
+            pk = self._get('bill', t, lambda: D.objects.filter(number=t).order_by('pk').values_list('pk', flat=True).first()) if D else None
             return f'/main-sidebar/zeo-ledger/r/doc/{pk}' if pk else None
         if col == 'order':
             model, slug = {'purchase': ('ZeoPurchase.Order', 'zeo-purchase'), 'sales': ('ZeoSales.Order', 'zeo-sales'),
                            'mfg': ('ZeoMfg.ProductionOrder', 'zeo-manufacturing')}.get(self.app, (None, None))
             M = _m(model) if model else None
-            pk = self._get('order', t, lambda: M.objects.filter(number=t).values_list('pk', flat=True).first()) if M else None
+            pk = self._get('order', t, lambda: M.objects.filter(number=t).order_by('pk').values_list('pk', flat=True).first()) if M else None
             return f'/main-sidebar/{slug}/r/order/{pk}' if pk else None
         if col == 'job':
             M = _m('ZeoJobCost.JobProfile')
-            pk = self._get('job', t, lambda: M.objects.filter(number=t).values_list('pk', flat=True).first()) if M else None
+            pk = self._get('job', t, lambda: M.objects.filter(number=t).order_by('pk').values_list('pk', flat=True).first()) if M else None
             return f'/main-sidebar/zeo-job-costing/r/job/{pk}' if pk else None
         if col == 'contract':
             M = _m('ZeoJobCost.Contract')
-            pk = self._get('contract', t, lambda: M.objects.filter(number=t).values_list('pk', flat=True).first()) if M else None
+            pk = self._get('contract', t, lambda: M.objects.filter(number=t).order_by('pk').values_list('pk', flat=True).first()) if M else None
             return f'/main-sidebar/zeo-job-costing/r/contract/{pk}' if pk else None
         if col in ('item', 'component'):
             M = _m('ZeoMasters.Product')
-            pk = self._get('item', t, lambda: M.objects.filter(code=t).values_list('pk', flat=True).first()) if M else None
+            pk = self._get('item', t, lambda: M.objects.filter(code=t).order_by('pk').values_list('pk', flat=True).first()) if M else None
             return f'/main-sidebar/zeo-masters/r/item/{pk}' if pk else None
         if col in ('supplier', 'customer', 'what'):
             M = _m('ZeoMasters.Partner')
             name = re.sub(r'\s*\((BP|CUS|SUP)-\d+\)\s*$', '', str(v)).strip()
-            pk = self._get('partner', name, lambda: M.objects.filter(name=name).values_list('pk', flat=True).first()) if M else None
+            pk = self._get('partner', name, lambda: M.objects.filter(name=name).order_by(F('parent_id').asc(nulls_first=True), 'pk').values_list('pk', flat=True).first()) if M else None
             return f'/main-sidebar/zeo-masters/r/partner/{pk}' if pk else None
         return None
 

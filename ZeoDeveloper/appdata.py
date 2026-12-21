@@ -316,7 +316,7 @@ class AppRecord(SafeObject):
 
     @property
     def zeo_public(self):
-        return frozenset(self._vals) | {'id', 'key', 'label', 'data', 'get', 'update', 'link', 'actions', 'do', 'url'}
+        return frozenset(self._vals) | {'id', 'key', 'label', 'data', 'get', 'update', 'link', 'actions', 'do', 'url', 'custom', 'set_custom'}
 
     def __getattr__(self, name):
         if name.startswith('_'):
@@ -381,6 +381,47 @@ class AppRecord(SafeObject):
         if isinstance(r, ActionResult) and r.record is not None:
             self._obj, self._vals = r.record._obj, r.record._vals
         return r
+
+    def _defs(self):
+        try:
+            from Chatter.models import FieldDef
+            return {d.name: d for d in FieldDef.objects.filter(model__iexact=self._key, active=True)}
+        except Exception:   # noqa: BLE001
+            return {}
+
+    def custom(self, name=None, default=None):
+        """v1.107.2 (QA 14) the custom fields added to the record's screen (Design this form): record.custom() → all of them,
+        record.custom("visa_type") → one."""
+        from Chatter.models import FieldValue
+        defs = self._defs()
+        vals = {v.field.name: v.value for v in FieldValue.objects.filter(field__in=list(defs.values()), object_id=str(self._obj.pk)).select_related('field')}
+        if name is None:
+            return {k: vals.get(k) for k in defs}
+        if name not in defs:
+            from .sandbox import ScriptError
+            raise ScriptError(f'{self._key} has no custom field "{name}" (Design this form on its screen adds one).', self._ctx._line())
+        v = vals.get(name)
+        return default if v in (None, '') else v
+
+    def set_custom(self, name, value):
+        """v1.107.2 sets a custom field of the record through the screen's own check of rights and rules (a test run changes nothing)."""
+        from .sandbox import ScriptError
+        defs = self._defs()
+        d = defs.get(str(name))
+        if d is None:
+            raise ScriptError(f'{self._key} has no custom field "{name}".', self._ctx._line())
+        from .api import _to_store
+        val = _to_store({'v': value}).get('v')
+        self._ctx.count_change({'action': 'update', 'record': f'{self._key} #{self._obj.pk}', 'module': self._key, 'values': {f'custom:{name}': val}})
+        if self._ctx.dry_run:
+            self._ctx.log.append(f'test run: {self._key} #{self._obj.pk} custom field {name} would be set to {val!r}')
+            return val
+        from .internal import call, ApiRefused
+        try:
+            call(self._ctx.user, 'PUT', '/chatter/api/values/', {'endpoint': d.screen, 'id': self._obj.pk, 'values': {d.name: val}})
+        except ApiRefused as e:
+            raise ScriptError(f'set_custom: {e.message}', self._ctx._line())
+        return val
 
     def update(self, values=None, **kw):
         vals = dict(values or {})
@@ -830,7 +871,7 @@ def scripts_for(key):
             from django.db import transaction
             with transaction.atomic():   # v1.73.1: a savepoint – a failed query must not leave the caller's transaction aborted
                 if DeveloperSettings.get().developer_mode:
-                    for s in Script.objects.filter(trigger__in=('app_create', 'app_update'), active=True, stopped=False):
+                    for s in Script.objects.filter(trigger__in=APP_EVENTS, active=True, stopped=False):
                         by.setdefault(s.model_key.lower(), []).append(s.pk)
         except Exception:   # noqa: BLE001 – before the tables exist
             by = {}
@@ -898,6 +939,74 @@ def _changes(instance):
     return ch, {k: new[k] for k in ch}
 
 
+APP_EVENTS = ('app_create', 'app_update', 'app_approve', 'app_delete')   # v1.107.2 + approve, delete
+APPROVED = {'approved', 'approve', 'accepted', 'authorised', 'authorized', 'confirmed'}
+STATUS_FIELDS = ('status', 'state', 'approval_status', 'stage')
+
+
+def _approved_now(old_vals, new_vals):
+    """v1.107.2: the field of this save that moved the record to an approved state, else ''."""
+    for f in STATUS_FIELDS:
+        if f in old_vals and str(new_vals.get(f) or '').strip().lower() in APPROVED and str(old_vals.get(f) or '').strip().lower() not in APPROVED:
+            return f
+    return ''
+
+
+def _run_user():
+    from . import services as S
+    user = None
+    try:
+        from Chatter.tracking import current_request
+        req = current_request()
+        user = getattr(req, 'user', None) if req is not None else None
+        if user is not None and not getattr(user, 'is_authenticated', False):
+            user = None
+    except Exception:   # noqa: BLE001
+        user = None
+    return user or S.run_as_user()
+
+
+def on_delete(sender, instance, **kw):
+    """v1.107.2 (QA 14): scripts "when a record of an app is deleted" – after the delete is committed, with the record's values
+    (trigger["old"]); the record itself no longer exists."""
+    if connection.schema_name == 'public' or sender._meta.app_label in PROTECTED_APPS or getattr(_local, 'busy', False):
+        return
+    if sender.__module__ == '__fake__' or sender._meta.app_label == 'migrations':
+        return
+    try:
+        key = registry().model_key(sender)
+        ids = scripts_for(key)
+    except Exception:   # noqa: BLE001
+        return
+    if not ids:
+        return
+    try:
+        vals = values_of(instance)
+    except Exception:   # noqa: BLE001
+        vals = {}
+    pk = instance.pk
+    from django.db import transaction
+
+    def go():
+        from .models import Script
+        from . import services as S
+        user = _run_user()
+        if user is None or S.in_dry_run():
+            return
+        _local.busy = True
+        try:
+            for s in Script.objects.filter(pk__in=ids, trigger='app_delete', active=True, stopped=False):
+                try:
+                    S.run_code(s.code, user, script=s, trigger='app_delete', record=None, app_record=None,
+                               trigger_info={'event': 'app_delete', 'key': key, 'id': pk, 'changed': [], 'old': dict(vals), 'new': {}},
+                               record_ref=f'{key} #{pk} (deleted)')
+                except S.DevError:
+                    pass
+        finally:
+            _local.busy = False
+    transaction.on_commit(go)
+
+
 def on_save(sender, instance, created=False, raw=False, **kw):
     if raw or connection.schema_name == 'public' or sender._meta.app_label in PROTECTED_APPS or getattr(_local, 'busy', False):
         return
@@ -942,12 +1051,14 @@ def on_save(sender, instance, created=False, raw=False, **kw):
             return
         _local.busy = True   # a script's own writes do not start the triggers again
         try:
-            for s in Script.objects.filter(pk__in=ids, trigger=event, active=True, stopped=False):
-                if event == 'app_update' and s.move_key and s.move_key not in old_vals:   # v1.106.9 "Only when this field changes"
+            events = [event] + (['app_approve'] if event == 'app_update' and _approved_now(old_vals, new_vals) else [])
+            for s in Script.objects.filter(pk__in=ids, trigger__in=events, active=True, stopped=False):
+                if s.trigger == 'app_update' and s.move_key and s.move_key not in old_vals:   # v1.106.9 "Only when this field changes"
                     continue
+                ev = s.trigger
                 try:
-                    S.run_code(s.code, user, script=s, trigger=event, record=None, app_record=(key, obj),
-                               trigger_info={'event': event, 'key': key, 'id': pk, 'changed': sorted(old_vals), 'old': dict(old_vals),
+                    S.run_code(s.code, user, script=s, trigger=ev, record=None, app_record=(key, obj),
+                               trigger_info={'event': ev, 'key': key, 'id': pk, 'changed': sorted(old_vals), 'old': dict(old_vals),
                                              'new': dict(new_vals)}, record_ref=f'{key} #{pk}')
                 except S.DevError:
                     pass

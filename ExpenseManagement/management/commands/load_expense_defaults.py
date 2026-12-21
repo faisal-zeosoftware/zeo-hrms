@@ -25,8 +25,11 @@ def _company_currency():
 def _default_roles():
     """v1.88.0 (#203): a company with no approval by default gets "No approval" (["none"]); else the reporting manager and branch HR"""
     try:
-        from ZeoAdmin.approval_defaults import no_approval_mode
-        if no_approval_mode():
+        from ZeoAdmin.approval_defaults import chosen_kind, no_approval_mode
+        k = chosen_kind('Expense reports')   # v1.107.10 (B1079-06) the choice of setup guide › Approvals
+        if k == 'reporting_manager':
+            return ['reporting_manager']
+        if k == 'no_approval' or no_approval_mode():
             return ['none']
     except Exception:   # noqa: BLE001
         pass

@@ -94,7 +94,7 @@ app.option('dimensions', lambda: DimensionType.objects.filter(is_active=True), l
 app.option('dimension-values', lambda: DimensionValue.objects.filter(is_active=True).select_related('type'), lambda x: f'{x.type.code}: {x.code} {x.name}',
            ('code', 'name', 'type__code'), DimensionValue)
 app.option('hierarchies', lambda: Hierarchy.objects.filter(is_active=True), lambda x: str(x), ('code', 'name'), Hierarchy)
-app.option('open-docs', lambda: Document.objects.filter(status__in=('posted', 'part_paid')), lambda x: f'{x.number} {x.partner} – {x.balance} open',
+app.option('open-docs', lambda: Document.objects.filter(status__in=('posted', 'part_paid')), lambda x: f'{x.number} {x.partner} – {x.balance:,.{3 if (x.currency or "").upper() in ("BHD", "KWD", "OMR", "JOD") else 2}f} open',   # v1.107.10 (QA 12) money, not "535.500"
            ('number', 'partner__name', 'supplier_ref'), Document)
 app.option('entries', lambda: Entry.objects.filter(status='posted'), lambda x: f'{x.number} {d(x.date)} {x.narration[:40]}', ('number', 'narration', 'reference'), Entry)
 app.option('statements', lambda: BankStatement.objects.all(), lambda x: str(x), ('number',), BankStatement)
@@ -102,7 +102,9 @@ app.option('payments', lambda: Payment.objects.all(), lambda x: f'{x.number} {x.
 try:
     from ZeoMasters.models import PaymentTerm as _PT, Product as _Product
     app.option('payment-terms', lambda: _PT.objects.filter(is_active=True), lambda x: x.name, ('code', 'name'), _PT)
-    app.option('items', lambda: _Product.objects.filter(is_active=True), lambda x: f'{x.number} {x.name}', ('number', 'name', 'code'), _Product)
+    # v1.107.2 (G14): the item's own code in the label too – the picker filters what it shows, and "ELEC-001" found nothing
+    app.option('items', lambda: _Product.objects.filter(is_active=True),
+               lambda x: f'{x.number} {x.name}' + (f' · {x.code}' if x.code and x.code != x.number else ''), ('number', 'name', 'code', 'barcode'), _Product)
 except Exception:   # noqa: BLE001
     pass
 app.provide('accounting.accounts', lambda: GLAccount.objects.filter(is_active=True, is_heading=False), lambda x: str(x), ('code', 'name'))
@@ -197,11 +199,21 @@ def eline_check(o, request, old):
         raise AppError('A posted entry is not changed – reverse it.')
     if (o.debit or 0) and (o.credit or 0):
         raise AppError('A line is either a debit or a credit.', 'credit')
+    # v1.107.18 (Priority 1 retest): a negative debit or credit was kept on the line and refused only at posting
+    if (o.debit or 0) < 0:
+        raise AppError('Amounts are positive – use the other column.', 'debit')
+    if (o.credit or 0) < 0:
+        raise AppError('Amounts are positive – use the other column.', 'credit')
     if o.account.is_heading:
         raise AppError(f'{o.account} is a heading – choose an account under it.', 'account')
-
-
-# ------------------------------------------------------------------ invoices and bills
+    # v1.107.14 (QA 4/16 by hand): debit and credit are in the company currency – a journal of 1,234.567 in an AED company (2 decimals)
+    # was posted as typed, a third of a fils the books, the bank and the VAT return cannot hold
+    from zeo.money import places, rmoney
+    n = places()
+    for f in ('debit', 'credit'):
+        v = Decimal(str(getattr(o, f) or 0))
+        if v and v != rmoney(v):
+            raise AppError(tr('The company currency has {0} decimals – type {1}.', n, f'{rmoney(v):,}'), f)
 def doc_defaults(o, request):
     if not o.date:
         o.date = today()
@@ -256,7 +268,9 @@ def doc_saver(o, request, creating, old):
 
 
 def doc_extra(o, request):
-    out = {'totals': {'net': money(o.net), 'vat': money(o.vat), 'total': money(o.total), 'to_pay': money(o.balance)}}
+    # v1.107.3 also the keys the Totals card shows (subtotal, tax, currency): an invoice or bill showed "Subtotal –" and "Tax –"
+    out = {'totals': {'subtotal': money(o.net), 'tax': money(o.vat), 'currency': o.currency or S.base_currency(),
+                      'net': money(o.net), 'vat': money(o.vat), 'total': money(o.total), 'to_pay': money(o.balance)}}
     pays = [{'number': a.payment.number, 'date': d(a.payment.date), 'amount': money(a.amount), 'status': a.payment.get_status_display()}
             for a in o.allocations.select_related('payment')]
     notes = [{'number': n.number or 'draft', 'date': d(n.date), 'total': money(n.total), 'status': n.get_status_display()} for n in o.adjust_notes.all()]
@@ -300,7 +314,14 @@ def a_pay(o, request, f):
     if j is None:
         raise AppError('Add a bank or cash journal first.')
     amt = Decimal(str(f.s('amount') or o.balance))
-    p = Payment.objects.create(kind='receipt' if sale else 'payment', partner=o.partner, date=f.dt('date') or today(), journal=j, amount=amt,
+    if amt <= 0:   # v1.107.10 typed by hand: refuse nonsense, and an amount over the open one unless it is meant (on account)
+        raise AppError('Enter an amount above zero.', 'amount')
+    if amt > o.balance and not f.b('extra'):
+        raise AppError(f'{amt:,.2f} is more than the open amount of {o.number} ({o.balance:,.2f}). Correct the amount, or tick '
+                       '"Keep the rest on the partner\'s account".', 'amount')
+    # v1.107.10 (manual QA on 1.107.9) a credit note is refunded to the customer (a payment), a supplier's debit note refunded to us (a receipt)
+    money_in = sale if o.kind in ('invoice', 'bill') else not sale
+    p = Payment.objects.create(kind='receipt' if money_in else 'payment', partner=o.partner, date=f.dt('date') or today(), journal=j, amount=amt,
                                currency=o.currency, method=f.s('method') or 'transfer', reference=f.s('reference') or o.number, branch=o.branch, created_by=request.user)
     Allocation.objects.create(payment=p, doc=o, amount=min(amt, o.balance))
     run(lambda: S.post_payment(p, request.user))
@@ -326,6 +347,14 @@ def dline_defaults(o, request):
             o.description = p.name
         if not o.price:
             o.price = getattr(p, 'sale_price' if o.doc.sale else 'cost', 0) or getattr(p, 'price', 0) or 0
+    if not o.tax_id and not o.product_id and o.account_id:
+        # v1.107.2 (G3): a line to an account with its own default tax takes it; a line to an equity account (opening balance
+        # equity of migrated invoices and bills) is out of scope – it added 5 % VAT to every opening balance
+        acc = o.account
+        if acc.tax_id:
+            o.tax = acc.tax
+        elif acc.type == 'equity':
+            o.tax = Tax.objects.filter(treatment='OS', is_active=True).order_by('id').first()
     if not o.tax_id:
         st = S.settings()
         if st.vat_registered:
@@ -338,6 +367,8 @@ def dline_defaults(o, request):
                     cc = ''
                 if cc and cc != 'AE':
                     svc = not o.product_id or getattr(o.product, 'kind', '') in ('service', 'non_stock') or not getattr(o.product, 'track_stock', True)
+                    if not o.product_id and o.account_id and (o.account.group in ('cost_of_sales', 'inventory') or o.account.type == 'inventory'):
+                        svc = False   # v1.107.10 a described line to Purchases / cost of sales / stock is goods: IM, not reverse-charge services
                     o.tax = Tax.objects.filter(code='RC' if svc else 'IM', is_active=True).first() or o.tax
     if not o.account_id and o.product_id:
         o.account = S._product_account(o.product, o.doc.sale)
@@ -346,6 +377,13 @@ def dline_defaults(o, request):
 def dline_check(o, request, old):
     if o.doc.status != 'draft':
         raise AppError('A posted document is not changed.')
+    # v1.107.10 a sales document takes a sales tax code, a purchase document a purchase one: the tax list offers both, and typing
+    # "Standard" picked "SR-P Standard rated purchase 5 %" on a customer invoice – its VAT went to the purchase boxes of VAT 201
+    if o.tax_id and o.tax.use in ('sale', 'purchase') and o.tax.use != ('sale' if o.doc.sale else 'purchase'):
+        right = Tax.objects.filter(use='sale' if o.doc.sale else 'purchase', treatment=o.tax.treatment, is_active=True).order_by('id').first()
+        raise AppError(f'{o.tax.code} is a {"purchase" if o.tax.use == "purchase" else "sales"} tax code; a '
+                       f'{"customer invoice or credit note" if o.doc.sale else "supplier bill or debit note"} takes a '
+                       f'{"sales" if o.doc.sale else "purchase"} code' + (f' – {right.code} {right.name}.' if right else '.'), 'tax')
     if not o.account_id and not o.product_id:
         try:
             o.account = S.account('revenue' if o.doc.sale else 'expense')
@@ -392,7 +430,11 @@ def pay_extra(o, request):
     if open_:
         t.append(tbl('Open documents of the partner' + (' and its branches' if bcol else ''),
                      [('doc', 'Document', 'text')] + bcol + [('date', 'Date', 'text'), ('due', 'Due', 'text'), ('open', 'Open', 'number')], open_))
-    return {'tables': t, 'allocated': money(sum((a.amount for a in o.allocations.all()), Decimal(0)))}
+    alloc = sum((a.amount for a in o.allocations.all()), Decimal(0))
+    out = {'tables': t, 'allocated': money(alloc)}
+    if o.status == 'draft' and o.kind != 'transfer':   # v1.107.10 (1.107.9 manual test, finding 5): a draft showed "Unallocated 0.00" – the
+        out['unallocated'] = money(max((o.amount or Decimal(0)) - alloc, Decimal(0)))   # field is only set when it is posted
+    return out
 
 
 def a_auto(o, request, f):
@@ -407,7 +449,16 @@ def a_post_pay(o, request, f):
 
 
 def a_clear(o, request, f):
-    run(lambda: S.clear_pdc(o, f.dt('date'), request.user))
+    # v1.107.15 (manual retest of 1.107.14): a post-dated cheque of 15/01/2027 was "cleared" on 20/12/2026 with a cleared date of
+    # 25/12/2026 – before its date and in the future – and the bank showed money not yet in it. A cheque clears on or after its own
+    # date and not on a day still to come (until then it waits; the daily run clears it on its date).
+    on = f.dt('date') or o.cheque_date or today()
+    if o.cheque_date and on < o.cheque_date:
+        raise AppError(tr('Cheque {0} is dated {1}: it cannot be cleared before that date.', o.cheque_no, f'{o.cheque_date:%d/%m/%Y}'), 'date')
+    if on > today():
+        raise AppError(tr('{0} is still to come – enter the day the bank cleared cheque {1}. A post-dated cheque not cleared by hand '
+                          'clears by itself on its date.', f'{on:%d/%m/%Y}', o.cheque_no), 'date')
+    run(lambda: S.clear_pdc(o, on, request.user))
     return {'message': f'Cheque {o.cheque_no} cleared.'}
 
 
@@ -422,9 +473,25 @@ def a_reverse_pay(o, request, f):
     return {'message': f'{o.number} reversed.'}
 
 
+def _late_alloc(o):
+    """v1.107.2 (G9): an allocation added to a posted receipt / payment that still has an amount on account"""
+    return o.payment.status in ('posted', 'pdc', 'cleared') and (o.payment.unallocated or 0) > 0
+
+
 def alloc_check(o, request, old):
+    if o.payment.status != 'draft' and not (old is None and _late_alloc(o)):
+        raise AppError('The payment is posted and has nothing left on account.' if o.payment.status != 'draft' else 'The payment is posted.')
     if o.payment.status != 'draft':
-        raise AppError('The payment is posted.')
+        # v1.107.2 (G9): the amount still on account of a posted payment settles open documents of the same currency – migrated
+        # receipts and payments were all refused "The payment is posted." and every paid invoice stayed open
+        pcur = (o.payment.currency or S.base_currency()).upper()
+        dcur = (o.doc.currency or S.base_currency()).upper()
+        if pcur != dcur:
+            raise AppError(f'The payment is in {pcur} and {o.doc.number or "the document"} in {dcur} – settle it on a new payment.', 'doc')
+        if o.discount:
+            raise AppError('An early-payment discount is given only when the payment is entered.', 'discount')
+        if (o.amount or 0) > o.payment.unallocated + Decimal('0.005'):
+            raise AppError(f'At most {o.payment.unallocated:,.2f} of {o.payment.number} is still on account.', 'amount')
     if not o.payment.partner_id:   # v1.101.2 was a server error
         raise AppError('This payment has no customer or supplier – choose the partner on the payment first (a transfer settles no documents).', 'payment')
     if o.doc.partner_id not in S.payable_for(o.payment.partner):   # v1.79.6 a head office may settle its branches' documents
@@ -438,6 +505,32 @@ def alloc_check(o, request, old):
         raise AppError(e.message, 'amount')
     if o.amount <= 0 or d_amt > o.doc.balance + Decimal('0.005'):
         raise AppError(f'At most {o.doc.balance:,.2f} {(o.doc.currency or S.base_currency()).upper()} is open on {o.doc.number}.', 'amount')
+
+
+def alloc_save(o, request, creating, old):
+    """v1.107.2 (G9): an allocation on a posted payment settles the document at once (the amount was already on the partner's account –
+    the ledger does not change, the open items do)"""
+    from django.db import transaction
+    with transaction.atomic():
+        if not (creating and o.payment.status != 'draft'):
+            o.save()
+            return o
+        p = Payment.objects.select_for_update().get(pk=o.payment_id)
+        doc = Document.objects.select_for_update().get(pk=o.doc_id)
+        amt = S.r2(o.amount)
+        if amt > p.unallocated + Decimal('0.005'):
+            raise AppError(f'At most {p.unallocated:,.2f} of {p.number} is still on account.', 'amount')
+        if amt > doc.balance + Decimal('0.005'):
+            raise AppError(f'At most {doc.balance:,.2f} is open on {doc.number}.', 'amount')
+        o.doc_amount, o.fx_diff = amt, Decimal(0)
+        o.save()
+        doc.balance = S.r2(doc.balance - amt)
+        doc.status = 'paid' if doc.balance <= Decimal('0.005') else 'part_paid'
+        S.refresh_due(doc)
+        doc.save(update_fields=['balance', 'status', 'due_date'])
+        p.unallocated = S.r2(p.unallocated - amt)
+        p.save(update_fields=['unallocated'])
+    return o
 
 
 # ------------------------------------------------------------------ bank
@@ -626,7 +719,7 @@ R(Reg('journal', Journal, 'Journal', 'Journals and bank accounts', 'Setup', cols
       form=('code', 'name', 'kind', 'account', 'pdc_account', 'currency', 'iban', 'branch', 'is_active'), manage=MGR, view=ALL, search=('code', 'name', 'iban'),
       filters=('kind', 'is_active'), title='code', subtitle='name',
       actions=[Act('outbox', 'Post the journals of the other apps', a_outbox, lambda o, r: o.kind == 'outbox' and app.any(r, *ACC), style='primary',
-                   fields=(('make_missing', 'Add accounts that are not in the chart yet', 'bool', False),))],
+                   fields=(('make_missing', 'Add accounts that are not in the chart yet', 'bool', False),), long=True)],
       help='Sales, purchases, bank, cash and general journals. A bank or cash journal is the bank account (its GL account, IBAN, currency, post-dated cheques account).'))
 # v1.101.2 (#231) bank connections: host-to-host (SFTP) and the Open Finance provider slot
 from .models import BankChannel, BankExchange   # noqa: E402
@@ -1032,9 +1125,10 @@ R(Reg('doc', Document, 'Invoice / bill', 'Invoices and bills', 'Sales and purcha
       children=(('Lines', 'dline', 'doc'), ('Credit / debit notes', 'doc', 'original')),
       actions=[Act('post', 'Post', a_post_doc, lambda o, r: o.status == 'draft' and app.any(r, *(AR if o.sale else AP)), style='primary',
                    confirm='Posting books the document; it is then corrected by a credit / debit note or by cancelling it.'),
-               Act('pay', 'Register payment', a_pay, lambda o, r: o.status in ('posted', 'part_paid') and o.kind in ('invoice', 'bill') and app.any(r, *(AR if o.sale else AP)),
+               Act('pay', 'Register payment', a_pay, lambda o, r: o.status in ('posted', 'part_paid') and o.kind in ('invoice', 'bill', 'credit', 'debit') and app.any(r, *(AR if o.sale else AP)),
                    fields=(('amount', 'Amount (empty: all open)', 'decimal', False), ('date', 'Date', 'date', False), ('journal', 'Bank / cash', 'opt:banks', False),
-                           ('method', 'Method', 'choice:transfer=Bank transfer|cheque=Cheque|cash=Cash|card=Card', False), ('reference', 'Reference', 'text', False))),
+                           ('method', 'Method', 'choice:transfer=Bank transfer|cheque=Cheque|cash=Cash|card=Card', False), ('reference', 'Reference', 'text', False),
+                           ('extra', 'Keep the rest on the partner\'s account (more than the open amount)', 'bool', False))),
                Act('note', 'Credit / debit note', a_note, lambda o, r: o.status in ('posted', 'part_paid', 'paid') and o.kind in ('invoice', 'bill') and app.any(r, *ACC)),
                Act('einvoice', 'E-invoice file (PINT AE)', a_einvoice, lambda o, r: o.sale and o.status != 'draft' and S.settings().einvoicing and app.any(r, *AR)),
                Act('cancel', 'Cancel', a_cancel_doc, lambda o, r: (o.status == 'posted' or (o.kind in ('credit', 'debit') and o.original_id and o.status in ('part_paid', 'paid')))
@@ -1062,8 +1156,12 @@ R(Reg('payment', Payment, 'Receipt / payment', 'Receipts and payments', 'Bank an
                    fields=(('date', 'Reversal date', 'date', False),))],
       help='Money received from customers and paid to suppliers, allocated to their invoices and bills; post-dated cheques held until their date; transfers between bank accounts.'))
 R(Reg('alloc', Allocation, 'Allocation', 'Allocations', 'Bank and cash', cols=('doc', 'amount', 'discount', 'fx_diff'), form=('payment', 'doc', 'amount', 'discount'), manage=ACC,
-      view=VIEW, create=('gl_ar', 'gl_ap'), child_of='payment', search=('doc__number',), filters=(), title='doc', check=alloc_check, files=False, deletable=True,
-      edit_when=lambda o: o.payment.status == 'draft', info=('fx_diff',)))
+      view=VIEW, create=('gl_ar', 'gl_ap'), child_of='payment', search=('doc__number',), filters=(), title='doc', check=alloc_check, saver=alloc_save,
+      files=False, deletable=True, info=('fx_diff',),
+      # v1.107.15 a NEW allocation under a posted receipt / payment with money still on account is open (1.107.2 G9, the late
+      # allocation): the 1.107.10 rule "no + Add under a locked parent" (engine._child_open) read the draft-only rule and hid "+ Add",
+      # so a receipt posted before its invoice could never be applied – the invoice stayed open and the money sat on account
+      edit_when=lambda o: o.payment.status == 'draft' or (o.pk is None and _late_alloc(o))))
 R(Reg('statement', BankStatement, 'Bank statement', 'Bank statements', 'Bank and cash', cols=('journal', 'number', 'date', 'opening', 'closing', 'status'),
       form=('journal', 'number', 'date', 'opening', 'closing'), manage=ACC, view=VIEW, search=('number',), filters=('journal', 'status'), title='number',
       extra=stmt_extra, children=(('Lines', 'bline', 'statement'),),
@@ -1099,7 +1197,7 @@ def dashboard(request):
     ib = lambda qs: in_branches(qs, request)   # noqa: E731
     st = S.settings()
     t = today()
-    y = S.fiscal_year_of(t)
+    y = S.fiscal_year_seen(t)   # v1.107.10 (QA 12) opening the dashboard saves nothing
     pl = S.profit_and_loss(y.start, t, branch=bids) if y else None
     # the bank and cash accounts of the branch (an account without a branch: of the whole company), each with its whole balance today –
     # the same as Daily cash position / Banking home for that branch
@@ -1157,10 +1255,13 @@ def dashboard(request):
                       {'label': tr('Draft entries to post'), 'value': d_entries, 'link': 'r/entry?status=draft'},
                       {'label': tr('Draft invoices and bills to post'), 'value': d_docs, 'link': 'r/doc?status=draft'},
                       # v1.106.16 (QA 12) company-wide (the outbox has no branch): a branch picked on the dashboard does not empty its list
-                      {'label': tr('Journals from other apps waiting'), 'value': waiting, 'link': 'r/journal?kind=outbox&branch='}],
+                      # v1.107.10 (manual test) straight to the outbox journal, whose "Post the journals of the other apps" posts them –
+                      # the list of journals left the user looking for where to post
+                      {'label': tr('Journals from other apps waiting'), 'value': waiting,
+                       'link': (lambda j: f'r/journal/{j.pk}' if j else 'r/journal?kind=outbox&branch=')(Journal.objects.filter(kind='outbox', is_active=True).order_by('id').first())}],
             'bars': [{'title': tr('Cash and bank'), 'items': banks, 'money': True}],   # v1.105.3 amounts with two decimals
             'lists': [{'title': tr('Overdue invoices'), 'kind': 'doc', 'rows': [{'id': x.pk, 'title': f'{x.number} {x.partner}', 'sub': f'due {d(x.due_date)}', 'badge': f'{x.balance:,.2f}'}
-                                                                         for x in overdue.select_related('partner').order_by('due_date')[:10]]},
+                                                                         for x in overdue.select_related('partner').order_by('due_date', 'pk')[:10]]},
                       {'title': tr('Cheques to clear this week'), 'kind': 'payment', 'rows': [{'id': x.pk, 'title': f'{x.cheque_no} {x.partner}', 'sub': d(x.cheque_date), 'badge': f'{x.amount:,.2f}'}
                                                                                          for x in pdc.filter(cheque_date__lte=t + __import__('datetime').timedelta(days=7)).select_related('partner')[:10]]}]}
     if not pdc_on:
@@ -1236,16 +1337,27 @@ def a_decide_entry(approve):
     return fn
 
 
+def _not_maker(o, r):
+    u = getattr(r, 'user', None)
+    return not (u is not None and o.created_by_id and o.created_by_id == u.pk)
+
+
 _er = app.regs['entry']
+_er.dup_children = (('eline', 'entry'),)   # v1.107.2 (test finding 6a): Duplicate copies the lines too
 _er.form = tuple(_er.form) + ('audit_period',)
 _er.info = tuple(_er.info) + ('approval', 'approved_by', 'approved_at')
 _er.actions += [
     Act('preview', 'Posting preview', a_preview_entry, lambda o, r: o.status == 'draft' and app.any(r, *ALL)),
     Act('submit', 'Send for approval', a_submit_entry, lambda o, r: o.status == 'draft' and o.approval in ('', 'rejected') and CL.needs_approval(o)
-        and app.any(r, *ACC), fields=(('note', 'Note for the approver', 'text', False),)),
-    Act('approve', 'Approve', a_decide_entry(True), lambda o, r: o.status == 'draft' and o.approval == 'pending' and app.any(r, *MGR), style='primary',
+        and app.any(r, *ACC), fields=(('note', 'Note for the approver', 'text', False),),
+        confirm='A finance manager other than the person who made the entry approves it.'),   # v1.107.10
+    # v1.107.10 (1.107.9 manual test, finding 3): not offered to the person who made the entry – pressing it only said
+    # "The person who made the entry cannot approve it."
+    Act('approve', 'Approve', a_decide_entry(True), lambda o, r: o.status == 'draft' and o.approval == 'pending' and app.any(r, *MGR)
+        and _not_maker(o, r), style='primary',
         fields=(('note', 'Note', 'text', False),)),
-    Act('reject', 'Reject', a_decide_entry(False), lambda o, r: o.status == 'draft' and o.approval == 'pending' and app.any(r, *MGR), style='danger',
+    Act('reject', 'Reject', a_decide_entry(False), lambda o, r: o.status == 'draft' and o.approval == 'pending' and app.any(r, *MGR)
+        and _not_maker(o, r), style='danger',
         fields=(('note', 'Why', 'text', True),)),
 ]
 app.regs['doc'].actions.append(Act('preview', 'Posting preview', a_preview_doc, lambda o, r: o.status == 'draft' and app.any(r, *ALL)))
@@ -1352,8 +1464,8 @@ def allocrule_check(o, request, old):
 def allocrule_extra(o, request):
     try:
         on = o.last_run or today()   # the month of the last run (else this month)
-        y = S.fiscal_year_of(on)
-        p = y.periods.filter(start__lte=on, end__gte=on).first()
+        y = S.fiscal_year_of(on, make=False)   # v1.107.10 opening the rule saves nothing
+        p = y.periods.filter(start__lte=on, end__gte=on).first() if y else None
         shares = CL.alloc_shares(o, p.start, p.end) if p else []
     except S.LedgerError as ex:
         return {'warnings': [ex.message]}
@@ -1851,7 +1963,7 @@ R(Reg('ecl', EclMatrix, 'Expected credit loss', 'Expected credit loss (IFRS 9)',
       filters=('is_active',), title='code', subtitle='name', check=ecl_check, defaults=ecl_defaults, extra=ecl_extra, info=('last_run',), files=False,
       tables={'rates': [('band', 'Band (current, 1-30, 31-60, 61-90, 91-120, 120+)', 'text'), ('rate', 'Loss rate %', 'decimal')]},
       actions=[Act('post', 'Adjust the loss allowance', a_ecl_post, lambda o, r: o.is_active and app.any(r, *MGR), style='primary',
-                   fields=(('date', 'At (empty: today)', 'date', False),))],
+                   fields=(('date', 'At (empty: today)', 'date', False),), long=True)],
       help='The simplified approach of IFRS 9 for trade receivables: the open receivables by age band times the loss rate of the band (from history, '
            'adjusted for the outlook). "Adjust the loss allowance" posts the difference to the allowance already in the books.'))
 
@@ -1864,7 +1976,7 @@ def dashboard_kpi(request):
         pick = getattr(request, '_zeo_dash_branch', None)
         bids = [pick] if pick else _bids(request)
         t = today()
-        y = S.fiscal_year_of(t)
+        y = S.fiscal_year_seen(t)   # v1.107.10 (QA 12) opening the dashboard saves nothing
         pl = S.profit_and_loss(y.start, t, branch=bids)
         bs = S.balance_sheet(t, branch=bids)
         ca = sum((r['amount'] for r in bs['rows'] if r['group'] in ('cash', 'bank', 'receivable', 'current_asset', 'inventory', 'prepayment')), Decimal(0))
@@ -2014,7 +2126,8 @@ def _company_cc():
 def h_make_doc(*, kind, partner_id, date=None, lines=(), currency='', reference='', supplier_ref='', emirate='', branch_id=None, source='', source_ref='',
                original_id=None, post=True, user=None, payment_term_id=None, delivery_date=None, addresses=None):
     """v1.89.0 (#198): payment_term_id – the order's term (else the partner's); delivery_date – the base of "on delivery" instalments.
-    another app makes an invoice / credit note / bill / debit note: lines [{product_id, description, qty, price, discount, tax_code, account_code}]
+    another app makes an invoice / credit note / bill / debit note: lines [{product_id, description, qty, price, discount, tax_code, account_code, vat}]
+    (vat: v1.107.3 the VAT already charged on this amount – kept instead of worked out again)
     → {id, number, total, status}"""
     doc = Document.objects.create(kind=kind, partner_id=partner_id, date=date or today(), currency=currency or '', reference=reference[:60],
                                   supplier_ref=supplier_ref[:60], emirate=emirate or (S.place_of_supply('', branch_id) if kind in ('invoice', 'credit') else ''),   # v1.106.9 gap 4
@@ -2063,8 +2176,10 @@ def h_make_doc(*, kind, partner_id, date=None, lines=(), currency='', reference=
                f'{"invoice" if use == "sale" else "bill"} would go out without VAT. Add one on Accounting › Tax codes (or load the country tax pack).', 'tax')
         acc = GLAccount.objects.filter(code=x['account_code']).first() if x.get('account_code') else None
         DocumentLine.objects.create(doc=doc, product_id=x.get('product_id'), description=(x.get('description') or '')[:255], account=acc,
+                                    uom_id=x.get('uom_id'),   # v1.107.10 the unit of the order line
                                     qty=Decimal(str(x.get('qty') or 1)), price=Decimal(str(x.get('price') or 0)), discount=Decimal(str(x.get('discount') or 0)), tax=t,
-                                    dims=x.get('dims') or {})   # v1.93.0 (#165) the project dimension of a Sales / Purchase line
+                                    dims=x.get('dims') or {},   # v1.93.0 (#165) the project dimension of a Sales / Purchase line
+                                    fixed_vat=Decimal(str(x['vat'])) if x.get('vat') is not None else None)   # v1.107.3 the VAT as charged
     for ln in doc.lines.filter(account__isnull=True).select_related('product'):
         ln.account = (ln.product and S._product_account(ln.product, use == 'sale')) or S.account('revenue' if use == 'sale' else 'expense')
         ln.save(update_fields=['account'])
@@ -2084,22 +2199,48 @@ def h_doc_status(*, doc_id):
     return {'status': d_.status, 'balance': float(d_.balance), 'number': d_.number, 'paid_on': last}   # v1.89.0 (#199) when it was paid
 
 
-def h_partner_balance(*, partner_id, sale=True):
-    """what the partner owes (sale) / is owed – open documents less payments on account, in the company currency; overdue part"""
+def h_partner_balance(*, partner_id, sale=True, on=None):
+    """what the partner owes (sale) / is owed – open documents less payments on account, in the company currency; overdue part.
+    v1.107.10 `on` (a past date): the balance and the overdue days as they stood that day – a back-dated order is judged on its
+    own date, not on today (an invoice paid later, or not yet due then, is not overdue for it)."""
     kinds = ('invoice', 'credit') if sale else ('bill', 'debit')
     t = today()
+    past = None
+    if on:
+        on = d(on) if isinstance(on, str) else on
+        if on < t:
+            past, t = on, on
+    pay_ok = ('posted', 'pdc', 'cleared')
     open_ = overdue = Decimal(0)
-    for x in Document.objects.filter(partner_id=partner_id, kind__in=kinds, status__in=('posted', 'part_paid')):
-        amt = x.balance * (x.rate or 1) * S.doc_sign(x)
+    oldest = None
+    docs = Document.objects.filter(partner_id=partner_id, kind__in=kinds, status__in=('posted', 'part_paid') if past is None else ('posted', 'part_paid', 'paid'))
+    if past is not None:
+        docs = docs.filter(date__lte=past)
+    for x in docs:
+        bal = x.balance
+        if past is not None:   # add back what was paid after that day
+            later = x.allocations.filter(payment__status__in=pay_ok, payment__date__gt=past).aggregate(
+                s=Sum('doc_amount'), a=Sum('amount'))
+            bal += (later['s'] or later['a'] or 0)
+            if bal == 0:
+                continue
+        amt = bal * (x.rate or 1) * S.doc_sign(x)
         open_ += amt
         if x.due_date and x.due_date < t and amt > 0:
             overdue += amt
-    onacc = Payment.objects.filter(partner_id=partner_id, kind='receipt' if sale else 'payment', unallocated__gt=0,
-                                   status__in=('posted', 'pdc', 'cleared')).aggregate(s=Sum('unallocated'))['s'] or 0
-    oldest = Document.objects.filter(partner_id=partner_id, kind__in=kinds[:1], status__in=('posted', 'part_paid'), due_date__lt=t).order_by('due_date').first()
+            if x.kind == kinds[0] and (oldest is None or x.due_date < oldest):
+                oldest = x.due_date
+    pays = Payment.objects.filter(partner_id=partner_id, kind='receipt' if sale else 'payment', status__in=pay_ok)
+    if past is None:
+        onacc = pays.filter(unallocated__gt=0).aggregate(s=Sum('unallocated'))['s'] or 0
+    else:   # received by that day and not (yet) allocated to a document of that day or before
+        onacc = Decimal(0)
+        for pm in pays.filter(date__lte=past):
+            used = pm.allocations.filter(doc__date__lte=past).aggregate(s=Sum('amount'))['s'] or 0
+            onacc += max(Decimal(pm.amount) - Decimal(used), Decimal(0))
     # v1.89.0 (#197) post-dated cheques in hand (received, not cleared): they already reduce `open`; credit control may add them back
     pdc = Payment.objects.filter(partner_id=partner_id, kind='receipt' if sale else 'payment', status='pdc').aggregate(s=Sum('amount'))['s'] or 0
-    return {'open': float(open_ - onacc), 'overdue': float(overdue), 'oldest_overdue_days': (t - oldest.due_date).days if oldest else 0, 'pdc': float(pdc)}
+    return {'open': float(open_ - onacc), 'overdue': float(overdue), 'oldest_overdue_days': (t - oldest).days if oldest else 0, 'pdc': float(pdc)}
 
 
 app.hooks.update({'make_doc': h_make_doc, 'doc_status': h_doc_status, 'partner_balance': h_partner_balance})
@@ -2317,6 +2458,11 @@ app.regs['bankrule'].dyn, app.regs['bankrule'].dyn_store = DM.dyn_fields, 'dims'
 # receipts and payments: charges, cheque book, voucher lines against the general ledger, release by signatories, the cheque print, returned cheques
 _p = app.regs['payment']
 _p.form = tuple(_p.form) + ('charges', 'charges_account', 'cheque_book')
+# v1.107.10 (QA 12) "Bank / cash" and "To bank / cash" of a receipt or payment list only the journals with a bank or cash account – they listed
+# every journal (Sales, Purchases, Year end, Exchange revaluation, From other ZEO apps …), and the voucher was refused only when posted
+app.option('pay-journals', lambda: Journal.objects.filter(is_active=True).filter(Q(kind__in=('bank', 'cash')) | Q(account__isnull=False)),
+           lambda x: str(x), ('code', 'name'))
+_p.field_options = {**(getattr(_p, 'field_options', None) or {}), 'journal': 'pay-journals', 'to_journal': 'pay-journals'}
 _p.info = tuple(_p.info) + ('approvals', 'printed_at', 'deposit', 'bounce_charges', 'replaced_by')
 _p.children = tuple(_p.children) + (('Against the general ledger', 'pline', 'payment'),)
 
@@ -2328,6 +2474,11 @@ def pay_check2(o, request, old):
         raise AppError('Enter the cheque number.', 'cheque_no')
     if o.currency and o.currency.upper() == S.base_currency():
         o.currency = ''
+    if not o.currency and o.amount:   # v1.107.14 (QA 4/16 by hand) a receipt of 100.555 in an AED company was saved as typed
+        from zeo.money import places, rmoney
+        v = Decimal(str(o.amount))
+        if v != rmoney(v):
+            raise AppError(tr('The company currency has {0} decimals – type {1}.', places(), f'{rmoney(v):,}'), 'amount')
     if old is not None and old.status == 'draft' and old.approvals and (o.amount != old.amount or o.journal_id != old.journal_id):
         o.approvals = []   # a released payment that is changed is released again
 
@@ -2343,6 +2494,11 @@ def pay_extra2(o, request):
     if o.method == 'cheque' and o.kind == 'payment' and o.amount:
         t = BK.cheque_text(o)
         out.setdefault('totals', {}).update({'amount_in_words': t['words_en'], 'amount_in_words_arabic': t['words_ar']})
+    if o.status == 'draft' and o.kind != 'transfer':
+        # v1.107.10 (QA 12) a draft showed "Unallocated 0.00" before anything was allocated – the stored figure is set when it is posted;
+        # until then the screen shows what is left of the amount after the allocations made so far
+        left = S.r2((o.amount or 0) - sum((a.amount or 0 for a in o.allocations.all()), Decimal(0)))
+        out['unallocated'] = f'{left:.2f}'
     return out
 
 
@@ -2390,6 +2546,11 @@ _p.actions = [a for a in _p.actions if a.name != 'bounce'] + [
 def pline_check(o, request, old):
     if o.payment.status != 'draft':
         raise AppError('The voucher is posted.')
+    if not o.payment.currency and o.amount:   # v1.107.14 the company currency's decimals, as on the voucher itself
+        from zeo.money import places, rmoney
+        v = Decimal(str(o.amount))
+        if v != rmoney(v):
+            raise AppError(tr('The company currency has {0} decimals – type {1}.', places(), f'{rmoney(v):,}'), 'amount')
     if o.tax_id and not o.vat:
         o.vat = S.r2(o.amount * o.tax.rate / 100)
     if not o.tax_id:
@@ -2458,6 +2619,10 @@ _s.help = ('The bank\'s statement read from its file (or typed): each line is ma
 
 _b = app.regs['bline']
 _b.info = ('matched', 'confidence', 'counterparty', 'entry')
+# v1.107.14 a reconciled statement could still be edited (its closing balance changed to anything while it stayed "Reconciled"), and a
+# matched line's amount or date changed under its match: both are locked – Undo the match first, a reconciled statement stays as it is
+_s.edit_when = lambda o: o.status == 'open'
+_b.edit_when = lambda o: o.statement.status == 'open' and not o.matched
 
 
 def a_bl_match(o, request, f):
@@ -3054,9 +3219,25 @@ def doc_defaults2(o, request):
         rule = CU.partner_rule(o.partner_id)
         if rule and rule['currency'] != S.base_currency():
             o.currency = rule['currency']
+        elif rule is None and o.pk is None:
+            # v1.107.10 no currency rule: a new document takes the currency on the partner's own record (Partner › Currency) –
+            # an invoice to a customer kept in USD came out in AED. Only on creation: AED chosen later on purpose is kept.
+            # v1.107.14 only while Foreign currencies is on (Accounting › Setup › Features): with it off there is no exchange-rate
+            # screen, and the invoice to a USD partner stopped at "Enter the exchange rate of USD" with no way to enter one
+            pc = (getattr(o.partner, 'currency', '') or '').strip().upper()
+            if pc and pc != S.base_currency() and FT.on(app, 'multi_currency'):
+                o.currency = pc
+
+
+FX_OFF = 'Foreign currencies is switched off – switch it on in Accounting › Setup › Features to keep exchange rates, then choose {0}.'
 
 
 def doc_check2(o, request, old):
+    # v1.107.15 (manual test) with Foreign currencies off a document could still be put in USD (its Currency field or "Change the
+    # Currency"), and posting then asked for an exchange rate on a screen that is hidden while the feature is off
+    cur = (o.currency or '').strip().upper()
+    if cur and cur != S.base_currency() and (old is None or (old.currency or '').strip().upper() != cur) and not FT.on(app, 'multi_currency'):
+        raise AppError(tr(FX_OFF, cur), 'currency')
     if o.partner_id:   # the partner's currencies first (before the rate of a currency it may not use is asked for)
         pb = CU.currency_problem(o.partner_id, o.currency if (o.currency or '').upper() != S.base_currency() else '')
         if pb:
@@ -3110,6 +3291,9 @@ app.regs['payment'].check = pay_check3
 
 
 def a_doc_currency(o, request, f):
+    nc = (f.s('currency') or '').strip().upper()
+    if nc and nc != S.base_currency() and not FT.on(app, 'multi_currency'):
+        raise AppError(tr(FX_OFF, nc), 'currency')   # v1.107.15 see doc_check2
     run(lambda: CU.change_currency(o, f.s('currency'), f.s('how') or 'convert'))
     return {'message': f'Now in {o.currency or S.base_currency()} – total {o.total:,.2f}.'}
 
@@ -3231,6 +3415,11 @@ _p4_old_check = app.regs['payment'].check
 
 def pay_check4(o, request, old):
     _cur_known(o.currency)
+    # v1.107.10 (QA 12) a journal without a bank / cash account is refused when the voucher is saved, not only when it is posted
+    if o.journal_id and not o.journal.account_id and not o.contra_account_id:
+        raise AppError(f'{o.journal} is not a bank or cash account – choose the bank or cash the money goes through.', 'journal')
+    if o.kind == 'transfer' and o.to_journal_id and not o.to_journal.account_id:
+        raise AppError(f'{o.to_journal} is not a bank or cash account.', 'to_journal')
     _p4_old_check(o, request, old)
 
 
@@ -3450,6 +3639,8 @@ _FIG_LABELS = {'amount_in_words_arabic': 'Amount in words (Arabic)', 'lc_and_lg'
 def _figures(fn):
     def wrapped(o, request):
         out = fn(o, request) or {}
+        if any(t.get('name') == '_figures' for t in out.get('tables') or []):   # v1.107.10 an extra wrapped twice (doc_extra2): one "Figures" table
+            return out
         extra = [(k, v) for k, v in (out.get('totals') or {}).items() if k not in _TOTALS_SHOWN]
         if extra:
             try:
@@ -3496,6 +3687,14 @@ def vat_defaults2(o, request):
     if not o.pk and (not o.form or o.form == 'AE'):
         c = S.settings().tax_country
         o.form = c if c in ('SA', 'BH', 'OM', 'IN') else 'AE'
+    # v1.107.10 (QA 13) a second return of the same period was made without a word (two drafts of November): one return a period
+    if not o.pk and o.start and o.end:
+        if o.end < o.start:
+            raise AppError('The end of the period is before its start.', 'end')
+        same = VatReturn.objects.filter(start__lte=o.end, end__gte=o.start, form=o.form or 'AE').order_by('start').first()
+        if same is not None:
+            raise AppError(f'A return of {same.start:%d/%m/%Y} – {same.end:%d/%m/%Y} ({same.get_status_display().lower()}) covers this period already – '
+                           f'open it instead.', 'start')
 
 
 def vat_extra2(o, request):
@@ -3510,6 +3709,17 @@ def vat_extra2(o, request):
 
 
 _rv.defaults, _rv.extra = vat_defaults2, vat_extra2
+
+
+def _vat_form_default():
+    """v1.107.10 (QA 13) a new VAT return opens on the company's own return and the last tax period"""
+    c = S.settings().tax_country
+    cur_start, _e = S.vat_period(today())
+    start, end = S.vat_period(cur_start - __import__('datetime').timedelta(days=1))   # the period just ended – the one to file
+    return {'form': c if c in ('SA', 'BH', 'OM', 'IN') else 'AE', 'start': start.isoformat(), 'end': end.isoformat()}
+
+
+_rv.form_defaults = lambda request: _vat_form_default()   # the existing hook of a new form's defaults (views.reg_meta)
 
 
 def _zrun(fn):

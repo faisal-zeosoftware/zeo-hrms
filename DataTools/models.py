@@ -75,3 +75,21 @@ class WorkbookRow(models.Model):
 
     class Meta:
         unique_together = [('sheet', 'digest')]
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# v1.107.2 (N1) – the rows of the files already imported: importing the same file again saved every row a second time
+class ImportedRow(models.Model):
+    endpoint = models.CharField(max_length=200, db_index=True)
+    fingerprint = models.CharField(max_length=40, db_index=True)
+    model = models.CharField(max_length=100, blank=True)
+    record_id = models.CharField(max_length=40, blank=True)
+    batch_id = models.PositiveIntegerField(null=True, blank=True)
+    row = models.PositiveIntegerField(default=0)
+    at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        indexes = [models.Index(fields=['endpoint', 'fingerprint'])]
+
+    def __str__(self):
+        return f'{self.endpoint} {self.fingerprint[:8]}'

@@ -103,7 +103,9 @@ class RunPaymentFileView(_R):
         ls = RP.method_lines(run, method, self.br(), account=acc if method in ('wps', 'bank_transfer') else None, branch=branch)
         mname = next((tr(m['name']) for m in RP.all_methods() if m['code'] == method), method)
         out = {'method': method, 'method_name': mname, 'employees': len(ls), 'note': ''}
-        if method == 'wps':
+        # v1.107.2 (QA 13) no built-in WPS layout in the company's country and no WPS set-up of its own: the bulk transfer CSV, not a UAE SIF
+        generic_wps = method == 'wps' and not ((prof or {}).get('layout') or (prof or {}).get('agent')) and not B.default_agent()
+        if method == 'wps' and not generic_wps:
             br = list((prof or {}).get('branch_ids') or [])
             if not br:   # the company default / no set-up pays the branches no other WPS set-up pays
                 others = {b for p in rows if p.get('active', True) and (p.get('method') or 'wps') == 'wps' and p['id'] != acc for b in p.get('branch_ids') or []}
@@ -117,7 +119,7 @@ class RunPaymentFileView(_R):
             all_in = RP.summary(run, br or None)['lines']
             wps_emp = [l['employee_id'] for l in all_in if l['method'] == 'wps']
             emp = None if len(wps_emp) == len(all_in) else wps_emp
-            res = B.make(run, prof or {'id': None, 'agent': 'cbuae'}, branch_ids=br, employee_ids=emp, justifications=d.get('justifications') or {})
+            res = B.make(run, prof or {'id': None, 'agent': B.default_agent() or 'cbuae'}, branch_ids=br, employee_ids=emp, justifications=d.get('justifications') or {})
             content = res['content'] if isinstance(res['content'], bytes) else res['content'].encode('utf-8')
             out.update(file_name=res['file_name'], mime=res['mime'], preview_lines=(res.get('preview_lines') or [])[:300], checks=res['checks'],
                        note=res['note'], state=res['state'], layout_name=tr(res['layout_name']), warnings=res.get('warnings'),
@@ -144,12 +146,17 @@ class RunPaymentFileView(_R):
             bname = next((l['branch'] for l in ls if l['branch_id'] == branch), '') if branch else ''
             kind = 'xlsx' if d.get('kind') == 'xlsx' else None
             layout = d.get('layout') if method in ('cash',) and d.get('layout') in LY.BUILTIN else None
+            if generic_wps:
+                layout = 'generic_csv'
             name, content, mime, prev, checks, lay = RP.payment_file(run, method, ls, prof, layout=layout, branch_name=bname, method_name=mname, nums=nums, kind=kind)
             out.update(file_name=name, mime=mime, preview_lines=prev[:300], checks=checks, layout_name=tr(lay['name']),
                        state='company' if not lay.get('builtin') else ('to_confirm' if lay.get('code') == 'generic_csv' else 'base'),
                        summary={'employees': len(ls), 'total': f"{sum(float(l['amount']) for l in ls):.2f}", 'currency': _ccur()})
             if method == 'bank_transfer' and (lay.get('code') == 'generic_csv'):
                 out['note'] = tr(RP.TRANSFER_TBC)
+            if generic_wps:
+                out['note'] = tr('No WPS file layout of this country is built in yet – the file is the ZEO bulk transfer CSV. Set up your bank’s '
+                                 'WPS template under Payroll › Payments › File layouts to make the bank’s own file.')
         if not preview:
             out['content_b64'] = base64.b64encode(content).decode('ascii')
         return Response(out)
@@ -170,6 +177,16 @@ def _sod_paid(run, user):
 class RunPaymentMarkView(_R):
     def post(self, request, pk):
         self.need(MARK, 'You do not have the right to mark salaries paid.')
+        # v1.107.15 (QA 5/16, two users at once): the run is locked while its salaries are marked and the payment journal is made.
+        # Two payroll users marking employees of one run at the same moment both read "not journaled yet" and built the same journal
+        # ("<run>-<n>"): one payment replaced the other or was refused ("Idempotency key … already used") while the salary stayed
+        # marked paid – the payment was missing from the accounts. Marked and journaled now go together, one user after the other.
+        from django.db import transaction
+        with transaction.atomic():
+            M('PayrollManagement', 'PayrollRun').objects.select_for_update().filter(pk=pk).values_list('pk', flat=True).first()
+            return self._mark(request, pk)
+
+    def _mark(self, request, pk):
         run = self.run(pk)
         d = request.data or {}
         method, acc, branch = _sel(self, run, d)
@@ -180,6 +197,8 @@ class RunPaymentMarkView(_R):
         if not ls:
             raise S.Refused(tr('Choose the employees.'), problems={'payslips': tr('Required.')})
         unmark = d.get('unmark') in (True, 'true', 1, '1')
+        if not unmark and str(run.status or '').lower() not in ('approved', 'paid'):   # F24: no payment before the run is approved
+            raise S.Refused(tr('Approve the payroll run first – salaries of a run that is not approved cannot be marked paid.'))
         _sod_paid(run, request.user)   # v1.67.19: the same segregation of duties as "Mark as paid" of the run
         on = str(d.get('paid_on') or '')[:10]
         if not unmark:
@@ -192,7 +211,21 @@ class RunPaymentMarkView(_R):
         # v1.67.22 (pending C3): the payment is posted to accounting – Dr salaries payable / Cr the method's bank or cash account
         from . import pay_journal as _PJ
         jb = _PJ.on_marked(run, ls, on, _ref, request.user, unmark=unmark)
-        return Response({'marked': n, 'unmark': unmark, 'journal': {'id': jb.pk, 'number': jb.number, 'status': jb.status} if jb else None})
+        closed = False
+        if not unmark and str(run.status or '').lower() == 'approved':
+            # F30: every salary of the run is now marked paid → the run is paid too (its header kept "WPS file made – to be paid")
+            try:
+                every = RP.lines(run)
+                if every and all(l['paid'] for l in every):
+                    run.status = 'paid'
+                    run.save()
+                    S.record_status_change(run, 'paid', request.user, _ref)
+                    closed = True
+            except Exception:   # noqa: BLE001
+                import logging
+                logging.getLogger(__name__).exception('run %s not closed after payment', run.pk)
+        return Response({'marked': n, 'unmark': unmark, 'run_paid': closed,
+                         'journal': {'id': jb.pk, 'number': jb.number, 'status': jb.status} if jb else None})
 
 
 # ------------------------------------------------------------------ company methods

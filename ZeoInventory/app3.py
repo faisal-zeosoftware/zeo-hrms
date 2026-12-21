@@ -152,7 +152,7 @@ def cont_extra(o, request):
     t = [{'item': names.get(r['product_id'], ''), 'lot': r['serial'] or r['lot'], 'expiry': r['exp'].strftime('%d/%m/%Y') if r['exp'] else '',
           'qty': float(r['q']), 'warehouse': whs.get(r['warehouse_id'], ''), 'bin': bins.get(r['bin_id'], '')} for r in rows]
     hist = [{'number': m.doc.number if m.doc_id else '', 'date': m.date.strftime('%d/%m/%Y'), 'kind': m.kind, 'item': str(m.product), 'qty': float(m.qty),
-             '_url': f'{PAGE}r/doc/{m.doc_id}' if m.doc_id else ''} for m in o.moves.select_related('doc', 'product').order_by('-seq')[:100]]
+             '_url': f'{PAGE}r/doc/{m.doc_id}' if m.doc_id else ''} for m in o.moves.select_related('doc', 'product').order_by('-seq', '-pk')[:100]]
     return {'tables': [tbl('On the pallet', [('item', 'Item', 'text'), ('lot', 'Lot / serial', 'text'), ('expiry', 'Expiry', 'text'), ('qty', 'Quantity', 'number'),
                                               ('warehouse', 'Warehouse', 'text'), ('bin', 'Bin', 'text')], t),
                        tbl('Movements', [('number', 'Document', 'text'), ('date', 'Date', 'text'), ('kind', 'Movement', 'text'), ('item', 'Item', 'text'),

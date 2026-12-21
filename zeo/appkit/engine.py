@@ -206,6 +206,37 @@ def is_shared_master(model):
     return model.__name__ in SHARED_MASTERS.get(model._meta.app_label, ())
 
 
+def _lock_own_rows_only():
+    """v1.107.2 (QA 17, K-01): a record locked for a change (select_for_update) whose query has an OPTIONAL join – the branch scope
+    through an optional link (1.106.16, OPTIONAL_BRANCH_LINKS / BRANCH_LINK) or a nullable select_related – failed in PostgreSQL
+    ("FOR UPDATE cannot be applied to the nullable side of an outer join") and the edit answered 500 (meter, BOM operation, routing
+    operation, operation step, job-costing budget line). Such a lock now locks the record's own row (FOR UPDATE OF its table), which
+    is what every caller means; a lock that names its tables (of=…) is left as it is."""
+    from django.db.models.sql.compiler import SQLCompiler
+    from django.db.models.sql.constants import LOUTER
+    if getattr(SQLCompiler, '_zeo_lock_own', False):
+        return
+    orig = SQLCompiler.as_sql
+
+    def as_sql(self, *a, **k):
+        q = self.query
+        if q.select_for_update and not q.select_for_update_of:
+            orig_setup = self.pre_sql_setup
+
+            def setup(*sa, **sk):
+                out = orig_setup(*sa, **sk)
+                if any(getattr(j, 'join_type', None) == LOUTER for j in q.alias_map.values()):
+                    q.select_for_update_of = ('self',)
+                return out
+            self.pre_sql_setup = setup
+        return orig(self, *a, **k)
+    SQLCompiler.as_sql = as_sql
+    SQLCompiler._zeo_lock_own = True
+
+
+_lock_own_rows_only()
+
+
 def install_branch_scope(label):
     """While a report or a dashboard of an app runs for a user limited to some branches (SCOPE_BRANCHES set), every query of the app's
     records keeps to those branches (and the records shared by every branch) – the reports were written for the whole company and
@@ -490,6 +521,16 @@ def local(dt):
         return dt
 
 
+def when_text(dt):
+    """v1.107.14 (QA): a date-time for people – dd/mm/yyyy hh:mm in the company's time zone (a lead's to-do read
+    "Contact … before 2026-12-19T20:51:44.345963+00:00")."""
+    if dt is None:
+        return ''
+    if not hasattr(dt, 'hour'):
+        return dt.strftime('%d/%m/%Y') if hasattr(dt, 'strftime') else str(dt)
+    return local(dt).strftime('%d/%m/%Y %H:%M')
+
+
 def add_months(d, n):
     import calendar
     y, m = divmod(d.month - 1 + n, 12)
@@ -645,6 +686,13 @@ class In:
                             and Decimal(str(c)) == dv), None)
             except (InvalidOperation, ValueError):
                 key = None
+        if key is None:   # v1.107.10 (local 50-user test on 1.107.9) a code in another case ("Sh" for SH) or the label itself ("Sharjah",
+            # "Our warehouse") – imports and API callers send what the user sees; refused before although a pick in the list gives the same
+            lv = v.strip().lower()
+            key = next((c for c in dict(choices) if str(c).lower() == lv), None)
+            if key is None:
+                hits = [c for c, lab in choices if str(lab).strip().lower() == lv]
+                key = hits[0] if len(hits) == 1 else None
         if key is None:
             raise AppError(f'"{v}" is not a valid {k.replace("_", " ")}.', k)
         return key
@@ -724,13 +772,32 @@ def _db_field(col):
     return col.lower().replace(' ', '_') if col else None
 
 
+def _run_again_on_deadlock(fn, self, request, *a, **k):
+    """v1.107.2 (50-user test): two saves taking the same document counters (next_number) or rows in another order made
+    PostgreSQL stop one of them ("deadlock detected") – the user got Internal Server Error. The save and the action each run in
+    one transaction, which PostgreSQL rolled back completely, so the request is simply run again (up to 3 times), as the user
+    would press Save again. Not inside an outer transaction (nothing to run again then)."""
+    import random
+    import time as _t
+    from django.db import OperationalError, connection
+    for attempt in range(4):
+        try:
+            return fn(self, request, *a, **k)
+        except OperationalError as e:
+            txt = str(e).lower()
+            if attempt == 3 or connection.in_atomic_block or not ('deadlock detected' in txt or 'could not serialize' in txt):
+                raise
+            log.warning('deadlock – the request runs again (%s %s, attempt %s)', request.method, request.path, attempt + 2)
+            _t.sleep(0.15 + random.random() * 0.35 * (attempt + 1))
+
+
 def guard(fn):
     def wrapper(self, request, *a, **k):
         try:
             if getattr(self, 'needs_activation', True) and self.app is not None and not self.app.activated():
                 raise AppError(f'{self.app.title} is not activated yet. A manager or administrator activates it and chooses its industry.',
                                status=409, data={'activated': False})
-            return fn(self, request, *a, **k)
+            return _run_again_on_deadlock(fn, self, request, *a, **k)
         except AppError as e:
             return bad(e.message, e.status, e.field, e.data)
         except Denied as e:
@@ -1037,10 +1104,26 @@ class App:
         self.event_model.objects.create(model=model, object_id=obj_id, text=text[:4000], user=user if (user and user.is_authenticated) else None)
 
     def history(self, model, obj_id):
-        return [{'text': e.text, 'by': user_name(e.user), 'at': d(e.at)} for e in self.event_model.objects.filter(model=model, object_id=obj_id).select_related('user')[:200]]
+        # v1.107.14 (QA 10/16 retest): each user's name once – user_name() reads the employee, which was one query for every line
+        # (up to 200 on each record opened or saved; most lines are by the same few people)
+        names = {}
+
+        def by(u):
+            k = getattr(u, 'pk', None)
+            if k not in names:
+                names[k] = user_name(u)
+            return names[k]
+        return [{'text': e.text, 'by': by(e.user), 'at': d(e.at)} for e in self.event_model.objects.filter(model=model, object_id=obj_id).select_related('user')[:200]]
 
     def files(self, model, obj_id):
-        return [{'id': f.pk, 'name': f.name, 'size': f.size, 'note': f.note, 'portal': f.portal, 'by': user_name(f.uploaded_by), 'at': d(f.uploaded_at)}
+        names = {}   # v1.107.14 each uploader's name once (as history)
+
+        def by(u):
+            k = getattr(u, 'pk', None)
+            if k not in names:
+                names[k] = user_name(u)
+            return names[k]
+        return [{'id': f.pk, 'name': f.name, 'size': f.size, 'note': f.note, 'portal': f.portal, 'by': by(f.uploaded_by), 'at': d(f.uploaded_at)}
                 for f in self.file_model.objects.filter(model=model, object_id=obj_id).select_related('uploaded_by')]
 
     def term(self, key, default):
@@ -1211,8 +1294,9 @@ class Act:
     v1.106.6 tables={field: (columns, rows_fn)}: a "json" field of the action shown as a line table that starts with the record's lines –
     columns [(key, label, type[, options])], type 'ro' shown only; rows_fn(obj) → [{line, …}]; the user only fills the open columns (no
     rows added or removed); a third item True: the field is left off when the record has no rows for it. The action reads it with line_map(f, field, key) – {line id: value}."""
-    def __init__(self, name, label, run, allowed=None, fields=(), style='', confirm='', many=False, shown=None, rows=None, tables=None):
+    def __init__(self, name, label, run, allowed=None, fields=(), style='', confirm='', many=False, shown=None, rows=None, tables=None, long=False):
         self.name, self.label, self.run, self.allowed, self.fields, self.style, self.confirm = name, label, run, allowed, fields, style, confirm
+        self.long = long   # v1.107.2 (QA 10/16) can take minutes on a large company: done in the background (DataTools.request_jobs.post_in_background)
         self.many, self.shown, self.rows = many, shown, rows
         self.tables = dict(tables or {})
 
@@ -1359,6 +1443,8 @@ class Reg:
 
     def can_edit(self, obj, request):
         if self.edit_when and not self.edit_when(obj):
+            return False
+        if waiting_approval(obj):   # v1.107.2 (QA 8/16): not while it waits for an approval
             return False
         return self.manages(request) or self.model_right(request, 'change') or (self.is_own(obj, request) and (self.create == 'all' or self.own_edit))
 
@@ -1607,8 +1693,21 @@ def ftype(f):
     return 'text'
 
 
+_ACRONYMS = {'vat': 'VAT', 'trn': 'TRN', 'wps': 'WPS', 'iban': 'IBAN', 'lpo': 'LPO', 'grn': 'GRN', 'grni': 'GRNI', 'uom': 'UoM'}
+
+
+# v1.107.15 (manual test) labels shown in place of a model field's own name, where renaming the field would need a migration:
+# the VAT return showed "Due  77.50" – read as a date
+LABEL_OVERRIDES = {('ZeoLedger.VatReturn', 'due'): 'VAT payable'}
+
+
 def label_of(f):
+    over = LABEL_OVERRIDES.get((getattr(getattr(f, 'model', None), '_meta', None) and f.model._meta.label, f.name))
+    if over:
+        return over
     v = str(f.verbose_name)
+    # v1.107.2 (G23): a field named "vat" read "Vat" on the lists and in every export – the usual abbreviations in capitals
+    v = ' '.join(_ACRONYMS.get(w.lower(), w) for w in v.split(' '))
     return v[:1].upper() + v[1:]
 
 
@@ -1700,6 +1799,8 @@ def form_defaults(r, metas):
     for m in metas:
         if m.get('type') != 'fk' or 'default' in m or m.get('readonly'):
             continue
+        if m.get('name') in _NOT_THE_ONLY_ONE:   # v1.107.14 a second, optional warehouse / branch is not "the" one
+            continue
         try:
             f = field_of(r.model, m['name'])
             one = _only_one(f.related_model) if getattr(f, 'related_model', None) else None
@@ -1708,6 +1809,13 @@ def form_defaults(r, metas):
         if one is not None:
             m['default'] = one
     return metas
+
+
+# v1.107.14 fields that name ANOTHER warehouse or branch than the record's own: the only warehouse of the company is not filled in
+# there. A new sales order of a company with one warehouse came with "Consignment stock at the customer" = that warehouse, so every
+# delivery became a transfer to the same warehouse and was refused ("Transfer to another warehouse (or name the bin …)"); a new
+# transfer came with "To warehouse" = "From warehouse".
+_NOT_THE_ONLY_ONE = frozenset({'consignment_warehouse', 'to_warehouse', 'sub_warehouse', 'host_branch', 'visa_location'})
 
 
 def _only_one(model):
@@ -1725,6 +1833,35 @@ def _only_one(model):
     return ids[0] if len(ids) == 1 else None
 
 
+_OPEN = {}
+
+
+def open_url(r, model):
+    """v1.107.10 the address of the page of a record of this model: a register of the same app first, else of another kit app ('' if none)"""
+    key = (r.app.label, model)
+    if key not in _OPEN:
+        hit = ''
+        for app in [r.app] + [a for a in REGISTRY.values() if a is not r.app]:
+            k = next((k for k, x in app.regs.items() if x.model is model and not getattr(x, 'child_of', None)), None) \
+                or next((k for k, x in app.regs.items() if x.model is model), None)
+            if k:
+                hit = f'/main-sidebar/{app.slug}/r/{k}/'
+                break
+        _OPEN[key] = hit
+    return _OPEN[key]
+
+
+def _child_open(cr, fk, parent):
+    """v1.107.10 can a row be added under this parent? A line of a posted stock document showed "+ Add", the form was filled and then
+    refused ("The document is posted – lines cannot change"): a child whose own rule (edit_when) locks it with its parent is not offered"""
+    if not cr.edit_when or getattr(cr, 'child_of', None) != fk:
+        return True
+    try:
+        return bool(cr.edit_when(cr.model(**{fk: parent})))
+    except Exception:   # noqa: BLE001 – a rule that needs more than the parent: offered as before (the save still checks)
+        return True
+
+
 def fmeta(r, name):
     f = field_of(r.model, name)
     if name in r.links:
@@ -1739,9 +1876,15 @@ def fmeta(r, name):
         fo = getattr(r, 'field_options', None)   # v1.106.6 a register's own list for a picker (a supplier return: the received and billed orders)
         if fo and name in fo:
             m['options'] = fo[name]
+        if t == 'fk':   # v1.107.10 the record page opens the linked record (customer, opportunity, warehouse …) – it was plain text
+            u = open_url(r, f.related_model)
+            if u:
+                m['open'] = u
     if t == 'choice':
         m['choices'] = [{'value': k, 'label': str(v)} for k, v in f.choices if k != '']
     m['required'] = bool(not f.blank and t not in ('bool', 'bool3', 'json', 'm2m') and f.default is M.NOT_PROVIDED) or must_fill(r, name)
+    if m['required'] and name in (getattr(r, 'filled', ()) or ()) and not must_fill(r, name):   # v1.107.10 the register's check fills it
+        m['required'] = False
     m['readonly'] = name in r.readonly
     if getattr(f, 'max_length', None) and t not in ('fk', 'm2m', 'choice', 'json'):   # v1.67.19 (field check): the form stops at the length
         m['max'] = f.max_length
@@ -1752,7 +1895,8 @@ def fmeta(r, name):
         # v1.67.8 (fixes) item 7: options may be worked out per request (a callable – e.g. the active apps' partner roles); a 5th
         # item is every option, so a stored value outside the list keeps its label (the screen offers it on that row)
         m['columns'] = [{'key': c[0], 'label': c[1], 'type': c[2], 'options': (c[3]() if callable(c[3]) else c[3]) if len(c) > 3 else None,
-                         **({'all_options': c[4]} if len(c) > 4 else {})} for c in r.tables[name]]
+                         **({'all_options': c[4]} if len(c) > 4 else {})} for c in r.tables[name]
+                        if not (len(c) > 2 and c[2] == 'hidden')]   # v1.107.10 (QA 12) a key the rows keep and the screen does not show (an order line's id)
     ch = choices_of(r, name)   # v1.67.27: a text field offered as a pick list worked out per company (CRM industry)
     if ch is not None:
         m['type'] = 'choice'
@@ -1829,12 +1973,26 @@ def tr_cell(value):
 
 
 def fa_sets(r, request):
-    """v1.105.2 Settings › Field access: (hidden, read-only) fields of this register for this user."""
+    """v1.105.2 Settings › Field access: (hidden, read-only) fields of this register for this user.
+    v1.107.2 (QA 10/16) worked out once per request and model – it was worked out again for each row of a list (a third of the time
+    of a list of 25 rows)."""
+    base = getattr(request, '_request', request)
+    memo = getattr(base, '_zeo_fa_sets', None) if base is not None else None
+    if memo is not None and r.model in memo:
+        return memo[r.model]
     try:
         from AccessControl.fieldaccess import for_model
-        return for_model(r.model, request)
+        out = for_model(r.model, request)
     except Exception:   # noqa: BLE001
-        return frozenset(), frozenset()
+        out = frozenset(), frozenset()
+    if base is not None:
+        try:
+            if memo is None:
+                memo = base._zeo_fa_sets = {}
+            memo[r.model] = out
+        except Exception:   # noqa: BLE001
+            pass
+    return out
 
 
 def hidden_set(r, request, obj=None):
@@ -1935,11 +2093,11 @@ def detail(r, obj, request):
         out['_stamp'] = stamp(r, obj)
     except Exception:   # noqa: BLE001
         pass
-    _fh = fa_sets(r, request)[0]
+    _fh = hidden_set(r, request, obj)   # v1.107.15 also the register's restricted fields (store staff saw "NaN" for Billed, Advances Paid)
     out['info'] = [fmeta(r, n) for n in r.info if not r.link_off(n) and n not in _fh]
     out['can_edit'] = r.can_edit(obj, request)
-    if r.pdf:   # v1.40.0 printed document
-        out['pdf'] = r.pdf
+    if r.pdf and not (getattr(r, 'pdf_restricted', False) and r.restricted and not r.show_restricted(request, obj)):   # v1.40.0 printed document
+        out['pdf'] = r.pdf   # v1.107.15 not offered to a user the printed document is refused to (store staff on sales / purchase orders)
     try:   # v1.67.6 (setup) item 6: printed with the company's design (Settings › Print templates)
         from PrintTemplates.appdocs import print_doc_for   # v1.67.7 (admin): only when the user may print it
         dt = print_doc_for(type(obj), request)
@@ -1990,9 +2148,14 @@ def detail(r, obj, request):
         qs = cr.model.objects.filter(**{fk: obj})
         if not r.manages(request):
             qs = qs.filter(pk__in=cr.scope(request).values('pk'))
-        out['children'].append({'label': label, 'kind': ck, 'fk': fk, 'cols': [fmeta(cr, c) for c in cr.cols if not cr.link_off(c)],
+        elif cr.scope_fn:
+            # v1.107.2 (security test on 1.107.1): a manager of the parent saw every child row, also those the child screen's own rule
+            # hides – the components and quantities of a secret formula went to production managers who are not named on it
+            qs = cr.scope_fn(qs, request)
+        _ch = hidden_set(cr, request, obj)   # v1.107.15 columns this user may not see are left out (store staff saw "NaN" for prices)
+        out['children'].append({'label': label, 'kind': ck, 'fk': fk, 'cols': [fmeta(cr, c) for c in cr.cols if not cr.link_off(c) and c not in _ch],
                                 'rows': [ser(cr, x, request) for x in qs[:300]], 'count': qs.count(),   # v1.79.3 the screen loads the rest ("Show more")
-                                'can_add': (cr.can_create(request) or r.can_edit(obj, request)) and cr.create != 'none'})
+                                'can_add': (cr.can_create(request) or r.can_edit(obj, request)) and cr.create != 'none' and _child_open(cr, fk, obj)})
     out['history'] = r.app.history(r.kind, obj.pk)
     out['files'] = r.app.files(r.kind, obj.pk) if r.files else []
     out['restricted_hidden'] = (not r.show_restricted(request, obj) and bool(r.restricted)) or bool(_fh)
@@ -2043,8 +2206,9 @@ def _num_ok(fld, n, v, kind=''):
         # -5, Handover › Charge for damage -5) was saved; adjustments, variances, balances and differences may still be negative
         raise AppError(f'{label_of(fld)}: enter 0 or more.', n)
     lab_ = str(label_of(fld))
-    if v > 100 and 'discount' in f'{n} {lab_}'.lower() and ('%' in lab_ or n.endswith(('_pct', '_percent'))):
+    if v > 100 and ('discount' in f'{n} {lab_}'.lower() or 'retention' in n or 'late_fee' in n) and ('%' in lab_ or n.endswith(('_pct', '_percent'))):
         # v1.106.13 (QA 4/16): a discount of 101 % was saved – the line went below 0 (net -0.10, VAT -0.01)
+        # v1.107.2 (QA 4/16): a retention of 150 % (or a limit of 150 % of the contract) was saved – every claim, invoice or bill went below 0
         raise AppError(f'{lab_}: enter 0 to 100.', n)
     from django.core.exceptions import ValidationError as _VE
     for val in fld.validators:
@@ -2230,6 +2394,12 @@ NOT_NEGATIVE = {
 ABOVE_ZERO = {('ZeoCRM', 'uom'): ('factor',), ('ZeoMasters', 'uom'): ('factor',)}
 
 
+UPPER_LIMITS = {   # v1.107.2 the largest sensible value of a field (app label, register kind) → {field: largest}
+    ('ZeoProperty', 'emirate_rule'): {'years_before_increase': 10, 'terms_notice_days': 365, 'eviction_notice_months': 24,
+                                      'cap_percent': 100, 'transfer_fee_percent': 100},
+}
+
+
 def _limits(r, obj):
     key = (getattr(r.app, 'label', ''), r.kind)
     for names, strict in ((NOT_NEGATIVE.get(key, ()), False), (ABOVE_ZERO.get(key, ()), True)):
@@ -2244,6 +2414,18 @@ def _limits(r, obj):
             if bad:
                 lab = label_of(field_of(r.model, n))
                 raise AppError(f'{lab} must be more than 0.' if strict else f'{lab} cannot be below 0.', n)
+    # v1.107.2 (50-user test): a count of years or days took any number – the UAE rules by emirate were saved with "no increase in
+    # the first 2026 years" (a year typed into a years field), and every rent increase at renewal was then refused. Upper limits:
+    for n, hi in UPPER_LIMITS.get(key, {}).items():
+        if n not in r.form:
+            continue
+        v = getattr(obj, n, None)
+        try:
+            bad = v not in (None, '') and Decimal(str(v)) > hi
+        except (InvalidOperation, ValueError):
+            bad = False
+        if bad:
+            raise AppError(f'{label_of(field_of(r.model, n))} cannot be more than {hi}.', n)
     # v1.106.11 a colour (proposal design main / accent / cover colour, tag, work centre … colour) took any text, and the proposal PDF
     # then failed ("xxxxxxx" is no colour); a short text field named …colour / …color takes #rgb, #rrggbb or #rrggbbaa (or empty)
     for n in r.form:
@@ -2310,6 +2492,12 @@ def save(r, obj, f, request, creating):
                 raise AppError('This record was deleted meanwhile.', status=409)
             if r.edit_when and not r.edit_when(fresh):
                 raise AppError('Someone else has just moved this record on – it can no longer be changed here. Refresh it.', status=409)
+            # v1.107.10 (QA 5/16 – two users save the same form at the same moment): the form's stamp checked again on the record as
+            # locked now. The check before the lock (views.patch) saw the same unchanged record for both users, both saves went through and
+            # the second wrote the whole form back over the first user's change (the notes typed by one user lost). Now the second save
+            # waits for the first and is refused like a save from a tab opened earlier ("changed … after you opened it", 409).
+            if request is not None and hasattr(getattr(request, 'data', None), 'get') and request.data.get('_stamp'):
+                check_stamp(r, fresh, request)
             # v1.106.16 (QA 5/16 E1): the fields this save does not send are taken from the record as saved now – two users who
             # change different fields of the same record at the same moment both keep their change (before: the second save wrote
             # back the first user's field with the value it had read before the first save)
@@ -2440,9 +2628,79 @@ def refused_for_rights(a, obj, request):
         _ROLES_PASS.reset(tok)
 
 
+# v1.107.15 / 1.107.16 (QA 6/16 on 1.107.14, the 50-user retest and the manual test of 1.107.14) the actions that print or send the
+# document with its prices. On a register whose printed document is refused to a user who may not see its restricted fields
+# (pdf_restricted: store staff on sales / purchase orders), these are refused too, and not offered – "Print as…", the commercial invoice,
+# the pro-forma and the proposal printed every price the order page hides. Three teams' fixes joined: their action names, any print /
+# design / mail action by its kind, and an action whose name or label says it prints, e-mails or makes a PDF.
+PRICED_DOC_ACTIONS = frozenset({'print_as', 'pdf', 'email', 'whatsapp', 'edi', 'comm_invoice', 'proforma', 'proforma_make', 'proposal',
+                                'proposal_pages', 'accept_link', 'print', 'send_pdf', 'voucher', 'preview', 'send', 'share', 'download', 'export'})
+PRINT_ACT_CLASSES = frozenset({'PrintAs', 'PrintAct', 'DesignAct', 'MailAct', 'WhatsAppAct'})
+PRINT_ACTIONS = PRICED_DOC_ACTIONS   # v1.107.16 the name one of the fixes used
+
+
+def _prints(a):
+    n, lab = str(getattr(a, 'name', '') or ''), str(getattr(a, 'label', '') or '')
+    return (n in PRICED_DOC_ACTIONS or type(a).__name__ in PRINT_ACT_CLASSES or 'pdf' in n.lower() or '(PDF)' in lab
+            or lab.lower().startswith(('print', 'e-mail', 'whatsapp')))
+
+
+def priced_doc_refused(r, a, obj, request):
+    if not getattr(r, 'pdf_restricted', False) or not r.restricted or not _prints(a):
+        return False
+    try:
+        o = obj[0] if isinstance(obj, (list, tuple)) and obj else (None if isinstance(obj, (list, tuple)) else obj)
+        return not r.show_restricted(request, o)
+    except Exception:   # noqa: BLE001
+        return True
+
+
+prints_hidden = print_refused = priced_doc_refused   # v1.107.15 / 1.107.16 the names the other fixes used
+
+
 def action_ok(r, a, obj, request):
     """An action with its own rule decides alone (state AND rights); without one only managers may run it."""
+    if priced_doc_refused(r, a, obj, request):
+        return False   # v1.107.15 no printed / sent prices for a user the register hides them from
+    if not isinstance(obj, (list, tuple)) and getattr(a, 'name', '') not in SAFE_WHILE_WAITING and waiting_approval(obj):
+        return False   # v1.107.2 (QA 8/16): a record waiting for an approval is not posted, confirmed or changed by an action
     return bool(a.allowed(obj, request)) if a.allowed is not None else r.manages(request)
+
+
+# v1.107.2 (QA 8/16): a record sent for approval in ZEO Flow (Automation › Approval flows – a supplier bill, a payment, a stock
+# adjustment, a custom record …) could still be changed and posted while it waited: the approval decided nothing. While a
+# request is pending, the record cannot be changed, deleted or moved on by its actions; printing, previews and copies stay.
+# Recall the request (My approvals › Cancel) to change it.
+SAFE_WHILE_WAITING = {'preview', 'copy', 'duplicate', 'print', 'pdf', 'send', 'email', 'share', 'download', 'export', 'voucher'}
+
+
+def waiting_approval(obj):
+    """'' or the name of the approval flow the record waits for (kept on the object for the request)."""
+    if obj is None or getattr(obj, 'pk', None) is None:
+        return ''
+    cached = getattr(obj, '_zeo_waiting', None)
+    if cached is not None:
+        return cached
+    name = ''
+    try:
+        from ZeoFlow import registry as FR
+        from ZeoFlow.models import ApprovalRequest
+        q = ApprovalRequest.objects.filter(model=FR.model_key(type(obj)), object_id=str(obj.pk), status='pending').select_related('flow').first()
+        name = q.flow.name if q else ''
+    except Exception:   # noqa: BLE001 – ZEO Flow not installed / not migrated
+        name = ''
+    try:
+        obj._zeo_waiting = name
+    except Exception:   # noqa: BLE001
+        pass
+    return name
+
+
+def need_not_waiting(obj, what='changed'):
+    name = waiting_approval(obj)
+    if name:
+        raise AppError(f'This record is waiting for approval ("{name}") – it can be {what} after the decision. '
+                       f'To change it now, recall it (My approvals › Cancel).', status=409)
 
 
 def xact_lock(*parts):

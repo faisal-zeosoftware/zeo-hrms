@@ -933,9 +933,9 @@ def setup(app, MANAGE, VIEW, can_work, PAGE):
     def a_ai_summary(o, request, f):
         need_on()
         if isinstance(o, Conversation):
-            text = '\n'.join(f'{"Customer" if m.direction == "in" else "Us"}: {m.text}' for m in o.messages.order_by('at')[:80])
+            text = '\n'.join(f'{"Customer" if m.direction == "in" else "Us"}: {m.text}' for m in o.messages.order_by('at', 'pk')[:80])
         else:
-            text = f.s('text') or '\n'.join(a.outcome or a.subject for a in o.activities.filter(status='done').order_by('-done_at')[:15])
+            text = f.s('text') or '\n'.join(a.outcome or a.subject for a in o.activities.filter(status='done').order_by('-done_at', '-pk')[:15])
         if not text.strip():
             raise AppError('Nothing to summarise – paste the notes.', 'text')
         summ, eng = summarise(text, request, 'conversation' if isinstance(o, Conversation) else 'meeting notes')

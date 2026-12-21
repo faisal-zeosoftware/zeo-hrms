@@ -863,7 +863,7 @@ def esl_feed(token, since=None):
     return {'store': st.code, 'currency': cur, 'at': timezone.now().isoformat(),   # to the microsecond: the next ?since= misses nothing and repeats nothing
             'items': [{'barcode': x.product.barcode or '', 'sku': x.product.code or x.product.number or '', 'name': x.product.name,
                        'name_ar': getattr(x.product, 'name_ar', '') or '', 'price': float(x.price), 'was': float(x.was) if x.was != x.price else None,
-                       'changed_at': x.changed_at.isoformat()} for x in qs.order_by('changed_at')[:5000]]}
+                       'changed_at': x.changed_at.isoformat()} for x in qs.order_by('changed_at', 'pk')[:5000]]}
 
 
 # ------------------------------------------------------------------ cash machine

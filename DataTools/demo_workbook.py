@@ -276,6 +276,7 @@ def build(template_path):
             mgr = by[c][12]
             lv_app.append({'@month': mo, '@date': when.isoformat(), '@as': mgr if mgr in MANAGERS else None,
                            '@endpoint': '/leave-policy/api/requests/{ref:' + ref + '}/approve/', '@body': _j({'note': 'Approved'}),
+                           '@skip_if': '{q:calendars.employee_leave_request?id={ref:' + ref + '}&status=approved}',   # v1.107.10 approved at entry
                            '@note': f'{mgr} approves the {lt.lower()} of {c} ({a}–{z}/{m:02d})'})
         for b in BR:
             rows = [{'employee': emp(c), 'values': {'COMM': v}} for c, v in COMMISSION.get(m, {}).items() if by[c][7] == b]
@@ -294,7 +295,7 @@ def build(template_path):
     nsheet('Leave requests', 'api', '/calendars/api/emp-leave-request/', 'monthly',
            ['@month', '@ref', '@date', 'employee', 'leave_type', 'start_date', 'end_date', 'reason', 'lv_document'], lv_req,
            'Leave › Requests (HR applies for the employee)', 'Leave › Requests')
-    nsheet('Leave approvals', 'action', '', 'monthly', MA, lv_app, 'Leave › Approvals: the line manager approves', 'Leave › Approvals')
+    nsheet('Leave approvals', 'action', '', 'monthly', MA[:2] + ['@skip_if'] + MA[2:], lv_app, 'Leave › Approvals: the line manager approves', 'Leave › Approvals')
     nsheet('Monthly inputs', 'action', '', 'monthly', MA, inputs, 'Payroll › Monthly inputs: the sales commission of the month', 'Payroll › Monthly inputs')
     nsheet('Payroll', 'action', '', 'monthly', MA, pay, 'Payroll › Payroll runs: each branch every month, approved by Finance, WPS file', 'Payroll › Runs')
 

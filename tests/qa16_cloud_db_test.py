@@ -84,7 +84,13 @@ try:
                 cur.execute(f'DROP SCHEMA IF EXISTS "{l.company.schema_name}" CASCADE')
         except Exception:   # noqa: BLE001
             pass
+        co = l.company
         l.delete()
+        # v1.107.2 the company record of the copy too – left behind it made migrate_schemas stop at a schema that no longer exists
+        try:
+            co.delete(force_drop=False)
+        except Exception as ex:   # noqa: BLE001
+            print('cleanup company', co.schema_name, ex)
     for s in DatabaseServer.objects.filter(account=acc):
         try:
             owndb.forget_db(s.key)

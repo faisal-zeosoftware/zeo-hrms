@@ -40,3 +40,17 @@ def missing_punch_check(schema=None):
         refresh_missing()
         return notify_missing_punches()
     return _each_tenant(job, schema)
+
+
+@shared_task
+def recheck_absences(schema):
+    """v1.107.2: after "We record attendance" / "We do not record attendance" is changed – the absent days are checked again."""
+    from .engine import recheck_absences_now
+    with schema_context(schema):
+        try:
+            n = recheck_absences_now()
+            log.info('attendance re-check %s: %s days', schema, n)
+            return n
+        except Exception:
+            log.exception('attendance re-check failed for %s', schema)
+            return 0

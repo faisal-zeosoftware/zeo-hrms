@@ -12,6 +12,7 @@ POST api/settlements/<id>/<action>/        submit (HR) → validate (Finance) �
                                            | return (back to HR, note) | cancel
 GET  api/settlements/eligible/             ends of service without a settlement yet
 """
+from decimal import Decimal as _Dec   # v1.107.2 (F16)
 from zeo.tz import today as _zt_today   # v1.73.16 the user's / company's day, not the server's UTC day
 from rest_framework.decorators import action
 from rest_framework.permissions import IsAuthenticated
@@ -96,15 +97,28 @@ class SettingsView(Base):
             brs = brs.filter(pk__in=self.c.branches)
         wps = [{'branch': b.pk, 'branch_name': b.branch_name, 'employer_unique_id': getattr(bw.get(b.pk), 'employer_unique_id', ''),
                 'bank_routing_code': getattr(bw.get(b.pk), 'bank_routing_code', '')} for b in brs]
+        from AccessControl.access import staff_only   # v1.107.2 (QA 7/16) an employee login read the WPS employer IDs of every branch
+        if not staff_only(request) and not any(q.startswith(('PayrollManagement.', 'PayrollPlus.')) for q in (self.c.qcodes or ())):
+            wps = []
         return Response({'branch_wps': wps, 'encashment_chain': s.encashment_chain, 'segregation': s.segregation, 'wps_late_days': s.wps_late_days,
                          'settlement_due_days': s.settlement_due_days, 'part_month': s.part_month, 'wps_period': s.wps_period,
                          'wps_by': _wps_by_get(),   # v1.73.24
                          'payslip_language': s.payslip_language,
+                         **self._ot(s),   # v1.107.2 (F16) overtime hourly rate
                          'pay_weekly': s.pay_weekly, 'pay_biweekly': s.pay_biweekly, 'pay_semimonthly': s.pay_semimonthly,   # v1.55.0
                          **self._net(),   # v1.62.2 (item 51)
                          **_payslip_lock_public(),   # v1.62.11 (item 230) payslip password
                          **_payslip_mail_public(),   # v1.67.5 (bugs) P1 payslip e-mail on approval
                          'can_edit': self.can({'change_payrollplussettings'})})
+
+    @staticmethod
+    def _ot(s):
+        """v1.107.2 (F16): how the overtime hourly rate is worked out, with a worked example."""
+        from . import ot_rate as _OTR
+        return {'ot_rate_method': s.ot_rate_method, 'ot_rate_base': s.ot_rate_base,
+                'ot_daily_hours': format(_Dec(s.ot_daily_hours).normalize(), 'f'), 'ot_month_hours': format(_Dec(s.ot_month_hours).normalize(), 'f'),
+                'ot_rate_methods': [{'value': k, 'label': l, 'help': _OTR.METHODS[k]} for k, l in s.OT_RATE_METHOD],
+                'ot_rate_example': _OTR.example(s)}
 
     @staticmethod
     def _net():
@@ -149,9 +163,36 @@ class SettingsView(Base):
             if d['payslip_language'] not in ('reader', 'en', 'en_ar'):
                 raise S.Refused(tr('Choose the language of the payslip.'), problems={'payslip_language': 'Invalid.'})
             s.payslip_language = d['payslip_language']
+        ot_changed = False
+        if 'ot_rate_method' in d:   # v1.107.2 (F16)
+            if d['ot_rate_method'] not in dict(s.OT_RATE_METHOD):
+                raise S.Refused(tr('Choose how the overtime hourly rate is worked out.'), problems={'ot_rate_method': 'Invalid.'})
+            ot_changed = ot_changed or d['ot_rate_method'] != s.ot_rate_method
+            s.ot_rate_method = d['ot_rate_method']
+        if 'ot_rate_base' in d:
+            if d['ot_rate_base'] not in dict(s.OT_RATE_BASE):
+                raise S.Refused(tr('Choose the pay the overtime rate is worked out from.'), problems={'ot_rate_base': 'Invalid.'})
+            ot_changed = ot_changed or d['ot_rate_base'] != s.ot_rate_base
+            s.ot_rate_base = d['ot_rate_base']
+        for f, lo, hi in (('ot_daily_hours', 1, 24), ('ot_month_hours', 1, 400)):
+            if f in d and d[f] not in (None, ''):
+                try:
+                    v = _Dec(str(d[f]))
+                    if not lo <= v <= hi:
+                        raise ValueError
+                except Exception:   # noqa: BLE001
+                    raise S.Refused(tr('Enter a number of hours between {0} and {1}.', lo, hi), problems={f: 'Invalid.'})
+                ot_changed = ot_changed or v != _Dec(getattr(s, f))
+                setattr(s, f, v)
+        if ot_changed and s.ot_rate_method:   # v1.107.9: only when a method is chosen (the screen sends the field on every save)
+            from . import ot_rate as _OTR
+            _OTR.adopt_formula()   # the Overtime component on the old fixed formula now follows this setting
         if 'part_month' in d:   # v1.20.2
             if d['part_month'] not in ('share', 'days'):
                 raise S.Refused(tr('Choose how part months are paid.'), problems={'part_month': 'Invalid.'})
+            if s.part_month != d['part_month']:   # v1.107.15 (QA 21) a changed answer reaches the final settlement too (the screen sends it on every save)
+                from .eos_settings import follow_part_month
+                follow_part_month(d['part_month'], request.user)
             s.part_month = d['part_month']
         for f in ('wps_late_days', 'settlement_due_days'):
             if f in d:
@@ -894,7 +935,7 @@ class LoansView(Base):
         elif st != 'all':
             qs = qs.filter(status=st)
         rows = []
-        for l in qs.order_by('-applied_on')[:300]:
+        for l in qs.order_by('-applied_on', '-pk')[:300]:
             if not self.emp_ok(l.employee_id) and not (self.c.emp and l.employee_id == self.c.emp.pk):
                 continue
             s_ = summary(l)
@@ -1023,7 +1064,7 @@ class WhatIfsView(_V150):
                 'department': [{'id': x.pk, 'name': x.dept_name} for x in D.objects.order_by('dept_name')],
                 'branch': [{'id': x.pk, 'name': x.branch_name} for x in brs.order_by('branch_name')],
                 'designation': [{'id': x.pk, 'name': x.desgntn_job_title} for x in G.objects.order_by('desgntn_job_title')],
-                'employees': [{'id': e.pk, 'name': f'{e.emp_code} {e.emp_first_name} {e.emp_last_name or ""}'.strip()} for e in emps.order_by('emp_code')[:2000]]}
+                'employees': [{'id': e.pk, 'name': f'{e.emp_code} {e.emp_first_name} {e.emp_last_name or ""}'.strip()} for e in emps.order_by('emp_code', 'pk')[:2000]]}
         return Response({'rows': [scenario_json(x) for x in WhatIfScenario.objects.all()[:100]], 'options': opts,
                          'can_apply': self.can(WHATIF_APPLY)})
 
@@ -1272,7 +1313,7 @@ class CalendarsView(_V155):
                          'frequencies': [{'key': k, 'label': tr(v)} for k, v in PayCalendar.FREQ if k in on],
                          'categories': [{'id': x.pk, 'name': x.ctgry_title} for x in Cat.objects.order_by('ctgry_title')] if hasattr(Cat, 'ctgry_title') else
                                        [{'id': x.pk, 'name': str(x)} for x in Cat.objects.all()],
-                         'employees': [{'id': e.pk, 'name': f'{e.emp_code} {e.emp_first_name or ""} {e.emp_last_name or ""}'.strip()} for e in self.emps().order_by('emp_code')[:3000]]})
+                         'employees': [{'id': e.pk, 'name': f'{e.emp_code} {e.emp_first_name or ""} {e.emp_last_name or ""}'.strip()} for e in self.emps().order_by('emp_code', 'pk')[:3000]]})
 
     def post(self, request):
         from datetime import date as _d
@@ -1365,7 +1406,7 @@ class OffCycleView(_V155):
         return Response({'rows': [offcycle_json(o) for o in OffCycleRun.objects.all()[:200]],
                          'kinds': [{'key': k, 'label': tr(v)} for k, v in OffCycleRun.KINDS],
                          'components': [{'id': c.pk, 'name': c.name, 'type': c.component_type} for c in SC.objects.order_by('component_type', 'name')],
-                         'employees': [{'id': e.pk, 'name': f'{e.emp_code} {e.emp_first_name or ""} {e.emp_last_name or ""}'.strip()} for e in self.emps().order_by('emp_code')[:3000]],
+                         'employees': [{'id': e.pk, 'name': f'{e.emp_code} {e.emp_first_name or ""} {e.emp_last_name or ""}'.strip()} for e in self.emps().order_by('emp_code', 'pk')[:3000]],
                          'arrears_waiting': ArrearLine.objects.filter(status='pending').count()})
 
     def post(self, request):
@@ -1385,7 +1426,7 @@ class OffCycleView(_V155):
         ids = [int(x.get('employee_id')) for x in lines if str(x.get('employee_id', '')).isdigit()]
         if kind == 'arrears' and not lines:
             from .models import ArrearLine
-            ids = list(ArrearLine.objects.filter(status='pending').values_list('employee_id', flat=True).distinct())
+            ids = list(ArrearLine.objects.filter(status='pending').order_by().values_list('employee_id', flat=True).distinct())
         self.check_emps(ids)
         title = (d.get('title') or '').strip() or f'{tr(dict(OffCycleRun.KINDS)[kind])} {pay:%b %Y}'
         try:
@@ -1404,13 +1445,13 @@ class ArrearsView(_V155):
         E = M('EmpManagement', 'emp_master')
         SC = M('PayrollManagement', 'SalaryComponent')
         mine = set(self.emps().values_list('pk', flat=True))
-        rows = [x for x in ArrearLine.objects.exclude(status='cancelled').order_by('-created_at')[:2000] if x.employee_id in mine]
+        rows = [x for x in ArrearLine.objects.exclude(status='cancelled').order_by('-created_at', '-pk')[:2000] if x.employee_id in mine]
         # v1.62.0 talent-ops: "Ravi Pillai (GD-0020)" – the name first, with the code
         names = {e.pk: f'{(e.emp_first_name or "")} {(e.emp_last_name or "")}'.strip() + f' ({e.emp_code})' for e in E.objects.filter(pk__in={x.employee_id for x in rows})}
         comps = {c.pk: c.name for c in SC.objects.filter(pk__in={x.component_id for x in rows})}
         H = M('PayrollManagement', 'SalaryRevisionHistory')
         recent = []
-        for h in H.objects.filter(employee_id__in=mine).select_related('employee', 'component').order_by('-date_updated')[:200]:
+        for h in H.objects.filter(employee_id__in=mine).select_related('employee', 'component').order_by('-date_updated', '-pk')[:200]:
             last = (h.revisions or [{}])[-1]
             recent.append({'employee_id': h.employee_id, 'employee': f'{h.employee.emp_first_name or ""} {h.employee.emp_last_name or ""}'.strip() + f' ({h.employee.emp_code})',   # v1.62.0 talent-ops
                            'component_id': h.component_id, 'component': h.component.name, 'old': last.get('old_amount'), 'new': last.get('new_amount'),

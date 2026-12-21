@@ -341,6 +341,10 @@ def reset_leave_balances():
                             if today.day != reset_day:
                                 continue
 
+                        # v1.107.2 (QA 4/16) the task run twice on the reset day (a restart, or by hand) reset the balance again: the carried
+                        # days were capped a second time and the opening balance given twice
+                        if leave_reset_transaction.objects.filter(employee=emp, leave_type=leave_type, reset_date=today).exists():
+                            continue
                         logger.info(f"Resetting leave balances for {leave_type} on {today} for employee {emp.emp_code}")
 
                         leave_balance = emp_leave_balance.objects.filter(employee=emp, leave_type=leave_type).first()

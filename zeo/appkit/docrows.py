@@ -202,6 +202,9 @@ def child_payload(reg, cr, fk, parent, request, ser):
     """the children entry of a document with rows: every row in its place, sections with subtotals, optional total, margins"""
     from .engine import fmeta
     rows = rows_of(cr.model, parent)
+    if getattr(cr, 'scope_fn', None):   # v1.107.2 (security test) the child screen's own rule (e.g. a secret formula) also here
+        keep = set(cr.scope_fn(cr.model.objects.filter(pk__in=[x.pk for x in rows]), request).values_list('pk', flat=True))
+        rows = [x for x in rows if x.pk in keep]
     cost = 'unit_cost' if hasattr(cr.model, 'unit_cost') and reg.manages(request) else None
     mm = min_margin() if cost else None
     lay, opt_total, low = layout(rows, cost, mm)
@@ -221,8 +224,10 @@ def child_payload(reg, cr, fk, parent, request, ser):
     texts = []
     if can:
         from ZeoApps.models import StandardText
-        texts = [{'id': t.pk, 'title': t.title, 'body': t.body} for t in StandardText.objects.filter(is_active=True).order_by('title')[:200]]
-    cols = [fmeta(cr, c) for c in cr.cols if not cr.link_off(c)]
+        texts = [{'id': t.pk, 'title': t.title, 'body': t.body} for t in StandardText.objects.filter(is_active=True).order_by('title', 'pk')[:200]]
+    from .engine import hidden_set
+    _ch = hidden_set(cr, request, parent)   # v1.107.15 columns this user may not see are left out (they showed "NaN")
+    cols = [fmeta(cr, c) for c in cr.cols if not cr.link_off(c) and c not in _ch]
     return {'cols': cols, 'rows': out, 'count': len(out), 'rows_mode': True, 'can_edit': can, 'can_add': can, 'show_cost': bool(cost), 'min_margin': mm,
             'optional_total': float(opt_total) if opt_total else 0, 'low_margin_rows': low, 'copy_from': copy_from, 'texts': texts}
 
@@ -657,6 +662,11 @@ def pdf_view_class():
             obj = r.scope(request).filter(pk=pk).first()
             if obj is None:
                 raise Http404
+            if getattr(r, 'pdf_restricted', False) and r.restricted and not r.show_restricted(request, obj):
+                # v1.107.14 (QA 6/16 on 1.107.13) the printed document shows the fields hidden from this user (a purchase order's prices
+                # for store staff): not printed for them
+                from .engine import Denied
+                raise Denied('You cannot print this document.')
             from . import printing   # v1.101.3 the print templates
             return printing.response(r, obj, request.GET.get('layout', ''), request.GET.get('lang', ''), request)
     return DocPdfView

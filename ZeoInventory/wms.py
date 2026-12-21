@@ -655,7 +655,7 @@ def projected_summary(warehouse=None, on=None, days=30, products=None):
     until = on + datetime.timedelta(days=days)
     P = apps.get_model('ZeoMasters', 'Product')
     if products is None:
-        ids = set(M.StockMove.objects.values_list('product_id', flat=True).distinct())
+        ids = set(M.StockMove.objects.order_by().values_list('product_id', flat=True).distinct())
         if _installed('ZeoSales'):
             ids |= set(apps.get_model('ZeoSales', 'OrderLine').objects.filter(order__status__in=('confirmed', 'hold', 'credit', 'part_delivered'),
                                                                           product__isnull=False).values_list('product_id', flat=True))

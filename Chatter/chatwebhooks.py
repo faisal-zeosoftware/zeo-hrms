@@ -123,17 +123,41 @@ def _payload(kind, title, text):
         'body': [{'type': 'TextBlock', 'text': title, 'weight': 'Bolder', 'wrap': True}, {'type': 'TextBlock', 'text': text, 'wrap': True}]}}]}
 
 
+_L = threading.local()   # v1.107.2 "once": a test on a screen is tried once (the person is waiting)
+
+
 def _send(schema, targets, title, text, event):
     out = {}
+    import time as _time
     for kind, url in targets:
-        try:
-            from zeo.outbound import check   # v1.106.12 fix (QA 15)
-            check(url, 'The chat webhook address')
-            r = requests.post(url, data=json.dumps(_payload(kind, title, text)), headers={'Content-Type': 'application/json'}, timeout=15, allow_redirects=False)
-            out[kind] = {'ok': 200 <= r.status_code < 300, 'status': r.status_code, 'at': timezone.now().isoformat(), 'event': event}
-        except Exception as e:   # noqa: BLE001
-            out[kind] = {'ok': False, 'status': str(e)[:120], 'at': timezone.now().isoformat(), 'event': event}
-            log.warning('chat webhook %s failed: %s', kind, e)
+        # v1.107.2 (QA 7/16) Slack / Teams busy (429 "slow down", 5xx) or not reachable for a moment: tried again after 5 and 30 seconds
+        # (Retry-After honoured up to a minute) – the message was lost at the first failure. The error no longer carries the address
+        # (the secret part of the webhook address was shown on the settings page in "last result").
+        for attempt in range(3 if not getattr(_L, 'once', False) else 1):
+            retry = False
+            try:
+                from zeo.outbound import check   # v1.106.12 fix (QA 15)
+                check(url, 'The chat webhook address')
+                r = requests.post(url, data=json.dumps(_payload(kind, title, text)), headers={'Content-Type': 'application/json'}, timeout=15, allow_redirects=False)
+                out[kind] = {'ok': 200 <= r.status_code < 300, 'status': r.status_code, 'at': timezone.now().isoformat(), 'event': event,
+                             'tries': attempt + 1}
+                retry = r.status_code == 429 or r.status_code >= 500
+                wait = r.headers.get('Retry-After') if retry else None
+            except ValueError as e:   # the address is refused (check): no retry
+                out[kind] = {'ok': False, 'status': str(e)[:120], 'at': timezone.now().isoformat(), 'event': event}
+                break
+            except Exception as e:   # noqa: BLE001
+                from zeo.outbound import why
+                out[kind] = {'ok': False, 'status': why(e, 15)[:120], 'at': timezone.now().isoformat(), 'event': event, 'tries': attempt + 1}
+                log.warning('chat webhook %s failed: %s', kind, why(e, 15))
+                retry, wait = True, None
+            if not retry or attempt == 2:
+                break
+            try:
+                pause = min(60.0, float(wait)) if wait else (5, 30)[attempt]
+            except ValueError:
+                pause = (5, 30)[attempt]
+            _time.sleep(pause)
     try:   # remember the last result (shown on the settings page)
         from django_tenants.utils import schema_context
         with schema_context(schema):
@@ -163,7 +187,11 @@ def post(event, title, text, now=False, branch=None):
             return None
         schema = connection.schema_name
         if now:
-            return _send(schema, targets, title, text, event)
+            _L.once = True
+            try:
+                return _send(schema, targets, title, text, event)
+            finally:
+                _L.once = False
         transaction.on_commit(lambda: threading.Thread(target=_send, args=(schema, targets, title, text, event), daemon=True).start())
         return True
     except Exception:   # noqa: BLE001

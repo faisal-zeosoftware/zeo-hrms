@@ -269,9 +269,15 @@ def add_package(job, pkg):
 
 # ------------------------------------------------------------------ suggested work (concern words, fault codes, inspection, history)
 def _words(text):
-    """the words of a text in order ("a/c" → "ac")"""
+    """the words of a text in order ("a/c" → "ac"; "80,000 km" → "80000 km")"""
     t = (text or '').lower().replace('a/c', 'ac').replace("won't", 'wont').replace("doesn't", 'doesnt')
+    t = re.sub(r'(?<=\d)[,.](?=\d{3}(?!\d))', '', t)   # v1.107.15 (QA 13 by hand): "80,000 km service" did not find the 80000 major service
     return [w for w in re.split(r'[^a-z0-9\u0600-\u06ff]+', t) if len(w) > 1]
+
+
+def _same(w, k):
+    """a word of the concern and of a keyword: the same, or the same first five letters ("squeaking" – "squeal", "brakes" – "brake")"""
+    return w == k or (len(w) >= 5 and len(k) >= 5 and not k.isdigit() and w[:5] == k[:5])
 
 
 def _hit(keyword, words):
@@ -280,11 +286,11 @@ def _hit(keyword, words):
     if not kw:
         return False
     for start, w in enumerate(words):
-        if w != kw[0]:
+        if not _same(w, kw[0]):
             continue
         pos, ok = start, True
         for k in kw[1:]:
-            nxt = next((p for p in range(pos + 1, min(len(words), pos + 4)) if words[p] == k), None)
+            nxt = next((p for p in range(pos + 1, min(len(words), pos + 4)) if _same(words[p], k)), None)
             if nxt is None:
                 ok = False
                 break
@@ -729,12 +735,15 @@ def deliver(job, user=None, odometer=None, handed_to='', manager=False):
     km = int(odometer or job.odometer_in or job.vehicle.odometer or 0)
     must(km >= (job.odometer_in or 0), f'The odometer out ({km:,}) is less than at check-in ({job.odometer_in:,}).', 'odometer')
     if not job.fleet_monthly and can_invoice():
-        if not job.invoice_numbers:
+        made = not job.invoice_numbers
+        if made:
             invoice(job, user, manager)
         bal = balance(job)
         if bal and bal > 0:
             if not (manager and st.release_with_balance):   # the invoice is kept (not rolled back): take the payment, then deliver
-                return job, (f'Invoice {job.invoice_numbers} made. The customer still owes {bal:,.2f} – take the payment in Accounting, then deliver'
+                # v1.107.10 (QA 13) "Invoice … made." was said again on every try although the invoice was made before: not delivered yet
+                return job, ((f'Invoice {job.invoice_numbers} made. ' if made else f'Not delivered yet: invoice {job.invoice_numbers} is not fully paid. ')
+                             + f'The customer still owes {bal:,.2f} – take the payment in Accounting, then deliver'
                              + (' (or the workshop manager releases it).' if st.release_with_balance else '.'))
             job.released_with_balance = True
     v = job.vehicle

@@ -50,6 +50,37 @@ def _tlv(tag, value):
     return bytes([tag, len(b)]) + b if len(b) < 256 else bytes([tag, 0x81, len(b)]) + b
 
 
+def phase1_qr(seller, vat_number, when, total, vat):
+    """v1.107.2 (QA 13) the QR code every Saudi tax invoice carries (ZATCA phase 1, from 04/12/2021) when it is not stamped by the phase 2
+    integration: the TLV fields seller name, VAT number, time stamp, total with VAT and the VAT, base64 – what the ZATCA app reads. Before,
+    a Saudi company's printed invoices and POS receipts had a QR with plain text (name, number, amount) that the ZATCA app does not read."""
+    import datetime as _dt
+    if isinstance(when, _dt.datetime):
+        ts = (when.astimezone(_dt.timezone.utc) if when.tzinfo else when).strftime('%Y-%m-%dT%H:%M:%SZ')
+    elif isinstance(when, _dt.date):
+        ts = when.strftime('%Y-%m-%dT00:00:00Z')
+    else:
+        ts = str(when or '')
+    raw = (_tlv(1, seller or 'Company') + _tlv(2, vat_number or '') + _tlv(3, ts) + _tlv(4, f'{Decimal(str(total or 0)):.2f}')
+           + _tlv(5, f'{Decimal(str(vat or 0)):.2f}'))
+    return base64.b64encode(raw).decode()
+
+
+def is_saudi():
+    """the company's tax country is Saudi Arabia (Accounting › Settings, else the company's country)"""
+    try:
+        cc = (getattr(S.settings(), 'tax_country', '') or '').upper()
+        if cc:
+            return cc == 'SA'
+    except Exception:   # noqa: BLE001
+        pass
+    try:
+        from ZeoApps.countrydefaults import current_country
+        return current_country() == 'SA'
+    except Exception:   # noqa: BLE001
+        return False
+
+
 def read_qr(payload):
     raw, out, i = base64.b64decode(payload), {}, 0
     while i + 2 <= len(raw):

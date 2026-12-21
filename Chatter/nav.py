@@ -101,7 +101,7 @@ def search_employees(request, q, limit=8):
     except Exception:
         return []
     qs = qs.select_related('emp_dept_id', 'emp_desgntn_id')
-    rows = list(qs.order_by('emp_first_name', 'emp_code')[:limit])
+    rows = list(qs.order_by('emp_first_name', 'emp_code', 'pk')[:limit])
     exact = [e for e in rows if (e.emp_code or '').lower() == q.lower()]
     rows = exact + [e for e in rows if e not in exact]
     return [{'type': 'employee', 'group': 'Employees', 'title': emp_name(e), 'number': e.emp_code,
@@ -110,13 +110,18 @@ def search_employees(request, q, limit=8):
              'page': emp_page(e.id), 'photo': photo(e), 'icon': 'person'} for e in rows]
 
 
-def search_records(request, q, per_reg=4, limit=30):
+def search_records(request, q, per_reg=4, limit=90, per_app=6):
+    # v1.107.2 (QA 2/16) every app gets its turn: the search stopped at 30 records, so a common word ("test", "office")
+    # filled the list from CRM, the first app, and the records of Garage, Assets, Property … were never found
     from zeo.appkit.engine import field_of, value
     out = []
     for a in kit_apps():
+        n_app = 0
         for r in a.regs.values():
             if len(out) >= limit:
                 return out
+            if n_app >= per_app:
+                break
             try:
                 if r.child_of or not r.can_open(request):
                     continue
@@ -134,9 +139,10 @@ def search_records(request, q, per_reg=4, limit=30):
                     cond |= Q(**{s_ + '__icontains': q})
                 if not cond:
                     continue
-                rows = list(r.scope(request).filter(cond)[:per_reg])
+                rows = list(r.scope(request).filter(cond)[:min(per_reg, per_app - n_app)])
             except Exception:
                 continue
+            n_app += len(rows)
             for obj in rows:
                 try:
                     t, tl = value(r, obj, r.title)
@@ -463,6 +469,163 @@ def set_flag(user, key, value):
 
 
 RELEASES = [
+    {'version': '1.107.18', 'date': '2026-12-21', 'title': 'Priority 1 retest, round 2: no amount below 0 kept on a journal or stock line', 'items': [   # v1.107.18 = 1.107.17 + Priority 1 retest round 2 (README-UPDATE 268)
+        ('account_balance', 'Journal lines: amounts are positive', 'A journal line kept a debit or a credit below 0 until the entry was posted. It is now refused when the line is saved: "Amounts are positive – use the other column."'),
+        ('inventory_2', 'Stock lines: no unit cost below 0', 'A goods receipt line kept a unit cost below 0 and was refused only at posting, with "enter the unit cost". The unit cost and the cost amount of a stock line are now 0 or more when the line is saved.'),
+    ]},
+    {'version': '1.107.17', 'date': '2026-12-20', 'title': 'Priority 1 checks: numbers when users save at once, requests that wait for approval, payroll runs kept, departments checked', 'items': [   # v1.107.17 = 1.107.16 + Priority 1 QA fixes (README-UPDATE 267)
+        ('pin', 'Job openings added at the same moment', 'HR users adding job openings at the same moment got the same number and all but one an error. Job openings, manpower requisitions and offers are now numbered one save at a time, like courses and training sessions.'),
+        ('verified', 'Leave, loan and advance requests wait for their approval', 'A request sent with the status "Approved" was saved approved – its approval steps and the leave rules (balance, overlap, documents) never ran. A new request is always waiting for approval, and the status changes only by approving, rejecting, pausing or closing it.', ('hrms',)),
+        ('calculate', 'A new loan: instalment and balance from the amount', 'A new loan kept an instalment or a balance sent with it (a balance of −5, an instalment of 9,999 on 3,000 over 6 months). They are now always the amount divided by the months and the full amount.', ('hrms',)),
+        ('event_busy', 'Leave days come from the dates', 'A leave request sent with −3 days for 2 days was saved with −3 and counted as −3 days waiting. The days of a leave counted in days are always worked out from its dates.', ('hrms',)),
+        ('lock', 'An approved or paid payroll run cannot be deleted', 'An approved or paid payroll run could be deleted through the API with all its payslips, though the screen offers Delete only before approval. It is refused now; a pending or processed run is deleted as before (Recalculate).'),
+        ('apartment', 'Expenses: a department of this company', 'An expense or a cost centre was saved with a department that does not exist (−1) and then counted under no department. Only a department of the company is taken.', ('hrms',)),
+    ]},
+    {'version': '1.107.16', 'date': '2026-12-20', 'title': 'Eleven QA rounds on 1.107.14: store staff, final settlements, payroll by two users at once, past-day ageing, cheques and Arabic', 'items': [   # v1.107.16 = 1.107.15 + eleven QA patches on 1.107.14 (README-UPDATE 266)
+        ('visibility_off', 'Store staff see no prices – on screen or printed', 'A storekeeper opening a purchase or sales order saw "NaN" where the prices are hidden, and the pro-forma, commercial invoice, proposal and "Print as…" still printed every price. The hidden columns are left out and those prints are refused.'),
+        ('apps', 'Launcher: only apps you can open', 'A storekeeper no longer sees POS in the app launcher – it was offered because of its shortcut to Inventory stock counts, and then said "You have no access to this app".', ('pos', 'inventory')),
+        ('payments', 'Payroll users of this company only', 'The payroll checks count the administrators and payroll users of the open company only. On a server with several companies the approver could not release a salary payment.'),
+        ('group', 'Two payroll users at the same moment', 'Two users marking salaries paid, pressing the same settlement step or adding the same leaver at once no longer lose a payment journal, pay twice or make two exits.'),
+        ('verified', 'Final settlements can be approved with two payroll users', 'When nobody but the person who prepared a settlement may approve it, that person approves it after somebody else checked it – the settlement no longer waits for ever.'),
+        ('how_to_reg', 'Who does the next settlement step', 'A final settlement waiting to be checked, approved or paid names the people who may do it.'),
+        ('person_remove', 'Final settlements', 'A payroll run made before the exit was approved paid the leaver to the month end – the settlement now shows the days paid after the last working day and asks to process that run again; a run already paid has them deducted.'),
+        ('event_busy', 'Leavers paid by the same part-month rule', 'The answer to "how a joiner or leaver is paid for a part month" (setup step 9, Payroll controls) now also sets how the final settlement pays the last month, so a leaver gets the same amount as from the payroll run.'),
+        ('payments', 'Pay out a salary advance', 'Advance requests have a Pay out button: the day and the bank reference are kept and the journal (salary advances / bank) is made. The payroll run flags an advance recovered but not paid out, as it does for loans.'),
+        ('account_balance', 'Loan and advance payouts reach the books', 'The journal of a loan or salary advance paid out goes into ZEO Accounting at once, like the payroll and settlement journals – it waited as "Ready to post".'),
+        ('feedback', 'Every rejection says why', 'A rejected loan keeps the reason on the loan, and My requests shows the reason of a rejected expense report.', ('hrms',)),
+        ('account_balance', 'Reversals and the ageing of a past day', 'A reversal cannot be dated before the entry it reverses, and a receipt or payment reversed later still counts in the ageing of the days before its reversal, as in the ledger.'),
+        ('event_busy', 'Post-dated cheques clear on their date', 'Cheque cleared refuses a date before the cheque date or still to come; a held cheque clears by itself on its date.'),
+        ('group_add', 'Rights for an invited user', 'Assign permissions › New gives groups to a user who accepted an invitation to the company; it no longer says the user already has groups.'),
+        ('history', 'The history panel follows the record', "After Return, Return to the supplier or another action that opens the record it made, the panel shows that record's history and notes, not the order's."),
+        ('translate', 'More of the screens in Arabic', 'PDF buttons, totals titles and proposal buttons are in Arabic, and the language menu shows each language in its own words.'),
+        ('query_stats', 'Leave balance report', '"Taken this year" no longer counts leave approved for next year, and the figures open the rows they add up – also for employees without a department.', ('hrms',)),
+        ('event_available', 'Back from leave on time', 'A leave that ends on a Friday with the employee back on Monday shows "Back – on time": only the working days missed count as late.', ('hrms',)),
+        ('event_busy', 'Leave form: one message, not two', 'When Send is pressed before the check below has answered, the reason it was not sent is shown once (in red below), not twice.', ('hrms',)),
+        ('event_available', 'Leave of employees who joined more than 5 years ago', 'With "Calculate from the joining date", leave is calculated for the last 5 years at most. Step 11 of the setup guide now names the employees who joined before that, so HR adds the leave they earned before it in Leave balances.'),
+        ('badge', 'MOHRE person ID that is not 14 digits', 'Go live tells a missing person ID apart from one that is not 14 digits, and names the employees to check on the labour card.'),
+        ('receipt_long', 'Return by the short receipt number', 'At the till a receipt is found by the number printed at its end, also "1" for receipt 000001.'),
+        ('point_of_sale', 'Cashier without a POS role', 'A cashier whose login has no POS role is warned on the cashier record – the till said only "No access".'),
+        ('build', 'Maintenance work orders', "An asset's category is used on its work order; an item from the item master gives the cost line its description and rate; a rating outside 1 to 5 is refused."),
+        ('chat', 'Clearer messages', 'An opportunity stage of another pipeline is named in the message; bookings, shifts, downtime and time off whose end is not after the start now say so plainly.'),
+        ('backup', 'Restore only when ZEO is stopped', 'restore_company --stopped refuses while gunicorn or Celery still use the database, before changing anything.'),
+        ('verified_user', 'Security self-check: store staff in Sales', 'security_selfcheck now also checks that store staff see only the sales orders to deliver of their warehouses, without prices or the printed order.', ('sales',)),
+    ]},
+    {'version': '1.107.15', 'date': '2026-12-20', 'title': 'Ten QA rounds on 1.107.14: store staff printing, statement drill-downs, garage, air tickets, leave grants, currencies and approvals', 'items': [   # v1.107.15 = 1.107.14 + ten QA patches on 1.107.14 (README-UPDATE 265)
+        ('visibility_off', 'Hidden amounts are left out, not "NaN"', 'A user who may not see prices – store staff opening a sales or purchase order, a user without price rights – saw "NaN" for the total, margin, invoiced amount, cost and every line price. Now the hidden amounts are left out of the details and the lines show "–".'),
+        ('print', 'No prices printed for store staff', 'A storekeeper who delivers sales orders or receives purchase orders cannot print or e-mail the order with its prices (Print as…, commercial invoice, pro-forma, proposal); the order page shows "(restricted)" instead of the amounts, and a credit hold gives its reason without the customer\'s overdue amount.'),
+        ('lock', 'Lists only for the people who use them', "The open purchase orders of Document capture and the rates of trainers are shown only to the users who work with them, and the address in e-mail links is always the server's own or a trusted one."),
+        ('groups', 'Line managers see their team in approvals', 'A line manager without the employee-list right sees their own team in the Employee filter of Leave, Loan, Advance, Payslip, Resignation and Encashment approvals.'),
+        ('event_available', 'Yearly leave from the start of the leave year', 'Yearly entitlements granted at go-live, such as 90 days of sick leave, are dated from the start of the leave year or the joining month, so earlier sick leave is accepted.'),
+        ('account_tree', 'Statement figures open the ledger', 'An amount of the P&L or the balance sheet opens the general ledger of that account for the period, like the trial balance. A stock quantity or value opens the item’s stock ledger.'),
+        ('list_alt', 'No two reports with one name', 'Fifteen pairs of reports had the same name in the report centre and the dashboard designer. The record lists are now called "… – records", and the two Bradford factor reports say which period they cover.'),
+        ('dashboard', 'Dashboard cards: no total of a percent', 'A dashboard card no longer offers "Total Margin %" or totals of rates, ratios, averages or prices.'),
+        ('table_view', 'VAT, TDS and TCS in the report builder', 'The report builder writes VAT, TDS, TCS, TRN, IBAN and other abbreviations in capitals (it wrote Vat, Tds, Tcs).'),
+        ('inventory_2', 'Stock turnover at the cost of sales', 'Stock KPIs take the goods customers returned off the cost of goods, as the P&L does.'),
+        ('receipt_long', 'Sales by item to the cent', 'The cost in Sales by item is added up line by line to the cent, as the order and the P&L (1,372.73, not 1,372.730001).'),
+        ('account_balance', 'Receipts, job costing and assets', 'A posted receipt or payment with money on account can be allocated to an invoice (+ Add); a job cost GL account must be in the chart of accounts; two revaluations of one asset posted at once no longer give a wrong surplus.'),
+        ('car_repair', 'Job cards take the customer of the vehicle', 'Choose the vehicle and save – the customer is the vehicle\'s owner. Suggested work understands "80,000 km" and close words such as "squeaking" or "brakes".'),
+        ('request_quote', 'AMC billing lines in date order', 'Billing and collections lists the planned AMC lines by their date.'),
+        ('add_circle', 'New records from a drop-down', 'A policy made with "+ Create new" in an empty drop-down is now chosen (Save no longer says it is required), and the air ticket policy list offers "+ Create new" again when it already has policies.'),
+        ('sort_by_alpha', 'Lists in name order', 'The lists of a "+ Create new" form (country and others) are in name order – India is between Iceland and Indonesia.'),
+        ('flight', 'Air ticket taken', 'An entitlement whose ticket is approved shows nothing left (used = the full amount) and is no longer offered for a new request.', ('payroll',)),
+        ('swap_horiz', 'Transfers: new reporting manager', 'The list shows code and name, and the employee being moved is not offered as their own manager.', ('hrms',)),
+        ('decimal_increase', 'Prices with 3 decimals on order lines', 'The lines of quotations, orders and bills now show a unit price of 7.125 as 7.125. Before, they showed 7.13, while the receive-and-bill table and the PDF said 7.125. Amounts in KWD, OMR and BHD keep their third decimal there too.'),
+        ('receipt_long', 'My payslips: every year with a payslip', 'The year list on My payslips now includes each year that has a payslip. Before, a January payslip approved in December could not be opened until the new year, because the list offered this year and the three before only.', ('hrms',)),
+        ('currency_exchange', 'Foreign currencies off: no foreign-currency documents', 'With Accounting › Features › Foreign currencies off, an invoice or bill cannot be put in USD (its Currency field or Change the Currency) – it says to switch the feature on first, instead of stopping later at an exchange rate there is no screen for.'),
+        ('percent', 'VAT return: "VAT payable"', 'The VAT return shows the amount to pay as "VAT payable" instead of "Due", which read like a date.'),
+        ('group', 'Setup guide wording', 'The Users step says "1 employee has no e-mail" and "1 sign-in link sent" in the singular, and no longer adds "0 employees … skipped".', ('hrms',)),
+    ]},
+    {'version': '1.107.14', 'date': '2026-12-20', 'title': 'Twenty QA rounds on 1.107.13: payroll with two users, store staff, reports, VAT, leave, letters and messages', 'items': [   # v1.107.14 = 1.107.13 + twenty QA patches on 1.107.13 (README-UPDATE 264)
+        ('payments', 'Payroll with two users and employee logins', 'Employee logins with payroll rights count as payroll users. With two payroll users a run and a final settlement can be finished: the preparer never approves and the approver does not pay. The last step is called Mark as paid.'),
+        ('event_available', 'Leave from go-live and the joining date', 'Sick leave is granted from the first day, "Calculate from the joining date" credits every new employee from the joining month, and the final settlement counts leave to the last working day.'),
+        ('request_quote', 'Advances, loans and salary templates', 'One advance a month goes by its Requested on month. A loan deducted but not paid out is flagged in the run, loans can be withdrawn or applied for from My Loans, and salary templates show their branch.'),
+        ('local_shipping', 'Store staff deliver and receive without prices', 'Store staff open the sales orders to deliver and the purchase orders to receive of their own warehouses, without prices, totals, invoices or the printed order.'),
+        ('history', 'Hidden fields stay hidden', 'A field hidden from a user no longer shows in the record history, the printed record, the audit log or the employee history.'),
+        ('account_tree', 'Reports: drill-down, periods and exports', 'Trial balance figures open the ledger, the period stays when you go back, totals keep their decimals, exports name the company and the period, and the Sales home counts by order date.'),
+        ('percent', 'VAT audit file and check reports', 'The VAT audit file shows each amount and its VAT on one row. Integrity check, Negative stock and Bills that did not match say when everything ties, and PDF-only buttons make the PDF at once.'),
+        ('public', 'Payroll outside the UAE and your currency', "Companies outside the UAE run payroll without the UAE rules, make their country's salary file under Payments, and see their own currency on every screen."),
+        ('receipt_long', 'Expenses, assets, bank and credit notes', "Rejected expense reports keep their amount; fixed assets, bank statements, kits and counts are corrected; a credit note says the most that can be credited before VAT; amounts follow the company currency's decimals."),
+        ('description', 'HR letters and Ask ZEO in your language', "HR letters are numbered without gaps and made in the reader's language, and Ask ZEO names the leave types in Arabic."),
+        ('mail', 'Sign-in e-mails and links', 'Sign-in codes and login e-mails go even when company e-mails are off, links in workflow e-mails open the record, and every way of giving access can be chosen.'),
+        ('error_outline', 'Clearer messages', "A refused save shows the server's reason, payroll and expense messages say what to do, and the Setup guide lists your HR users."),
+        ('backup', 'Backups and performance', 'A backup that is not encrypted says so, and a refused request gives its real reason.'),
+    ]},
+    {'version': '1.107.13', 'date': '2026-12-13', 'title': 'Three more 1.107.9 test rounds: receiving, credit control, advances, company mail server and expense approvals', 'items': [   # v1.107.13 = 1.107.12 + three more QA patches on 1.107.9 (README-UPDATE 263)
+        ('local_shipping', 'Storekeepers open the orders they receive', 'An Inventory storekeeper or manager sees the purchase orders to be received, their lines and the receipts under Purchase › To receive and Receipts. Receive is the only action they get.'),
+        ('credit_score', "Credit control on the order's own date", 'A back-dated sales order is judged on the balance and overdue days as they stood on its date, not on today.'),
+        ('fact_check', 'Accounting and CRM corrections', 'The maker of a journal entry is not offered Approve or Reject, a draft receipt shows what is still unallocated, Delete names the record, a converted lead keeps its closing date and value, and the duplicate warning points to its button.'),
+        ('payments', 'Advances, HR letters and times', 'An advance has a Requested on date that decides its payroll month, an issued HR letter keeps its own number, and time boxes read 1800 as 18:00 and mark an impossible time.'),
+        ('mail', "The company's own mail server", 'A company with its own active mail server sends its e-mails through it, with its own sender and the right SSL or TLS for the port; password links carry the address users really open.'),
+        ('receipt_long', 'Expenses, imports, leave and users', 'Rejecting an expense report needs a reason and Cancel no longer approves it; an employee import updates existing employees; employees land on Home; a month credited already says so; Leave rules is back in the menu; Users › Delete works.'),
+    ]},
+    {'version': '1.107.12', 'date': '2026-12-13', 'title': 'Eighteen QA rounds on 1.107.9 merged: payroll release, go-live leave, e-mail, VAT, rights and speed', 'items': [   # v1.107.12 = 1.107.11 + eighteen QA patches on 1.107.9 (README-UPDATE 262)
+        ('payments', 'Payslips reach employees when the run is approved', 'With no payslip approval (a new company), employees saw the payslip of a run still being checked, including the go-live trial. Now My payslips, the app, Ask ZEO and the dashboard show a payslip once its run is approved or paid, and the phone notice is sent then.'),
+        ('event_available', 'Go-live leave without made-up encashments', '"Calculate from the joining date" credits the balances at once, closes the leave years before ZEO without encashment requests, skips years before an employee joined, and names employees with more than 60 days of annual leave so HR checks them.'),
+        ('mark_email_read', 'Sign-in links and the test e-mail always go', 'Sign-in links are sent even while the company\'s e-mails are still switched off; the test e-mail goes out and says when the other e-mails are off; with no mail server the step says so instead of "sent".'),
+        ('receipt_long', 'The right VAT code on every document', 'A customer invoice refuses a purchase tax code and a supplier bill a sales code; an item marked Exempt brings EX to quotations and orders; imported goods on a bill take IM.'),
+        ('account_balance', 'Receipts, payments and refunds', 'Register Payment refuses more than the open amount unless the rest is kept on account; a credit or debit note can be refunded from the note; Bank / cash lists only bank and cash journals.'),
+        ('analytics', 'Reports that match the books', 'Sales reports use the cost of the goods delivered, ageing and statements on a past date match the customer account, and opening a report or dashboard never creates a financial year.'),
+        ('inbox', 'Every approval reaches its approver', 'Goal sheets, training nominations, requisitions and air ticket entitlements open from Inbox › Approvals; expense reports have an approval chain; a manager sees requests waiting for them in every branch.'),
+        ('lock', 'Rights followed everywhere', 'Sales reports follow "own orders", inventory reports follow warehouse rights, functional managers follow branches, hidden fields stay hidden on the employee page, and the sign-in page answers a wrong e-mail and a wrong password the same way.'),
+        ('speed', 'Faster sign-in and app opening', 'User rights, the inbox badge and the bell answer in milliseconds, Confirmations opens three times faster, and the server no longer refuses part of the calls a page sends at sign-in.'),
+        ('point_of_sale', 'POS corrections', "An item at 0.00 needs a supervisor, the till shows the VAT the register posts, tips are on the X and Z reports, a cashier takes the employee's login, and a receipt is found by its short number."),
+        ('engineering', 'Payroll in seven countries', "The Bahrain SIO and India PF wage ceilings, overtime that must match the employee's rest days and holidays, a warning before Mark as paid when employees are missing from the WPS file, and a new run that opens on the month after the last one."),
+        ('link', 'Linked records open', 'Customers, opportunities, invoices and other linked records open from record pages and orders, and search-or-choose lists search every record, not only the first 500.'),
+        ('support_agent', 'Support visits, trials and laptop screens', "When the customer ends Adept's support access the visit returns to the console, Reactivate turns trial licences into paid ones, and the top bar fits 1366–1700 px screens."),
+        ('translate', 'Arabic everywhere', 'Terms that sat outside the Arabic pack are loaded, and the sign-in page, app banners, notices and console are in Arabic.'),
+    ]},
+    {'version': '1.107.11', 'date': '2026-12-13', 'title': 'Every menu checked by clicking it, and UAE e-invoicing through Adepxa 1.8', 'items': [   # v1.107.11 = 1.107.9 + the Adepxa update (1.107.10) + the navigation check of every app
+        ('summarize', '"Reports" goes back to the app\'s reports', 'The Reports link above a report opens the Reports home of the app you are in – it opened the HR reports from Accounting, Sales and every other app.'),
+        ('arrow_back', 'Back returns to the list you came from', 'Back on a record opens the same list with its filter (Credit notes, Receipts, Supplier bills …) – it opened every invoice and bill, or moved the menu to another section.'),
+        ('title', 'Lists named as in the menu', 'Customer invoices, Credit notes, Supplier bills, Debit notes, Post-dated cheques and Transfers show their own name instead of "Invoices and Bills" or "Receipts and Payments".'),
+        ('report', 'Report an incident again', 'HSE › Report incident / near miss opens the form every time – after the form was closed, the next click did nothing.'),
+        ('add_box', 'New from a card, more than once', 'A form opened from a home card or quick link opens again on the next click after it was closed.'),
+        ('receipt_long', 'UAE e-invoicing through Adepxa 1.8', 'Buyer details with emirate codes, legal registration, B2C and export marking, HS codes, VAT categories from Accounting, discount and advance lines, credit note reasons and the held / excluded statuses go to Adepxa.'),
+    ]},
+    {'version': '1.107.9', 'date': '2026-12-13', 'title': 'Three QA rounds merged: click-through QA, the 5-user HR and payroll test and the 5-user industry tests', 'items': [   # v1.107.9 = 1.107.8 + three team patches on 1.107.1 (README-UPDATE 259)
+        ('how_to_reg', 'Manager approval by default', 'A new company sends leave, loans, advance salary and air tickets to the reporting manager, and to HR when there is none. Small companies can choose No Approval for Every Request in the setup guide.', ('hrms',)),
+        ('event_available', 'Opening leave balances', 'At go-live, choose to import the balances of the old system or to calculate them from each joining date. Employees missing from the import are listed by name.', ('hrms',)),
+        ('person_add', 'Leave balance for new employees at once', 'A new employee gets the leave balance within a minute, without waiting for the nightly job.', ('hrms',)),
+        ('fingerprint', 'We do not record attendance', 'A company without devices or attendance entry can say so in the setup guide: nobody is marked absent for a missing punch, and the days already calculated are corrected.', ('hrms',)),
+        ('assignment_turned_in', 'Final settlement without false absences', 'The final settlement counts only recorded absences, and leave waiting for encashment is not paid twice.', ('hrms',)),
+        ('account_balance', 'WPS file name the banks expect', 'The SIF file is named with the 13-digit employer ID and the date and time.', ('hrms',)),
+        ('apps', 'Only the apps you can open', 'The app launcher shows an app only when you may open one of its screens, and you land in the app where you have the most rights.'),
+        ('upload_file', 'Import template with your own values', "The sample row of the employee template uses your company's own country, nationality and most used values.", ('hrms',)),
+        ('schedule', 'Overtime hourly rate in Payroll controls', 'Payroll controls › Overtime hourly rate: MOHRE basic ÷ 30 ÷ 8, × 12 ÷ 365, days or working days of the month, planned shifts or fixed hours. A payroll rule with its own overtime basis keeps it; nothing changes until you choose.', ('hrms',)),
+        ('lock_person', 'Payroll safeguards', 'Nobody revises their own salary or approves their own payslip or request; salaries of a run not yet approved cannot be marked paid; a run becomes Paid when every salary is paid.', ('hrms',)),
+        ('domain', 'Branches without a branch permission row', 'A user with no branch permission row works in their own branch (HR users in every branch their rights allow) instead of seeing none.', ('hrms',)),
+        ('description', 'Letters, loans and leave', 'Leavers get experience letters, approved letter requests wait in HR Letters, the salary certificate shows the salary once, loans start in the pay-out month, an ended leave can still be cancelled.', ('hrms',)),
+        ('storefront', 'Trading and retail', 'Payment terms and price books on partners, Units of measure and Item categories in the menus, the emirate as a list, "price includes VAT" tax codes, and POS shifts post the VAT printed on the receipts.'),
+        ('account_tree', 'Journals, restaurants, manufacturing and settings', 'Journals follow their ZEO Flow approval and Duplicate copies the lines; a paid bill frees its table; service orders become Invoiced; the BOM roll-up uses the standard cost; empty times and bank journals save in every app.'),
+    ]},
+    {'version': '1.107.8', 'date': '2026-12-13', 'title': "Payroll and leave fixes from five company tests, and fixes from entering a company by hand", 'items': [   # v1.107.8 = 1.107.2 + the 1.107.3 fixes + the 1.107.7 patches
+        ('schedule', 'Overtime rate from your own rule', 'Payroll rules › Overtime rate from: basic only, or basic plus the components you tick, over the month\'s planned hours or a fixed days × hours. Weighted overtime hours keep 4 decimals.'),
+        ('approval', 'A new branch joins the approvals', 'A branch added later joins the payslip, loan, advance, air ticket, document, asset, resignation and late-in approvals of the branch it copies; the setup guide warns about a branch with no payslip approval.'),
+        ('event_available', 'Late leave and overtime go to the first open month', 'Leave or overtime for a month whose salary is already processed offers to add it to the salary of the first month not yet processed.'),
+        ('payments', 'Formulas and loans', 'A formula driven by absence, unpaid leave, late or overtime is given to every employee of its branch; Load Defaults makes formula components you can edit and adds "Absent days (manual)"; a loan asks for its "Paid out on" date.'),
+        ('fact_check', 'Setup guide', 'Company administrators open the HR setup guide; step 9 asks how part months are paid; Mark as completed lists only open checks; a category that falls under the default leave policy is named.'),
+        ('people', 'No second partner with the same name', 'A CRM account, project customer or tenant with the name of an existing business partner warns first; Projects › Customers takes a partner typed in full.'),
+        ('event', 'Dates as dd/mm/yyyy everywhere', 'The job, probation and designer date boxes use ZEO\'s date field; changing the confirmation date moves "Probation ends" and "Confirmed on" with it.'),
+        ('sync', 'Saving with colleagues at the same moment', 'No more "deadlock" or "code already used" when people save at the same time; dropdowns show records made a minute ago; long credit warnings no longer stop an order being confirmed.'),
+    ]},
+    {'version': '1.107.2', 'date': '2026-12-05', 'title': "The QA teams' round on 1.107.1 merged: security, sign-up and support consent, approvals, money in 3 decimals, imports and exports, reports, background jobs, countries, phones and self service", 'items': [   # v1.107.2 = 1.107.1 + 14 team patches (QA 1–8, 10, 11, 13–16)
+        ('lock', 'A record waiting for approval is locked', 'A bill, invoice, payment, journal, stock document or custom record sent for approval cannot be changed, deleted or posted until it is decided; nobody decides their own overtime, encashment, nomination or requisition, and the employee is told the decision (QA 8).'),
+        ('verified_user', 'Sign-up and support access with your consent', 'A new ZEO Cloud sign-up confirms the e-mail with a code and accepts the terms; Adept support opens your company only while an administrator allows it, and you see every page it opened. Subscription › Export all data gives every company as one file (QA 11).'),
+        ('domain', 'Security checked again', 'Single sign-on keeps to its own domain, wrong sign-ins are counted per network address, secret formulas stay with the people named, hidden fields stay out of exports; security_selfcheck checks 25 protections (QA 6).'),
+        ('phonelink_lock', 'A lost phone is signed out for good', 'Ending a sign-in from the browser, by an administrator or with a new password also switches off the phone\'s fingerprint unlock and notifications; the app asks for an update when it is too old (QA 16).'),
+        ('payments', 'Three decimals for KWD, OMR and BHD', 'Items, maintenance, property, assets and CRM keep amounts in 3 decimals; manufacturing costs, retention and late fees, POS tips and loan pauses checked (QA 4).'),
+        ('upload_file', 'Imports and exports you can trust', 'Testing an import saves nothing, a row already imported is refused, all-or-nothing files, day/month or month/day read from the file, suggested columns for Tally, Zoho, QuickBooks and Sage; lists export every row as CSV, Excel exports carry real dates, loans and leave openings start in the right month (QA 9).'),
+        ('insert_chart', 'Reports and dashboards checked again', 'Reports read their rows in a fixed order, custom reports keep to your field rights, totals in the currency\'s decimals, group rows no longer add up percentages, opening a report saves nothing, wide reports print in the background (QA 12).'),
+        ('account_balance', 'Processes post where they should', 'Assets and Accounting connect by themselves, POS has accounts of its own, expense claims and paid settlements make their journals, group sales are eliminated in full (QA 3).'),
+        ('delete_forever', 'Nothing deleted that others use', 'A record that other records use, or one that is posted or in progress, is no longer deleted in any app – the message says where it is used; a partner with an old TRN can be changed again (QA 5).'),
+        ('webhook', 'Partners down, nothing lost', 'Webhooks wait for a receiver that is down, mailboxes and online stores are read again after a failure, one receipt per online payment, unknown attendance devices listed (QA 7).'),
+        ('speed', 'A fair share of a shared server', 'One company\'s long reports and jobs wait their turn; a company can be restored from last night\'s backup on its own; a new company is made in about 40 seconds (QA 10).'),
+        ('schedule', 'Background jobs and on-premise servers', 'Scheduled jobs retry after a short outage and run on the company\'s day; on-premise licences are tied to the server, activate online and announce a new version; remote support only with the client\'s consent (QA 15).'),
+        ('qr_code_2', 'Countries and industries', 'Saudi invoices and POS receipts carry the ZATCA QR, the Mudad file in Saudi Arabia and the bulk CSV of each Gulf country, the India e-invoice fields; service and restaurant demo companies are complete (QA 13).'),
+        ('badge', 'Self service, Developer and Ask ZEO', 'Leave encashment, compensatory days and Back from leave in My requests, more approvals on the phone; ZEO Developer rights to build or only run scripts; the Ask ZEO agent in HSE and Projects (QA 14).'),
+        ('search', 'Every screen and button', 'Search everything finds records of every app, console pages answer at once, Help & support keeps your subject and files, more fields are announced to screen readers (QA 2).'),
+        ('content_copy', 'Updates and Duplicate', 'Duplicate keeps codes right, an update no longer stops where core-app migrations were made locally, and the system check of a new installation is clean (QA 1).'),
+    ]},
     {'version': '1.107.1', 'date': '2026-12-05', 'title': "The QA teams' second round on 1.106.15 merged: security, setup, processes, calculations, APIs, country rules, reports, speed, screens and Help & support", 'items': [   # v1.107.1 = 1.107.0 + the 15 team patches on 1.106.15 (QA 1–16)
         ('block', "Screen actions need the screen's right", 'Bulk uploads (employees, salary structures, leave openings, bank details, documents), air-ticket allocation, bulk payslip confirm / approve and sample workflows can no longer be run by a login without the right.'),
         ('history', 'Audit log by rights', 'Users who may read the audit log but are not administrators see only the record types they may open; API keys, webhooks and rights changes only for administrators; secrets are never logged or shown.'),

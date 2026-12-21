@@ -21,6 +21,7 @@ import email
 import email.utils
 import html
 import imaplib
+from zeo.mailread import imap_timeout as _imap_t
 import json
 import logging
 import re
@@ -795,7 +796,7 @@ def poll(inbox, limit=50):
     M = None
     n = 0
     try:
-        M = imaplib.IMAP4_SSL(inbox.host, inbox.port, timeout=30) if inbox.use_ssl else imaplib.IMAP4(inbox.host, inbox.port, timeout=30)
+        M = imaplib.IMAP4_SSL(inbox.host, inbox.port, timeout=_imap_t()) if inbox.use_ssl else imaplib.IMAP4(inbox.host, inbox.port, timeout=_imap_t())
         M.login(inbox.username, pw)
         M.select(inbox.folder or 'INBOX')
         typ, data = M.uid('search', None, f'UID {inbox.last_uid + 1}:*')
@@ -803,15 +804,24 @@ def poll(inbox, limit=50):
         for uid in uids:
             typ, msg = M.uid('fetch', str(uid), '(RFC822)')
             raw = msg[0][1] if msg and msg[0] else b''
+            from zeo import mailread as MR
+            key = MR.mail_key(f'crm{inbox.pk}', raw)
             try:
                 with transaction.atomic():
                     if take_email(inbox, raw):
                         n += 1
-            except Exception:   # noqa: BLE001
+                MR.done(key)
+            except Exception as exc:   # noqa: BLE001
                 log.exception('inbox %s uid %s', inbox.name, uid)
+                # v1.107.2 (QA 7/16) the inbox stops at a mail that failed (it is read again next run); it was passed and lost
+                if not MR.failed(key, exc):
+                    break
             inbox.last_uid = uid
         inbox.last_checked_at, inbox.last_result = now(), f'{n} e-mail(s) taken'
     except Exception as e:   # noqa: BLE001
+        from zeo import mailread as MR
+        if isinstance(e, MR.DatabaseDown):
+            raise
         inbox.last_checked_at, inbox.last_result = now(), f'Error: {e}'[:255]
     finally:
         try:
@@ -819,7 +829,10 @@ def poll(inbox, limit=50):
                 M.logout()
         except Exception:   # noqa: BLE001
             pass
-    inbox.save(update_fields=['last_uid', 'last_checked_at', 'last_result'])
+    # v1.107.2: a status update, not an edit – saved without a history line (the job runs every 5 minutes and added
+    # one history line per inbox each time)
+    type(inbox).objects.filter(pk=inbox.pk).update(last_uid=inbox.last_uid, last_checked_at=inbox.last_checked_at,
+                                                   last_result=inbox.last_result)
     return n
 
 

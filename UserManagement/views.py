@@ -169,6 +169,9 @@ class RegisterUserAPIView(viewsets.ModelViewSet):
 
     def update(self, request, *args, **kwargs):
         user = self.get_object()
+        refused = self._refuse_sysadmin(request, user)   # v1.107.2
+        if refused is not None:
+            return refused
         if 'is_active' in request.data and str(request.data.get('is_active')).lower() in ('false', '0', 'no', 'off'):
             refused = self._refuse_last_admin(request, user)   # v1.67.7 (admin) switching off the only administrator
             if refused is not None:
@@ -195,6 +198,24 @@ class RegisterUserAPIView(viewsets.ModelViewSet):
         except Exception:
             return []
 
+    def _refuse_sysadmin(self, request, user):
+        """v1.107.2 (security test on 1.107.1): a company administrator "switched off" the server's system administrator – its access
+        to the company was removed. A system administrator (or Adept staff) is changed only by a system administrator."""
+        if user.pk == request.user.pk or getattr(request.user, 'is_superuser', False):
+            return None
+        sys_admin = bool(user.is_superuser)
+        if not sys_admin:
+            try:
+                from ZeoCloud.services import is_platform_admin
+                sys_admin = is_platform_admin(user)
+            except Exception:   # noqa: BLE001
+                sys_admin = False
+        if not sys_admin:
+            return None
+        from Translations.i18n import tr
+        return Response({'detail': tr('A system administrator of the server can only be changed by a system administrator.'), 'code': 'system_admin'},
+                        status=status.HTTP_403_FORBIDDEN)
+
     def _refuse_last_admin(self, request, user):
         comps = self._last_admin_of(request, user)
         if not comps:
@@ -206,7 +227,7 @@ class RegisterUserAPIView(viewsets.ModelViewSet):
 
     def destroy(self, request, *args, **kwargs):
         user = self.get_object()
-        refused = self._refuse_last_admin(request, user)   # v1.67.7 (admin)
+        refused = self._refuse_sysadmin(request, user) or self._refuse_last_admin(request, user)   # v1.107.2 / v1.67.7 (admin)
         if refused is not None:
             return refused
         if self._foreign(request, user):
@@ -223,9 +244,14 @@ class RegisterUserAPIView(viewsets.ModelViewSet):
             if self._managed_ids(request) is None:   # an administrator of every company: the company open now
                 from django.db import connection as _c
                 sch = getattr(_c, 'schema_name', 'public') or 'public'
+                if sch == 'public':   # v1.107.10 (Bug07_12 #11) the users API runs on the public schema: the company is the one asked for
+                    sch = (request.query_params.get('schema') or '').strip() or 'public'
                 cur = company.objects.filter(schema_name=sch).first() if sch != 'public' else None
-                if cur is not None:
-                    user.tenants.remove(cur)
+                if cur is None:   # nothing would change – say so instead of a silent 204
+                    from Translations.i18n import tr
+                    return Response({'detail': tr('Open the company first – the login is removed from the company you are working in.')},
+                                    status=status.HTTP_400_BAD_REQUEST)
+                user.tenants.remove(cur)
             else:
                 self._remove_access(request, user)
             if not user.tenants.exclude(schema_name='public').exists():
@@ -236,7 +262,7 @@ class RegisterUserAPIView(viewsets.ModelViewSet):
     @action(detail=True, methods=['post'])
     def deactivate_user(self, request, pk=None):
         user = self.get_object()
-        refused = self._refuse_last_admin(request, user)   # v1.67.7 (admin)
+        refused = self._refuse_sysadmin(request, user) or self._refuse_last_admin(request, user)   # v1.107.2 / v1.67.7 (admin)
         if refused is not None:
             return refused
         if self._foreign(request, user):   # v1.26.0: switching off a shared login would lock the person out of their own account
@@ -342,6 +368,10 @@ from django.contrib.auth import login
 class CustomTokenObtainPairView(TokenObtainPairView):
     serializer_class = CustomTokenObtainPairSerializer
 
+    def post(self, request, *args, **kwargs):   # v1.107.2 wrong sign-ins per address (zeo.signin_guard)
+        from zeo.signin_guard import guarded
+        return guarded(TokenObtainPairView.post)(self, request, *args, **kwargs)
+
 
 class CompanyViewSet(viewsets.ModelViewSet):
     queryset = company.objects.all()
@@ -349,7 +379,9 @@ class CompanyViewSet(viewsets.ModelViewSet):
 
     def get_queryset(self):
         """v1.67.1 (companies): inactive and deleted companies are not listed, opened or changed here."""
-        qs = super().get_queryset()
+        # v1.107.10 (QA 13) the public schema and the company template are not companies: Settings › Company listed them with Edit,
+        # and saving the template's row changed every new company's template
+        qs = super().get_queryset().exclude(schema_name='public').exclude(schema_name__startswith='zeo_template')
         try:
             from ZeoCloud.lifecycle import live
             return live(qs)
@@ -574,7 +606,14 @@ class GroupPermTenantUserListView(BranchUserListMixin, generics.ListAPIView):  #
 
 class ValidateCredentialsView(APIView):
     def post(self, request):
+        from zeo.signin_guard import blocked, failed   # v1.107.2 wrong sign-ins per address
+        bad = blocked(request)
+        if bad is not None:
+            return bad
         serializer = ValidateCredentialsSerializer(data=request.data, context={"request": request})
+        if not serializer.is_valid():
+            failed(request)
+        serializer.is_valid(raise_exception=True)
         serializer.is_valid(raise_exception=True)
 
         out = {"message": "Credentials correct. Now call /send-otp/.", "user_id": serializer.validated_data["user_id"]}
@@ -624,19 +663,33 @@ class SendOTPView(APIView):
             return Response({"error": "This user has no e-mail address for the sign-in code. Ask your administrator to add one."}, status=400)
         try:
             from django.core.mail import EmailMessage
-            try:
-                from ZeoAdmin.schedules import mail_connection
-                conn, sender = mail_connection()
-            except Exception:   # no company mail table here (e.g. the public schema) – the server's default sender
-                from django.core.mail import get_connection
-                from django.conf import settings as _s
-                conn, sender = get_connection(), _s.DEFAULT_FROM_EMAIL
-            # v1.67.7 (admin): in the user's own language (Arabic right-to-left in the HTML part), English as the fallback
-            from ZeoCloud.mailtext import T, lang_of, message
             from django.db import connection as _dbc
-            _L = lang_of(user, getattr(_dbc, 'schema_name', '') if getattr(_dbc, 'schema_name', 'public') != 'public' else '')
-            message(T('Your ZEO sign-in code', _L), T('Your sign-in code is {0}. It is valid for 5 minutes. Do not share it.', _L, otp),
-                    _L, sender, [user.email], conn).send()
+            from zeo.mailguard import essential
+            # v1.107.14 (manual test on 1.107.13): the code is asked for at sign-in, before a company is chosen (public schema) – there is
+            # no company mail table there, so the server's default was used; a server without its own mailbox (no ZEO_EMAIL_USER) only
+            # wrote the code in its log and a staff user could not sign in from a new browser. The company of the user is used then.
+            _sch = getattr(_dbc, 'schema_name', 'public') or 'public'
+            if _sch == 'public':
+                try:
+                    _tn = user.tenants.exclude(schema_name='public').order_by('pk').first()
+                    _sch = _tn.schema_name if _tn else 'public'
+                except Exception:   # noqa: BLE001
+                    _sch = 'public'
+            from django_tenants.utils import schema_context
+            with schema_context(_sch):
+                try:
+                    from ZeoAdmin.schedules import mail_connection
+                    conn, sender = mail_connection()
+                except Exception:   # no company mail table here (e.g. the public schema) – the server's default sender
+                    from django.core.mail import get_connection
+                    from django.conf import settings as _s
+                    conn, sender = get_connection(), _s.DEFAULT_FROM_EMAIL
+                # v1.67.7 (admin): in the user's own language (Arabic right-to-left in the HTML part), English as the fallback
+                from ZeoCloud.mailtext import T, lang_of, message
+                _L = lang_of(user, _sch if _sch != 'public' else '')
+                with essential():   # a sign-in e-mail: it goes even while the company's notification e-mails are switched off
+                    message(T('Your ZEO sign-in code', _L), T('Your sign-in code is {0}. It is valid for 5 minutes. Do not share it.', _L, otp),
+                            _L, sender, [user.email], conn).send()
         except Exception as e:
             import logging
             logging.getLogger(__name__).exception('sign-in code e-mail')

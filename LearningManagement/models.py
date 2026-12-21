@@ -8,6 +8,16 @@ from django.db import models
 from django.utils import timezone
 
 
+
+def _save_numbered(obj, make, save, *args, **kwargs):
+    """v1.107.2 (50-user test): codes of courses and sessions are worked out one save at a time. v1.107.17: the shared
+    zeo.module_helpers.save_numbered (also used by Recruitment)."""
+    from zeo.module_helpers import save_numbered
+    obj.code = obj.code or ''
+    if obj.code:
+        return save(*args, **kwargs)
+    return save_numbered(obj, 'code', make, save, *args, **kwargs)
+
 class Course(models.Model):
     MODE_CHOICES = [('internal_classroom', 'Internal - classroom'), ('internal_elearning', 'Internal - e-learning'),
                     ('external_classroom', 'External - classroom'), ('external_online', 'External - online')]
@@ -35,11 +45,14 @@ class Course(models.Model):
         ordering = ['code']
 
     def save(self, *args, **kwargs):
-        if not self.code:
+        if self.code:
+            return super().save(*args, **kwargs)
+
+        def make():
             last = Course.objects.filter(code__startswith='CRS-').order_by('-code').values_list('code', flat=True).first()
             n = int(last.split('-')[1]) + 1 if last and last.split('-')[1].isdigit() else 1
-            self.code = f"CRS-{n:03d}"
-        super().save(*args, **kwargs)
+            return f"CRS-{n:03d}"
+        _save_numbered(self, make, super().save, *args, **kwargs)
 
     def __str__(self):
         return f"{self.code} - {self.title}"
@@ -112,10 +125,10 @@ class TrainingSession(models.Model):
             raise ValidationError("Nomination deadline must be before the session starts.")
 
     def save(self, *args, **kwargs):
-        if not self.code:
-            from zeo.module_helpers import next_document_number
-            self.code = next_document_number(TrainingSession, 'code', 'TS', width=3)
-        super().save(*args, **kwargs)
+        if self.code:
+            return super().save(*args, **kwargs)
+        from zeo.module_helpers import next_document_number
+        _save_numbered(self, lambda: next_document_number(TrainingSession, 'code', 'TS', width=3), super().save, *args, **kwargs)
 
     def __str__(self):
         return f"{self.code} - {self.course.title}"

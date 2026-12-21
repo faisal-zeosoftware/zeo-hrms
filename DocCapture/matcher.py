@@ -195,6 +195,18 @@ def system_price(kind, product_id, partner_id, qty):
             return Decimal(SS.list_price(o, p, q) or 0), 'price list'
         except Exception:   # noqa: BLE001
             return Decimal(p.sale_price or 0), 'list price'
+    if kind == 'supplier_bill' and partner_id:
+        # v1.107.2 (N18): a supplier invoice is compared with the purchase order it will be matched to (received, not yet billed) –
+        # the preview said "156 % above the last purchase price" and the order's price showed only when Create was refused
+        try:
+            from django.db.models import F
+            from ZeoPurchase.models import OrderLine
+            pl = (OrderLine.objects.filter(order__supplier_id=partner_id, product_id=product_id, received__gt=F('billed_qty'))
+                  .exclude(order__status__in=('cancelled', 'draft', 'closed')).select_related('order').order_by('-order__date', '-id').first())
+            if pl is not None:
+                return Decimal(pl.price or 0), f'order {pl.order.number}'
+        except Exception:   # noqa: BLE001
+            pass
     if partner_id:
         try:
             from ZeoPurchase import services as PS

@@ -280,8 +280,11 @@ def payslip_ctx(p, lang='en'):
     yq = PS.objects.filter(employee=emp, payroll_run__year=y, payroll_run__month__lte=m).filter(Q(status__in=released) | Q(pk=p.pk))
     agg = yq.aggregate(g=Sum('gross_salary'), dd=Sum('total_deductions'), n=Sum('net_salary'))
     leave = []
-    for lb in M('calendars', 'emp_leave_balance').objects.filter(employee=emp, balance__gt=0).select_related('leave_type').order_by('-balance')[:5]:
-        leave.append({'type': _tr(lb.leave_type, 'name', lang) if lb.leave_type_id else '', 'balance': f'{float(lb.balance or 0):g}'})
+    for lb in M('calendars', 'emp_leave_balance').objects.filter(employee=emp, balance__gt=0).select_related('leave_type').order_by('-balance', '-pk')[:5]:
+        # v1.107.10 (manual QA on 1.107.9): a leave kept in hours (Short Leave) showed "8" under "Balance (days)" – 8 hours read as 8 days
+        _h = getattr(lb.leave_type, 'unit', 'days') == 'hours' if lb.leave_type_id else False
+        leave.append({'type': _tr(lb.leave_type, 'name', lang) if lb.leave_type_id else '',
+                      'balance': f'{float(lb.balance or 0):g}' + ((' ساعة' if str(lang or '').startswith('ar') else ' hours') if _h else '')})
     wd, dw = p.total_working_days or 0, p.days_worked or 0
     net = p.net_salary or 0
     c['payslip'] = {
@@ -621,7 +624,8 @@ def queryset(doc_type, c):
             return qs.none()
         qs = qs.filter(**{ef: c.emp.pk if is_id else c.emp})
         if doc_type == 'payslip':
-            qs = qs.filter(status__in=('Approved', 'approved', 'paid', 'Paid'))
+            from PayrollManagement.released import released_q   # v1.107.10 (B1079-12): and the payroll run approved
+            qs = qs.filter(released_q())
         if doc_type in ('salary_certificate', 'experience_letter', 'noc', 'salary_transfer'):
             qs = qs.filter(status='issued')
         return qs

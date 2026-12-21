@@ -17,13 +17,16 @@ class Command(BaseCommand):
         ts = get_tenant_model().objects.exclude(schema_name='public')
         if o.get('schema'):
             ts = ts.filter(schema_name=o['schema'])
+        done = 0
         for t in ts:
             with schema_context(t.schema_name):
                 try:
                     if not app.activated():
                         continue
+                    done += 1
                     out = MARKETING['run_jobs']()
                     if out['sent'] or out['inbox']:
                         self.stdout.write(f'{t.schema_name}: {out}')
                 except Exception as e:   # noqa: BLE001
                     self.stderr.write(f'{t.schema_name}: {e}')
+        self.stdout.write(f'CRM marketing jobs run in {done} compan' + ('y' if done == 1 else 'ies') + '.')   # v1.107.2

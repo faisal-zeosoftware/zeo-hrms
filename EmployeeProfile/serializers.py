@@ -1,4 +1,5 @@
 """v1.13.0 – serializers with the server-side checks (format, check digits, date ranges, duplicates)."""
+import re
 from zeo.tz import today as _zt_today   # v1.73.16 the user's / company's day, not the server's UTC day
 import os
 from datetime import date
@@ -65,6 +66,10 @@ class BlankNotNull:
             for f in self.Meta.model._meta.concrete_fields:
                 if isinstance(f, (dm.CharField, dm.TextField)) and not f.null and f.name in data and data[f.name] is None:
                     data[f.name] = ''
+                # v1.107.2 (QA): a drop-down left on "–" arrives as '' – a new bank account was refused with
+                # 'payment mode: "" is not a valid choice.'; an empty choice takes the field's default (Payment mode: WPS)
+                if f.choices and f.name in data and data[f.name] in ('', None) and f.has_default() and f.default not in ('', None):
+                    data[f.name] = f.get_default()
         return super().to_internal_value(data)
 
 
@@ -266,6 +271,16 @@ class BankExtraSerializer(BlankNotNull, serializers.ModelSerializer):
         v = (v or '').strip()
         if v and len(v) > 60:
             raise serializers.ValidationError(tr('Use at most 60 characters.'))
+        try:   # v1.107.10 (QA 13) India: this field is the IFSC code of the bank branch
+            from CountryPack.services import current_pack
+            if v and current_pack().get('pack') == 'IN':
+                v = v.upper().replace(' ', '')
+                if not re.fullmatch(r'[A-Z]{4}0[A-Z0-9]{6}', v):
+                    raise serializers.ValidationError(tr('An IFSC code has 11 characters: 4 letters, 0, then 6 letters or digits (e.g. HDFC0000123).'))
+        except serializers.ValidationError:
+            raise
+        except Exception:   # noqa: BLE001
+            pass
         return v
 
 

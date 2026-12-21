@@ -484,6 +484,7 @@ class LvEmailTemplatePermission(permissions.BasePermission):
             'update': 'change_lvemailtemplate',
             'partial_update': 'change_lvemailtemplate',
             'destroy': 'delete_lvemailtemplate',
+            'placeholder_list': 'view_lvemailtemplate',   # v1.107.2 (QA): the {{ }} fields of the editor – an HR manager got 403
         }
 
         required_perm = action_permissions.get(view.action)
@@ -615,6 +616,11 @@ class LvRejectionReasonPermission(permissions.BasePermission):
         if not request.user.is_authenticated:
             return False
         if request.user.is_superuser:
+            return True
+        if view.action in ('list', 'retrieve'):
+            # v1.107.10 (QA 1 by hand, B1079-09): the reasons are offered in the Reject dialog of every approval screen (leave, late in,
+            # asset, advance salary …) – a reporting manager without the HR right was refused (403) and had an empty reason list.
+            # Reading them is open to the signed-in users of the company (the company check is done by the access layer); adding / changing them still needs the right.
             return True
 
         try:

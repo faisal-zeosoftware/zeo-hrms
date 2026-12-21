@@ -100,12 +100,50 @@ def _company_rows(model):
     return base
 
 
-def _example(model, request, limit=8):
+# v1.107.2: the template's sample row took the first row of each list ("Albania", "AFGHAN"); the values the company already uses come first,
+# and for a company with no rows yet its own country (and, in the GCC, its nationality)
+HOME_NATIONALITY = {'AE': 'EMIRATI', 'SA': 'SAUDI', 'QA': 'QATARI', 'OM': 'OMANI', 'BH': 'BAHRAINI', 'KW': 'KUWAITI'}
+
+
+def _preferred(model, parent=None, source=None, limit=8):
+    """ids of `model` to list first: the ones most used in the parent list, then the company's own country"""
+    ids = []
+    try:
+        if parent is not None and source and '.' not in source:
+            pf = parent._meta.get_field(source)
+            if getattr(pf, 'related_model', None) is model and not pf.many_to_many:
+                from django.db.models import Count
+                ids = [r[source] for r in parent._default_manager.exclude(**{f'{source}__isnull': True}).values(source)
+                       .annotate(n=Count('pk')).order_by('-n')[:limit]]
+    except Exception:
+        ids = []
+    try:
+        from django.db import connection as _c
+        from django_tenants.utils import get_tenant_model
+        co = get_tenant_model().objects.filter(schema_name=_c.schema_name).select_related('country').first()   # the request's tenant
+        cn = getattr(co, 'country', None)                                                                  # may be a schema-only stand-in
+        if cn is not None:
+            if model._meta.label == 'Core.cntry_mstr' and cn.pk not in ids:
+                ids.append(cn.pk)
+            elif model._meta.label == 'Core.Nationality' and not ids:
+                n = model._default_manager.filter(N_name__iexact=HOME_NATIONALITY.get((cn.country_code or '').upper(), '')).first()
+                if n:
+                    ids.append(n.pk)
+    except Exception:
+        pass
+    return ids
+
+
+def _example(model, request, limit=8, parent=None, source=None):
     keys = _natural_fields(model)
     if not keys:
         return []
     try:
-        qs = _company_rows(model)[:limit]
+        first = _preferred(model, parent, source, limit)
+        rows = _company_rows(model)
+        qs = list(rows.filter(pk__in=first)) if first else []
+        qs.sort(key=lambda o: first.index(o.pk))
+        qs += list(rows.exclude(pk__in=first)[:max(limit - len(qs), 0)])
         out = []
         for o in qs:
             v = getattr(o, keys[0], None)
@@ -128,7 +166,7 @@ FIELD_LABELS = {'emp_permenent_address': 'Permanent address', 'emp_relegion': 'R
 HIDDEN_FIELDS = {'face_encoding', 'users', 'user', 'password'}
 
 
-def _describe(field, name, request):
+def _describe(field, name, request, parent=None):
     many = isinstance(field, serializers.ManyRelatedField)
     rel = field.child_relation if many else field
     from .duplicates import pretty
@@ -142,7 +180,7 @@ def _describe(field, name, request):
         # v1.106.11 (1.106.10 bulk test N7): a model without a verbose name gave its table name ("Emp_master – code, name or id")
         link = d['label'] if ('_' in vn or vn.replace(' ', '') == m.__name__.lower()) else vn.capitalize()
         d.update(type='link', link=link, match_by=_natural_fields(m) + ['id'],
-                 examples=_example(m, request))
+                 examples=_example(m, request, parent=parent, source=(rel.source if not many else field.source) or name))
     elif isinstance(field, serializers.ChoiceField):
         d.update(type='choice', choices=[{'value': k, 'label': str(v)} for k, v in list(field.choices.items())[:60]])
     elif isinstance(field, serializers.BooleanField):
@@ -170,7 +208,7 @@ def writable_fields(cls, request):
         # user (the template had only Branch and every row was refused "User: This field is required")
         if name == 'id' or any(k in name for k in ('created', 'updated', 'modified')) or (name in HIDDEN_FIELDS and not f.required):
             continue
-        out.append(_describe(f, name, request))
+        out.append(_describe(f, name, request, parent=getattr(getattr(ser, 'Meta', None), 'model', None)))
     out.sort(key=lambda d: (not d['required'], 0))
     return out
 
@@ -324,6 +362,13 @@ def _within_row(model, raw, data):
         return None
     return None
 
+def _lab(key, f):
+    """v1.107.10 (QA): the column's name as the template shows it – the import said "Emp dept id: “Sales Dept” not found" for the
+    column Department"""
+    lbl = str(getattr(f, 'label', '') or '')
+    return FIELD_LABELS.get(key) or (pretty(key) if (not lbl or lbl.lower().replace(' ', '_') == key.lower()) else lbl)
+
+
 def _valid_hint(model, raw, limit=12):
     """v1.62.0 workbook: after "not found" – the closest value and the values that exist (codes / names), so the fix is obvious."""
     try:
@@ -366,9 +411,10 @@ def _date(v):
     if isinstance(v, (int, float)) and 20000 < v < 80000:  # Excel serial date
         return (datetime.date(1899, 12, 30) + datetime.timedelta(days=int(v))).isoformat()
     s = str(v).strip()
-    m = re.match(r'^(\d{1,2})[/.-](\d{1,2})[/.-](\d{4})$', s)
-    if m:
-        return f'{m.group(3)}-{int(m.group(2)):02d}-{int(m.group(1)):02d}'
+    from .dates import iso as _iso   # v1.107.2 (G8): day / month or month / day by the file
+    d = _iso(s)
+    if d:
+        return d
     return s[:10] if re.match(r'^\d{4}-\d{2}-\d{2}', s) else s
 
 
@@ -436,9 +482,9 @@ def convert_row(ser, row):
                     deferred.append((key, f, model, v))   # "Works" of ITS project – every project has a stage "Works")
                     continue
                 if pk is None and several:
-                    problems.append(tr('{0}: “{1}” matches several records – use the id or a unique code', f.label or key, str(v).strip()) + _many_hint(model, v))   # v1.62.0 workbook
+                    problems.append(tr('{0}: “{1}” matches several records – use the id or a unique code', _lab(key, f), str(v).strip()) + _many_hint(model, v))   # v1.62.0 workbook
                 elif pk is None:
-                    problems.append(tr('{0}: “{1}” not found', f.label or key, str(v).strip()) + _valid_hint(model, v))   # v1.62.0 workbook
+                    problems.append(tr('{0}: “{1}” not found', _lab(key, f), str(v).strip()) + _valid_hint(model, v))   # v1.62.0 workbook
                 else:
                     ids.append(pk)
             data[key] = ids if many else (ids[0] if ids else None)
@@ -446,7 +492,7 @@ def convert_row(ser, row):
             # v1.67.17: a file column carries the file itself as a data: URI – the import window reads the files attached by name
             fobj = _data_uri_file(raw, key)
             if fobj is None:
-                problems.append(tr('{0}: “{1}” – attach this file in the import window (Attach files), or leave the cell empty', f.label or key, str(raw).strip()[:80]))
+                problems.append(tr('{0}: “{1}” – attach this file in the import window (Attach files), or leave the cell empty', _lab(key, f), str(raw).strip()[:80]))
             else:
                 data[key] = fobj
         elif isinstance(f, serializers.BooleanField):
@@ -476,13 +522,13 @@ def convert_row(ser, row):
                         # v1.106.11 (import check): a list of values (the choices of a dropdown) written as "Red, Green, Blue"
                         data[key] = [x.strip() for x in re.split(r'[,;\n|]', str(raw)) if x.strip()]
                     else:   # the example was always approval levels, whatever the column held
-                        problems.append(tr('{0}: write the rows as a list, e.g. {1}', f.label or key, '["…", "…"] / [{"name": "…"}]'))
+                        problems.append(tr('{0}: write the rows as a list, e.g. {1}', _lab(key, f), '["…", "…"] / [{"name": "…"}]'))
         else:
             data[key] = raw if isinstance(raw, (int, float)) else str(raw).strip()
     for key, f, model, v in deferred:
         pk = _within_row(model, v, data)
         if pk is None:
-            problems.append(tr('{0}: “{1}” matches several records – use the id or a unique code', f.label or key, str(v).strip()) + _many_hint(model, v))
+            problems.append(tr('{0}: “{1}” matches several records – use the id or a unique code', _lab(key, f), str(v).strip()) + _many_hint(model, v))
         else:
             data[key] = pk
     if branch is None and any('not found' in p for p in problems):
@@ -766,7 +812,8 @@ class FieldsView(APIView):
         if not cls:
             from . import api_imports   # v1.67.17 lists of the Projects app (not a ViewSet) – their own create, row by row
             if api_imports.spec(path):
-                return Response({'endpoint': path, 'fields': api_imports.public_fields(path)})
+                from .fieldhelp import nice_captions   # v1.107.2 (G21)
+                return Response({'endpoint': path, 'fields': nice_captions(api_imports.public_fields(path))})
             return Response({'detail': tr('This list cannot be imported.')}, status=status.HTTP_400_BAD_REQUEST)
         if not _check_access.can_add(request, cls):
             return Response({'detail': tr('You do not have permission to add these records.')}, status=status.HTTP_403_FORBIDDEN)
@@ -775,7 +822,8 @@ class FieldsView(APIView):
         fields = [f for f in writable_fields(cls, request) if f['key'] not in set(ov.get('hide', []))] + list(ov.get('extra', []))
         fields = [_id_link_field(f, request) if f['key'] in ov.get('id_links', []) or (f['key'] in GENERIC_ID_LINKS and f.get('type') in ('integer', 'number'))
                   else f for f in fields]   # v1.67.17, v1.106.9 the branch id of any list
-        return Response({'endpoint': path, 'fields': fields + extra_fields(view_model(cls()))})
+        from .fieldhelp import nice_captions   # v1.107.2 (G21)
+        return Response({'endpoint': path, 'fields': nice_captions(fields + extra_fields(view_model(cls())))})
 
 
 class ImportView(APIView):
@@ -786,11 +834,119 @@ class ImportView(APIView):
         total = int(request.data.get('total') or len(rows))
         if total > import_jobs.MAX_JOB_ROWS:
             return Response({'detail': tr('Import up to {0} rows at a time.', f'{import_jobs.MAX_JOB_ROWS:,}')}, status=status.HTTP_400_BAD_REQUEST)
-        extra = {k: request.data.get(k) for k in ('headers', 'mapping', 'file_name', 'label', 'page') if request.data.get(k) not in (None, '')}
+        extra = {k: request.data.get(k) for k in ('headers', 'mapping', 'file_name', 'label', 'page', 'date_order') if request.data.get(k) not in (None, '')}
         job = import_jobs.start(request, endpoint, rows, dry, extra, more=bool(request.data.get('more')), total=total)
         return Response({'job': import_jobs.public(job)}, status=status.HTTP_202_ACCEPTED)
 
     def post(self, request):
+        # v1.107.2 (G8): the day / month order of this file's dates for every row; a file mixing both orders is refused
+        from .dates import file_order
+        rows = request.data.get('rows') or []
+        fo = file_order(rows if isinstance(rows, list) else [], request.data.get('date_order'))
+        if fo.o == 'mixed' and not request.data.get('background'):
+            return Response({'detail': tr('The file has dates written day / month (such as 25/03/2026) and month / day (such as 03/25/2026). '
+                                          'Write every date one way – best as 2026-03-25 – and import it again.')}, status=status.HTTP_400_BAD_REQUEST)
+        with fo as order:
+            resp = self._guarded(request)
+        if order == 'mdy' and isinstance(getattr(resp, 'data', None), dict):
+            resp.data['note'] = tr('The dates of this file are read as month / day / year (it has dates such as 01/15/2026).')
+        return resp
+
+    def _guarded(self, request):
+        """v1.107.2 (N1, N2): rows imported before are refused (unless "allow_repeats"); "all_or_nothing" saves the file only when
+        every row can be saved – one bad row in ten left nine saved and the file could not simply be corrected and imported again."""
+        from . import repeats
+        data = request.data
+        rows = data.get('rows') if isinstance(data.get('rows'), list) else None
+        if not rows or data.get('background'):
+            if data.get('background') and data.get('all_or_nothing') and not data.get('dry_run', True):
+                return Response({'detail': tr('“All or nothing” is for files of up to {0} rows – check the file with Test first, then import it.', MAX_ROWS)},
+                                status=status.HTTP_400_BAD_REQUEST)
+            return self._post(request)
+        endpoint = data.get('endpoint', '')
+        hits = repeats.earlier(endpoint, rows, bool(data.get('allow_repeats')))
+        if hits:   # v1.107.10 (Bug07_12 #3) a row of a record already on the list updates it – not "imported before"
+            try:
+                from AccessControl.access import view_model
+                _f, _cls, _p = _view_for(endpoint)
+                _m = view_model(_cls()) if _cls else None
+                key = UPDATE_BY.get(_m._meta.label) if _m is not None else None
+                if key:
+                    have = {str(v).strip().lower() for v in _m._default_manager.values_list(key, flat=True)}
+                    hits = {i: h for i, h in hits.items() if str((rows[i] or {}).get(key) or '').strip().lower() not in have} \
+                        if isinstance(hits, dict) else type(hits)(i for i in hits if str((rows[i] or {}).get(key) or '').strip().lower() not in have)
+            except Exception:   # noqa: BLE001
+                pass
+        kept = [r for i, r in enumerate(rows) if i not in hits]
+        try:
+            start = 1 + max(0, int(data.get('row_offset') or 0))
+        except Exception:   # noqa: BLE001
+            start = 1
+        aon = bool(data.get('all_or_nothing')) and not bool(data.get('dry_run', True))
+        if hits:
+            try:
+                data['rows'] = kept
+            except Exception:   # noqa: BLE001 – an immutable body: refuse the whole file instead
+                return Response({'detail': tr('{0} rows of this file were imported before.', len(hits))}, status=status.HTTP_400_BAD_REQUEST)
+        if aon:
+            with transaction.atomic():
+                resp = self._post(request) if kept else Response({'dry_run': False, 'total': 0, 'ok': 0, 'failed': 0, 'results': []})
+                res = getattr(resp, 'data', None)
+                bad = (resp.status_code >= 400) or hits or (isinstance(res, dict) and res.get('failed'))
+                if bad:
+                    transaction.set_rollback(True)
+        else:
+            resp = self._post(request) if kept else Response({'dry_run': bool(data.get('dry_run', True)), 'total': 0, 'ok': 0, 'failed': 0, 'results': []})
+        res = getattr(resp, 'data', None)
+        if isinstance(res, dict) and isinstance(res.get('results'), list):
+            # the results of the rows sent, back on their rows of the file, with the rows imported before
+            orig = [i for i in range(len(rows)) if i not in hits]
+            out = []
+            for x in res['results']:
+                k = int(x.get('row', start)) - start
+                if 0 <= k < len(orig):
+                    x = dict(x, row=start + orig[k])
+                out.append(x)
+            for i, msg in hits.items():
+                out.append({'row': start + i, 'ok': False, 'errors': [msg]})
+            out.sort(key=lambda x: x.get('row', 0))
+            res['results'] = out
+            res['total'] = len(rows)
+            res['failed'] = len(rows) - (res.get('ok') or 0)
+            if aon and bad:
+                res['saved'] = 0
+                res['ok_if_corrected'] = res.get('ok') or 0
+                res['ok'] = 0
+                res['failed'] = len(rows)
+                res['note'] = tr('Nothing was saved: {0} of {1} rows have a problem. Correct them and import the whole file again.',
+                                 sum(1 for x in out if not x.get('ok')), len(rows))
+                for x in out:
+                    if x.get('ok'):
+                        x['ok'] = False
+                        x['errors'] = [tr('Not saved – the file is imported all or nothing.')]
+                        x.pop('id', None)
+            elif not data.get('dry_run', True):
+                model_label = ''
+                try:
+                    func, cls, path = _view_for(endpoint)
+                    if cls is not None:
+                        from AccessControl.access import view_model
+                        m = view_model(cls())
+                        model_label = m._meta.label if m is not None else ''
+                    else:
+                        from zeo.appkit.engine import REGISTRY
+                        import re as _re
+                        mm = _re.match(r'^/([a-z0-9-]+)/api/r/([a-z0-9_]+)/$', path or '')
+                        app = next((a for a in REGISTRY.values() if mm and a.slug == mm.group(1)), None)
+                        reg = app.regs.get(mm.group(2)) if app else None
+                        model_label = reg.model._meta.label if reg is not None else ''
+                except Exception:   # noqa: BLE001
+                    model_label = ''
+                by_row = {x.get('row'): x for x in out}
+                repeats.keep(endpoint, model_label, rows, [by_row.get(start + i, {}) for i in range(len(rows))], res.get('batch'))
+        return resp
+
+    def _post(self, request):
         endpoint = request.data.get('endpoint', '')
         rows = request.data.get('rows') or []
         dry = bool(request.data.get('dry_run', True))
@@ -978,6 +1134,17 @@ class ImportView(APIView):
                     pass
                 results.append({'row': i, 'ok': False, 'errors': problems})
                 continue
+            inst = _existing_row(model, data)   # v1.107.10 (Bug07_12 #3) an employee already on the list: the row updates it
+            if inst is not None:
+                errs = _update_row(request, model, path, schema, factory, data, inst, dry)
+                if errs:
+                    results.append({'row': i, 'ok': False, 'errors': errs})
+                else:
+                    if not dry and (xvals or ecf):
+                        save_extras(request, model, inst.pk, xvals, ecf)
+                    results.append({'row': i, 'ok': True, 'id': inst.pk, 'updated': True})
+                    ok += 1
+                continue
             if dry:
                 vs = _serializer(cls, request, data=data)
                 refused = _rights_refusal(request, cls, path, schema, data, factory)   # v1.56.1 the check refuses what the import refuses
@@ -992,7 +1159,9 @@ class ImportView(APIView):
                     for _v in data.values():
                         if isinstance(_v, _F):
                             _v.seek(0)
-                    trial = _trial_save(request, func, path, schema, factory, data)
+                    # v1.107.2 (G1): a company row is never saved by the check – saving a company creates its database
+                    # schema, which a rolled-back transaction does not take back (Test left two real companies behind)
+                    trial = [] if _creates_schema(model) else _trial_save(request, func, path, schema, factory, data)
                     if trial:
                         results.append({'row': i, 'ok': False, 'errors': trial})
                     else:
@@ -1144,6 +1313,15 @@ class _Trial(Exception):
     pass
 
 
+def _creates_schema(model):
+    """v1.107.2 (G1): True for the company model – its save creates a database schema outside any rollback."""
+    try:
+        from django_tenants.models import TenantMixin
+        return model is not None and issubclass(model, TenantMixin)
+    except Exception:   # noqa: BLE001
+        return False
+
+
 def _trial_save(request, func, path, schema, factory, data):
     """v1.67.17: the row saved by the screen's own view in a transaction that is always rolled back; [] when it would be saved,
     else the view's messages. E-mails and background jobs of the trial are not sent."""
@@ -1169,6 +1347,88 @@ def _trial_save(request, func, path, schema, factory, data):
         errors = [str(exc)[:200]]
     return errors
 
+
+
+# v1.107.10 (Bug07_12 #3): a file of employees that are on the list already (employee code) updates them – the list import posted
+# every row as a new employee and refused the existing ones ("Employee code … is already used"), so the file could not correct them
+UPDATE_BY = {'EmpManagement.emp_master': 'emp_code'}
+
+
+def _existing_row(model, data):
+    key = UPDATE_BY.get(getattr(getattr(model, '_meta', None), 'label', ''), None)
+    v = str((data or {}).get(key) or '').strip() if key else ''
+    if not v:
+        return None
+    return model._default_manager.filter(**{f'{key}__iexact': v}).first()
+
+
+def _detail(path, pk):
+    """the screen's own update of the record (PATCH …/<id>/) – None when the list has none"""
+    try:
+        m = resolve(f"{path.rstrip('/')}/{pk}/")
+    except Resolver404:
+        return None
+    acts = getattr(m.func, 'actions', None) or {}
+    return m.func if acts.get('patch') == 'partial_update' else None
+
+
+def _patch_request(factory, path, pk, schema, data, request):
+    from django.core.files.base import File
+    host = {'HTTP_HOST': request.get_host()} if request is not None else {}
+    url = f"{path.rstrip('/')}/{pk}/?schema={schema}"
+    if _has_files(data):
+        flat = {}
+        for k, v in data.items():
+            if v is None:
+                continue
+            if isinstance(v, File):
+                v.seek(0)
+            flat[k] = [str(x) for x in v] if isinstance(v, (list, tuple)) else v
+        sub = factory.patch(url, flat, format='multipart', **host)
+    else:
+        sub = factory.patch(url, {k: v for k, v in data.items() if v is not None}, format='json', **host)
+    sub = _share_ctx(request, sub)
+    force_authenticate(sub, user=request.user)
+    sub.tenant = getattr(request, 'tenant', None)
+    return sub
+
+
+def _can_change(request, model):
+    from AccessControl.access import ctx
+    c = ctx(request)
+    return bool(c.admin or f'change_{model._meta.model_name}' in c.codes)
+
+
+def _update_row(request, model, path, schema, factory, data, inst, dry):
+    """[] when the existing record was (or, in the check, would be) updated, else the messages"""
+    if not _can_change(request, model):
+        return [tr('{0} is on the list already and you may not change it.', str((data or {}).get(UPDATE_BY.get(model._meta.label), inst.pk)))]
+    func = _detail(path, inst.pk)
+    if func is None:
+        return [tr('{0} is on the list already – this list cannot update records from a file.', str(inst))]
+    key = UPDATE_BY.get(model._meta.label)
+    data = {k: v for k, v in data.items() if k != key}   # the record keeps its code as it is (a file in another case: "frc-002")
+    sub = _patch_request(factory, path, inst.pk, schema, data, request)
+    errors = []
+    try:
+        import contextlib
+        try:
+            from zeo import mailguard
+            guard = mailguard.suppressed() if dry else contextlib.nullcontext()
+        except Exception:   # noqa: BLE001
+            guard = contextlib.nullcontext()
+        with guard, transaction.atomic():
+            try:
+                resp = func(sub, pk=inst.pk)
+                if resp.status_code >= 400:
+                    errors = _flatten(getattr(resp, 'data', None) or 'Rejected')
+                    transaction.set_rollback(True)
+            finally:
+                if dry:
+                    transaction.set_rollback(True)
+    except Exception as exc:   # noqa: BLE001
+        errors = [str(exc)[:200]]
+    return errors
 
 class DirectoryView(APIView):
     """Light employee list (code, name, branch, department, designation, category) for list filters and

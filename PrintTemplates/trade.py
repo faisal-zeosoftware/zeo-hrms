@@ -578,6 +578,13 @@ def ctx(doc_type, obj, lang='en'):
     title = BY_KEY[doc_type][1].split(' (')[0], BY_KEY[doc_type][2]
     if kind in KIND_TITLES and doc_type not in ('zs_quotation', 'zs_order'):
         title = KIND_TITLES[kind]
+    if title[0].lower().startswith('tax ') and doc_type in ('zs_invoice', 'zs_credit', 'zl_invoice'):
+        try:   # v1.107.2 (QA 13) no "Tax invoice" where the company charges no VAT (Qatar, Kuwait, not registered)
+            from ZeoLedger import services as _LS
+            if not getattr(_LS.settings(), 'vat_registered', True):
+                title = ({'tax invoice': ('Invoice', 'فاتورة'), 'tax credit note': ('Credit note', 'إشعار دائن')}.get(title[0].lower()) or title)
+        except Exception:   # noqa: BLE001
+            pass
     c['doc'].update(number=number, date=_d(getattr(obj, 'date', None), lang), status='',
                     title=title[1] if lang == 'ar' else title[0], title_ar=title[1] if lang == 'bi' else '')
     party, ship = _party(doc_type, obj, lang)
@@ -646,6 +653,15 @@ def ctx(doc_type, obj, lang='en'):
         inv['words_en'] = words(total, 'en') if lang != 'ar' else ''
         inv['words_ar'] = words(total, 'ar') if lang != 'en' else ''
     qr_payload = getattr(obj, 'zatca_qr', '') or ''
+    if not qr_payload and doc_type in ('zs_invoice', 'zs_credit', 'zl_invoice') and getattr(obj, 'total', None) is not None:
+        try:   # v1.107.2 (QA 13) a Saudi tax invoice not stamped by the phase 2 integration still carries the ZATCA phase 1 QR code
+            from ZeoLedger import zatca as _Z
+            if _Z.is_saudi():
+                qr_payload = _Z.phase1_qr(c['company'].get('name', ''), c['company'].get('trn', ''),
+                                          getattr(obj, 'posted_at', None) or getattr(obj, 'created_at', None) or getattr(obj, 'date', None),
+                                          total, getattr(obj, 'vat', 0))
+        except Exception:   # noqa: BLE001 – the invoice prints anyway, with the details QR
+            log.debug('zatca phase 1 qr', exc_info=True)
     if doc_type in INVOICES or doc_type in VOUCHERS:
         if not qr_payload:
             co = c['company']

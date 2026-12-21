@@ -26,6 +26,14 @@ TEMPLATE_HR = ('change_lettertemplate', 'change_emp_master')
 GRIEVANCE = ('handle_grievance',)
 ANNOUNCE_HR = ('view_announcement', 'change_announcement', 'add_announcement', 'view_announcementview')
 RELEASED = ('Approved', 'approved', 'paid', 'Paid')
+RUN_RELEASED = ('approved', 'paid')
+
+
+def released_q(prefix=''):
+    """v1.107.10: a payslip an employee may see – approved / paid AND its payroll run approved or paid (one rule for every
+    screen: PayrollManagement.released)."""
+    from PayrollManagement.released import released_q as _q
+    return _q(prefix)
 
 
 # ------------------------------------------------------------------------------------------------ access
@@ -365,8 +373,9 @@ def change_json(req, hr=False):
 
 # ------------------------------------------------------------------------------------------------ payslips
 def my_payslips(emp):
+    from PayrollManagement.released import released   # v1.107.10 only the payslips of an approved run (not drafts, not a trial)
     PS = M('PayrollManagement', 'Payslip')
-    return PS.objects.filter(employee=emp, status__in=RELEASED).select_related('payroll_run').order_by('-payroll_run__year', '-payroll_run__month', '-id')
+    return PS.objects.filter(released_q(), employee=emp).select_related('payroll_run').order_by('-payroll_run__year', '-payroll_run__month', '-id')
 
 
 def payslip_json(p, lines=False):
@@ -377,7 +386,9 @@ def payslip_json(p, lines=False):
            'status': p.status, 'days_worked': p.days_worked, 'working_days': p.total_working_days}
     if lines:   # v1.106.9 (ESS check): earnings first, then deductions, with the type in words (was "deduction" / "addition", deductions first)
         rank = {'addition': 0, 'deduction': 1}
-        rows = [c for c in p.components.select_related('component') if c.component_id and getattr(c.component, 'show_in_payslip', True)]
+        # v1.107.10 (QA 14): zero lines (overtime 0.00, GPSSA 0.00 for non-nationals …) are left out, as on the PDF; basic always shows
+        rows = [c for c in p.components.select_related('component') if c.component_id and getattr(c.component, 'show_in_payslip', True)
+                and (c.amount or c.component.payroll_category == 'basic')]
         rows.sort(key=lambda c: (rank.get(c.component.component_type, 2), c.component.payroll_category != 'basic', c.component.name))
         out['lines'] = [{'name': c.component.name, 'type': c.component.get_component_type_display(), 'type_key': c.component.component_type,
                          'amount': float(c.amount or 0)} for c in rows]
@@ -401,7 +412,7 @@ def next_payslip(emp):
     else:
         t = _zt_today()
         y, m = t.year, t.month
-    preparing = PS.objects.filter(employee=emp, payroll_run__year=y, payroll_run__month=m).exclude(status__in=RELEASED).exists()
+    preparing = PS.objects.filter(employee=emp, payroll_run__year=y, payroll_run__month=m).exclude(released_q()).exists()
     return {'year': y, 'month': m, 'period': f"{tr(date(y, m, 1).strftime('%B'))} {y}",   # v1.106.10 (Arabic check)
             'state': 'being prepared' if preparing else 'not started', 'expected': None}
 

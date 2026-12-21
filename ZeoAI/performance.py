@@ -21,7 +21,7 @@ def _emp(e):
 def review_summary(employee_id, cycles=3):
     """Plain-language summary of the last goal sheets + any 360° review: scores, strongest/weakest goals, recurring manager themes."""
     GoalSheet = M('PerformanceManagement', 'GoalSheet')
-    sheets = list(GoalSheet.objects.filter(employee_id=employee_id).select_related('cycle').order_by('-cycle__period_to')[:cycles])
+    sheets = list(GoalSheet.objects.filter(employee_id=employee_id).select_related('cycle').order_by('-cycle__period_to', '-pk')[:cycles])
     emp = M('EmpManagement', 'emp_master').objects.select_related('emp_dept_id', 'emp_desgntn_id').get(id=employee_id)
     out = {'employee': _emp(emp), 'sheets': [], 'themes': [], 'trend': '', 'text': ''}
     words = Counter()
@@ -105,7 +105,7 @@ def skill_gaps(employee_id):
         row = {'skill': r.skill.name, 'skill_id': r.skill_id, 'category': getattr(r.skill, 'category', ''), 'required': r.required_level, 'required_label': levels.get(r.required_level, ''),
                'current': lvl, 'current_label': levels.get(lvl, 'Not recorded'), 'gap': max(0, r.required_level - lvl)}
         if row['gap']:
-            cs = CourseSkill.objects.filter(skill_id=r.skill_id, level_gained__gt=lvl).order_by('-level_gained')[:3]
+            cs = CourseSkill.objects.filter(skill_id=r.skill_id, level_gained__gt=lvl).order_by('-level_gained', '-pk')[:3]
             ids = [c.course_id for c in cs]
             courses = {c.id: c for c in Course.objects.filter(id__in=ids)}
             row['courses'] = [{'id': c.course_id, 'title': courses[c.course_id].title if c.course_id in courses else f'Course {c.course_id}', 'level_gained': c.level_gained,
@@ -154,7 +154,7 @@ def objectives(employee_id, cycle_id=None, n=5):
         out.append({'title': k.name, 'kpi_id': k.id, 'weight': float(k.default_weight or 0), 'measure': k.measure or '', 'source': 'KPI of the role'})
     last = GoalSheet.objects.filter(employee_id=employee_id).order_by('-cycle__period_to').first()
     if last:
-        for g in last.goals.filter(manager_rating__lte=2).order_by('manager_rating')[:2]:
+        for g in last.goals.filter(manager_rating__lte=2).order_by('manager_rating', 'pk')[:2]:
             out.append({'title': f'Improve: {g.title}', 'kpi_id': g.kpi_id, 'weight': float(g.weight or 0), 'measure': g.target or '', 'source': f'Rated {g.manager_rating}/5 in {last.cycle.name}'})
         if last.development_needs:
             out.append({'title': f'Development: {last.development_needs.strip()[:80]}', 'kpi_id': None, 'weight': 10, 'measure': 'Completed by cycle end', 'source': 'Manager development needs'})
@@ -178,7 +178,7 @@ def appraisal_template(designation_id=None, department_id=None):
         kp = kp.filter(Q(designation_id=designation_id) | Q(designation=None))
     if department_id:
         kp = kp.filter(Q(department_id=department_id) | Q(department=None))
-    kpis = [{'code': k.code, 'name': k.name, 'type': k.kpi_type, 'measure': k.measure or '', 'weight': float(k.default_weight or 0)} for k in kp.order_by('-default_weight')[:8]]
+    kpis = [{'code': k.code, 'name': k.name, 'type': k.kpi_type, 'measure': k.measure or '', 'weight': float(k.default_weight or 0)} for k in kp.order_by('-default_weight', '-pk')[:8]]
     comps = []
     try:
         comps = [{'name': c.name, 'levels': c.levels} for c in M('ZeoPeople', 'Competency').objects.all()[:8]]
@@ -226,11 +226,11 @@ def certificates(employee_id=None, within=90):
     if employee_id:
         cq, dq = cq.filter(employee_id=employee_id), dq.filter(emp_id=employee_id)
     exp, done = [], []
-    for c in cq.order_by('expiry_date')[:200]:
+    for c in cq.order_by('expiry_date', 'pk')[:200]:
         d = (c.expiry_date - _zt_today()).days
         row = {'kind': 'certificate', 'employee': f'{c.employee.emp_first_name} {c.employee.emp_last_name or ""}'.strip(), 'employee_id': c.employee_id, 'title': c.title, 'course': c.course.title if c.course_id else '', 'course_id': c.course_id, 'expiry_date': c.expiry_date, 'days': d}
         (exp if d >= 0 else done).append(row)
-    for c in dq.order_by('emp_doc_expiry_date')[:200]:
+    for c in dq.order_by('emp_doc_expiry_date', 'pk')[:200]:
         d = (c.emp_doc_expiry_date - _zt_today()).days
         row = {'kind': 'document', 'employee': f'{c.emp_id.emp_first_name} {c.emp_id.emp_last_name or ""}'.strip(), 'employee_id': c.emp_id_id, 'title': (c.document_type.type_name if c.document_type_id else 'Document'), 'course': '', 'course_id': None, 'expiry_date': c.emp_doc_expiry_date, 'days': d}
         (exp if d >= 0 else done).append(row)

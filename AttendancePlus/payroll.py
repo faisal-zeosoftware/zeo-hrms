@@ -130,10 +130,12 @@ def variables(employee, start, end, overtime_ids=None):
             w[t] = w.get(t, D0) + E.weighted_ot(o.hours, rate, splits[o.date])
             continue
         w[t] = w.get(t, D0) + Decimal(str(o.hours)) * Decimal(str(rate))
-    out['normal_ot_weighted_hours'] = _d(w['NORMAL'])
-    out['weekend_ot_weighted_hours'] = _d(w['WEEKEND'])
-    out['holiday_ot_weighted_hours'] = _d(w['HOLIDAY'])
-    out['ot_weighted_hours'] = _d(sum(w.values()))
+    # v1.107.2: kept to 4 decimals – rounded to 2, 3.5 h × 1.25 = 4.375 became 4.38 and the overtime was paid 0.03–0.10 too much
+    # or too little (the amount is rounded once, on the payslip)
+    out['normal_ot_weighted_hours'] = _d(w['NORMAL'], '0.0001')
+    out['weekend_ot_weighted_hours'] = _d(w['WEEKEND'], '0.0001')
+    out['holiday_ot_weighted_hours'] = _d(w['HOLIDAY'], '0.0001')
+    out['ot_weighted_hours'] = _d(sum(w.values()), '0.0001')
     out['ot_pending_hours'] = _d(rows.filter(approved=False).exclude(source='MANUAL').aggregate(s=Sum('hours'))['s'])
 
     hrs, days = standard_hours(employee, start, end)

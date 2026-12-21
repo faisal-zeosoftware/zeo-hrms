@@ -31,7 +31,7 @@ Special columns (start with @; every other column is a field of the screen – i
   @method, @endpoint, @body, @expect – action rows.
   @until (YYYY-MM-DD) – the row is for a future day (the screen refuses past days): after that day it is left out and counted as "date passed".
   @example  v1.62.0 workbook: any value (e.g. "example") – the row is an example of the template and is never loaded.
-Placeholders in any cell:  {ref:NAME}  {q:App.Model?field=value&field2=value}  (id of the newest match; {qopt:…} or {qo:…} the same, empty when nothing matches)  {user:username}  {me} (the user who loads it)  {today}  {today:+N} (N days after the load day)
+Placeholders in any cell:  {ref:NAME}  {q:App.Model?field=value&field2=value}  (id of the newest match; {qopt:…} or {qo:…} the same, empty when nothing matches; …#field at the end gives that field of the match instead of its id)  {user:username}  {me} (the user who loads it)  {today}  {today:+N} (N days after the load day)
                            {company} (id of the company being loaded)   {schema}
 Cells that start with [ or { are JSON (lists of lines, several values).
 
@@ -392,6 +392,9 @@ class Loader:
         from django.apps import apps
         from django_tenants.utils import schema_context
         spec = self.resolve(spec) if '{' in spec else spec
+        # v1.107.2 (50-user test): {q:App.Model?filters#field} gives a field of the match instead of its id – a record another one
+        # made can be named through its maker (the bill of materials an engineering change made: {q:ZeoMfg.EngineeringChange?id={ref:E}#new_bom_id})
+        spec, _, want = spec.partition('#')
         model, _, query = spec.partition('?')
         app, _, name = model.partition('.')
         M = apps.get_model(app, name)
@@ -418,7 +421,7 @@ class Loader:
             pk = g.pk if g is not None else None
         else:
             with schema_context(self.schema):
-                pk = M.objects.filter(**flt).order_by('-pk').values_list('pk', flat=True).first()
+                pk = M.objects.filter(**flt).order_by('-pk').values_list(want or 'pk', flat=True).first()
         if pk is None and required:
             raise ValueError(f'nothing found for {{q:{spec}}}')
         return pk
@@ -877,6 +880,7 @@ class Loader:
                     # v1.105.0 demo data of every screen (DataTools.demo_screens), the Document Center and the HR modules
                     'demo-screens': ('DataTools.demo_screens', 'from_row'), 'demo-documents': ('DataTools.demo_documents', 'from_row'),
                     'demo-hr': ('DataTools.demo_hr', 'from_row'),
+                    'demo-service': ('DataTools.demo_service', 'from_row'),   # v1.107.2 (QA 13) AMC → visits → invoices of a service company
                     'expense-defaults': ('DataTools.demo_export', 'expense_defaults')}   # v1.105.0 the standard expense categories   # v1.73.15 demo data: punches of one month (takes the row)
             for rn, row in rows:
                 self.stop_check()
@@ -939,7 +943,9 @@ class Loader:
                 tod = self._tod(row.get('@time'))
                 rel_pk = tgt[1] if tgt[1] else None
                 rel_before = [(m_, p_, self.stamps(m_, p_)) for m_, p_ in self.related_of(str(path), rel_pk)] if (how == 'action' and row.get('@date') and rel_pk) else []
-                st, res = self.call(user, method, str(path), body if method not in ('GET', 'DELETE') else None)
+                from zeo.tz import as_of as _as_of   # v1.107.2 the row's @date is its business day (a lease's invoices of that day)
+                with _as_of(self.cell(row['@date']) if (how == 'action' and row.get('@date')) else None):
+                    st, res = self.call(user, method, str(path), body if method not in ('GET', 'DELETE') else None)
                 if before is not None and st < 400:
                     self.stamp_action(tgt[0], tgt[1], before, self.cell(row['@date']), tod)
                 if row.get('@date') and st < 400 and rel_pk:   # v1.67.14: records the action made or changed (a visit made by "Start job" too)

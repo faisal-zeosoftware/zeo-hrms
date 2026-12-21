@@ -85,7 +85,7 @@ def r_bradford(run):
 
 def register(REPORTS, REPORT_MODELS):
     REPORTS.update({
-        'bradford': ('Bradford factor', 'Leave & attendance',
+        'bradford': ('Bradford factor – last 52 weeks', 'Leave & attendance',   # v1.107.15 two reports were both "Bradford factor"
                      'Short, frequent absences weigh more: S² × D per employee (S = spells of sick leave or unplanned absence, D = their days), '
                      'last 52 weeks by default. Bands: 0–50 no concern, 51–124 keep an eye, 125–399 talk to the employee, 400+ formal review.',
                      r_bradford, None, ['view_attendancereport', 'view_employee_leave_request']),

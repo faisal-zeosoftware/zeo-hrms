@@ -48,12 +48,23 @@ class Base(APIView):
     admin_only = True
     needs_mode = True
 
+    builder_ok = True   # v1.107.2 (QA 14): a user with the "build" right (ZEO Developer › Scripts: add / change) may use this screen
+
     def initial(self, request, *a, **k):
         super().initial(request, *a, **k)
         self.c = S.access_of(request.user)
 
+    def is_builder(self):
+        """v1.107.2 who may build: company administrators, and users whose group has add / change on ZEO Developer scripts
+        (Settings › Access rights). Builders never approve money, change the settings or install / remove packages."""
+        return bool(self.c.admin or self.c.model_right('change', Script) or self.c.model_right('add', Script))
+
+    def is_runner(self):
+        """v1.107.2 who may run scripts by hand: builders, and users whose group has view on ZEO Developer scripts."""
+        return bool(self.is_builder() or self.c.model_right('view', Script))
+
     def guard(self, request):
-        if self.admin_only and not self.c.admin:
+        if self.admin_only and not self.c.admin and not (self.builder_ok and self.is_builder()):
             return bad(_tr('Only a company administrator may use ZEO Developer.'), 403)
         if self.needs_mode and not DeveloperSettings.get().developer_mode:
             return bad(_tr('Developer mode is off in this company (Settings › Developer mode).'), 409)
@@ -89,7 +100,8 @@ class StatusView(Base):
 
     def get(self, request):
         st = DeveloperSettings.get()
-        return Response({'developer_mode': st.developer_mode, 'is_admin': bool(self.c.admin), 'can_use': bool(st.developer_mode and self.c.admin),
+        return Response({'developer_mode': st.developer_mode, 'is_admin': bool(self.c.admin), 'can_use': bool(st.developer_mode and self.is_builder()),
+                         'can_build': bool(st.developer_mode and self.is_builder()), 'can_run': bool(st.developer_mode and self.is_runner()),
                          'version': VERSION, 'api_version': 'v1'})
 
 
@@ -102,6 +114,8 @@ class SettingsView(Base):
 
     @guarded
     def put(self, request):
+        if not self.c.admin:   # v1.107.2 builders read the settings; only an administrator changes them
+            return bad(_tr('Only a company administrator may change the Developer settings.'), 403)
         return Response(S.settings_json(S.save_settings(request.data or {}, request.user)))
 
     post = put
@@ -118,6 +132,29 @@ def script_json(s, full=False):
     return out
 
 
+AUTOMATIC = ('create', 'update', 'move', 'daily', 'monthly', 'app_create', 'app_update', 'app_approve', 'app_delete')
+
+
+def _builder_data(view, data, cur):
+    """v1.107.2 (QA 14): a script that runs by itself works with someone else's rights (the user who saves the record, or the
+    administrator of scheduled scripts). A builder who is not an administrator saves it switched off; an administrator reads
+    it and switches it on. Changing such a script switches it off again."""
+    if view.c.admin:
+        return data
+    data = dict(data)
+    trig = data.get('trigger', getattr(cur, 'trigger', 'manual'))
+    if trig in AUTOMATIC:
+        data['active'] = False
+        data['_held'] = True
+    return data
+
+
+def _builder_note(view, out, data):
+    if data.get('_held'):
+        out['note'] = _tr('Saved switched off: a script that runs by itself is switched on by a company administrator.')
+    return out
+
+
 def _script(pk):
     s = Script.objects.filter(pk=pk).first()
     if s is None:
@@ -126,8 +163,15 @@ def _script(pk):
 
 
 class ScriptsView(Base):
-    @guarded
     def get(self, request):
+        if not self.is_builder() and self.is_runner():   # v1.107.2 the "run" right: the switched-on scripts run by hand, no code
+            if not DeveloperSettings.get().developer_mode:
+                return bad(_tr('Developer mode is off in this company (Settings › Developer mode).'), 409)
+            qs = Script.objects.filter(trigger='manual', active=True, stopped=False)
+            return Response({'scripts': [script_json(s) for s in qs], 'run_only': True})
+        g = self.guard(request)
+        if g is not None:
+            return g
         qs = Script.objects.all()
         m = request.query_params.get('module')
         if m:
@@ -136,8 +180,9 @@ class ScriptsView(Base):
 
     @guarded
     def post(self, request):
-        s = S.save_script(request.data or {}, request.user)
-        return Response(script_json(s, True), status=201)
+        data = _builder_data(self, request.data or {}, None)
+        s = S.save_script(data, request.user)
+        return Response(_builder_note(self, script_json(s, True), data), status=201)
 
 
 class ScriptView(Base):
@@ -147,7 +192,9 @@ class ScriptView(Base):
 
     @guarded
     def put(self, request, pk):
-        return Response(script_json(S.save_script(request.data or {}, request.user, _script(pk)), True))
+        cur = _script(pk)
+        data = _builder_data(self, request.data or {}, cur)
+        return Response(_builder_note(self, script_json(S.save_script(data, request.user, cur), True), data))
 
     patch = put
 
@@ -224,9 +271,11 @@ class RunView(Base):
                 return bad(_tr('Open the record and press the button there.'))
             if not (self.c.admin or s.active):
                 return bad(_tr('The script is switched off.'), 409)
-        elif not self.c.admin:
-            return bad(_tr('Only a company administrator may run this script.'), 403)
-        if dry and not self.c.admin:
+        elif not self.is_runner():   # v1.107.2 the "run" right (view on ZEO Developer scripts) or a builder
+            return bad(_tr('You may not run scripts by hand – ask for the right to run ZEO Developer scripts.'), 403)
+        elif not (self.c.admin or s.active):
+            return bad(_tr('The script is switched off.'), 409)
+        if dry and not self.is_builder():
             return bad(_tr('Only a company administrator may test scripts.'), 403)
         run = S.run_code(s.code, request.user, script=s if not dry else None, trigger='button' if s.trigger == 'button' and record else 'manual',
                          record=record, trigger_info={'event': 'button' if record else 'manual'}, dry_run=dry)
@@ -244,7 +293,7 @@ class RunView(Base):
         from .api import RunContext
         if not (self.c.admin or s.active) or (s.stopped and not dry):
             return bad(_tr('The script is switched off.'), 409)
-        if dry and not self.c.admin:
+        if dry and not self.is_builder():
             return bad(_tr('Only a company administrator may test scripts.'), 403)
         m = known(s.model_key)
         try:
@@ -423,6 +472,7 @@ class ActionsView(Base):
 
 
 class ActionDecideView(Base):
+    builder_ok = False   # v1.107.2 administrators only (money approvals, packages)
     @guarded
     def post(self, request, pk, decision):
         from . import actions as A
@@ -483,6 +533,8 @@ class TableView(Base):
 # ------------------------------------------------------------------ reports, prints, scheduled calculations
 def _module(key):
     from ZeoFlow.models import CustomModule
+    if not key:   # v1.107.2 (QA 14): said 'There is no custom module "None"'
+        raise S.DevError(_tr('Choose the custom module.'), 400, 'module_key')
     m = CustomModule.objects.filter(key=key).first()
     if m is None:
         raise S.DevError(_tr('There is no custom module "{0}".', key), 400, 'module_key')
@@ -769,6 +821,7 @@ class TemplatesView(Base):
 
 
 class TemplateInstallView(Base):
+    builder_ok = False   # v1.107.2 administrators only (money approvals, packages)
     @guarded
     def post(self, request, key):
         from .packages import install_template
@@ -776,6 +829,7 @@ class TemplateInstallView(Base):
 
 
 class ExportView(Base):
+    builder_ok = False   # v1.107.2 administrators only (money approvals, packages)
     @guarded
     def post(self, request):
         from .packages import export
@@ -799,6 +853,7 @@ def _pkg(request):
 
 
 class ImportPreviewView(Base):
+    builder_ok = False   # v1.107.2 administrators only (money approvals, packages)
     @guarded
     def post(self, request):
         from .packages import preview
@@ -806,6 +861,7 @@ class ImportPreviewView(Base):
 
 
 class UninstallView(Base):
+    builder_ok = False   # v1.107.2 administrators only (money approvals, packages)
     """v1.106.17 – GET ?modules=a,b: what an uninstall removes; POST {modules, confirm: "UNINSTALL", records: true}: remove them."""
     @guarded
     def get(self, request):
@@ -821,6 +877,7 @@ class UninstallView(Base):
 
 
 class ImportView(Base):
+    builder_ok = False   # v1.107.2 administrators only (money approvals, packages)
     @guarded
     def post(self, request):
         from .packages import apply

@@ -396,7 +396,7 @@ class SourcesView(Base):
         sets = []
         try:
             E = M('EmpManagement', 'emp_master')
-            ss = list(M('PayrollPlus', 'ExitSettlement').objects.filter(status__in=('approved', 'paid')).order_by('-last_working_date')[:50])
+            ss = list(M('PayrollPlus', 'ExitSettlement').objects.filter(status__in=('approved', 'paid')).order_by('-last_working_date', '-pk')[:50])
             emps = {e.pk: e for e in E.objects.filter(pk__in=[s.employee_id for s in ss])}
             sets = [{'id': s.pk, 'label': f'{s.number or s.pk} – {S.emp_name(emps.get(s.employee_id))}', 'status': s.status, 'net': d2(s.net),
                      'journal': have.get(('settlement', str(s.pk)))} for s in ss]

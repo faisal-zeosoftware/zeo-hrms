@@ -8,6 +8,9 @@ from django.db import models
 from zeo.appkit.docrows import DocRowFields   # v1.86.0 (#222)
 from zeo.appkit.models import AppSettingsBase, EventBase, FileBase, PackItem, SequenceBase
 
+# v1.107.2 (test finding 3): the place of supply was a free 2-letter box – "Dubai" was saved as "Du"; now a list of the VAT emirate codes
+EMIRATES = (('AZ', 'Abu Dhabi'), ('DU', 'Dubai'), ('SH', 'Sharjah'), ('AJ', 'Ajman'), ('UQ', 'Umm Al Quwain'), ('RK', 'Ras Al Khaimah'), ('FU', 'Fujairah'))
+
 USER = settings.AUTH_USER_MODEL
 BRANCH = 'OrganisationManager.brnch_mstr'
 PARTNER = 'ZeoMasters.Partner'
@@ -280,14 +283,14 @@ class Order(models.Model):
     bill_to_trn = models.CharField('bill-to TRN', max_length=40, blank=True)
     ship_to_address = models.TextField('ship-to address', blank=True)
     ship_to_city = models.CharField('ship-to city', max_length=80, blank=True)
-    ship_to_emirate = models.CharField('ship-to emirate', max_length=2, blank=True)
+    ship_to_emirate = models.CharField('ship-to emirate', max_length=2, blank=True, choices=EMIRATES)
     team = models.ForeignKey(Team, null=True, blank=True, on_delete=models.SET_NULL, related_name='orders')
     branch = models.ForeignKey(BRANCH, null=True, blank=True, on_delete=models.SET_NULL, related_name='+')
     warehouse = models.ForeignKey('ZeoInventory.Warehouse', null=True, blank=True, on_delete=models.SET_NULL, related_name='+')
     price_book = models.ForeignKey('ZeoMasters.PriceBook', null=True, blank=True, on_delete=models.SET_NULL, related_name='+')
     payment_term = models.ForeignKey('ZeoMasters.PaymentTerm', null=True, blank=True, on_delete=models.SET_NULL, related_name='+')
     currency = models.CharField(max_length=3, blank=True)
-    emirate = models.CharField('place of supply (emirate)', max_length=2, blank=True)
+    emirate = models.CharField('place of supply (emirate)', max_length=2, blank=True, choices=EMIRATES)
     reference = models.CharField('customer PO', max_length=60, blank=True)
     invoice_policy = models.CharField(max_length=10, choices=INVOICE_POLICY, blank=True, help_text='Empty: the set-up')
     status = models.CharField(max_length=16, choices=STATUS, default='quote')
@@ -458,7 +461,7 @@ class TaxInvoice(models.Model):
     due_date = models.DateField(null=True, blank=True)
     payment_term = models.ForeignKey('ZeoMasters.PaymentTerm', null=True, blank=True, on_delete=models.SET_NULL, related_name='+')
     currency = models.CharField(max_length=3, blank=True)
-    emirate = models.CharField('place of supply (emirate)', max_length=2, blank=True)
+    emirate = models.CharField('place of supply (emirate)', max_length=2, blank=True, choices=EMIRATES)
     reference = models.CharField(max_length=60, blank=True)
     branch = models.ForeignKey(BRANCH, null=True, blank=True, on_delete=models.SET_NULL, related_name='+')
     net = models.DecimalField('net (before VAT)', default=0, **MONEY)

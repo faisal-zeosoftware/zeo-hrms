@@ -228,7 +228,10 @@ class Command(BaseCommand):
                 from ZeoAdmin.approval_defaults import ensure as _chains
                 added = _chains(user=user)
                 if self._hr(o) or not is_new:
-                    self.stdout.write(self.style.SUCCESS('Approval chains (reporting manager): ' + ('; '.join(added) or 'already there') + '.'))
+                    # v1.107.10 (B1079-02): what each request kind really is (most are "No approval" in a new company, #203)
+                    # v1.107.14 (B10713-03): printed after the apps are set up – a new company's "no approval" default comes with them
+                    # (Late in and Resignation were printed "Reporting manager" and then made "No approval")
+                    self._chains_added = added
             except Exception as e:   # noqa: BLE001
                 self.stdout.write(f'Approval chains not set up: {e}')
         if o.get('expense_defaults'):
@@ -276,6 +279,13 @@ class Command(BaseCommand):
                         except Exception:
                             pass
             self.stdout.write(self.style.SUCCESS(f'Apps active: {", ".join(done) or "none"}.'))
+            if getattr(self, '_chains_added', None) is not None:   # v1.107.14 (B10713-03) the chains as they are now
+                from ZeoAdmin.approval_defaults import summary as _chain_summary
+                with schema_context(t.schema_name):
+                    _sm = _chain_summary()
+                self.stdout.write(self.style.SUCCESS('Approval chains: ' + ('; '.join(_sm) or 'none') + '.'
+                                                     + (f' Added for: {"; ".join(self._chains_added)}.' if self._chains_added else '')))
+                self._chains_added = None
             for k, why in failed.items():
                 self.stdout.write(self.style.WARNING(f'{k} not activated ({why}); activate it in Settings → Apps.'))
         except Exception as e:
@@ -334,7 +344,8 @@ class Command(BaseCommand):
                                    f'max_locks_per_transaction = {e.advice}; then restart PostgreSQL and run setup_zeo again. '
                                    f'(Or add --no-template to make the company with every migration – an hour or more.)')
             self.stdout.write('Copying the ready company template…')
-            CloneSchema().clone_schema(TEMPLATE, t.schema_name, clone_mode='DATA')
+            from zeo.schemacopy import clone as _clone   # v1.107.2 (QA 10/16) pg_dump | psql when the tools are there (zeo/schemacopy.py)
+            _clone(TEMPLATE, t.schema_name)
             try:   # v1.106.11 (bulk test N4): SAL-ZEO → the company's own suffix
                 from OrganisationManager.defaults import retag_after_copy
                 retag_after_copy(TEMPLATE, t.schema_name)

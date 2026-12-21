@@ -502,9 +502,43 @@ def sign_request(who, doc, signers, sequential=True, message='', days=14):
     return sr
 
 
-def _tell_signers(sr):
+import contextvars as _cv
+_BASE = _cv.ContextVar('dms_sign_base', default='')   # v1.107.2 (G11) the address of this server, from the request that sent the document
+
+
+def set_base(request):
+    try:
+        _BASE.set(request.build_absolute_uri('/').rstrip('/'))
+    except Exception:   # noqa: BLE001
+        pass
+
+
+def _tell_signers(sr, only=None):
     for s in sr.signers.filter(state='pending', user_id__isnull=False):
         S._todo(s.user_id, S.en('Sign {0} {1}', sr.document.number, sr.document.title), sr.document)
+    # v1.107.2 (G11): a signer outside the company (a customer, a supplier) was never told – the signing link was only shown to the sender,
+    # who had to copy it into an e-mail. The signer whose turn it is now gets the link by e-mail (once: when the request is sent, or when the
+    # signer before has signed).
+    for s in sr.signers.filter(state='pending', user_id__isnull=True).exclude(email=''):
+        if only is not None and s.pk not in only:
+            continue
+        try:
+            from django.conf import settings as _dj
+            base = (getattr(_dj, 'ZEO_APP_URL', '') or '').rstrip('/') or _BASE.get()
+            link = (base + sign_link(s)) if base else sign_link(s)
+            from zeo.appkit.engine import REGISTRY
+            app = next((a for a in REGISTRY.values() if a.slug == 'zeo-docs'), None) or next(iter(REGISTRY.values()))
+            who = ''
+            if sr.created_by_id:   # created_by_id is a plain user id here
+                from django.contrib.auth import get_user_model
+                u = get_user_model().objects.filter(pk=sr.created_by_id).first()
+                who = (u.get_full_name() or u.username) if u else ''
+            body = (f'Dear {s.name},\n\n{who or "We"} asked you to sign "{sr.document.title}" ({sr.document.number}).\n'
+                    + (f'\n{sr.message}\n' if sr.message else '') + f'\nOpen the document and sign: {link}\n'
+                    f'The link works until {timezone.localtime(sr.expires_at):%d/%m/%Y}.\n')
+            app.send_mail([s.email], f'Please sign: {sr.document.title} ({sr.document.number})', body)
+        except Exception:   # noqa: BLE001 – the link stays on the request for the sender
+            log.exception('signing e-mail to %s', s.email)
 
 
 def sign_state(sr):
@@ -551,11 +585,13 @@ def sign(s, typed_name, image='', ip='', ua='', user_id=None):
         if s.user_id:
             S._close_todos(sr.document, s.user_id)
         nxt = sr.signers.filter(state='waiting').order_by('order').first()
+        newly = set()
         if nxt is not None and sr.sequential:
             Mo.Signer.objects.filter(pk=nxt.pk).update(state='pending')
+            newly.add(nxt.pk)
         if not sr.signers.exclude(state='signed').exists():
             finish(sr)
-    _tell_signers(sr)
+    _tell_signers(sr, only=newly)
     s.refresh_from_db()
     return s
 

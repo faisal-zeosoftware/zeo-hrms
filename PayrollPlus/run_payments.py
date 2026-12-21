@@ -227,7 +227,7 @@ def summary(run, branches=None):
             p = account_for(k, l['branch_id'])
             key = f"{k}:{p['id'] if p else ''}"
             a = by_a.setdefault(key, {'method': k, 'profile': p['id'] if p else None,
-                                      'name': p['name'] if p else ('Central Bank WPS SIF (no set-up)' if k == 'wps' else 'No paying account set up'),
+                                      'name': p['name'] if p else (_wps_default_name() if k == 'wps' else 'No paying account set up'),
                                       'agent': (B.AGENT.get(p.get('agent')) or {}).get('name', '') if p else '', 'employees': 0, 'amount': ZERO,
                                       'branch_ids': set()})
             a['employees'] += 1; a['amount'] += Decimal(l['amount']); a['branch_ids'].add(l['branch_id'])
@@ -365,6 +365,19 @@ def payment_file(run, method, ls, prof=None, layout=None, branch_name='', method
     code = (layout if isinstance(layout, str) else None) or (prof or {}).get('layout') or LY.DEFAULT_FOR.get(method if method in LY.DEFAULT_FOR else 'other')
     lay = layout if isinstance(layout, dict) else (LY.get(code) or LY.get(LY.DEFAULT_FOR.get(method, 'other_list')))
     lay = copy.deepcopy(lay)
+    try:   # v1.107.2 (QA 13) the company's currency: the built-in lists and the transfer CSV said AED in a Saudi, Qatari … company
+        from .bankfiles import _ccur
+        _cur = _ccur() or 'AED'
+    except Exception:   # noqa: BLE001
+        _cur = 'AED'
+    if _cur != 'AED':
+        for _r in lay.get('records') or []:
+            for _f in _r.get('fields') or []:
+                if _f.get('source') == 'const' and _f.get('value') == 'AED':
+                    _f['value'] = _cur
+                for _k in ('label', 'value'):
+                    if isinstance(_f.get(_k), str) and '(AED)' in _f[_k]:
+                        _f[_k] = _f[_k].replace('(AED)', f'({_cur})')
     if kind == 'xlsx' and lay.get('file_type') == 'pdf':   # the same list as Excel
         lay['file_type'] = 'xlsx'; lay['file_name'] = re.sub(r'\.pdf$', '.xlsx', lay.get('file_name') or 'LIST.xlsx')
         lay['records'] = [{'kind': 'header', 'name': 'Heading row', 'fields': [{'source': 'const', 'label': f['label'], 'value': tr(f['label'])}
@@ -408,3 +421,17 @@ def mark(run, keys, paid_on, ref, user, unmark=False):
         v['paid'] = p
         return n
     return save_store(run.pk, f)
+
+
+def _wps_default_name():
+    """v1.107.10 (QA 13) the paying account of WPS before one is set up, by the country: a Saudi company was shown "Central Bank WPS SIF"
+    while its file is the Mudad wage file; elsewhere the bank's bulk transfer file"""
+    try:
+        agent = B.default_agent()
+    except Exception:   # noqa: BLE001
+        agent = 'cbuae'
+    if agent == 'mudad':
+        return 'Mudad wage file (no set-up)'
+    if agent == 'cbuae' or agent is None and B.country_code() in ('', 'AE'):
+        return 'Central Bank WPS SIF (no set-up)'
+    return 'Bank bulk transfer file (no set-up)'

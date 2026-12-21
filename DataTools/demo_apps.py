@@ -134,7 +134,8 @@ def content(ind, sub='', cities=None):
     With the company's cities, its sites are in those cities (a UAE factory is not at "Sohar plant")."""
     from .demo_subs import data
     from .demo_hse import sites
-    out = dict(CONTENT[ind])
+    from .demo_data import CONTENT_OF
+    out = dict(CONTENT.get(ind) or CONTENT[CONTENT_OF.get(ind, 'SRV')])   # v1.107.2 General / other
     for k, v in data(ind, sub).items():
         if k in out:
             out[k] = list(v)
@@ -357,8 +358,12 @@ def add(B, spec, level, today, ctx, rows, months, br, br_of):
 
     # ------------------------------------------------------------------ Property (property management only): buildings, units, tenants, leases
     if 'property' in apps:
+        # v1.107.15 (QA 10/16 retest): the landlord is the customer of the same name made in CRM / Sales – linked to that business
+        # partner. Made as a second partner, the duplicate check refused it ("… is already a business partner with this name") and the
+        # buildings, units and leases after it fell away: Palm Crest had no property portfolio and no leases (10 rows skipped).
         px = [{'@ref': 'OWN1', '@endpoint': '/zeo-property/api/r/owner/', '@body': {'kind': 'company', 'name': T['customers'][1], 'email': 'owner@crescent.example',
-                                                                                  'phone': C['phone'] + _n(code + 'own', 7)}}]
+                                                                                  'phone': C['phone'] + _n(code + 'own', 7),
+                                                                                  'partner': '{qopt:ZeoMasters.Partner?name=' + T['customers'][1].replace('&', '%26') + '&merged_into=null}'}}]
         for bk, bname in enumerate(T['sites'][:2]):
             px.append({'@ref': f'BLD{bk}', '@endpoint': '/zeo-property/api/r/building/', '@body': {'name': bname, 'kind': 'residential', 'subtype': 'tower',
                        'city': cities[0], 'owner': '{ref:OWN1}', 'floors': 12, 'year_built': 2018 + bk, 'manager': emp(heads[0] if heads else gm)}})

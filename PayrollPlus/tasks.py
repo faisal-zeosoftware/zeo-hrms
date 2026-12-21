@@ -48,6 +48,7 @@ def resume_loans(schema=None):
 
 
 @shared_task(name='PayrollPlus.tasks.calculate_run_task', acks_late=False)
+@__import__('zeo.fair', fromlist=['fair_task']).fair_task(0)   # v1.107.2 (QA 10/16 – cloud) the company's share of the bulk workers
 def calculate_run_task(schema, run_id, token, who=''):
     """v1.75.1 a payroll run calculated in the background (PayrollPlus/run_background.py)."""
     from .run_background import run_job

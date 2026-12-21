@@ -6,7 +6,7 @@ from decimal import Decimal
 
 from django.db.models import Count, Q, Sum
 
-from zeo.appkit.engine import (in_branches, dash_period, Act, App, AppError, Reg, call, d, emp_name, linked, link_label, local, now, num, today, user_name)
+from zeo.appkit.engine import (in_branches, dash_period, Act, App, AppError, Reg, call, d, emp_name, linked, link_label, local, now, num, today, user_name, when_text)
 from zeo.appkit.models import REVIEW  # noqa: F401
 
 from .models import (CRMEvent, CRMFile, CRMSequence, CRMSettings, ROLES, Activity, Contact, LeadScoreRule, Listing, LostReason, Offer, Opportunity, Pipeline,
@@ -81,7 +81,7 @@ def contact_check(o, request, old):
     if s.duplicate_check and not force and (old is None or old.email != o.email or old.phone != o.phone):
         dup = next(iter(duplicates(o)), None)
         if dup:
-            raise AppError(f'{dup.name} ({dup.number}) already has this e-mail or phone. Open that contact, or save again to keep both.',
+            raise AppError(f'{dup.name} ({dup.number}) already has this e-mail or phone. Open that contact, or use the button below to keep both.',
                            'email', data={'duplicate': {'id': dup.pk, 'number': dup.number, 'name': dup.name}})
 
 
@@ -115,8 +115,12 @@ def opp_defaults(o, request):
 
 
 def opp_check(o, request, old):
+    if old is None and not app.any(request, *MANAGE) and app.my_emp(request) is None:   # v1.107.2 (test finding 4) as for leads
+        raise AppError('Your login is not linked to an employee, so you could not see this opportunity after saving it. Ask the administrator '
+                       'to link your login to an employee (Settings › Company › Employee Directory › Login).', 'owner')
     if o.stage_id and o.stage.pipeline_id != o.pipeline_id:
-        raise AppError('The stage belongs to another pipeline.', 'stage')
+        # v1.107.15 the stage list shows every pipeline's stages ("Pipeline › Stage") – the message says which one to choose
+        raise AppError(f'"{o.stage}" is a stage of another pipeline – choose one that starts with "{o.pipeline.name} ›".', 'stage')
 
 
 def opp_saver(o, request, creating, old):
@@ -135,7 +139,7 @@ def opp_saver(o, request, creating, old):
     if creating:
         if o.owner_id and o.owner.users_id:
             app.todo(o.owner.users, f'First contact: {o.title}', 'opportunity', o.pk, f'{o.number} {o.title}', PAGE + f'r/opportunity/{o.pk}',
-                     f'Contact {o.contact.name} {o.contact.phone or o.contact.email} before {d(o.first_contact_due) or "soon"}.')
+                     f'Contact {o.contact.name} {o.contact.phone or o.contact.email} before {when_text(o.first_contact_due) or "soon"}.')
     elif old and old.owner_id != o.owner_id and o.owner_id and o.owner.users_id:
         app.todo(o.owner.users, f'Opportunity assigned: {o.title}', 'opportunity', o.pk, f'{o.number} {o.title}', PAGE + f'r/opportunity/{o.pk}')
     return o
@@ -691,7 +695,7 @@ def dashboard(request):
             {'title': 'Quotations waiting for approval', 'kind': 'quotation', 'rows': [{'id': q.pk, 'title': f'{q.number} {q.account.name if q.account_id else (q.contact.name if q.contact_id else "")}', 'sub': q.approval_note, 'badge': f'{cur} {float(q.total):,.0f}'} for q in approvals.select_related('account', 'contact')[:10]]} if approvals.exists() else
             {'title': 'Hot leads', 'kind': 'lead', 'rows': [{'id': l.pk, 'title': f'{l.number} {l.name}', 'sub': f'{l.company_name} · {emp_name(l.owner) or "unassigned"}', 'badge': f'score {l.score}'} for l in new_leads.filter(rating='hot').select_related('owner')[:10]]},
             {'title': 'First contact overdue', 'kind': 'opportunity', 'rows': [{'id': o.pk, 'title': f'{o.number} {o.title}', 'sub': f'{o.contact.name} · {emp_name(o.owner) or "unassigned"}', 'badge': 'late'} for o in late.select_related('contact', 'owner')[:10]]},
-            *([{'title': 'Upcoming viewings', 'kind': 'viewing', 'rows': [{'id': v.pk, 'title': f'{v.number} {v.opportunity.contact.name}', 'sub': local(v.scheduled_at).strftime('%d/%m/%Y, %H:%M'), 'badge': emp_name(v.agent)} for v in views.select_related('opportunity__contact', 'agent').order_by('scheduled_at')[:10]]}] if _feat_on('property') else []),
+            *([{'title': 'Upcoming viewings', 'kind': 'viewing', 'rows': [{'id': v.pk, 'title': f'{v.number} {v.opportunity.contact.name}', 'sub': local(v.scheduled_at).strftime('%d/%m/%Y, %H:%M'), 'badge': emp_name(v.agent)} for v in views.select_related('opportunity__contact', 'agent').order_by('scheduled_at', 'pk')[:10]]}] if _feat_on('property') else []),
         ],
     }
 
@@ -700,10 +704,10 @@ def my_work(request):
     me = app.my_emp(request)
     if me is None:
         return []
-    acts = in_branches(Activity.objects.all(), request).filter(owner=me, status='open').order_by('due_at')[:30]
+    acts = in_branches(Activity.objects.all(), request).filter(owner=me, status='open').order_by('due_at', 'pk')[:30]
     opps = in_branches(Opportunity.objects.all(), request).filter(owner=me, status='open').select_related('contact', 'stage')[:30]
     from .models import Lead
-    leads = in_branches(Lead.objects.all(), request).filter(owner=me, status__in=('new', 'working', 'qualified')).order_by('-score')[:30]
+    leads = in_branches(Lead.objects.all(), request).filter(owner=me, status__in=('new', 'working', 'qualified')).order_by('-score', '-pk')[:30]
     return [{'title': 'My leads', 'kind': 'lead', 'rows': [{'id': l.pk, 'title': f'{l.number} {l.name}', 'sub': l.company_name or l.email or l.phone, 'badge': l.get_rating_display() if l.rating else l.get_status_display()} for l in leads]},
             {'title': 'My activities', 'kind': 'activity', 'rows': [{'id': a.pk, 'title': a.subject, 'sub': a.get_kind_display(), 'badge': (d(a.due_at) or '')[:10]} for a in acts]},
             {'title': 'My opportunities', 'kind': 'opportunity', 'rows': [{'id': o.pk, 'title': f'{o.number} {o.title}', 'sub': o.contact.name, 'badge': o.stage.name if o.stage else ''} for o in opps]}]

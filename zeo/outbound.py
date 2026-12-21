@@ -125,7 +125,10 @@ def why(ex, seconds=None):
         return _tr('no answer within {0} seconds – it may be busy or down', seconds) if seconds else _tr('no answer in time – it may be busy or down')
     if 'Name or service not known' in text or 'getaddrinfo failed' in text or 'NameResolutionError' in text or 'nodename nor servname' in text \
             or 'Temporary failure in name resolution' in text:
-        return _tr('the address cannot be found – check the spelling of the address')
+        # v1.107.2 (QA 17, O-01): on a server without internet every outside name fails like this – say so, not only "spelling"
+        return _tr('the address cannot be found – check the spelling of the address and that this server can reach the internet (DNS)')
+    if 'Network is unreachable' in text or 'Errno 101' in text or 'No route to host' in text or 'Errno 113' in text:
+        return _tr('this server has no connection to the internet (network unreachable) – ask your IT team, or use this function offline')
     if 'Connection refused' in text or 'Errno 111' in text or 'ConnectionRefused' in text:
         return _tr('the connection was refused – the system is down, or the address or port is wrong')
     if isinstance(ex, requests.exceptions.TooManyRedirects):

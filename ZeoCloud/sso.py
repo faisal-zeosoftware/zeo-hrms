@@ -75,8 +75,38 @@ def provider_for(email):
     return None
 
 
-def clean_domains(values, own=None):
-    """Lower-case domains; refuses public mail domains and domains of another provider. Returns (domains, error)."""
+def foreign_logins(domain, schemas):
+    """v1.107.2 (security test on 1.107.1): logins of the e-mail domain that belong to NONE of `schemas` – logins of other companies
+    only (system administrators and Adept staff left out – they never sign in with a company's SSO). A company's sign-in may not take a
+    domain used by such logins; a login that works in this company and in another one is fine (the sign-in never serves it – may_use)."""
+    d = (domain or '').strip().lower()
+    if not d:
+        return 0
+    allowed = set(schemas or [])
+    n = 0
+    for u in U.objects.filter(email__iendswith='@' + d, is_superuser=False).prefetch_related('tenants'):
+        if is_platform_admin(u):
+            continue
+        mine = {t.schema_name for t in u.tenants.all()} - {'public'}
+        if mine and not (mine & allowed):
+            n += 1
+    return n
+
+
+def covered(provider, user):
+    """v1.107.2: the login belongs only to companies of this sign-in (active or switched off) – the rule for every change a directory
+    makes to a login. may_use() is the same rule for signing in (and needs an active login)."""
+    if user is None or user.is_superuser or is_platform_admin(user):
+        return False
+    mine = set(user.tenants.values_list('schema_name', flat=True)) - {'public'}
+    return bool(mine) and mine <= set(provider.schemas or [])
+
+
+def clean_domains(values, own=None, schemas=None):
+    """Lower-case domains; refuses public mail domains and domains of another provider. Returns (domains, error).
+    v1.107.2: also a domain used by logins of companies outside this sign-in (`schemas`) – the administrator of one company took the
+    e-mail domain of another company: that company's users were sent to the other company's identity provider at sign-in, its own
+    single sign-on could not be set up, and with SCIM a switched-off login of the other company was switched on and taken over."""
     from .models import SSOProvider
     out = []
     for v in values or []:
@@ -91,6 +121,11 @@ def clean_domains(values, own=None):
             out.append(d)
     if not out:
         return None, 'Enter the e-mail domain of your company (example: company.ae).'
+    if schemas is not None:
+        for d in out:
+            if foreign_logins(d, schemas):
+                return None, (f'{d} is the e-mail domain of logins of other companies on this server – a sign-in can only take the '
+                              f'e-mail domain of its own companies\' logins.')
     for p in SSOProvider.objects.exclude(pk=getattr(own, 'pk', None)):
         clash = set(out) & {x.lower() for x in p.domains or []}
         if clash:

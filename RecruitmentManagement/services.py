@@ -3,7 +3,7 @@ import re
 from decimal import Decimal
 
 from django.apps import apps
-from django.core.exceptions import ValidationError
+from django.core.exceptions import PermissionDenied, ValidationError
 from django.db import transaction
 from django.utils import timezone
 
@@ -48,13 +48,23 @@ def _notify_next(req):
 
 @transaction.atomic
 def act_on_requisition(req, user, decision, comments=''):
+    req = ManpowerRequisition.objects.select_for_update().get(pk=req.pk)   # v1.107.3: one decision at a time
     if req.status != 'pending':
         raise ValidationError("This requisition is not pending approval.")
     step = current_approval(req)
     if step is None:
         raise ValidationError("No pending approval step.")
-    if step.approver_id and step.approver_id != user.id and not is_tenant_admin(user):
+    admin = is_tenant_admin(user)
+    if req.requested_by_id and req.requested_by_id == user.id:   # v1.107.3 (QA 8/16 follow-up): never one's own request
+        raise PermissionDenied("You cannot approve or reject a requisition you asked for.")
+    if step.approver_id and step.approver_id != user.id and not admin:
         raise ValidationError(f"Waiting for {step.role} ({step.approver}).")
+    if not step.approver_id and not admin:
+        # v1.107.3: a level set by role only (no person chosen) – any logged-in employee could approve it. Now only a user with
+        # the right to change requisitions (Recruitment) or the company administrator.
+        from zeo.module_helpers import user_has_codename
+        if not user_has_codename(user, 'change_manpowerrequisition'):
+            raise PermissionDenied(f"Waiting for {step.role} – only a user with the Recruitment right to approve requisitions can decide this level.")
     step.status = 'approved' if decision == 'approve' else 'rejected'
     step.comments, step.acted_by, step.acted_on = comments, user, timezone.now()
     step.save()
@@ -237,6 +247,19 @@ def convert_to_employee(offer, user=None, emp_code=None, require_visa=True):
     if require_visa and offer.visa_steps.filter(status__in=('pending', 'in_progress')).exists():
         raise ValidationError("Visa / onboarding steps are still open. Mark them done or not applicable first.")
     cand = offer.application.candidate
+    # v1.107.2 (G14): an offer saved without branch / department / designation made an employee without them – outside every branch, so
+    # left out of the payroll run and of branch HR. The job opening (or its manpower requisition) fills what the offer leaves empty.
+    job = getattr(offer.application, 'job', None)
+    req = getattr(job, 'requisition', None) if job is not None else None
+    for f in ('branch', 'department', 'designation'):
+        if getattr(offer, f + '_id', None) is None:
+            v = getattr(job, f, None) if job is not None else None
+            v = v or (getattr(req, f, None) if req is not None else None)
+            if v is not None:
+                setattr(offer, f, v)
+    if offer.branch_id is None:
+        raise ValidationError("Choose the branch of the new employee on the offer (or on the job opening) – without it the employee is left out of the payroll.")
+    offer.save(update_fields=['branch', 'department', 'designation'])
     code = (emp_code or '').strip() or _next_emp_code()
     if emp_master.objects.filter(emp_code=code).exists():
         raise ValidationError(f"Employee code {code} already exists.")

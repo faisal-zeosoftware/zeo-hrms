@@ -70,8 +70,9 @@ def _tline(ln, qty=None):
 
 
 @transaction.atomic
-def send_to_kitchen(sale, course=None):
-    """the lines not yet sent go to their stations (category-wise), one ticket per station and course"""
+def send_to_kitchen(sale, course=None, at=None):
+    """the lines not yet sent go to their stations (category-wise), one ticket per station and course. v1.107.2 `at`: the time the order
+    was taken (a paid sale sent after payment) – a sale rung up earlier (offline, synced later) gets its ticket at its own time, served"""
     from .models import KitchenTicket
     groups = {}
     for ln in sale.lines.select_related('product').filter(kitchen_status=''):
@@ -85,9 +86,13 @@ def send_to_kitchen(sale, course=None):
             ln.save(update_fields=['kitchen_status'])
     made = []
     now = timezone.now()
+    past = bool(at and at < now - timedelta(hours=2))   # v1.107.2 an order of hours ago is not put on the kitchen screen now
+    if past:
+        now = at
     for (sid, crs), (st, lines) in groups.items():
         made.append(KitchenTicket.objects.create(sale=sale, station=st, course=crs, sent_at=now, lines=[_tline(ln) for ln in lines],
-                                                 status='new' if st.screen else 'served',
+                                                 status='new' if st.screen and not past else 'served',
+                                                 **({'ready_at': now + timedelta(minutes=st.target_minutes or 12)} if past else {}),
                                                  fire_at=sale.scheduled_at - timedelta(minutes=st.target_minutes or 0) if sale.scheduled_at else None))
     if sale.table_id and made:
         sale.table.status = 'ordered'
@@ -154,7 +159,7 @@ def claim_kots(store, device=''):
     qs = (KitchenTicket.objects.select_for_update(skip_locked=True, of=('self',)).select_related('sale', 'sale__table', 'sale__cashier', 'station')
           .filter(station__store=store, printed_at__isnull=True, print_tries__lt=5).exclude(station__printer_route='')
           .filter(Q(fire_at__isnull=True) | Q(fire_at__lte=timezone.now()))
-          .filter(sent_at__gte=timezone.now() - timedelta(hours=12)).order_by('sent_at')[:30])
+          .filter(sent_at__gte=timezone.now() - timedelta(hours=12)).order_by('sent_at', 'pk')[:30])
     out = []
     now = timezone.now()
     for t in qs:

@@ -163,6 +163,12 @@ TENANT_APPS = [
 ]
 
 # INSTALLED_APPS = list(set(SHARED_APPS + TENANT_APPS))
+# v1.107.2 (QA 17, D-01) own apps made with ZEO Developer Level 4 (DEVELOPER-MODULES.md): listed in .env, not in this file – an
+# update replaces this file and zeo/urls.py, and before, the lines added here by hand were lost (the app's tables stayed, its
+# screens answered 404). ZEO_OWN_APPS=ZeoAcme,ZeoOther: each is a company app (TENANT_APPS); its urls.py is served at
+# <URL_PREFIX>/ (the app module's URL_PREFIX, default its name in lower case).
+ZEO_OWN_APPS = [a.strip() for a in env('ZEO_OWN_APPS', '').split(',') if a.strip()]
+TENANT_APPS += [a for a in ZEO_OWN_APPS if a not in TENANT_APPS]
 INSTALLED_APPS = SHARED_APPS + [app for app in TENANT_APPS if app not in SHARED_APPS]
 SITE_ID = 1
 TENANT_SCHEMA_DEFAULT ='public'
@@ -170,6 +176,7 @@ TENANT_MODEL = "UserManagement.company" # app.Model
 TENANT_DOMAIN_MODEL = "UserManagement.Domain"  # app.Model
 TENANT_USERS_DOMAIN = "localhost"
 PUBLIC_SCHEMA_NAME = 'public'
+EXTRA_SET_TENANT_METHOD_PATH = 'zeo.tz.on_set_tenant'   # v1.107.2 (QA 17, J-02) jobs run in the zone of the company whose schema is active
 
 # DEFAULT_FILE_STORAGE = 'tenant_schemas.storage.TenantFileSystemStorage'
 DATABASE_ROUTERS = (
@@ -267,12 +274,14 @@ CORS_ALLOW_METHODS = [
 ]
 MIDDLEWARE = [
     'zeo.monitor.MonitorMiddleware',   # v1.106.16 (QA 16/16 item 12) slow requests logged and alerted; an error answer carries its bug reference
-    'zeo.dbguard.DatabaseDownMiddleware',   # v1.106.13 (QA 7/16) the database cannot be reached: 503 "try again", not 400 / 500
+    'zeo.dbguard.DatabaseDownMiddleware',
+    'ZeoMobile.middleware.AppVersionMiddleware',   # v1.107.2 an app older than the server accepts must update (426)   # v1.106.13 (QA 7/16) the database cannot be reached: 503 "try again", not 400 / 500
     'corsheaders.middleware.CorsMiddleware',
     'django.middleware.common.CommonMiddleware',  # Optional for trailing slash handling
     'django.middleware.security.SecurityMiddleware',
 #    'corsheaders.middleware.CorsMiddleware',  # Ensure this is before CommonMiddleware
 #    'django.middleware.common.CommonMiddleware',
+    'zeo.djadmin.DjangoAdminGuard',   # v1.107.2 /admin/ only from the server itself (ZEO_DJANGO_ADMIN_IPS); wrong passwords counted
     'django.contrib.sessions.middleware.SessionMiddleware',
     'django.middleware.csrf.CsrfViewMiddleware',
     'django.contrib.auth.middleware.AuthenticationMiddleware',
@@ -298,8 +307,12 @@ ZEO_CLOUD_SUPPORT_PHONE = env('ZEO_CLOUD_SUPPORT_PHONE', '')   # v1.67.2 (signup
 # v1.28.0 Enterprise licence (README-UPDATE section 40)
 ZEO_EDITION = env('ZEO_EDITION', '')                                   # 'enterprise' on a client's own Enterprise server: licence checks on
 ZEO_LICENCE_PRIVATE_KEY = env('ZEO_LICENCE_PRIVATE_KEY', '')           # Adept's issuing server only: path of the private key (never in a package)
-ZEO_LICENCE_PUBLIC_KEYS = env('ZEO_LICENCE_PUBLIC_KEYS', '')           # optional extra public keys id:key,id:key
-ZEO_LICENCE_ACCEPT_TEST = env_bool('ZEO_LICENCE_ACCEPT_TEST', False)   # Adept's test servers only
+ZEO_LICENCE_PUBLIC_KEYS = env('ZEO_LICENCE_PUBLIC_KEYS', '')           # optional extra public keys id:key,id:key – v1.107.2: never on an Enterprise server
+ZEO_LICENCE_ACCEPT_TEST = env_bool('ZEO_LICENCE_ACCEPT_TEST', False)   # Adept's test servers only – v1.107.2: never on an Enterprise server
+ZEO_LICENCE_SERVER_URL = env('ZEO_LICENCE_SERVER_URL', '') or ''       # v1.107.2 Adept's licence server (online activation); default ZEO_SUPPORT_URL
+ZEO_LATEST_VERSION = env('ZEO_LATEST_VERSION', '') or ''               # v1.107.2 Adept's licence server only: the newest version it announces
+ZEO_LATEST_NOTES_URL = env('ZEO_LATEST_NOTES_URL', '') or ''           # v1.107.2 Adept's licence server only: where its release notes are
+ZEO_ADEPT_SUPPORT_EMAIL = env('ZEO_ADEPT_SUPPORT_EMAIL', '') or ''     # v1.107.2 e-mail of the Adept support sign-in on a client server
 ZEO_LICENCE_GRACE_DAYS = int(env('ZEO_LICENCE_GRACE_DAYS', '15'))
 # v1.106.17 ZEO Books support tickets from an Enterprise server: Adept's server that receives them (empty = cloud, same server)
 ZEO_SUPPORT_URL = env('ZEO_SUPPORT_URL', '') or ''
@@ -443,6 +456,23 @@ AUTHENTICATION_BACKENDS = [
     'UserManagement.authentication.CustomAuthBackend',
     'django.contrib.auth.backends.ModelBackend',
 ]
+# v1.107.2 (QA 1) OAuth 2.0 provider: ZEO issues no OAuth tokens (no /o/ addresses, sign-in is JWT + company API keys),
+# but the app stays installed for its tables. Its RFC 9700 safe behaviour is switched on so `check --deploy` is clean and a
+# later use starts safe: no implicit or password grant, PKCE S256 required, tokens only in the header, hashed at rest,
+# refresh-token replay revokes the family, https redirect addresses only.
+OAUTH2_PROVIDER = {
+    'COMPLIANT_BCP_RFC9700_IMPLICIT_GRANT': True,
+    'COMPLIANT_BCP_RFC9700_PASSWORD_GRANT': True,
+    'COMPLIANT_BCP_RFC9700_PKCE_METHOD': True,
+    'COMPLIANT_BCP_RFC9700_ACCESS_TOKEN_TRANSPORT': True,
+    'COMPLIANT_BCP_RFC9700_AUTHZ_RESPONSE_ISS': True,
+    'COMPLIANT_BCP_RFC9700_TOKEN_STORAGE': True,
+    'REFRESH_TOKEN_GRACE_PERIOD_SECONDS': 0,
+    'REFRESH_TOKEN_REUSE_PROTECTION': True,
+    'ALLOWED_REDIRECT_URI_SCHEMES': ['https'],
+    'ALLOW_URI_WILDCARDS': False,
+    'PKCE_REQUIRED': True,
+}
 #auth and permissions
 #auth and permissions
 REST_FRAMEWORK = {
@@ -450,8 +480,9 @@ REST_FRAMEWORK = {
         # 'oauth2_provider.contrib.rest_framework.OAuth2Authentication',
         'ZeoCloud.security.SessionJWTAuthentication',   # v1.52.0 JWT + signed-out sessions refused (was rest_framework_simplejwt JWTAuthentication)
         'ZeoAdmin.apikeys.ApiKeyAuthentication',        # v1.52.0 company API keys for integrations
-        'rest_framework.authentication.SessionAuthentication',
-    ),
+        # v1.107.2 (security test): a Django admin session (/admin/) read the whole API without the e-mail code, the authenticator or
+        # a sign-in row – the API takes ZEO's own sign-in only. ZEO_API_SESSION_AUTH=true gives the old behaviour back.
+    ) + (('rest_framework.authentication.SessionAuthentication',) if env('ZEO_API_SESSION_AUTH', 'false').lower() in ('1', 'true', 'yes') else ()),
     'DEFAULT_PERMISSION_CLASSES': (
         # 'rest_framework.permissions.IsAuthenticated',
     ),
@@ -459,9 +490,10 @@ REST_FRAMEWORK = {
     # v1.62.0 rate limits (429 when passed): per user, per address without a login, and lower ones for sign-in, codes,
     # password reset, exports and search. ZEO_THROTTLE=off switches them off (e.g. a load test).
     'DEFAULT_THROTTLE_CLASSES': ([] if env('ZEO_THROTTLE', 'on').lower() in ('off', '0', 'false') else
-                                 ['zeo.throttles.ZeoUserThrottle', 'zeo.throttles.ZeoAnonThrottle', 'zeo.throttles.ZeoScopedThrottle']),
+                                 ['zeo.throttles.ZeoUserThrottle', 'zeo.throttles.ZeoAnonThrottle', 'zeo.throttles.ZeoScopedThrottle',
+                                  'zeo.throttles.ZeoCompanyThrottle']),
     'DEFAULT_THROTTLE_RATES': {
-        'user': env('ZEO_RATE_USER', '600/min'),
+        'user': env('ZEO_RATE_USER', '1200/min'),   # v1.107.2 (QA): a full page reload makes about 35 calls – 600 a minute gave "Too Many Requests" on quick F5s
         'anon': env('ZEO_RATE_ANON', '120/min'),
         'signin': env('ZEO_RATE_SIGNIN', '120/min'),   # v1.106.16 (QA 10/16) per address: an office signs in from one (was 20/min – about 10 people)
         'code': env('ZEO_RATE_CODE', '60/min'),        # v1.106.16 e-mail codes of an office on new devices (was 20/min)
@@ -469,6 +501,7 @@ REST_FRAMEWORK = {
         'export': env('ZEO_RATE_EXPORT', '60/hour'),
         'search': env('ZEO_RATE_SEARCH', '120/min'),
         'paging': env('ZEO_RATE_PAGING', '240/min'),
+        'company': env('ZEO_RATE_COMPANY', '3000/min'),   # v1.107.2 (QA 10/16 – cloud) all users of one company together (zeo/throttles.py)
     },
 }
 
@@ -506,6 +539,8 @@ CELERY_BEAT_SCHEDULE = {
     'zeoconnect-outbox': {'task': 'ZeoConnect.tasks.outbox', 'schedule': crontab(minute='*/5')},    # v1.102.0 integrations: retries and status back
     'chatter-messages': {'task': 'Chatter.tasks.retry_messages', 'schedule': crontab(minute='*/5')},    # v1.106.13 WhatsApp / SMS retries
     'zeoadmin-heartbeat': {'task': 'ZeoAdmin.tasks.heartbeat', 'schedule': crontab(minute='*/5')},        # v1.52.0 health: scheduler heartbeat
+    'zeolicence-online-check': {'task': 'ZeoLicence.tasks.online_check', 'schedule': crontab(hour=2, minute=40)},   # v1.107.2 licence renewal online, newest version
+    'zeolicence-support-expire': {'task': 'ZeoLicence.tasks.support_expire', 'schedule': crontab(minute='*/15')},   # v1.107.2 Adept support access ends on time
     'zeoadmin-daily': {'task': 'ZeoAdmin.tasks.daily', 'schedule': crontab(hour=0, minute=20)},           # v1.52.0 out of office
     'zeoprojects-sla-check': {'task': 'ZeoProjects.tasks.sla_check', 'schedule': crontab(minute='*/15')},   # v1.20.0
     'zeoprojects-mailbox': {'task': 'ZeoProjects.tasks.check_mailboxes', 'schedule': crontab(minute='*/5')},
@@ -565,6 +600,7 @@ CELERY_BEAT_SCHEDULE = {
     'attendance-plus-missing-punch': {'task': 'AttendancePlus.tasks.missing_punch_check', 'schedule': crontab(minute=20)},
     'asset-daily-reminders': {'task': 'AssetPlus.tasks.asset_daily_reminders', 'schedule': crontab(hour=7, minute=20)},
     'orgstructure-policy-reminders': {'task': 'OrgStructure.tasks.remind_unacknowledged_policies', 'schedule': crontab(hour=7, minute=10)},
+    'announcements-due': {'task': 'OrganisationManager.tasks.announcements_due', 'schedule': crontab(minute='*/15')},   # v1.107.2 (QA 8/16) scheduled announcements
     # v1.13.0
     'employeeprofile-probation-reminders': {'task': 'EmployeeProfile.tasks.probation_reminders', 'schedule': crontab(hour=7, minute=25)},
     'ess-escalate-complaints': {'task': 'SelfService.tasks.escalate_complaints', 'schedule': crontab(hour=6, minute=15)},
@@ -579,6 +615,10 @@ CELERY_IMPORTS = ('EmpManagement.tasks',)
 EMAIL_HOST = env('ZEO_EMAIL_HOST', 'smtp.gmail.com')
 EMAIL_PORT = int(env('ZEO_EMAIL_PORT', '587'))
 EMAIL_USE_TLS = env_bool('ZEO_EMAIL_USE_TLS', True)
+# v1.107.10 (Bug07_12 #10) SSL for the default server too (port 465); TLS and SSL are never both on (Django refuses that): port 465 → SSL
+EMAIL_USE_SSL = env_bool('ZEO_EMAIL_USE_SSL', EMAIL_PORT == 465)
+if EMAIL_USE_SSL and EMAIL_USE_TLS:
+    EMAIL_USE_TLS, EMAIL_USE_SSL = (False, True) if EMAIL_PORT == 465 else (True, False)
 EMAIL_HOST_USER = env('ZEO_EMAIL_USER')
 EMAIL_HOST_PASSWORD = env('ZEO_EMAIL_PASSWORD')
 DEFAULT_FROM_EMAIL = env('ZEO_DEFAULT_FROM_EMAIL', EMAIL_HOST_USER or 'ZEO Books <notifications@zeosoftware.com>')   # v1.79.5
@@ -622,6 +662,7 @@ MIDDLEWARE.append('zeo.exportguard.ExportGuardMiddleware')
 MIDDLEWARE.append('ZeoCloud.stepup.StepUpMiddleware')
 MIDDLEWARE.append('DataTools.request_jobs.BackgroundUploadMiddleware')   # v1.79.1 large uploads of the screens with their own import: in the background
 MIDDLEWARE.append('ZeoAdmin.setup_gate.SetupGateMiddleware')
+MIDDLEWARE.append('DashboardManagement.fixed_order.FixedOrderMiddleware')   # v1.107.2 (QA 12/16) reports and dashboards in a fixed row order
 MIDDLEWARE.append('PayrollPlus.run_progress.ProgressMiddleware')   # v1.75.1 payroll calculation progress (X-Zeo-Progress)
 MIDDLEWARE.append('ZeoApps.appsetup.AppSetupGateMiddleware')   # v1.67.6 (setup) item 5 the setup wizard of every app   # v1.62.1 a new company finishes the required setup steps before HR transactions
 # v1.62.0 uploads: a real-type check of every file; ClamAV when installed (ZEO_CLAMAV=auto | off | the clamd socket path)
@@ -635,6 +676,7 @@ STORAGES = {
 }
 CELERY_BEAT_SCHEDULE['zeoadmin-history-nightly'] = {'task': 'ZeoAdmin.tasks.history_nightly', 'schedule': crontab(hour=3, minute=35)}   # v1.62.0 02:05 Gulf time
 CELERY_BEAT_SCHEDULE['zeoadmin-error-report'] = {'task': 'ZeoAdmin.tasks.error_report', 'schedule': crontab(hour=2, minute=10)}   # v1.106.16 (QA 16/16) yesterday's errors and slow requests – 06:10 Gulf time
+CELERY_BEAT_SCHEDULE['zeoadmin-fair-kick'] = {'task': 'ZeoAdmin.tasks.fair_kick', 'schedule': 60.0}   # v1.107.2 (QA 10/16 – cloud) a company's waiting bulk jobs (zeo/fair.py)
 CELERY_BEAT_SCHEDULE['zeoadmin-health-alert'] = {'task': 'ZeoAdmin.tasks.health_alert', 'schedule': crontab(minute='3,33')}   # v1.106.12 fix (QA 15): red health checks e-mailed (ZEO_ALERT_EMAILS)
 CELERY_BEAT_SCHEDULE['askzeo-monthly-summary'] = {'task': 'AskZeo.tasks.monthly_summary', 'schedule': crontab(day_of_month=1, hour=7, minute=10)}   # v1.72.0 Ask ZEO monthly summary e-mail
 

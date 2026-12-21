@@ -50,6 +50,13 @@ DOCS = [
 FIELD_ORDER = {'labour_card': ['labour_card_no', 'labour_card_issue_date', 'labour_card_expiry_date', 'work_permit_no', 'work_permit_expiry_date', 'person_id']}
 
 
+def _safe_str(o):
+    try:
+        return isinstance(str(o), str) and bool(str(o))
+    except Exception:   # noqa: BLE001
+        return False
+
+
 def expiry(d, today=None):
     """Badge of a document by days to expiry: >60 valid (green), 31–60 amber, 1–30 red outline, expired solid red."""
     if not d:
@@ -110,7 +117,9 @@ def doc_cards(ident, emp, allowed=None):
             extra = [f for f in extra if f in allowed or (f == 'person_id' and key == 'labour_card')]
             if not nums and not exp:
                 continue
-        g = (lambda f: emp.person_id if f == 'person_id' else (getattr(ident, f, None) if ident is not None else None))   # v1.106.7
+        # v1.107.10 (QA 13): a card whose expiry (or issue) field is off in the country pack has None for it – the Saudi and Qatari
+        # packs; getattr(ident, None) raised and the whole employee page answered 500
+        g = (lambda f: None if not f else emp.person_id if f == 'person_id' else (getattr(ident, f, None) if ident is not None else None))   # v1.106.7
         number = ' / '.join(str(g(n)) for n in nums if g(n))
         fields = nums + ([issue] if issue else []) + ([exp] if exp else []) + extra
         if key in FIELD_ORDER:   # v1.40.1: number, issue, expiry of each document together (labour card, then work permit)
@@ -367,12 +376,23 @@ def record(request, emp, can_edit):
     }
 
 
+# v1.107.14 (QA 13 by hand on 1.107.13): IBAN lengths by country – a valid Saudi, Qatari, Omani, Bahraini or Kuwaiti IBAN was marked
+# "IBAN not valid" (only AE + 21 digits was accepted) and the WPS readiness said "Salary IBAN ✗"
+_IBAN_LEN = {'AE': 23, 'SA': 24, 'QA': 29, 'OM': 23, 'BH': 22, 'KW': 30, 'EG': 29, 'JO': 30, 'LB': 28, 'PK': 24, 'GB': 22, 'DE': 22,
+             'FR': 27, 'TR': 26, 'IQ': 23, 'PS': 29, 'NL': 18, 'IE': 22, 'IT': 27, 'ES': 24, 'CH': 21}
+
+
 def _iban_ok(iban):
     if not iban:
         return None
     try:
         from .validators import iban_mod97_ok
-        return bool(re.fullmatch(r'AE\d{21}', iban)) and iban_mod97_ok(iban)
+        iban = str(iban).replace(' ', '').upper()
+        n = _IBAN_LEN.get(iban[:2])
+        shape = re.fullmatch(r'[A-Z]{2}\d{2}[A-Z0-9]{10,30}', iban) and (n is None or len(iban) == n)
+        if iban[:2] == 'AE':
+            shape = re.fullmatch(r'AE\d{21}', iban)
+        return bool(shape) and iban_mod97_ok(iban)
     except Exception:
         return None
 
@@ -393,7 +413,7 @@ def pay_summary(request, emp, bank):
                       'fixed': fixed, 'amount': money(amt) if fixed else None, 'formula': '' if fixed else (c.formula or '')})
     rev = []
     try:
-        for h in M('PayrollManagement', 'SalaryRevisionHistory').objects.filter(employee=emp).select_related('component').order_by('-revised_on')[:12]:
+        for h in M('PayrollManagement', 'SalaryRevisionHistory').objects.filter(employee=emp).select_related('component').order_by('-revised_on', '-pk')[:12]:
             rev.append({'date': h.revised_on, 'component': name_of(h.component, 'name'), 'old': money(h.old_amount), 'new': money(h.new_amount),
                         'reason': h.remarks or '', 'period': h.effective_period or ''})
     except Exception:
@@ -412,11 +432,36 @@ def pay_summary(request, emp, bank):
         loans.append({'id': l.pk, 'type': name_of(l.loan_type, 'loan_type', 'name'), 'amount': money(amt), 'emi': money(l.emi_amount),
                       'paid': money(amt - bal), 'balance': money(bal), 'status': l.status, 'progress': round(float((amt - bal) / amt * 100)) if amt else 0})
     primary = next((b for b in bank if b.get('is_primary')), None) or next((b for b in bank if b.get('is_primary_auto')), None)
-    wps = [{'label': tr('MOHRE person code'), 'ok': bool(emp.person_id and len(emp.person_id) == 14)},
-           {'label': tr('Salary IBAN'), 'ok': bool(primary and primary['iban_number'] and primary.get('iban_ok') is not False)},
-           {'label': tr('Routing code'), 'ok': bool(primary and primary.get('route_code') and len(str(primary['route_code'])) == 9)}]
+    # v1.107.10 (QA 13): the WPS readiness of the country – the UAE (MOHRE person code, IBAN, routing code), Saudi Arabia (Mudad: Iqama or
+    # national ID, IBAN); none elsewhere (the employee page of an Indian or Qatari company asked for a MOHRE person code). The amounts carry
+    # the company currency (the page showed AED in every country).
+    try:
+        from CountryPack.services import current_pack, company_currency_code
+        cc, cur = (current_pack().get('pack') or 'AE'), (company_currency_code() or 'AED')
+    except Exception:   # noqa: BLE001
+        cc, cur = 'AE', 'AED'
+    iban_ok = bool(primary and primary['iban_number'] and primary.get('iban_ok') is not False)
+    if cc == 'AE':
+        wps = [{'label': tr('MOHRE person code'), 'ok': bool(emp.person_id and len(emp.person_id) == 14)},
+               {'label': tr('Salary IBAN'), 'ok': iban_ok},
+               {'label': tr('Routing code'), 'ok': bool(primary and primary.get('route_code') and len(str(primary['route_code'])) == 9)}]
+    elif cc == 'SA':
+        nid = ''
+        try:   # the identity details, else the Iqama of the employee's documents (as the Mudad file reads them)
+            nid = str(getattr(S.merged_identity(emp.pk), 'emirates_id', '') or '')
+            if len(re.sub(r'\D', '', nid)) != 10:
+                DOC = apps.get_model('EmpManagement', 'Emp_Documents')
+                for num, tn in DOC.objects.filter(emp_id=emp.pk, is_active=True).values_list('emp_doc_number', 'document_type__type_name'):
+                    if re.search(r'(?i)iqama|national\s*id|muqeem|resident\s*id', tn or ''):
+                        nid = num or nid
+                        break
+        except Exception:   # noqa: BLE001
+            pass
+        wps = [{'label': tr('Iqama / national ID'), 'ok': len(re.sub(r'\D', '', nid)) == 10}, {'label': tr('Salary IBAN'), 'ok': iban_ok}]
+    else:
+        wps = []
     return {'gross': money(gross), 'deductions': money(ded), 'net': money(gross - ded), 'components': comps, 'revisions': rev,
-            'payslips': slips, 'loans': loans, 'wps': wps, 'wps_ready': all(x['ok'] for x in wps)}
+            'payslips': slips, 'loans': loans, 'wps': wps, 'wps_ready': all(x['ok'] for x in wps), 'currency': cur}
 
 
 def time_summary(emp):
@@ -492,7 +537,8 @@ class RecordView(Base):
             qs = S.emp_qs(request).filter(is_active=True).order_by('emp_code')
             data['prev_id'] = qs.filter(emp_code__lt=emp.emp_code).order_by('-emp_code').values_list('id', flat=True).first()
             data['next_id'] = qs.filter(emp_code__gt=emp.emp_code).values_list('id', flat=True).first()
-        return Response(data)
+        from AccessControl.fieldaccess import strip_emp   # v1.107.10 (QA 6/16) Field access on the employee page
+        return Response(strip_emp(request, data))
 
 
 class RecordAttendanceView(Base):
@@ -532,7 +578,8 @@ class RecordJobView(Base):
         ser.is_valid(raise_exception=True)
         ser.save()
         emp.refresh_from_db()
-        return Response(record(request, emp, True)['job'])
+        from AccessControl.fieldaccess import strip_emp
+        return Response(strip_emp(request, record(request, emp, True)['job']))
 
     patch = put
 
@@ -617,7 +664,7 @@ class DirectoryView(Base):
         # v1.105.2 (7,000 employees): the list stopped at 3,000 without saying so – the counters and the list missed the others.
         # Now up to 20,000 (about 7 s for 7,000); a bigger company is told to narrow the list with the search or the filters.
         cap = 20000
-        emps = list(qs.order_by('emp_code')[:cap + 1])
+        emps = list(qs.order_by('emp_code', 'pk')[:cap + 1])
         cut = len(emps) > cap
         emps = emps[:cap]
         rows = directory_rows(request, emps)
@@ -634,6 +681,8 @@ class DirectoryView(Base):
             rows = [r for r in rows if r['doc'] and r['doc']['days'] <= days]
         if q.get('incomplete') in ('1', 'true'):
             rows = [r for r in rows if r['completeness'] < 100]
+        from AccessControl.fieldaccess import strip_emp   # v1.107.10 (QA 6/16) Field access in the employee list
+        strip_emp(request, rows)
         return Response({'rows': rows, 'count': len(rows), 'counters': counters, 'truncated': cut,
                          'note': tr('The first {0} employees are shown – use the search or the filters to find the others.', f'{cap:,}') if cut else '',
                          'can_add': S.has(request, 'add_emp_master') or S.ctx(request).admin, 'can_change': S.is_hr(request, write=True),
@@ -687,7 +736,8 @@ class LookupsView(Base):
         def rows(model, attr, qs=None):
             Mo = M(*model.split('.'))
             qs = qs if qs is not None else Mo.objects.all()
-            return [{'value': o.pk, 'label': getattr(o, attr, None) or str(o)} for o in qs.order_by(attr)[:2000]]
+            # v1.107.2 (QA 7/16) a record without a name (an empty API call could make one) answered 500 for this whole screen
+            return [{'value': o.pk, 'label': getattr(o, attr, None) or (str(o) if _safe_str(o) else f'#{o.pk}')} for o in qs.order_by(attr)[:2000]]
         br = S.user_branches(request)
         B = M('OrganisationManager', 'brnch_mstr')
         E = M('EmpManagement', 'emp_master')
@@ -710,19 +760,23 @@ class LookupsView(Base):
             from django.db.models import Q as _Q
             from UserManagement.models import CustomUser
             for u in CustomUser.objects.filter(tenants__schema_name=connection.schema_name, is_active=True).filter(
-                    _Q(is_ess=False) | _Q(is_ess__isnull=True)).exclude(pk__in=list(users)).exclude(username__startswith='gdis').order_by('username')[:500]:
+                    _Q(is_ess=False) | _Q(is_ess__isnull=True)).exclude(pk__in=list(users)).exclude(username__startswith='gdis').order_by('username', 'pk')[:500]:
                 nm = ' '.join(x for x in [getattr(u, 'first_name', ''), getattr(u, 'last_name', '')] if x).strip()
-                users[u.pk] = f'{nm} ({u.username})' if nm else u.username
+                # F8: said as a login that has no employee record yet (it was a bare "Aisha.rahman" between the employees)
+                users[u.pk] = (f'{nm} ({u.username})' if nm else u.username) + ' – ' + tr('login only, not linked to an employee')
         except Exception:   # noqa: BLE001
             import logging
             logging.getLogger(__name__).exception('company logins for the reporting manager list')
+        _nologin = E.objects.filter(is_active=True).filter(Q(users__isnull=True) | Q(users__is_active=False)).count()
         return Response({
             'branches': rows('OrganisationManager.brnch_mstr', 'branch_name', B.objects.filter(pk__in=br) if br is not None else None),
             'departments': rows('OrganisationManager.dept_master', 'dept_name'),
             'designations': rows('OrganisationManager.desgntn_master', 'desgntn_job_title'),
             'categories': rows('OrganisationManager.ctgry_master', 'ctgry_title'),
-            'managers': sorted(({'value': k, 'label': v, 'employee_id': _emp_of.get(k)} for k, v in users.items()), key=lambda x: x['label'].lower()),
-            'managers_note': '' if users else tr('A reporting manager needs a ZEO login – make one in Settings › Users (or Employees › the manager › Login).'),
+            'managers': sorted(({'value': k, 'label': v, 'employee_id': _emp_of.get(k)} for k, v in users.items()), key=lambda x: (x['employee_id'] is None, x['label'].lower())),
+            # v1.107.10 (QA): said only when the list was empty – with the administrator in it, HR could not see why a manager was missing
+            'managers_note': tr('A reporting manager needs a ZEO login – make one in Settings › Users (or Employees › the manager › Login).') if not users
+            else (tr('Only employees with a ZEO login are listed – {0} active employee(s) have none yet (Employees › the employee › Self-service access).', _nologin) if _nologin else ''),
             'nationalities': _nationalities(rows), 'religions': rows('Core.ReligionMaster', 'religion'),
             'countries': rows('Core.cntry_mstr', 'country_name'), 'states': rows('Core.state_mstr', 'state_name'),
             'document_types': rows('EmpManagement.document_type', 'type_name'),

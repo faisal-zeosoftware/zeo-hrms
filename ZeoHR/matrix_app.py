@@ -39,6 +39,20 @@ app.option('goal-sheets', lambda: _model('PerformanceManagement', 'GoalSheet').o
 
 
 # ================================================================== assignments
+def emp_branch_scope(*own_user_fields):
+    """v1.107.10 (QA 6/16 on 1.107.9): functional managers and functional reviews have no branch of their own – an HR user of one branch
+    saw those of every branch. Now the employee's branch decides; the functional manager / reviewer keeps their own rows."""
+    def fn(qs, request):
+        b = branch_ids(request)
+        if b is None:
+            return qs
+        q = Q(employee__emp_branch_id__in=b) | Q(employee__emp_branch_id__isnull=True)
+        for f in own_user_fields:
+            q |= Q(**{f: request.user})
+        return qs.filter(q)
+    return fn
+
+
 def asg_scope(qs, request):
     """HR users of a branch see the assignments of employees of that branch and the assignments hosted by it."""
     b = branch_ids(request)
@@ -173,7 +187,7 @@ def ml_extra(o, r):
 app.reg(Reg('matrix', MatrixLink, 'Functional manager', 'Functional (dotted-line) managers', 'Assignments',
             cols=('employee', 'functional_manager', 'area', 'review_weight', 'valid_from', 'valid_until'),
             form=('employee', 'functional_manager', 'area', 'review_weight', 'valid_from', 'valid_until', 'notes'),
-            manage=MANAGE, view=VIEW, own=(('employee', 'emp'), ('functional_manager', 'user')),
+            manage=MANAGE, view=VIEW, own=(('employee', 'emp'), ('functional_manager', 'user')), scope_fn=emp_branch_scope('functional_manager'),
             search=('employee__emp_first_name', 'employee__emp_last_name', 'employee__emp_code', 'area'), filters=('functional_manager', 'employee'),
             title='employee', subtitle='functional_manager', defaults=ml_defaults, check=ml_check, extra=ml_extra, deletable=True,
             saver=lambda o, rq, creating, old: (o.save(), ml_after(o, rq, old))[0] or o,
@@ -230,7 +244,7 @@ def fr_extra(o, r):
 app.reg(Reg('functional_review', FunctionalReview, 'Functional review', 'Functional reviews', 'Assignments',
             cols=('employee', 'sheet', 'reviewer', 'rating', 'weight', 'status', 'submitted_at'),
             form=('sheet', 'reviewer', 'weight'), create='manage',
-            manage=MANAGE, view=VIEW, public=fr_mine,   # not the employee: input before the appraisal is final
+            manage=MANAGE, view=VIEW, public=fr_mine, scope_fn=emp_branch_scope('reviewer'),   # not the employee: input before the appraisal is final
             search=('employee__emp_first_name', 'employee__emp_last_name', 'employee__emp_code'), filters=('status', 'reviewer'),
             title='employee', subtitle='sheet', check=fr_check, extra=fr_extra, info=('rating', 'strengths', 'improvements', 'status', 'submitted_at'),
             edit_when=lambda o: o.status == 'pending',

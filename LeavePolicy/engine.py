@@ -251,6 +251,16 @@ def months_of_service(emp, on):
     return max(m, 0)
 
 
+def months_completed(emp, on):
+    """v1.107.2 (QA): months of service completed by the END of day `on` (a month end of the accrual). months_of_service counts
+    whole months up to the START of `on`, so a joiner on the 1st reached 6 months one month late: joined 01/01/2025 got the 12-day
+    first-year credit on 31/07 instead of 30/06 and 2 days instead of 2.5 for January 2026 (joined 31/03 already reached 6 on 30/09)."""
+    j = emp.emp_joined_date
+    if not j or on < j:
+        return 0
+    return months_of_service(emp, on + timedelta(days=1))
+
+
 def leave_year(policy, d, emp=None):
     if emp is not None and getattr(policy, 'year_basis', 'month') == 'joining' and getattr(emp, 'emp_joined_date', None):
         return joining_year(emp.emp_joined_date, d)   # v1.73.8 – the employee's own leave year from the joining date
@@ -457,7 +467,9 @@ def _validate_request(req):
     if line.min_service_months and svc < line.min_service_months:
         errors.append(tr('{0} needs {1} months of service; {2} will have {3} on {4:%d/%m/%Y}.', lt.name, line.min_service_months, emp.emp_first_name, svc, req.start_date))
     if line.first_year_uae and svc < 6:
-        errors.append(tr('{0} can be taken after 6 months of service (UAE Labour Law); {1} will have {2} months.', lt.name, emp.emp_first_name, svc))
+        # v1.107.10 (manual entry QA) "will have 1 months" – one month in the singular, and the day it is counted on
+        errors.append(tr('{0} can be taken after 6 months of service (UAE Labour Law); {1} will have 1 month on {2:%d/%m/%Y}.', lt.name, emp.emp_first_name, req.start_date) if svc == 1
+                      else tr('{0} can be taken after 6 months of service (UAE Labour Law); {1} will have {2} months on {3:%d/%m/%Y}.', lt.name, emp.emp_first_name, svc, req.start_date))
     conf = emp.emp_date_of_confirmation
     if line.after_probation and conf and req.start_date < conf:
         errors.append(tr('{0} is available after probation ({1:%d/%m/%Y}). During probation use unpaid leave.', lt.name, conf))
@@ -782,8 +794,14 @@ def sync_calendar(req, approved=True):
 
 
 # ------------------------------------------------------------------ accrual and leave-year end
+def _only(qs):
+    """v1.107.2: a run for some employees only (backfill_employee) – every other employee is left alone."""
+    ids = getattr(_run, 'only', None)
+    return qs.filter(pk__in=ids) if ids is not None else qs
+
+
 def _active_employees():
-    return M('EmpManagement', 'emp_master').objects.filter(is_active=True).select_related('emp_ctgry_id')
+    return _only(M('EmpManagement', 'emp_master').objects.filter(is_active=True).select_related('emp_ctgry_id'))
 
 
 def exit_date(emp, approved_only=False):
@@ -819,7 +837,7 @@ def _accrual_employees(m_start):
         ids |= set(R.objects.filter(last_working_date__gte=m_start).exclude(status__iexact='rejected').values_list('employee_id', flat=True))
     except Exception:
         pass
-    return E.objects.filter(pk__in=ids).select_related('emp_ctgry_id')
+    return _only(E.objects.filter(pk__in=ids).select_related('emp_ctgry_id'))
 
 
 def unpaid_days(emp, a, b):
@@ -1005,7 +1023,7 @@ def monthly_amount(line, emp, m_start, m_end, left=None, y0=None, projected=Fals
     """v1.62.4 (items 69, 76) – (days earned in the month m_start..m_end, explanation) of a monthly policy line; None when the
     employee is not eligible yet (minimum service). Used by the monthly accrual and by "to earn by year end" (item 74).
     `projected`: a month not over yet – days worked are not known, so a full month (part month only for joining / leaving)."""
-    svc = months_of_service(emp, m_end)
+    svc = months_completed(emp, m_end)
     if projected and line.prorate == 'worked':
         line = copy.copy(line)
         line.prorate = 'calendar'
@@ -1038,7 +1056,7 @@ def first_year_due(emp, line, m_end, left=None):
     total, ms = 0.0, j.replace(day=1)
     while ms <= m_end:
         me = (ms.replace(day=28) + timedelta(days=4)).replace(day=1) - timedelta(days=1)
-        if months_of_service(emp, me) > 12:
+        if months_completed(emp, me) > 12:
             break
         if not (left and left < ms):
             got = monthly_amount(line, emp, ms, me, left, None)
@@ -1099,9 +1117,11 @@ def to_earn_by_year_end(emp, line, today=None, ye=None):
     return round(total, 2)
 
 
-def run_accrual(on=None, user_id=None, preview=False):
+def run_accrual(on=None, user_id=None, preview=False, only_yearly=False):
     """Credit the leave earned for the month that ends on/before `on` (default: last month). Safe to run again.
-    v1.26.0: look-ups are read once per run and no field-by-field history is written (one summary note instead)."""
+    v1.26.0: look-ups are read once per run and no field-by-field history is written (one summary note instead).
+    v1.107.14 (QA) only_yearly: only the yearly grants (sick leave …) of the month of `on` – see grant_yearly_now."""
+    _run.only_yearly = bool(only_yearly)
     _run.maps = _run_maps()
     _run.types = _type_index()   # v1.62.1 branch copies of the leave types, read once for the run
     try:
@@ -1125,7 +1145,8 @@ def run_accrual(on=None, user_id=None, preview=False):
         _run.maps = None
         _run.exits = None
         _run.types = None
-    if not preview and res.get('count'):
+        _run.only_yearly = False
+    if not preview and res.get('count') and not only_yearly:
         try:
             from Chatter.models import Message
             Message.objects.create(model='LeavePolicy.leavepolicy', object_id='accrual', author_id=user_id,
@@ -1169,13 +1190,15 @@ def _run_accrual_month(on=None, user_id=None, preview=False):
             continue
         y0, y1 = leave_year(p, m_end, emp)
         _lines = emp_lines(emp, p)
+        only_yearly = getattr(_run, 'only_yearly', False)
         try:   # v1.73.8 – the service anniversary credit (more.anniversary) in the month of the anniversary
             from . import more as _more
-            rows += _more.run_anniversary(emp, [l for l in _lines if not (l.gender != 'B' and (emp.emp_gender or '') != l.gender)], m_start, m_end, user_id, preview)
+            if not only_yearly:
+                rows += _more.run_anniversary(emp, [l for l in _lines if not (l.gender != 'B' and (emp.emp_gender or '') != l.gender)], m_start, m_end, user_id, preview)
         except Exception:
             log.exception('v1.73.8 anniversary credit for %s', emp.pk)
         for line in _lines:   # v1.62.1: on the employee's branch copy of the leave type
-            if line.accrual not in ('monthly', 'yearly'):
+            if line.accrual not in ('monthly', 'yearly') or (only_yearly and line.accrual != 'yearly'):
                 continue
             if line.gender != 'B' and (emp.emp_gender or '') != line.gender:
                 continue
@@ -1183,8 +1206,9 @@ def _run_accrual_month(on=None, user_id=None, preview=False):
             done = (emp.pk, line.leave_type_id) in done_tag or (was is not None and (emp.pk, was) in done_tag)
             if done:
                 continue
-            svc = months_of_service(emp, m_end)
+            svc = months_completed(emp, m_end)
             amt, kind, note = 0.0, 'accrual', tag
+            grant_on = m_start
             if line.accrual == 'monthly':
                 got = monthly_amount(line, emp, m_start, m_end, left, y0)   # v1.62.4 (items 69, 76)
                 if got is None:
@@ -1213,6 +1237,14 @@ def _run_accrual_month(on=None, user_id=None, preview=False):
                                          note=f'{tag} · leave year {y0 - timedelta(days=1):%Y} closed: {closed["carry_forward"]:g} carried'))
                 if any(y0 <= d <= y1 for d in list(opened.get((emp.pk, line.leave_type_id), [])) + list(opened.get((emp.pk, was), []) if was is not None else [])):
                     continue   # v1.67.15 the opening balance of this leave year is its grant (the last year is closed above all the same)
+                # v1.107.14 (QA): never the grant of a leave year that is closed already. On the 1st the year end runs before the accrual of
+                # the month just ended: a company that went live in December got the 2026 sick leave (90) on 1 January after 2026 was
+                # closed, the days never lapsed and sick leave was 180 from 1 February.
+                if Ledger.objects.filter(employee_id=emp.pk, leave_type_id__in=[x for x in (line.leave_type_id, was) if x is not None],
+                                         kind='carry_forward', date=y1).exists():
+                    continue
+                if only_yearly:
+                    grant_on = yearly_grant_date(emp, line, y0, m_start)
                 full, step = blended_days(line, emp, y0, y1)
                 full = round(full, 2)
                 _unit = 'hours' if M('calendars', 'leave_type').objects.filter(pk=line.leave_type_id, unit='hours').exists() else 'days'   # v1.67.19
@@ -1241,19 +1273,22 @@ def _run_accrual_month(on=None, user_id=None, preview=False):
                          'kind': kind, 'days': amt, 'note': note})
             if not preview:
                 with transaction.atomic():
-                    post(emp.pk, line.leave_type_id, m_start if line.accrual == 'yearly' else m_end, kind, amt, note=note, user_id=user_id, move_balance=True)
+                    post(emp.pk, line.leave_type_id, grant_on if line.accrual == 'yearly' else m_end, kind, amt, note=note, user_id=user_id, move_balance=True)
                     try:
                         M('calendars', 'leave_accrual_transaction').objects.create(employee_id=emp.pk, leave_type_id=line.leave_type_id,
                                                                                   accrual_date=m_end, amount=Decimal(str(amt)), year=m_end.year)
                     except Exception:
                         pass
+    if getattr(_run, 'only_yearly', False):   # v1.107.14 (QA) the yearly grants only – the month's other jobs run on the 1st
+        return {'month': tag, 'lines': rows, 'count': len(rows), 'preview': preview, 'already': len(done_tag)}
     rows += expire_carry_forward(m_end, user_id=user_id, preview=preview)
     try:
         from .compoff import expire as comp_expire
         rows += comp_expire(m_end, user_id=user_id, preview=preview)
     except Exception:
         log.exception('compensatory off expiry failed')
-    return {'month': tag, 'lines': rows, 'count': len(rows), 'preview': preview}
+    # v1.107.10 (Bug07_12 #2): a month credited before showed an empty list and "Nothing to do" – the screen now says it was done already
+    return {'month': tag, 'lines': rows, 'count': len(rows), 'preview': preview, 'already': len(done_tag)}
 
 
 def _carried(emp_id, lt_id, ye):
@@ -1342,19 +1377,111 @@ def ledger_mismatches(employee_ids=None):
     return out
 
 
+def yearly_grant_date(emp, line, y0, m_start):
+    """v1.107.15 (retest of 1.107.14): the date of a yearly grant made by grant_yearly_now – the first month of the running leave year in which
+    the employee was eligible (the start of the leave year, the joining month, the end of the minimum service, the confirmation), not the
+    month of go-live / of today. Dated in the month of go-live (1 December), the 90 days of sick leave were not there for a sick leave
+    on an earlier day of the year ("Not enough Sick Leave: balance 0 days") and the accrual of an earlier month then found the year's grant
+    made and gave nothing."""
+    try:
+        from .leave_rules import add_months
+        e = max(y0, emp.emp_joined_date or y0)
+        if line.min_service_months and emp.emp_joined_date:
+            e = max(e, add_months(emp.emp_joined_date, int(line.min_service_months)))
+        conf = emp.emp_date_of_confirmation
+        if line.after_probation and conf:
+            e = max(e, conf)
+        e = e.replace(day=1)
+        return e if e < m_start else m_start
+    except Exception:   # noqa: BLE001
+        log.exception('yearly grant date')
+        return m_start
+
+
+def grant_yearly_now(today=None, user_id=None, preview=False):
+    """v1.107.14 (QA): the yearly entitlements (sick leave 90 days a year …) of the leave year that is running, as soon as an employee is
+    eligible – every day, and at go-live. Before, the grant came with the accrual of the month that had ended, on the 1st of the next
+    month: nobody could take sick leave in January until 1 February, and a company going live with imported balances (which hold the
+    annual leave only) had no sick leave until the month after go-live. Never twice in a leave year; not before go-live (a company that is
+    still being set up gets nothing made up); a company made before the setup guide counts as live."""
+    today = today or _zt_today()
+    try:
+        g = apps.get_model('ZeoAdmin', 'SetupGuide').objects.order_by('id').first()
+        if g is not None and not g.live_at:
+            return {'month': f'{today:%Y-%m}', 'lines': [], 'count': 0, 'preview': preview, 'already': 0}
+    except Exception:   # noqa: BLE001 – no setup guide: as a live company
+        pass
+    return run_accrual(today, user_id=user_id, preview=preview, only_yearly=True)
+
+
+def zeo_live_date():
+    """v1.107.10 (QA 1 by hand): the day the company went live in ZEO (Setup guide › Go live), in the company's time; None when
+    the guide was never finished (a company made before the guide keeps the rules as they were)."""
+    try:
+        g = apps.get_model('ZeoAdmin', 'SetupGuide').objects.order_by('id').first()
+        if g is None or not g.live_at:
+            return None
+        from zeo.tz import local as _local
+        v = _local(g.live_at)
+        return v.date() if hasattr(v, 'date') else v
+    except Exception:   # noqa: BLE001
+        return None
+
+
+_CATCH_UP = _threading.local()
+
+
+class catching_up:
+    """v1.107.10 (QA19-L01): around the year ends closed by the go-live catch-up (leave_rules.catch_up)."""
+    def __enter__(self):
+        self.prev = getattr(_CATCH_UP, 'on', False); _CATCH_UP.on = True
+    def __exit__(self, *a):
+        _CATCH_UP.on = self.prev
+
+
 def close_line(emp, line, ye, user_id=None, preview=False):
     """Close one leave type of one employee at the leave-year end `ye`. None when already closed."""
     _, _, _, Ledger = _models()
+    # v1.107.10 (QA): a leave year that ended before the employee joined was "closed" too – "0 days carried forward" lines from 2021 for
+    # an employee who joined in 2025, in the ledger and the leave explanation
+    if emp.emp_joined_date and emp.emp_joined_date > ye:
+        return None
     if Ledger.objects.filter(employee_id=emp.pk, leave_type_id=line.leave_type_id, kind='carry_forward', date=ye).exists():
         return None
+    live = zeo_live_date()
+    # v1.107.12 (four teams' rules in one): a year end is "before ZEO" when it is before the go-live day of the setup guide, when it
+    # ended while salaries were paid outside ZEO ("Salary paid up to"), or – during the catch-up – while the company is not live yet
+    # (the made-up history of "Calculate from the joining date"). The year-end job of a company not live yet keeps the policy.
+    before_zeo = bool(live and ye < live)
+    if not before_zeo:   # v1.107.10 (manual test): or a year that ended while salaries were paid outside ZEO (Setup guide › Employees,
+        try:             # "Salary paid up to") – it was settled by the earlier system
+            from PayrollPlus.golive import paid_up_to
+            upto = paid_up_to(emp.pk)
+            before_zeo = bool(upto and ye <= upto)
+        except Exception:   # noqa: BLE001 – no payroll: as before
+            before_zeo = False
     bal = balance_on(emp.pk, line.leave_type_id, ye)   # v1.62.2 (item 58): the balance on the year-end date, not today's
     lim = cf_limit(line, emp, ye)
     carry = bal if lim is None or bal <= 0 else min(bal, lim)
     excess = round(max(bal - carry, 0), 2)
     action = line.excess_action if excess > 0 else 'none'
+    # v1.107.10 (QA 1 by hand): a leave year that ended before the company went live in ZEO (the catch-up of "Calculate from the
+    # joining date" closes 2023, 2024 and 2025 at Go live) was encashed – or not – in the old system. ZEO made real encashment
+    # requests for those years (AED 20,166.67 waiting for approval in a 6-person test company, paid with the next payroll once
+    # approved). The days above the carry-forward limit of such a year leave the balance with a note and nothing is requested.
+    if action == 'encash' and before_zeo:
+        action = 'before_zeo'
     # v1.62.4 (item 68): encash only what the policy lets be encashed (encashable, at most the encash limit a leave year less what
     # is encashed / waiting already); the rest lapses. Before, the whole excess went into one encashment request that the
     # approval refused (over the limit) – the days were neither encashed nor lapsed (27.5 days stuck above the limit).
+    # v1.107.10 (QA19-L01): a leave year closed by the go-live catch-up (made-up history: the months before ZEO credited from the
+    # joining date, no leave taken recorded) raised encashment requests in money – AED 15,300 waiting for approval in a company
+    # of five on the day it went live, for 2024 and 2025, at today's basic salary. Those days are not encashed: they lapse with a
+    # note, and HR adds an adjustment where an employee is really owed them.
+    # v1.107.12: only while no go-live day is known – with one, the go-live day decides, and a year that ended after Go live (a catch-up
+    # after the server was down at a year end) is a ZEO year whose encashment the policy asks for (QA 1, B1079-04f)
+    if action == 'encash' and getattr(_CATCH_UP, 'on', False) and live is None:
+        action, before_zeo = 'before_zeo', True
     enc_days = excess if action == 'encash' else 0
     if action == 'encash':
         room = encash_room(emp, line)
@@ -1363,13 +1490,19 @@ def close_line(emp, line, ye, user_id=None, preview=False):
     over = round(excess - enc_days, 2) if action == 'encash' else 0
     row = {'employee_id': emp.pk, 'employee': f'{emp.emp_first_name} ({emp.emp_code})', 'leave_type_id': line.leave_type_id,
            'balance': bal, 'carry_forward': round(carry if action != 'keep' else bal, 2), 'excess': excess, 'action': action,
-           'lapsed': excess if action == 'lapse' else over, 'encash': enc_days}
+           'lapsed': excess if action == 'lapse' else over, 'encash': enc_days, 'before_zeo': before_zeo}
     if action == 'encash' and enc_days <= 0:   # v1.67.19: nothing may be encashed – the preview said "Send for encashment"
         row['action'] = 'lapse'
+    if action == 'before_zeo':
+        row.update(action='lapse', lapsed=excess, encash=0)
     if preview:
         return row
     post(emp.pk, line.leave_type_id, ye, 'carry_forward', 0, note=f'{row["carry_forward"]:g} days carried forward', user_id=user_id)
-    if action == 'lapse':
+    if action == 'before_zeo':
+        post(emp.pk, line.leave_type_id, ye, 'lapsed', -excess, user_id=user_id, move_balance=True,
+             note=(f'Leave year before ZEO (live from {live:%d/%m/%Y})' if live else 'Leave year before ZEO')
+                  + ': above the carry-forward limit, not encashed in ZEO – any encashment was made outside ZEO (add an adjustment if owed)')
+    elif action == 'lapse':
         post(emp.pk, line.leave_type_id, ye, 'lapsed', -excess, note='Above the carry-forward limit', user_id=user_id, move_balance=True)
     elif action == 'encash':
         if enc_days > 0:
@@ -1470,6 +1603,9 @@ def check_encashment(enc):
         if open_days and days + open_days > bal + 1e-9:
             errs.append(tr('{0:g} days are already in another encashment request waiting for approval; only {1:g} days are left to encash.',
                            open_days, max(bal - open_days, 0)))
+    # v1.107.2 (QA 14): an employee without a salary had the days taken from the balance for AED 0.00
+    if days > 0 and not float(getattr(enc, 'encashment_amount', 0) or 0) and not basic_of(emp) and not float(getattr(enc, 'basic_salary', 0) or 0):
+        errs.append(tr('The employee has no salary for encashment (Basic, or the components ticked for encashment) – the days would be paid as 0.00.'))
     line = line_for(emp, lt_id)
     if line is not None:
         if not line.encashable:
@@ -1503,6 +1639,14 @@ def accrual_to(emp, lt_id, lwd):
     last = Ledger.objects.filter(employee_id=emp.pk, leave_type_id__in=ids, kind__in=('accrual', 'reset')).order_by('-date') \
         .values_list('date', flat=True).first()
     m = (last.replace(day=28) + timedelta(days=4)).replace(day=1) if last else lwd.replace(day=1)
+    if not last:
+        # v1.107.14 (QA): imported opening balances and no accrual yet – the months from the opening on (the monthly job credits the month
+        # of go-live on the 1st after it). Before, only the month of the last working day was counted: a leaver who resigned in December
+        # was paid 1.45 days for January and nothing for December (2.5 days).
+        op = Ledger.objects.filter(employee_id=emp.pk, leave_type_id__in=ids, kind='opening').order_by('-date').values_list('date', flat=True).first()
+        if op:
+            live = zeo_live_date()
+            m = min(m, max(op, live or op).replace(day=1))
     if emp.emp_joined_date and m < emp.emp_joined_date.replace(day=1):
         m = emp.emp_joined_date.replace(day=1)
     stop = lwd.replace(day=1)
@@ -1546,3 +1690,62 @@ def balance_at_exit(emp, lt_id, lwd):
     u6, u6_note = _lr().under_6m_days(emp, line, lwd)   # v1.65.0 (item 90): company setting, to be confirmed (default nothing)
     return {'today': round(now, 2), 'after_last_day': round(-later, 2), 'given_back': round(back, 2), 'given_back_rows': back_rows,
             'accrual_due': due, 'accrual_notes': notes, 'under_6m': u6, 'under_6m_note': u6_note, 'balance': round(now - later + back + due + u6, 2)}
+
+
+def backfill_employee(emp_id, today=None, user_id=None):
+    """v1.107.2 (QA suggestion): a new employee had 0 days of every leave type until the night job (01:10) – now the months the
+    company has already credited to the others are credited to this employee at once (from the joining month), with the leave
+    years in between closed (carry-forward limit, lapse, encashment). Months the company never credited (before ZEO, covered by
+    the opening balances) are not made up. Safe to run again: a month already credited to the employee is skipped."""
+    import re
+    from .models import LeaveLedger, LeavePolicy
+    from zeo.tz import today as _zt_today
+    E = M('EmpManagement', 'emp_master')
+    emp = E.objects.filter(pk=emp_id).first()
+    if emp is None or not emp.emp_joined_date:
+        return {'months': [], 'count': 0}
+    today = today or _zt_today()
+    last = today.replace(day=1) - timedelta(days=1)
+    tags = set()
+    for n in LeaveLedger.objects.filter(kind='accrual', date__gte=emp.emp_joined_date.replace(day=1), date__lte=last) \
+            .exclude(employee_id=emp.pk).values_list('note', flat=True):
+        m = re.match(r'^(\d{4})-(\d{2})', n or '')
+        if m:
+            tags.add((int(m.group(1)), int(m.group(2))))
+    # v1.107.14 (QA 1 again, B10713-07): "Calculate from the joining date" – the months from the employee's joining month too, not only
+    # the months already credited to the others. An employee added after the choice (the company's first catch-up ran when only the
+    # administrator, joined 2024, was there) started in 2024: Ahmed, joined 02/2023, and Maria, joined 09/2022, lost every month before
+    # it, and the final settlement said "No opening leave balance". At most FIRST_CATCH_UP months back, as the company catch-up.
+    try:
+        from .leave_rules import leave_start_mode, FIRST_CATCH_UP, add_months
+        if leave_start_mode() == 'joining' and tags:
+            floor = add_months(last.replace(day=1), -(FIRST_CATCH_UP - 1))
+            m = max(emp.emp_joined_date.replace(day=1), floor)
+            first_tag = min(tags)
+            while (m.year, m.month) < first_tag:
+                tags.add((m.year, m.month))
+                m = add_months(m, 1)
+    except Exception:   # noqa: BLE001
+        log.exception('backfill from the joining date')
+    months, cnt = [], 0
+    _run.only = [emp.pk]
+    # v1.107.14 (QA 1 again, B10713-06): an employee added after "Calculate from the joining date" and before Go live had the leave
+    # years before ZEO closed with REAL encashment requests (Sara 5 days for 2025, Maria 2.5 + 12.5 days for 2024 and 2025) – the
+    # company catch-up was guarded (catching_up, v1.107.10 QA19-L01 / B1079-04) but this per-employee path was not
+    _cu = catching_up()
+    _cu.__enter__()
+    try:
+        for y, mo in sorted(tags):
+            m_end = (date(y, mo, 28) + timedelta(days=4)).replace(day=1) - timedelta(days=1)
+            res = run_accrual(m_end, user_id=user_id)
+            months.append(res['month'])
+            cnt += res['count']
+            nxt = m_end + timedelta(days=1)
+            if nxt <= today:
+                ids = list(LeavePolicy.objects.filter(active=True, leave_year_start=nxt.month).values_list('pk', flat=True))
+                if ids:
+                    cnt += len(run_year_end(m_end, user_id=user_id, policy_ids=ids)['lines'])
+    finally:
+        _run.only = None
+        _cu.__exit__(None, None, None)
+    return {'months': months, 'count': cnt}

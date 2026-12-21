@@ -42,8 +42,9 @@ VIEW = ('prop_viewer',)
 ALL_STAFF = tuple(k for k, _ in ROLES)
 
 
-def money(v):
-    return Decimal(v or 0).quantize(C2, ROUND_HALF_UP)
+def money(v):   # v1.107.2 (QA 4/16) the company currency's decimals (3 for KWD, OMR, BHD), half up
+    from zeo.money import rmoney
+    return rmoney(Decimal(str(v or 0)))
 
 
 def cur():
@@ -283,9 +284,23 @@ def is_commercial(u):
 
 def charge(kind, code=None):
     qs = ChargeType.objects.filter(is_active=True)
-    return (qs.filter(code=code).first() if code else None) or qs.filter(kind=kind).order_by('id').first() or \
-        ChargeType.objects.create(code=kind.upper()[:20], name=dict(ChargeType._meta.get_field('kind').choices)[kind], kind=kind,
-                                  review_status='reviewed')
+    found = (qs.filter(code=code).first() if code else None) or qs.filter(kind=kind).order_by('id').first()
+    if found:
+        return found
+    # v1.107.2 (50-user test): with the charge type switched off (Property › Charge types) signing a sale, billing a meter reading or
+    # registering a lease stopped with 'Code "SALE" exists already' – a second type with the same code was made. The existing one is
+    # used again; and two users doing this at the same moment get the same new type instead of the same error.
+    new_code = kind.upper()[:20]
+    old = ChargeType.objects.filter(code__in=[c for c in (code, new_code) if c]).order_by('id').first()
+    if old:
+        return old
+    from django.db import IntegrityError, transaction
+    try:
+        with transaction.atomic():
+            return ChargeType.objects.create(code=new_code, name=dict(ChargeType._meta.get_field('kind').choices)[kind], kind=kind,
+                                             review_status='reviewed')
+    except IntegrityError:
+        return ChargeType.objects.get(code=new_code)
 
 
 def make_bill(*, party=None, owner=None, unit=None, lease=None, sale=None, ch, amount, due, desc='', pfrom=None, pto=None, source='manual',
@@ -1048,9 +1063,9 @@ def dashboard(request):
     return {'cards': cards,
             'bars': [{'title': 'Units by status', 'items': [{'label': lbl, 'value': by.get(k, 0)} for k, lbl in Unit._meta.get_field('status').choices]}],
             'lists': [{'title': 'Leases ending soon', 'kind': 'lease', 'rows': [{'id': x.pk, 'title': f'{x.number} {x.unit.label}', 'sub': x.party.name, 'badge': d(x.end)}
-                                                                            for x in exp.select_related('unit__building', 'party').order_by('end')[:10]]},
+                                                                            for x in exp.select_related('unit__building', 'party').order_by('end', 'pk')[:10]]},
                       {'title': 'Reservations expiring', 'kind': 'reservation', 'rows': [{'id': x.pk, 'title': f'{x.number} {x.unit.label}', 'sub': x.party.name, 'badge': d(x.expires_on)}
-                                                                                        for x in in_branches(Reservation.objects.all(), request).filter(status='active').select_related('unit__building', 'party').order_by('expires_on')[:10]]}]}
+                                                                                        for x in in_branches(Reservation.objects.all(), request).filter(status='active').select_related('unit__building', 'party').order_by('expires_on', 'pk')[:10]]}]}
 
 
 def my_work(request):

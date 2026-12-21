@@ -8,7 +8,7 @@ import logging
 import re
 import threading
 import uuid
-from datetime import timedelta
+from datetime import date, timedelta
 
 from django.conf import settings
 from django.core.cache import cache
@@ -78,20 +78,86 @@ def event(account, kind, text, by=None, **data):
 
 
 # ------------------------------------------------------------------ status
+def life_days():
+    """v1.107.2 (QA 11/16) the console's life-cycle days (cached 60 s): read-only, suspended, a cancelled account's data kept"""
+    k = 'zeo:cloud:lifedays'
+    hit = cache.get(k)
+    if hit:
+        return hit
+    try:
+        from .models import CloudSettings
+        c = CloudSettings.get()
+        out = {'readonly': c.readonly_days, 'suspend': c.suspend_days, 'cancelled': c.cancelled_keep_days}
+    except Exception:   # noqa: BLE001
+        out = {'readonly': 30, 'suspend': 60, 'cancelled': 90}
+    cache.set(k, out, 60)
+    return out
+
+
+def maintenance_notice():
+    """v1.107.2 (QA 11/16) the console's maintenance notice while it is due: {'text', 'from', 'until'} or None (cached 60 s)"""
+    k = 'zeo:cloud:maint'
+    hit = cache.get(k)
+    if hit is None:
+        try:
+            from .models import CloudSettings
+            c = CloudSettings.get()
+            hit = {'text': c.maintenance_text, 'from': c.maintenance_from.isoformat() if c.maintenance_from else None,
+                   'until': c.maintenance_until.isoformat() if c.maintenance_until else None} if c.maintenance_text else {}
+        except Exception:   # noqa: BLE001
+            hit = {}
+        cache.set(k, hit, 60)
+    if not hit:
+        return None
+    from django.utils import timezone
+    from django.utils.dateparse import parse_datetime
+    now = timezone.now()
+    if hit.get('until') and parse_datetime(hit['until']) < now:
+        return None
+    if hit.get('from') and parse_datetime(hit['from']) > now:
+        return None
+    return hit
+
+
+def _stages(out, ro_from, d):
+    """after the free time (trial end / grace) the account is read-only, then suspended, then its data is deleted (v1.107.2)"""
+    L = life_days()
+    ro_end = ro_from + timedelta(days=L['readonly'])
+    del_on = ro_end + timedelta(days=L['suspend'])
+    out.update(read_only_until=ro_end.isoformat(), delete_on=del_on.isoformat())
+    if d > ro_end:
+        out.update(stage='suspended', locked=True)
+    else:
+        out.update(stage='read_only')
+
+
 def status_of(acc, on=None):
-    """{'status': trial|active|grace|suspended|cancelled, 'read_only', 'days_left', 'until', 'expired'}."""
+    """{'status': trial|active|grace|suspended|cancelled, 'read_only', 'days_left', 'until', 'expired'}.
+    v1.107.2 (QA 11/16) also 'stage' (read_only → suspended), 'locked' (only administrators may open the companies, to export),
+    'delete_on' (the day the data is deleted unless the invoice is paid) and, for a cancelled account, until when its data is kept."""
     d = on or _zt_today()
-    out = {'status': acc.state, 'read_only': False, 'days_left': None, 'until': None, 'expired': False, 'blocked': False}
+    out = {'status': acc.state, 'read_only': False, 'days_left': None, 'until': None, 'expired': False, 'blocked': False,
+           'stage': '', 'locked': False, 'delete_on': None}
+    flags = acc.console_flags or {}
     if acc.state == 'cancelled':
-        out.update(read_only=True, blocked=True)
+        out.update(read_only=True, blocked=True, stage='cancelled')
+        if flags.get('cancelled_on'):
+            try:
+                c = date.fromisoformat(str(flags['cancelled_on'])[:10])
+                out['delete_on'] = (c + timedelta(days=life_days()['cancelled'])).isoformat()
+            except ValueError:
+                pass
+        if flags.get('data_deleted'):
+            out['data_deleted'] = flags['data_deleted']
     elif acc.state == 'suspended':
-        out.update(read_only=True)
+        out.update(read_only=True, stage='read_only')
     elif acc.state == 'pending':   # v1.105.6: waiting for the console's approval – no company yet
         out.update(read_only=True)
     elif acc.state == 'trial':
         end = acc.trial_ends
         if end and d > end:
             out.update(status='suspended', read_only=True, expired=True, until=end.isoformat())
+            _stages(out, end, d)
         elif end:
             out.update(days_left=(end - d).days, until=end.isoformat())
     else:  # active
@@ -102,6 +168,7 @@ def status_of(acc, on=None):
                 out.update(status='grace', days_left=(g - d).days, until=g.isoformat())
             else:
                 out.update(status='suspended', read_only=True, expired=True, until=g.isoformat())
+                _stages(out, g, d)
         elif r:
             out.update(days_left=(r - d).days, until=r.isoformat())
     return out
@@ -119,9 +186,16 @@ def banner_of(acc, owner=False):
         return {'kind': 'renewal', 'text': tr('Renewal in {0} days ({1}).', n, st['until'])} if owner else None
     if s == 'grace':
         return {'kind': 'grace', 'text': tr('Subscription expired – grace period, {0} days left. Everything still works; after that ZEO becomes read-only until the invoice is paid.', n)}
+    if s == 'suspended' and st.get('locked'):   # v1.107.2 (QA 11/16) suspended: administrators may only open it to export
+        return {'kind': 'readonly', 'text': tr('Suspended. Only administrators can open the companies, to export their data. The data is deleted on {0} unless the invoice is paid.', st['delete_on'])}
     if s == 'suspended':
+        if st.get('delete_on'):
+            return {'kind': 'readonly', 'text': tr('Read-only. The subscription is suspended. You can view, export and print. Adding or changing records is off until the invoice is paid. From {0} only administrators can open it; the data is deleted on {1}.',
+                                                   st['read_only_until'], st['delete_on'])}
         return {'kind': 'readonly', 'text': tr('Read-only. The subscription is suspended. You can view, export and print. Nothing is deleted. Adding or changing records is off until the invoice is paid.')}
     if s == 'cancelled':
+        if st.get('delete_on') and not st.get('data_deleted'):
+            return {'kind': 'cancelled', 'text': tr('This subscription is cancelled. Its data is kept until {0}; export it before then, or ask Adept to reactivate it.', st['delete_on'])}
         return {'kind': 'cancelled', 'text': tr('This subscription is cancelled.')}
     return None
 
@@ -599,6 +673,10 @@ def _make_company(job, acc_id, name, schema, industry, apps, user_id, extra, cou
                 comp.currency = cur
         except Exception:
             pass
+        # v1.107.10 (QA 11 as a user) the time zone of the country, as Create company fills it in – a signed-up company had none
+        # (its jobs fell back to the country's zone, but Company settings showed it empty and new branches started without one)
+        if country is not None and not comp.timezone and getattr(country, 'timezone', ''):
+            comp.timezone = country.timezone
         cloned = copy_template(P, schema)   # v1.67.2 (signup): real progress; falls back when PostgreSQL has too little lock room
         if cloned:
             comp.auto_create_schema = False
@@ -722,9 +800,22 @@ def mark_paid(inv, by=None):
     inv.save(update_fields=['state', 'paid_on'])
     acc = inv.account
     changed = []
-    if acc.state in ('trial', 'suspended'):
+    restored = []
+    flags = dict(acc.console_flags or {})
+    if acc.state == 'cancelled' and flags.get('data_deleted') and not flags.get('cancel_asked'):
+        # v1.107.2 (QA 11/16) paid after the data was deleted for non-payment (within the 30 days): everything comes back
+        from .lifecycle import restore_account_data
+        restored = restore_account_data(acc, by=by)
         acc.state = 'active'
         changed.append('state')
+    if acc.state in ('trial', 'suspended', 'cancelled') and (acc.state != 'cancelled' or restored):
+        acc.state = 'active'
+        changed.append('state')
+    if acc.state == 'active' and any(k in flags for k in ('cancelled_on', 'data_deleted', 'deleted_companies')):
+        for k in ('cancelled_on', 'data_deleted', 'deleted_companies'):
+            flags.pop(k, None)
+        acc.console_flags = flags
+        changed.append('console_flags')
     if inv.period_to and (acc.renews_on is None or inv.period_to > acc.renews_on):
         acc.renews_on = inv.period_to
         changed.append('renews_on')
@@ -741,7 +832,7 @@ def mark_paid(inv, by=None):
         acc.save(update_fields=list(set(changed)))
     # trial app licences become normal licences once paid
     acc.apps.filter(trial=True).update(trial=False, valid_until=acc.renews_on)
-    event(acc, 'invoice', f'Invoice {inv.number} marked as paid', by, invoice=inv.pk)
+    event(acc, 'invoice', f'Invoice {inv.number} marked as paid' + (f'; companies restored: {", ".join(restored)}' if restored else ''), by, invoice=inv.pk)
     try:   # v1.107.0 Refer & Earn / Partner Program: the reward or the margin of this invoice
         from . import programs
         programs.on_invoice_paid(inv, by)

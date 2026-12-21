@@ -108,6 +108,20 @@ def _deliver(log_id):
     entry.save(update_fields=['devices', 'sent', 'result'])
 
 
+def member(uid, schema):
+    """v1.107.2 the login may use the company (a member of it, or a platform administrator)."""
+    from django.contrib.auth import get_user_model
+    u = get_user_model().objects.filter(pk=uid).only('id', 'is_superuser', 'is_active').first()
+    if u is None or not u.is_active:
+        return False
+    if u.is_superuser:
+        return True
+    try:
+        return u.tenants.filter(schema_name=schema).exists()
+    except Exception:   # noqa: BLE001 – a server without company memberships (single company)
+        return True
+
+
 def send(user, title, body='', data=None, kind='', schema=''):
     """Queue a push to all phones of a user. Safe to call inside a transaction and from signals."""
     uid = getattr(user, 'pk', user)
@@ -118,6 +132,8 @@ def send(user, title, body='', data=None, kind='', schema=''):
         from .models import MobileDevice, PushLog
         if not MobileDevice.objects.filter(user_id=uid, active=True).exists():
             return None              # no phone registered – nothing to do, nothing logged
+        if schema and schema != 'public' and not member(uid, schema):
+            return None              # v1.107.2 not (or no longer) a user of that company: nothing of it goes to their phone
         try:   # v1.51.0 the company chose which kinds go out as push
             from Chatter.messaging import push_allowed
             from django.db import connection

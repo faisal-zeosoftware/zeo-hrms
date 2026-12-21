@@ -87,6 +87,9 @@ def schedule(loan, today=None):
                  .values_list('payroll_run__year', 'payroll_run__month').first())
         if _last:
             _floor = min(_floor, add_months(date(_last[0], _last[1], 1), 1))
+        if not rows:   # F17: no instalment yet – payroll deducts from the first month at or after the payout that has not run yet,
+            # also when that month is in the past (a loan keyed in after its payout date); the plan began at today's month
+            _floor = max(start, add_months(date(_last[0], _last[1], 1), 1)) if _last else start
     except Exception:
         pass
     if nxt < _floor or (not rows and _floor < nxt and start <= today.replace(day=1)):

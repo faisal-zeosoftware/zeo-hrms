@@ -7023,7 +7023,7 @@
 "required": false,
 "maxlength": "",
 "pattern": "",
-"label": "Document Expried Template",
+"label": "Document Expired Template",
 "screen": "user-role-grouping-create",
 "nkey": "doc_exp_temp_checked",
 "key": "label:document expried template"
@@ -7615,7 +7615,7 @@
 "required": false,
 "maxlength": "",
 "pattern": "",
-"label": "Asset Transation Report",
+"label": "Asset Transaction Report",
 "screen": "user-role-grouping-create",
 "nkey": "asset_trans_report_checked",
 "key": "label:asset transation report"
@@ -7887,7 +7887,7 @@
 "required": false,
 "maxlength": "",
 "pattern": "",
-"label": "Leave Aprrovals",
+"label": "Leave Approvals",
 "screen": "user-role-grouping-create",
 "nkey": "leaveaprv_checked",
 "key": "label:leave aprrovals"
@@ -8047,7 +8047,7 @@
 "required": false,
 "maxlength": "",
 "pattern": "",
-"label": "Compansatory Leave",
+"label": "Compensatory Leave",
 "screen": "user-role-grouping-create",
 "nkey": "leavecom_checked",
 "key": "label:compansatory leave"
@@ -8079,7 +8079,7 @@
 "required": false,
 "maxlength": "",
 "pattern": "",
-"label": "Leave Aprroval Level",
+"label": "Leave Approval Level",
 "screen": "user-role-grouping-create",
 "nkey": "leaveaprvlvl_checked",
 "key": "label:leave aprroval level"
@@ -8847,7 +8847,7 @@
 "required": false,
 "maxlength": "",
 "pattern": "",
-"label": "Document Aprroval level",
+"label": "Document Approval level",
 "screen": "user-role-grouping-create",
 "nkey": "document_aprlvl_checked",
 "key": "label:document aprroval level"
@@ -18116,11 +18116,11 @@
 "type": "textarea",
 "name": "emp_permenent_address",
 "id": "emp_permenent_address",
-"placeholder": "Enter Permenent Address",
+"placeholder": "Enter Permanent Address",
 "required": true,
 "maxlength": "",
 "pattern": "",
-"label": "Enter Permenent Address",
+"label": "Enter Permanent Address",
 "screen": "employee-edit",
 "nkey": "emp_permenent_address",
 "key": "label:enter permenent address"
@@ -44784,7 +44784,7 @@
 "required": true,
 "maxlength": "",
 "pattern": "",
-"label": "Select Employee Langauge",
+"label": "Select Employee Language",
 "screen": "employee-details",
 "nkey": "program_skill",
 "key": "label:select employee langauge"
@@ -44816,7 +44816,7 @@
 "required": true,
 "maxlength": "",
 "pattern": "",
-"label": "Select Employee Langauge",
+"label": "Select Employee Language",
 "screen": "employee-details",
 "nkey": "marketing_skill",
 "key": "label:select employee langauge"
@@ -52824,7 +52824,7 @@
 "required": true,
 "maxlength": "",
 "pattern": "",
-"label": "Feild Name",
+"label": "Field Name",
 "screen": "employee-add-more-field",
 "nkey": "field_name",
 "key": "label:feild name"
@@ -55012,11 +55012,11 @@
 "type": "number",
 "name": "emp_jh_years_experiance",
 "id": "",
-"placeholder": "Enter work Experiance",
+"placeholder": "Enter work Experience",
 "required": true,
 "maxlength": "",
 "pattern": "",
-"label": "Employee work Experiance",
+"label": "Employee work Experience",
 "screen": "employee-uploaded-details",
 "nkey": "emp_jh_years_experiance",
 "key": "label:employee work experiance"
@@ -57906,7 +57906,7 @@
 "required": false,
 "maxlength": "",
 "pattern": "",
-"label": "Document Expried Template",
+"label": "Document Expired Template",
 "screen": "user-grouping-edit",
 "nkey": "doc_exp_temp_checked",
 "key": "label:document expried template"
@@ -58498,7 +58498,7 @@
 "required": false,
 "maxlength": "",
 "pattern": "",
-"label": "Asset Transation Report",
+"label": "Asset Transaction Report",
 "screen": "user-grouping-edit",
 "nkey": "asset_trans_report_checked",
 "key": "label:asset transation report"
@@ -58770,7 +58770,7 @@
 "required": false,
 "maxlength": "",
 "pattern": "",
-"label": "Leave Aprrovals",
+"label": "Leave Approvals",
 "screen": "user-grouping-edit",
 "nkey": "leaveaprv_checked",
 "key": "label:leave aprrovals"
@@ -58930,7 +58930,7 @@
 "required": false,
 "maxlength": "",
 "pattern": "",
-"label": "Compansatory Leave",
+"label": "Compensatory Leave",
 "screen": "user-grouping-edit",
 "nkey": "leavecom_checked",
 "key": "label:compansatory leave"
@@ -58962,7 +58962,7 @@
 "required": false,
 "maxlength": "",
 "pattern": "",
-"label": "Leave Aprroval Level",
+"label": "Leave Approval Level",
 "screen": "user-grouping-edit",
 "nkey": "leaveaprvlvl_checked",
 "key": "label:leave aprroval level"
@@ -59698,7 +59698,7 @@
 "required": false,
 "maxlength": "",
 "pattern": "",
-"label": "Document Aprroval level",
+"label": "Document Approval level",
 "screen": "user-grouping-edit",
 "nkey": "document_aprlvl_checked",
 "key": "label:document aprroval level"
@@ -65456,11 +65456,11 @@
 "type": "textarea",
 "name": "emp_permenent_address",
 "id": "emp_permenent_address",
-"placeholder": "Enter Permenent Address",
+"placeholder": "Enter Permanent Address",
 "required": true,
 "maxlength": "",
 "pattern": "",
-"label": "Permenent address",
+"label": "Permanent address",
 "screen": "create-employee",
 "nkey": "emp_permenent_address",
 "key": "label:permenent address"
@@ -65668,7 +65668,7 @@
 "required": true,
 "maxlength": "",
 "pattern": "",
-"label": "Select catogory",
+"label": "Select category",
 "screen": "create-employee",
 "nkey": "emp_ctgry_id",
 "key": "label:select catogory"
@@ -70588,7 +70588,7 @@
 "required": true,
 "maxlength": "",
 "pattern": "",
-"label": "Select Employee Langauge",
+"label": "Select Employee Language",
 "screen": "employee-create-language",
 "nkey": "language_skill",
 "key": "label:select employee langauge"

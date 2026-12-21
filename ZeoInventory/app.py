@@ -84,7 +84,7 @@ def settings_check(s, request):
         # v1.105.3 the costing is replayed from the first movement with the item's method: items that moved under the company default keep
         # it (their method is written on the item) – the new default is for new items. Before: every such item was costed again from its
         # first movement with the new method, changing closed periods, posted journals and the cost of past sales without a word.
-        moved_ids = set(StockMove.objects.values_list('product_id', flat=True).distinct())
+        moved_ids = set(StockMove.objects.order_by().values_list('product_id', flat=True).distinct())
         for p in _Product.objects.filter(pk__in=moved_ids):
             ist = ItemSetting.objects.filter(product=p).first()
             if ist is not None and (ist.method or ist.tracking in ('lot', 'serial')):
@@ -217,7 +217,7 @@ def doc_scope(qs, request):
 def doc_check(o, request, old):
     if o.operation_id:
         o.kind, o.warehouse_id = o.operation.kind, o.operation.warehouse_id
-    must(o.kind, 'Choose the operation type.')
+    must(o.kind, 'Choose the kind of document (or an operation type).', 'kind')   # v1.107.2 (QA suggestion): marks the Kind field the form shows
     if o.kind == 'dropship':   # v1.75.0 no stock of ours in between
         if not o.warehouse_id or o.warehouse.code != 'DROPSHIP':
             o.warehouse = S.dropship_warehouse()
@@ -239,14 +239,18 @@ def doc_check(o, request, old):
         o.currency, o.rate = '', None
     if o.kind == 'transfer':
         must(o.to_warehouse_id, 'Choose the warehouse to transfer to.')
-        if o.to_warehouse_id == o.warehouse_id:
-            raise AppError('Transfer to another warehouse.', 'to_warehouse')
+        if o.to_warehouse_id == o.warehouse_id and not Bin.objects.filter(warehouse_id=o.warehouse_id, is_active=True).exists():
+            # v1.107.2 (G1): a move between the bins of one warehouse is saved – posting checks that each line names the bin it goes to
+            raise AppError('Transfer to another warehouse (or, in a warehouse with bins, name the bin each line goes to).', 'to_warehouse')
     elif o.to_warehouse_id:
         o.to_warehouse = None
     if o.kind in ('adjustment', 'scrap', 'consumption') and o.reason_id and o.reason.kind != o.kind and not (o.kind == 'adjustment'):
         raise AppError(f'"{o.reason}" is a reason for {o.reason.get_kind_display().lower()}.', 'reason')
     if o.return_of_id:
         want = {'return_in': ('delivery',), 'return_out': ('receipt', 'opening')}.get(o.kind)
+        if not want:
+            # v1.107.14 a delivery, transfer or count with "Return of" filled was refused with the rule for returns only
+            raise AppError(f'"Return of" is only for a customer return or a return to the supplier – leave it empty on a {o.get_kind_display().lower()}.', 'return_of')
         if not want or o.return_of.kind not in want or o.return_of.status != 'posted':
             raise AppError('A customer return is of a posted delivery; a return to the supplier of a posted receipt.', 'return_of')
     lk = S.settings().lock_date
@@ -471,7 +475,8 @@ def doc_extra(o, request):
     tabs = []
     if o.kind == 'count' and o.status != 'draft':
         out['count'] = [{'item': str(x.product), 'expected': float(x.expected_qty or 0), 'counted': float(x.counted_qty or 0),
-                         'difference': float(x.qty or 0), 'value': float(x.value or 0)} for x in o.lines.select_related('product')]
+                         'difference': float(x.qty or 0),   # v1.107.14 the value has the sign of the difference (a shortage of 2 showed +190.00)
+                         'value': float(abs(x.value or 0)) * (-1 if (x.qty or 0) < 0 else 1)} for x in o.lines.select_related('product')]
         tabs.append(tbl('Count result', [('item', 'Item', 'text'), ('expected', 'Expected', 'number'), ('counted', 'Counted', 'number'),
                                          ('difference', 'Difference', 'number'), ('value', 'Value', 'number')], out['count']))
     if o.status == 'draft' and o.lines.exists() and StockMove.objects.filter(product_id__in=o.lines.values('product_id'), date__gt=o.date).exists():
@@ -549,6 +554,10 @@ def line_defaults(o, request):
 def line_check(o, request, old):
     must(o.doc.status == 'draft', 'The document is posted – lines cannot change.')
     must(o.product_id, 'Choose the item.')
+    # v1.107.18 (Priority 1 retest): a unit cost below 0 was kept on the line (its label says "adjustments", so the general
+    # 0-or-more rule let it through) and refused only at posting with "enter the unit cost"
+    must(o.unit_cost is None or o.unit_cost >= 0, 'Unit cost: enter 0 or more.', 'unit_cost')
+    must(o.cost_amount is None or o.cost_amount >= 0, 'Cost amount: enter 0 or more.', 'cost_amount')
     k = o.doc.kind
     if k == 'count':
         must(o.counted_qty is not None and o.counted_qty >= 0, 'Enter the counted quantity.')
@@ -1106,11 +1115,11 @@ R(Reg('closing', ClosingJV, 'Closing stock JV', 'Closing stock JVs', 'Costing', 
 R(Reg('close', PeriodClose, 'Period close', 'Period closes', 'Costing', cols=('number', 'period_end', 'valuation', 'gl_balance', 'difference', 'status'),
       form=('period_end', 'note'), manage=ACCT, view=('inv_viewer',), search=('number',), filters=('status',), title='number', subtitle='period_end',
       saver=pc_saver, edit_when=lambda o: o.status == 'draft', extra=pc_extra, info=('valuation', 'gl_balance', 'difference', 'closed_by', 'closed_at'),
-      actions=[Act('adjust', 'Run the cost adjustment', a_adjust, lambda o, r: o.status != 'closed' and app.any(r, *ACCT)),
+      actions=[Act('adjust', 'Run the cost adjustment', a_adjust, lambda o, r: o.status != 'closed' and app.any(r, *ACCT), long=True),
                Act('provision', 'Post the inventory provision', a_provision, lambda o, r: app.any(r, *ACCT),
                    confirm='Dr Inventory write-down / Cr Inventory provision for the change the provision matrix asks for at this date.'),
                Act('close', 'Close the period', a_close, when(('draft', 'reopened'), *ACCT), style='primary',
-                   confirm='Nothing can be dated on or before this date afterwards; later corrections go to the first open day.'),
+                   confirm='Nothing can be dated on or before this date afterwards; later corrections go to the first open day.', long=True),
                Act('reopen', 'Reopen', a_reopen, lambda o, r: o.status == 'closed' and app.is_admin(r) or (o.status == 'closed' and app.any(r, *MGR)),
                    style='danger', fields=(('note', 'Why', 'text', True),))],
       help='Perpetual accounting: run the cost adjustment, post every cost amount and close the stock period.'))
@@ -1389,6 +1398,17 @@ def tpl_check(o, request, old):
         must('{values}' in (getattr(o, f) or ''), 'The pattern needs {values}.', f)
 
 
+def var_check(o, request, old):
+    # v1.107.2 (50-user test): a template's own item could be added as a variant (of another template, or of its own) – the rule
+    # "a variant cannot be a template" held only one way, so which of the two was refused depended on who saved first
+    if o.template_id and o.product_id == o.template.product_id:
+        raise AppError('The template item cannot be one of its own variants.', 'product')
+    if VariantTemplate.objects.filter(product_id=o.product_id).exists():
+        raise AppError('This item is a variant template itself – a template cannot be a variant.', 'product')
+    if Variant.objects.filter(product_id=o.product_id).exclude(pk=o.pk).exists():
+        raise AppError('This item is a variant already.', 'product')
+
+
 def axis_check(o, request, old):
     must(o.attribute.kind == 'choice' and o.attribute.makes_variants, 'Choose a list attribute that can make variants (size, colour …).', 'attribute')
 
@@ -1450,7 +1470,7 @@ R(Reg('axis', TemplateAxis, 'Axis', 'Axes', 'Setup', cols=('template', 'attribut
       manage=MGR, view=ALL, child_of='template', search=('attribute__name',), filters=(), title='attribute', check=axis_check, files=False, deletable=True))
 R(Reg('variant', Variant, 'Variant', 'Variants', 'Setup', cols=('template', 'product', 'label', 'is_active'), form=('template', 'product', 'label', 'is_active'),
       manage=MGR, view=ALL, child_of='template', search=('product__name', 'label'), filters=('template', 'is_active'), title='product', files=False,
-      edit_when=lambda o: False))
+      check=var_check, edit_when=lambda o: False))
 
 
 # ------------------------------------------------------------------ v1.75.0 consignment
@@ -1583,6 +1603,10 @@ R(Reg('lot', LotRecord, 'Lot / serial number', 'Lots and serial numbers', 'Stock
 def kit_check(o, request, old):
     must(o.kit_id != o.component_id, 'A kit cannot hold itself.', 'component')
     must(o.qty and o.qty > 0, 'The quantity in one kit must be more than 0.', 'qty')
+    c = o.component   # v1.107.14 a kit's components leave stock when it is delivered or issued: an asset model or a service could be chosen,
+    if c is not None:  # and the kit then could not be delivered at all ("IT equipment is not a stock item")
+        must(c.track_stock or c.kind in ('goods', 'spare_part', 'consumable', 'bundle'),
+             f'{c} is not a stock item (Items › track stock) – a kit\'s components leave stock when the kit is delivered.', 'component')
 
 
 def req_saver(o, request, creating, old):
@@ -1712,6 +1736,11 @@ def dashboard(request):
     from zeo.appkit.engine import branch_ids
     my_wh = set(in_branches(Warehouse.objects.all(), request).values_list('pk', flat=True))
     limited = bool(getattr(request, '_zeo_dash_branch', None)) or branch_ids(request) is not None
+    from .wh_scope import limited as _wh_limited   # v1.107.10 (QA 6/16) warehouse rights: a storekeeper sees the stock of their warehouses
+    _ok = _wh_limited(request)
+    if _ok is not None:
+        my_wh &= set(_ok)
+        limited = True
     if limited:
         per = defaultdict(lambda: [0.0, 0.0, ''])
         for r in S.valuation(group='item_warehouse'):
@@ -1760,7 +1789,7 @@ def ops_board(request):
     rows = []
     qs = in_branches(OperationType.objects.filter(is_active=True), request).select_related('warehouse').annotate(
         drafts=Count('docs', filter=Q(docs__status='draft')), done=Count('docs', filter=Q(docs__status='posted')))
-    for o in qs.order_by('warehouse__code', 'sequence')[:40]:
+    for o in qs.order_by('warehouse__code', 'sequence', 'pk')[:40]:
         if o.drafts or o.kind in ('receipt', 'delivery', 'transfer'):
             rows.append({'id': o.pk, 'title': f'{o.warehouse.code} · {o.name}', 'sub': f'{o.drafts} to post · {o.done} posted', 'badge': o.code})
     return rows

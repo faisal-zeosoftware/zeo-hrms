@@ -39,6 +39,51 @@ def installation_id():
     return Installation.current().installation_id
 
 
+_machine = {}
+MACHINE_FILES = ('/etc/machine-id', '/var/lib/dbus/machine-id')
+
+
+def machine_code():
+    """v1.107.2 (QA 17, L-02): the code of THIS server. Before, the licence was tied only to the installation ID, which lives in the
+    database – a copy of the database on another server (a copied VM, a restored backup on a second machine) kept the licence.
+    The code is made from the operating system's machine ID (/etc/machine-id, made once when Ubuntu is installed; a cloned VM
+    should get a new one with `systemd-machine-id-setup`), so a copied database on another server does not match. Shown with the
+    installation ID as the server code: ZEO-…/<machine code>."""
+    if 'v' in _machine:
+        return _machine['v']
+    import hashlib
+    import os
+    import platform
+    import uuid
+    raw = ''
+    for p in MACHINE_FILES:
+        try:
+            with open(p, encoding='ascii') as f:
+                raw = f.read().strip()
+        except OSError:
+            continue
+        if raw:
+            break
+    if not raw:   # no machine ID (some containers): the host name and the network card
+        raw = f'{platform.node()}|{uuid.getnode():012x}'
+    _machine['v'] = hashlib.sha256(f'zeo-machine:{raw}'.encode()).hexdigest()[:10].upper()
+    if not os.path.exists(MACHINE_FILES[0]):
+        _machine['weak'] = True
+    return _machine['v']
+
+
+def server_code():
+    """what the client sends to Adept: installation ID / machine code"""
+    return f'{installation_id()}/{machine_code()}'
+
+
+def split_server_code(text):
+    """'ZEO-ABC/1F2E3D4C5B' → ('ZEO-ABC', '1F2E3D4C5B'); an installation ID alone → (id, '')"""
+    t = str(text or '').strip().upper().replace(' ', '')
+    inst, _, m = t.partition('/')
+    return inst, m
+
+
 def _days(name, default):
     try:
         return int(getattr(settings, name, default))
@@ -62,10 +107,22 @@ def check_text(text):
     inst = installation_id()
     if str(payload.get('installation_id') or '') != inst:
         raise LicenceError(f'This licence is for installation {payload.get("installation_id")}, this server is {inst}.')
+    m = str(payload.get('machine') or '').upper()
+    if m and m != machine_code():   # v1.107.2 (QA 17, L-02) a copy of the database on another server
+        raise LicenceError(f'This licence is for another server ({inst}/{m}); this server is {server_code()}. If ZEO was moved to a new '
+                           f'server, send the new server code to Adept for a new licence file.')
+    payload['_unbound'] = not m   # issued before 1.107.2: not tied to a server until it is renewed
     if not _parse_date(payload.get('valid_until')):
         raise LicenceError('The licence has no end date.')
     payload['_key'] = kid
     return payload
+
+
+def lic_inst(f):
+    try:
+        return installation_id()
+    except Exception:   # noqa: BLE001
+        return ''
 
 
 def current(fresh=False):
@@ -73,12 +130,23 @@ def current(fresh=False):
         return _cache['value']
     from .models import Installation, LicenceFile
     today = _zt_today()
-    out = {'edition': 'enterprise' if edition_on() else '', 'installation_id': installation_id(), 'licence': None,
+    # v1.107.2 'installation_id' is the server code shown in Settings → Licence and copied for Adept (ZEO-…/machine code);
+    # 'installation' is the ID alone
+    out = {'edition': 'enterprise' if edition_on() else '', 'installation_id': server_code(), 'installation': installation_id(), 'licence': None,
            'status': 'off', 'read_only': False, 'days_left': None, 'message': '', 'problem': ''}
     lic, problem = None, ''
     for f in LicenceFile.objects.all()[:10]:            # newest first; the newest file that checks counts
         try:
             lic = check_text(f.text)
+            if lic.get('_unbound'):   # v1.107.2 (QA 17, L-02) a file issued before 1.107.2: tied to the first server that uses it
+                here = machine_code()
+                if not f.machine:
+                    LicenceFile.objects.filter(pk=f.pk, machine='').update(machine=here)
+                elif f.machine != here:
+                    lic = None
+                    raise LicenceError(f'This licence file was first used on another server ({lic_inst(f)}/{f.machine}); this server is '
+                                       f'{server_code()}. If ZEO was moved to a new server, send the new server code to Adept for a new '
+                                       f'licence file.')
             break
         except LicenceError as e:
             problem = problem or str(e)
@@ -86,6 +154,7 @@ def current(fresh=False):
     if lic:
         vf, vu = _parse_date(lic.get('valid_from')) or today, _parse_date(lic['valid_until'])
         out['licence'] = {k: v for k, v in lic.items() if not k.startswith('_')}
+        out['unbound'] = bool(lic.get('_unbound'))
         left = (vu - today).days
         out['days_left'] = left
         if today < vf:
@@ -180,7 +249,10 @@ def usage():
                 emps += A.get_model('EmpManagement', 'emp_master').objects.filter(is_active=True).count()
         except Exception:
             pass
-    users = CustomUser.objects.filter(is_active=True).exclude(is_ess=True).count()
+    # v1.107.2 (QA 17, L-09) counted as the limit check counts them (ZeoLicence.signals): active logins that open at least one company,
+    # without self service and Adept's support sign-in – before, logins with no company were counted here but not by the check
+    users = (CustomUser.objects.filter(is_active=True, tenants__isnull=False).exclude(is_ess=True).exclude(username='adept-support')
+             .distinct().count())
     return {'companies': len(comps), 'employees': emps, 'users': users}
 
 

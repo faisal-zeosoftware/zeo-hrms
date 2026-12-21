@@ -837,7 +837,18 @@ R(Reg('delay', Delay, 'Delay', 'Delays', 'Site', cols=('date', 'job', 'cause', '
 
 
 # ====================================================================== loaded labour and the payroll true-up
-R(Reg('empcost', EmployeeCostItem, 'Employee cost', 'Employee costs', 'Labour', cols=('employee', 'kind', 'amount', 'date_from', 'date_to', 'note'),
+def _emp_branch_scope(qs, request):
+    """v1.107.10 (QA 6/16 on 1.107.9): the employee's branch decides (these costs and rates have no branch of their own – a user of one
+    branch saw those of every branch); rows without an employee (a trade's rate) stay shared"""
+    from django.db.models import Q as _Q
+    from zeo.appkit.engine import branch_ids as _bids
+    b = _bids(request)
+    if b is None:
+        return qs
+    return qs.filter(_Q(employee__emp_branch_id__in=b) | _Q(employee__isnull=True) | _Q(employee__emp_branch_id__isnull=True))
+
+
+R(Reg('empcost', EmployeeCostItem, 'Employee cost', 'Employee costs', 'Labour', scope_fn=_emp_branch_scope, cols=('employee', 'kind', 'amount', 'date_from', 'date_to', 'note'),
       form=('employee', 'kind', 'amount', 'date_from', 'date_to', 'note'), manage=MGR, view=('jc_manager', 'jc_accounts'), create=ACC, search=('employee__emp_first_name',
                                                                                                                                          'employee__emp_code', 'note'),
       filters=('kind',), title='employee', deletable=True, files=False,

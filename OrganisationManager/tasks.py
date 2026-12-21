@@ -79,3 +79,19 @@ def asset_escalate_approval_task(approval_id, schema_name):
 
         except AssetApproval.DoesNotExist:
             print(f"⚠️ Approval {approval_id} not found for escalation.")
+
+
+@shared_task
+def announcements_due():
+    """v1.107.2 (QA 8/16): every 15 minutes – the announcements whose time has come get their bells and e-mails (once)."""
+    from django_tenants.utils import get_tenant_model
+    from ZeoApps.scheduling import hr_off
+    out = {}
+    for t in get_tenant_model().objects.exclude(schema_name__in=hr_off()):
+        with schema_context(t.schema_name):
+            try:
+                from .announcements import send_due
+                out[t.schema_name] = send_due()
+            except Exception:   # noqa: BLE001 – one company never stops the others
+                logging.getLogger(__name__).exception('announcements_due %s', t.schema_name)
+    return out

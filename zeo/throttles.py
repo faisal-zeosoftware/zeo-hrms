@@ -139,3 +139,22 @@ class ZeoScopedThrottle(SimpleRateThrottle):
         else:
             ident = _ip(request)
         return self.cache_format % {'scope': self.scope, 'ident': ident}
+
+
+class ZeoCompanyThrottle(SimpleRateThrottle):
+    """v1.107.2 (QA 10/16 – cloud) all the users of one company together: ZEO_RATE_COMPANY requests a minute (default 3000 = 50 a
+    second). On ZEO Cloud one customer – a script, an integration gone wrong, a hundred users at once – used to be able to take the
+    whole server: the users of the other companies waited. Requests without a company (sign-in, the console) are not counted."""
+    scope = 'company'
+
+    def get_cache_key(self, request, view):
+        from django.db import connection
+        schema = getattr(connection, 'schema_name', '') or ''
+        if not schema or schema == 'public':
+            return None
+        return self.cache_format % {'scope': self.scope, 'ident': schema}
+
+    def allow_request(self, request, view):
+        if request.method == 'OPTIONS' or internal():
+            return True
+        return super().allow_request(request, view)

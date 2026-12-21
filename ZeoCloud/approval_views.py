@@ -1,4 +1,5 @@
 """v1.105.6 console: Settings (approval switch, enquiry e-mail) and Approvals (sign-ups, companies, databases and copies waiting)."""
+import re
 from django.utils import timezone
 from rest_framework.response import Response
 
@@ -14,7 +15,13 @@ def settings_json(c):
             # v1.107.0 trial rules and the alerts to Adept
             'trial_all_apps': c.trial_all_apps, 'trial_databases': c.trial_databases, 'alert_email': c.alert_email,
             'alerts': {k: bool((c.alerts or {}).get(k, True)) for k in _alert_kinds()}, 'alert_kinds': _alert_kinds(),
-            'alert_to': ', '.join(_alert_to())}
+            'alert_to': ', '.join(_alert_to()),
+            # v1.107.2 (QA 11/16) sign-up rules, life-cycle days, the maintenance notice
+            'signup_verify_email': c.signup_verify_email, 'signup_block_disposable': c.signup_block_disposable,
+            'terms_url': c.terms_url, 'privacy_url': c.privacy_url, 'readonly_days': c.readonly_days, 'suspend_days': c.suspend_days,
+            'cancelled_keep_days': c.cancelled_keep_days, 'maintenance_text': c.maintenance_text,
+            'maintenance_from': c.maintenance_from.isoformat() if c.maintenance_from else None,
+            'maintenance_until': c.maintenance_until.isoformat() if c.maintenance_until else None}
 
 
 def _alert_kinds():
@@ -64,10 +71,43 @@ class ConsoleSettingsView(ConsoleBase):
             if not 1 <= n <= 90:
                 return Response({'detail': tr('Test copies work 1 to 90 days.')}, status=400)
             c.copy_trial_days = n
+        # v1.107.2 (QA 11/16) sign-up rules, life-cycle days, the maintenance notice
+        for k in ('signup_verify_email', 'signup_block_disposable'):
+            if k in d:
+                setattr(c, k, bool(d[k]))
+        for k, lab in (('terms_url', 'Terms of service'), ('privacy_url', 'Privacy policy')):
+            if k in d:
+                v = str(d.get(k) or '').strip()[:300]
+                if v and not re.match(r'^https?://[^\s]+$', v):
+                    return Response({'detail': tr('{0}: enter the full address, starting with https://', tr(lab)), 'errors': {k: 'url'}}, status=400)
+                setattr(c, k, v)
+        for k, lab, hi in (('readonly_days', 'Read-only (days)', 365), ('suspend_days', 'Then suspended (days)', 365), ('cancelled_keep_days', 'Cancelled: data kept (days)', 730)):
+            if k in d:
+                try:
+                    n = int(d[k])
+                except (TypeError, ValueError):
+                    n = 0
+                if not 1 <= n <= hi:
+                    return Response({'detail': tr('{0}: enter 1 to {1}.', tr(lab), hi), 'errors': {k: 'number'}}, status=400)
+                setattr(c, k, n)
+        if 'maintenance_text' in d:
+            c.maintenance_text = str(d.get('maintenance_text') or '').strip()[:300]
+        from django.utils.dateparse import parse_datetime
+        for k in ('maintenance_from', 'maintenance_until'):
+            if k in d:
+                v = d.get(k)
+                dtv = parse_datetime(str(v)) if v else None
+                if v and dtv is None:
+                    return Response({'detail': tr('Enter the date and time.'), 'errors': {k: 'date'}}, status=400)
+                setattr(c, k, dtv)
+        if c.maintenance_from and c.maintenance_until and c.maintenance_until < c.maintenance_from:
+            return Response({'detail': tr('Maintenance until: the end is before the start.'), 'errors': {'maintenance_until': 'date'}}, status=400)
         if c.approval_required and not AP.enquiry_to(c):   # the address being saved, not the one in the database
             return Response({'detail': tr('Enter the enquiry e-mail address first – the sign-up details are sent there.')}, status=400)
         c.updated_by, c.updated_at = request.user, timezone.now()
         c.save()
+        from django.core.cache import cache   # v1.107.2 the life-cycle days and the maintenance notice are read again at once
+        cache.delete_many(['zeo:cloud:lifedays', 'zeo:cloud:maint'])
         return Response(settings_json(c))
 
 

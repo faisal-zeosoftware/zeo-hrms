@@ -116,7 +116,14 @@ def _label(obj):
 
 def _choices_of_qs(qs):
     try:
-        return [{'value': o.pk, 'label': _label(o)} for o in qs.all()[:CHOICES_MAX]]
+        qs = qs.all()
+        rows = [{'value': o.pk, 'label': _label(o)} for o in qs[:CHOICES_MAX]]
+        # v1.107.15 (manual QA on 1.107.14): a list with no set order came in the table's own order – the Country list of
+        # "+ Create new air ticket policy" ran Albania … Zimbabwe and then UAE, India, Pakistan … at the end, so India was not
+        # between Iceland and Indonesia. A list with no order of its own is now sorted by its name.
+        if not qs.ordered:
+            rows.sort(key=lambda r: (r['label'] or '').casefold())
+        return rows
     except Exception:   # noqa: BLE001
         return []
 
@@ -655,6 +662,21 @@ class QuickMetaView(APIView):
             path = aliases().get(k)
             if prefix and _ALL.get(k):
                 path = next((p for p in _ALL[k] if p.startswith(prefix)), path)
+            # v1.107.15 (manual QA on 1.107.14): a name several lists share ("Policy": company policies, air ticket policies …)
+            # took the first of them – the Air ticket policy list of a new allocation was taken for the company policies (which
+            # need a file) and offered no "+ Create new". When the drop-down already shows records, the list that holds them is
+            # used.
+            # The lists named with it at the end ("Air ticket policy" for "policy") are tried too.
+            if seen and k and len(k) > 3:
+                cands = list(_ALL.get(k) or []) + [p for kk, ps in _ALL.items() if kk != k and kk.endswith(k) for p in ps]
+                if len(cands) > 1 or (cands and cands[0] != path):
+                    for cand in dict.fromkeys(cands):
+                        if cand in tried:
+                            continue
+                        o2 = _meta_for(request, cand)
+                        if o2.data.get('model') and _texts_in(o2.data.get('model'), seen):
+                            path = cand
+                            break
             if path and path not in tried:
                 tried.add(path)
                 out = _meta_for(request, path)

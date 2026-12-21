@@ -314,9 +314,11 @@ class PayslipViewSet(viewsets.ModelViewSet):
             from AccessControl.access import ctx
             c = ctx(self.request)
             if not c.admin and 'view_payslip' not in c.codes:
-                qs = qs.filter(status__in=self.RELEASED)
+                from .released import released_q   # v1.107.10 (B1079-12): and the payroll run approved
+                qs = qs.filter(released_q())
         except Exception:
-            qs = qs.filter(status__in=self.RELEASED)
+            from .released import released_q
+            qs = qs.filter(released_q())
         if getattr(self, 'action', None) != 'retrieve':   # v1.56.1 lists: the components, leave lines and structures in one query each
             from django.db.models import Prefetch
             from .models import PayslipComponent, EmployeeSalaryStructure
@@ -498,6 +500,18 @@ class PayrollRunViewSet(viewsets.ModelViewSet):
         if b is not None:
             qs = qs.filter(pk__in=PayrollRunBranch.objects.filter(branch_id__in=list(b)).values('payroll_run_id'))
         return qs
+
+    def destroy(self, request, *args, **kwargs):
+        # v1.107.17 (QA block 5): an approved or paid payroll run was deleted through the API with all its payslips – the screen
+        # offers Delete only before approval, but nothing behind it refused (only a locked period did). Its payslips were already
+        # with the employees and its WPS file and journal made. A pending or processed run is deleted as before (Recalculate).
+        run = self.get_object()
+        if str(run.status or '').lower() in ('approved', 'paid'):
+            from Translations.i18n import tr
+            return Response({'detail': tr('This payroll run is {0} – it cannot be deleted. Undo the approval first (only a run that '
+                                          'is not paid yet).', tr(run.get_status_display()).lower())}, status=status.HTTP_409_CONFLICT)
+        return super().destroy(request, *args, **kwargs)
+
     def perform_create(self, serializer):
         with transaction.atomic():
             branches = serializer.validated_data.pop('branch', None)
@@ -1544,8 +1558,10 @@ class SIFDataView(APIView):
             if bank_routing_code == '0' * 9:
                 warnings.append("The employer's bank routing code (9 digits) is missing – Settings → Company (edit).")
             if skipped_employees:
-                warnings.append(f'{len(skipped_employees)} employee(s) are not in the file – see the list below. Add the missing details in '
-                                'the employee file (Bank / WPS, MoHRE person ID) or import them with the employee upload.')
+                from Translations.i18n import tr
+                warnings.append(tr('{0} employee(s) are not in the file – see the list below. Add the missing details in the employee file '
+                                   '(Bank / WPS, MoHRE person ID) – for many employees: Employees › Import › Bank details, and Employees › Import '
+                                   'identity details for the MoHRE person ID.', len(skipped_employees)))   # v1.107.10 (QA)
             summary = {
                 'company': tenant.name if tenant else '', 'employer_id': employer_unique_id, 'routing_code': bank_routing_code,
                 'file_date': current_time.strftime('%Y-%m-%d'), 'file_time': current_time.strftime('%H%M'),
@@ -1719,9 +1735,25 @@ class PayslipApprovalViewSet(viewsets.ModelViewSet):
 class AdvanceSalaryRequestViewset(viewsets.ModelViewSet):
     queryset = AdvanceSalaryRequest.objects.all()
     serializer_class = AdvanceSalaryRequestSerializer
+    def _one_a_month(self, employee, on, exclude_pk=None):
+        """v1.107.14 (QA 5/16, two users at once): the employee row is locked and "one advance a month" checked again inside the save,
+        so two users keying an advance for the same employee and month at the same moment cannot both save it."""
+        try:
+            from PayrollPlus import lending as L
+        except ImportError:
+            return
+        type(employee).objects.select_for_update().filter(pk=employee.pk).first()
+        if not L.settings()['advances'].get('once_a_month'):
+            return
+        o = L.advance_in_month(employee, on, exclude_pk)
+        if o is not None:
+            from rest_framework.exceptions import ValidationError as _DRFValidationError
+            raise _DRFValidationError({'requested_amount': [L.advance_month_message(o)]})
+
     def perform_create(self, serializer):
         with transaction.atomic():
             employee = serializer.validated_data.get('employee')
+            self._one_a_month(employee, serializer.validated_data.get('requested_on'))
             document_number = serializer.validated_data.get('document_number')  # Get manually entered document number
 
             branch_id = employee.emp_branch_id.id  
@@ -1747,6 +1779,17 @@ class AdvanceSalaryRequestViewset(viewsets.ModelViewSet):
                 document_number = doc_config.next_unused(AdvanceSalaryRequest)   # v1.37.1: skips numbers already used
 
             serializer.save(document_number=document_number)
+
+    def perform_update(self, serializer):
+        inst = serializer.instance
+        vd = serializer.validated_data
+        if 'requested_on' in vd and vd.get('requested_on') != inst.requested_on:
+            with transaction.atomic():   # v1.107.14: moved to another month – checked again with the employee locked
+                self._one_a_month(vd.get('employee') or inst.employee, vd.get('requested_on') or inst.created_at, inst.pk)
+                serializer.save()
+            return
+        serializer.save()
+
     @action(detail=True, methods=['post'])
     def pause(self, request, pk=None):
         """Pause advance salary request with a reason."""
@@ -2618,6 +2661,37 @@ class CalculateLeaveEncashmentAPIView(APIView):
 DEFAULT_ENCASHMENT_FORMULA = "basic_salary / fixed_days * encashment_days"
 class LeaveEncashmentViewSet(viewsets.ModelViewSet):
     serializer_class = LeaveEncashmentSerializer
+
+    # v1.107.2 (QA 14): self service › My requests › Leave encashment – the leave types the signed-in employee may encash,
+    # with the days that can still be asked for (the employee could not read the leave types to choose one)
+    @action(detail=False, methods=['get'], url_path='my-types')
+    def my_types(self, request):
+        from SelfService.services import my_employee
+        from LeavePolicy import engine as _le
+        me = my_employee(request)
+        if me is None:
+            return Response({'rows': []})
+        from django.apps import apps as _apps
+        LT = _apps.get_model('calendars', 'leave_type')
+        rows = []
+        for lt in LT.objects.all().order_by('name'):
+            line = _le.line_for(me, lt.pk)
+            if line is None or not line.encashable:
+                continue
+            bal = float(_le.balance_row(me.pk, lt.pk).balance or 0)
+            waiting = sum(float(x.encashment_days or 0) for x in LeaveEncashment.objects.filter(employee=me, leave_type=lt, status__in=('draft', 'pending')))
+            left = max(bal - waiting, 0)
+            if line.encash_max_per_year:
+                # v1.107.10 (QA 14): the yearly limit counts what was encashed this leave year and what is waiting – the form
+                # offered "up to 15 days" when 15 were already asked for, and the request was then refused
+                y0, y1 = _le.leave_year(line.policy, _le._zt_today(), me)
+                used = sum(float(x.encashment_days or 0) for x in LeaveEncashment.objects.filter(
+                    employee=me, leave_type=lt, status__in=('approved', 'processed'), approved_at__date__gte=y0, approved_at__date__lte=y1))
+                left = min(left, max(float(line.encash_max_per_year) - used - waiting, 0))
+            if bal <= 0 or left <= 0:
+                continue
+            rows.append({'id': lt.pk, 'name': lt.name, 'balance': bal, 'waiting': waiting, 'can_encash': left})
+        return Response({'rows': rows})
 
     def get_queryset(self):
         return LeaveEncashment.objects.select_related(

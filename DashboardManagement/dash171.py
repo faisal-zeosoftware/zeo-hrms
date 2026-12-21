@@ -521,8 +521,42 @@ class TimesheetMod(Mod):
         return self.rows(self.qs().filter(approval_status='submitted', timesheet_id__in=ids), cache)
 
 
+class EncashmentMod(Mod):
+    """v1.107.2 (QA 14): leave encashments raised in self service – in My requests and in HR's approvals."""
+    key, label, model = 'encashment', 'Leave encashment', 'PayrollManagement.LeaveEncashment'
+    link, own_link = M_ + 'leave-options/leave-encashment', M_ + 'self-service/requests'
+    codes = ('change_leaveencashment', 'add_leaveencashment', 'approve_leaveencashment_final')
+
+    def open_q(self):
+        return Q(status__in=('draft', 'pending'))
+
+    def row(self, o, emp, cache):
+        lt = getattr(o.leave_type, 'name', '')
+        return _row(self.key, self.label, o, emp, f"{lt} · {float(o.encashment_days):g} days", o.created_at,
+                    level=1 if o.status in ('draft', 'pending') else '', approver='HR' if o.status in ('draft', 'pending') else '')
+
+    def can_act(self, o, emp, user, req, cache):
+        from SelfService import services as SS
+        if emp is not None and emp.users_id == user.pk:
+            return False
+        return SS.can(req, *self.codes)
+
+
+class CompOffMod(EncashmentMod):
+    key, label, model = 'compoff', 'Compensatory day', 'calendars.CompensatoryLeaveRequest'
+    link, own_link = M_ + 'leave-options/compensatory-requests', M_ + 'self-service/requests'
+    codes = ('change_compensatoryleaverequest', 'add_compensatoryleaverequest')
+
+    def open_q(self):
+        return Q(status__in=('pending',))
+
+    def row(self, o, emp, cache):
+        return _row(self.key, self.label, o, emp, f"Worked {o.work_date:%d/%m/%Y} · {o.reason or ''}"[:120], o.created_at,
+                    level=1 if o.status == 'pending' else '', approver='HR' if o.status == 'pending' else '')
+
+
 MODS = [ExpenseReportMod(), TripMod(), AdvanceMod(), CorrectionMod(), ShiftRequestMod(), OpenShiftClaimMod(), RosterMod(), ProfileChangeMod(),
-        LetterMod(), GrievanceMod(), TransferMod(), AssetReturnMod(), TimesheetMod()]
+        LetterMod(), GrievanceMod(), TransferMod(), AssetReturnMod(), TimesheetMod(), EncashmentMod(), CompOffMod()]
 LABELS = {m.key: m.label for m in MODS}
 LINKS = {m.key: {'admin': m.own_link or m.link, 'approval': m.link} for m in MODS}
 

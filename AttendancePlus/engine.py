@@ -456,8 +456,107 @@ def _night_minutes(intervals, rule):
     return total
 
 
-def _absence_exempt(employee, rule):
+# v1.107.2 (QA): a company that keeps no attendance (Setup guide › Calendar and attendance, "We do not record attendance") – the nightly
+# job marked every working day without a punch "absent", and the attendance screens, reports and final settlement showed them
+RECORDED_KEY = 'attendance_recorded'
+
+
+def attendance_recorded():
+    """False when the company said it does not record attendance; True otherwise (also when never chosen – the rules decide)."""
+    try:
+        from django.apps import apps as _apps
+        r = _apps.get_model('ZeoApps', 'CompanyOption').objects.filter(key=RECORDED_KEY).first()
+        return not (r and (r.value or {}).get('recorded') is False)
+    except Exception:   # noqa: BLE001
+        return True
+
+
+def set_attendance_recorded(on, user=None):
+    """Saves the choice and re-checks the days it changes (in the background when the job queue is up): when switched off, the
+    absent days become "present (no punch needed)"; when switched on again, those days are checked against the punches."""
+    from django.apps import apps as _apps
+    from django.db import connection, transaction
+    from django.utils import timezone
+    on = bool(on)
+    if attendance_recorded() == on and _apps.get_model('ZeoApps', 'CompanyOption').objects.filter(key=RECORDED_KEY).exists():
+        return 0
+    _apps.get_model('ZeoApps', 'CompanyOption').objects.update_or_create(
+        key=RECORDED_KEY, defaults={'value': {'recorded': on, 'at': timezone.now().isoformat(), 'by': getattr(user, 'email', '') or ''}})
+    _since_cache.clear()   # v1.107.10
+    schema = connection.schema_name
+
+    def go():
+        try:
+            from .tasks import recheck_absences
+            recheck_absences.delay(schema)
+        except Exception:   # no job queue: do it now
+            recheck_absences_now()
+    transaction.on_commit(go)
+    return 1
+
+
+def recheck_absences_now():
+    """Recomputes the days whose status depends on the choice above: absent days, and days marked present because no punch was needed."""
+    from django.db.models import Q
+    n = 0
+    qs = M.AttendanceDay.objects.filter(Q(status__in=('absent', 'half_day')) | Q(flags__no_punch_exempt=True)).values_list('employee_id', 'date')
+    for emp_id, day in list(qs):
+        try:
+            recompute_day(emp_id, day, sync_calendar=False)
+            n += 1
+        except Exception:   # noqa: BLE001 – one day never stops the others
+            log.exception('attendance re-check of employee %s on %s', emp_id, day)
+    return n
+
+
+_since_cache = {}
+
+
+def recording_since():
+    """v1.107.10 (QA 19, P-01): the company day from which a working day without a punch can be absent – the day the company chose
+    "We record attendance" (setup step 6 / HR features). None when it was never chosen (companies made before 1.107.2: as before)."""
+    import time as _t
+    from django.db import connection
+    key = connection.schema_name
+    hit = _since_cache.get(key)
+    if hit and hit[0] > _t.time():
+        return hit[1]
+    since = None
+    try:
+        from django.apps import apps as _apps
+        from django.utils.dateparse import parse_datetime
+        o = _apps.get_model('ZeoApps', 'CompanyOption').objects.filter(key=RECORDED_KEY).first()
+        v = (o.value or {}) if o else {}
+        if v.get('recorded') is not False and v.get('at'):
+            at = parse_datetime(str(v['at']))
+            if at is not None:
+                from zeo.tz import company_zone_name, zone
+                from django.utils import timezone as djtz
+                since = djtz.localtime(at, zone(company_zone_name(key))).date()
+        # v1.107.14 (H5): punches imported for months before that day prove attendance was recorded then – a company that goes
+        # live after the months it imports (backlog, migration) had no absences at all. From the first punch ZEO holds, a working
+        # day without a punch is absent again; a company with no punch before go-live (QA 19) keeps its go-live day.
+        if since is not None:
+            from django.db.models import Min
+            first = M.Punch.objects.filter(is_void=False).aggregate(d=Min('work_date'))['d']
+            if first is not None and first < since:
+                since = first
+    except Exception:   # noqa: BLE001
+        since = None
+    _since_cache[key] = (_t.time() + 60, since)
+    return since
+
+
+def _absence_exempt(employee, rule, day=None):
     if not rule.mark_absent_if_no_punch:
+        return True
+    if not attendance_recorded():
+        return True
+    # v1.107.10 (QA 19, P-01): before the company recorded attendance in ZEO nobody could punch – a new company that went live on
+    # 13 December had every working day of 1–11 December marked absent for its first employee, and the trial payroll took 7 days
+    # of pay (AED 5,833) off him. Those days are not absences.
+    since = recording_since() if day is not None else None
+    if since and day < since:
         return True
     if rule.exempt_manual_source and (employee.attendance_source or 'manual') == 'manual':
         return True
@@ -643,7 +742,7 @@ def compute(employee, day, rule=None, at=None):
     if is_workday:
         if not punches:
             if day < today() or (day == today() and working_shift and at > working_shift['end']):
-                if _absence_exempt(employee, rule):
+                if _absence_exempt(employee, rule, day):
                     r['status'] = 'present'
                     flags['no_punch_exempt'] = True
                 else:
@@ -1127,3 +1226,24 @@ def as_date(v):
     if isinstance(v, date_cls):
         return v
     return datetime.strptime(str(v)[:10], '%Y-%m-%d').date()
+
+
+def tracked_absent_days(employee_id, a, b, exclude_dates=()):
+    """v1.107.2 (QA): absent days (no punch on a working day) count against pay and service only for an employee whose attendance is
+    recorded – a punch (device, mobile, import) or an attendance row ever, or a source other than "manual". In a company that keeps
+    no attendance, the nightly job marked every working day "absent" and the final settlement took them off the salary and the
+    gratuity service (Ahmed, 06/12/2026: 2 days, AED 600 and 0.01 year), although the monthly payroll never deducts them."""
+    if not attendance_recorded():
+        return 0
+    try:
+        Emp = __import__('django.apps', fromlist=['apps']).apps.get_model('EmpManagement', 'emp_master')
+        src = Emp.objects.filter(pk=employee_id).values_list('attendance_source', flat=True).first() or 'manual'
+        if src == 'manual' and not M.Punch.objects.filter(employee_id=employee_id).exists():
+            from calendars.models import Attendance
+            if not Attendance.objects.filter(employee_id=employee_id, check_in_time__isnull=False).exists():
+                return 0
+    except Exception:   # noqa: BLE001
+        pass
+    ex = set(exclude_dates or ())
+    return sum(1 for d in M.AttendanceDay.objects.filter(employee_id=employee_id, date__range=(a, b), status='absent').values_list('date', flat=True)
+               if d not in ex)

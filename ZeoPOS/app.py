@@ -76,7 +76,7 @@ except Exception:   # noqa: BLE001
     pass
 try:
     from ZeoMasters.models import PriceBook as _PB, Product as _Product, ProductCategory as _Cat
-    app.option('items', lambda: _Product.objects.filter(is_active=True, is_sold=True), lambda x: f'{x.number} {x.name}', ('number', 'name', 'code', 'barcode'), _Product)
+    app.option('items', lambda: _Product.objects.filter(is_active=True, is_sold=True), lambda x: f'{x.number} {x.name}' + (f' · {x.code}' if x.code and x.code != x.number else ''), ('number', 'name', 'code', 'barcode'), _Product)   # v1.107.2 (G14)
     app.option('price-books', lambda: _PB.objects.filter(is_active=True), lambda x: x.name, ('code', 'name'), _PB)
     app.option('categories', lambda: _Cat.objects.filter(is_active=True), lambda x: x.name, ('code', 'name'), _Cat)
 except Exception:   # noqa: BLE001
@@ -221,7 +221,7 @@ def reg_extra(o, request):
         out['warnings'].append(f'Not synced since {timezone.localtime(o.last_sync):%d/%m %H:%M}.')
     if sh:
         out['tables'] = [tbl('Open shift (X report)', [('k', 'Figure', 'text'), ('v', 'Value', 'text')],
-                             [{'k': k.replace('_', ' '), 'v': v if not isinstance(v, float) else f'{v:,.2f}'} for k, v in S.shift_report(sh).items() if not isinstance(v, list)])]
+                             [{'k': k.replace('_', ' '), 'v': v if not isinstance(v, float) else __import__('zeo.money', fromlist=['fmt']).fmt(v)} for k, v in S.shift_report(sh).items() if not isinstance(v, list)])]
     b = SyncBatch.objects.filter(register=o)[:10]
     if b:
         out.setdefault('tables', []).append(tbl('Uploads', [('at', 'When', 'text'), ('received', 'Received', 'number'), ('saved', 'Saved', 'number'),
@@ -256,6 +256,12 @@ def a_unblock(o, request, f):
 
 # ------------------------------------------------------------------ cashiers
 def cashier_check(o, request, old):
+    # v1.107.10 (manual QA on 1.107.9): the cashier's login is the employee's own login – "User required." although the employee
+    # chosen has one; the user had to find the same person twice
+    if not o.user_id and o.employee_id:
+        o.user_id = getattr(o.employee, 'users_id', None)
+    if not o.user_id:
+        raise AppError('Choose the login of the cashier – or an employee who has a login.', 'user')
     if not o.name:
         o.name = (o.user.get_full_name() if o.user_id else '')[:60] or 'Cashier'
 
@@ -347,11 +353,24 @@ def a_post(o, request, f):
     return {'message': f'Posted: {o.invoice_ref}.'}
 
 
+def _repost_lock(shift_id):
+    from django.db import connection
+    return f'zeo:pos:repost:{getattr(connection, "schema_name", "")}:{shift_id}'
+
+
 def a_retry_stock(o, request, f):
+    """v1.107.2 (QA 10/16) long=True: a shift of 894 receipts took 275 s in the request – now in the background (the screen shows the
+    progress); one posting of a shift at a time (two clicks no longer post a receipt twice)"""
+    from django.core.cache import cache
+    if not cache.add(_repost_lock(o.pk), 1, 6 * 3600):
+        return {'message': 'The receipts of this shift are already being posted to stock – refresh in a while.'}
     n = 0
-    for s in Sale.objects.filter(shift=o, status='done', stock_ref=''):
-        if S.post_stock(s, request.user):
-            n += 1
+    try:
+        for s in Sale.objects.filter(shift=o, status='done', stock_ref='').order_by('pk'):
+            if S.post_stock(s, request.user):
+                n += 1
+    finally:
+        cache.delete(_repost_lock(o.pk))
     return {'message': f'{n} receipt(s) posted to stock.'}
 
 
@@ -545,7 +564,7 @@ R(Reg('shift', Shift, 'Shift', 'Shifts (X / Z)', 'Selling', cols=('number', 'sto
                    fields=(('counted', 'Cash counted (or count by notes on the till)', 'decimal', False), ('note', 'Note', 'text', False))),
                Act('post', 'Post to Accounting', a_post, lambda o, r: o.status == 'closed' and app.any(r, *MGR), style='primary',
                    confirm='One summarised invoice and credit note of the shift, the takings by payment method, over / short, paid in and out.'),
-               Act('stock', 'Post stock again', a_retry_stock, lambda o, r: o.status != 'open' and app.any(r, *SUP))],
+               Act('stock', 'Post stock again', a_retry_stock, lambda o, r: o.status != 'open' and app.any(r, *SUP), long=True)],
       help='Each cashier shift on a register: float, paid in and out, safe drops, the X report at any time, the Z report and the cash count at the close, then '
            'one posting to Accounting.'))
 R(Reg('cashmove', CashMove, 'Cash in / out', 'Cash in and out', 'Selling', cols=('at', 'shift', 'kind', 'amount', 'reason', 'note', 'user'), form=(), manage=MGR,
@@ -611,9 +630,10 @@ R(Reg('method', PayMethod, 'Payment method', 'Payment methods', 'Setup', cols=('
 R(Reg('cashier', Cashier, 'Cashier', 'Cashiers', 'Setup', cols=('name', 'user', 'employee', 'role', 'discount_limit', 'commission_pct', 'language', 'is_active'),
       form=('user', 'employee', 'name', 'role', 'stores', 'discount_limit', 'layout', 'theme', 'language', 'commission_pct', 'training', 'is_active'),
       manage=MGR, view=SUP, search=('name', 'user__email'), filters=('role', 'is_active'), title='name', check=cashier_check, files=False,
-      actions=[Act('pin', 'Set the PIN', a_pin, lambda o, r: app.any(r, *MGR), style='primary', fields=(('pin', 'New PIN (4–8 digits)', 'text', True),)),
+      actions=[Act('pin', 'Set the PIN', a_pin, lambda o, r: app.any(r, *MGR), style='primary', fields=(('pin', 'New PIN (4–8 digits)', 'password', True),)),
                Act('badge', 'Set the badge', a_badge, lambda o, r: app.any(r, *MGR), fields=(('badge', 'Scan or type the badge code', 'text', True),))],
       help='A cashier signs in at the till with the PIN; a supervisor or manager PIN approves discounts above the limit, price changes, voids and refunds.'))
+app.regs['cashier'].filled = ('user',)   # v1.107.10 filled from the employee's login
 R(Reg('reason', Reason, 'Reason', 'Reasons', 'Setup', cols=('code', 'name', 'kind', 'restock', 'is_active'), form=('code', 'name', 'name_ar', 'kind', 'restock', 'is_active'),
       manage=MGR, view=ALL, search=('code', 'name'), filters=('kind', 'is_active'), title='name', files=False, deletable=True))
 # phase 3 – F&B set-up
@@ -707,7 +727,8 @@ def dashboard(request):
                       {'label': 'Registers not synced', 'value': len(stale), 'tone': 'bad' if stale else 'ok', 'link': ids_link('register', stale)},
                       {'label': f'Sales this month ({cur})', 'value': f'{float(month.aggregate(v=Sum("total"))["v"] or 0):,.2f}'},
                       {'label': 'Voids and no-sales today', 'value': audit.filter(model__in=('audit.void', 'audit.no_sale', 'audit.void_line')).count(),
-                       'link': 'audit'}],
+                       # v1.107.11 (navigation check) the report of the tills' audit log – 'audit' opened "Page Not Found"
+                       'link': '/main-sidebar/report-options/r/pos-exceptions'}],
             'warnings': warn,
             'bars': [{'title': 'Sales by hour today', 'items': [{'label': f'{h:02d}:00', 'value': round(v, 2)} for h, v in sorted(hours.items())]},
                      {'title': 'Payment mix today', 'items': [{'label': x['method'], 'value': x['amount']} for x in S.payment_mix(t, t)]},
@@ -1003,3 +1024,27 @@ _steps(app, 'eventticket', [
     _st('use', 'Check in', 'used', ('valid',), style='primary', stamp='used_at', fields=(('used_by', 'Checked in by / gate', 'text', False),)),
     _st('void', 'Void', 'void', ('valid',), style='danger'),
 ])
+
+
+# v1.107.15 (manual test on 1.107.14): a cashier made here whose login has no POS role could not open the till ("No access") – the
+# cashier record now says so, with the role to give in Settings › Permission assignment
+def _cashier_extra(o, request):
+    try:
+        u = getattr(o, 'user', None)
+        if u is None or not getattr(o, 'is_active', True):
+            return {}
+        from django.db.models import Q
+        from django.apps import apps as _apps
+        UTP = _apps.get_model('permissions', 'UserTenantPermissions')
+        codes = set(CASH)
+        ok = UTP.objects.filter(profile=u).filter(Q(is_superuser=True) | Q(groups__permissions__codename__in=codes)).exists()
+        if ok:
+            return {}
+        from Translations.i18n import tr
+        return {'warnings': [tr('{0} has no POS role and cannot open the till – give the login the role "POS – Cashier" (or Supervisor / '
+                                'Store manager) in Settings › Permission assignment.', o.name or getattr(u, 'email', ''))]}
+    except Exception:   # noqa: BLE001
+        return {}
+
+
+app.regs['cashier'].extra = _cashier_extra

@@ -48,6 +48,13 @@ def life_json(comp, with_counts=False):
     return out
 
 
+try:
+    from ZeoCloud.views import ConsoleLogged as _ConsoleLogged   # v1.107.2
+except Exception:   # noqa: BLE001
+    class _ConsoleLogged:
+        pass
+
+
 class CompanyLifeView(APIView):
     permission_classes = [IsAuthenticated]
 
@@ -116,7 +123,7 @@ class DeletedBackupView(APIView):
         return FileResponse(fh, as_attachment=True, filename=name, content_type='application/zip')
 
 
-class ConsoleDeletedView(APIView):
+class ConsoleDeletedView(_ConsoleLogged, APIView):   # v1.107.2 changes written to the console log
     """Adept (server administrator): restore a deleted company or database within 30 days."""
     permission_classes = [IsAuthenticated]
 

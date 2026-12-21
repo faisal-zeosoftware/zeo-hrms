@@ -16,6 +16,7 @@ from EmpManagement .utils import send_notification_email,get_employee_context
 logger = logging.getLogger(__name__)
 
 @shared_task
+@__import__('zeo.fair', fromlist=['fair_task']).fair_task(1, 'tenant_schema_name')   # v1.107.2 (QA 10/16 – cloud) the company's share
 def send_payslip_email_task(payslip_id, tenant_schema_name):
     try:
         with schema_context(tenant_schema_name):

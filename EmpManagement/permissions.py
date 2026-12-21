@@ -685,6 +685,15 @@ class EmployeePermission(permissions.BasePermission):
 
         return False
 
+class EmplistPermission(EmployeePermission):
+    """1.107.14 (O-1): reading the employee list is also allowed to signed-in users without the "view employees"
+    right; EmplistViewSet then limits them to their own team (EmpManagement.team_scope)."""
+    def has_permission(self, request, view):
+        if super().has_permission(request, view):
+            return True
+        return bool(request.user and request.user.is_authenticated and view.action in ('list', 'retrieve'))
+
+
 class ApprovalLevelPermission(permissions.BasePermission):
     def has_permission(self, request, view):
         if not request.user.is_authenticated:

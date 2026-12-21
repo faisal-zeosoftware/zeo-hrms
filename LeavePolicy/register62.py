@@ -32,6 +32,14 @@ M = apps.get_model
 CANCEL = {'add_lv_cancellation', 'delete_lv_cancellation'}
 
 
+
+
+
+
+def _auto_return(back):
+    """F31: a return recorded automatically (no HR user, nothing deducted) – not a return HR settled."""
+    return bool(back is not None and not back.deducted and not back.created_by_id and not (back.unpaid_leave_days or 0))
+
 def _names(ids):
     from HRActions.names import user_names
     return user_names(ids)
@@ -104,11 +112,25 @@ def request_rows(request, g):
     me = getattr(_ctx(request).emp, 'pk', None)
     out = []
     _nobal = {}
+    _wf_levels = {}
+
+    def _levels_of(r):
+        # v1.107.3 (F-06): the approval rows are made one level at a time, so a 2-level request showed "Level 1 of 1" until
+        # level 1 approved; the total comes from the leave type's workflow of the employee's branch
+        key = (r.leave_type_id, getattr(r.employee, 'emp_branch_id_id', None))
+        if key not in _wf_levels:
+            try:
+                W = M('calendars', 'LVApprovalWorkflow')
+                wf = W.objects.filter(request_type_id=key[0], branch__in=[key[1]]).first()
+                _wf_levels[key] = (wf.leave_levels.order_by('-level').values_list('level', flat=True).first() or 1) if wf else 1
+            except Exception:   # noqa: BLE001
+                _wf_levels[key] = 1
+        return _wf_levels[key]
     for r in lrs:
         e = r.employee
         st = steps.get(r.pk, [])
         cur = next((a for a in st if a.status == 'Pending'), None)
-        total = max([a.level for a in st] + [1])
+        total = max([a.level for a in st] + [1, _levels_of(r)])   # v1.107.3 (F-06) = v1.107.2 F11: the workflow's levels, not only the rows made so far
         days = r.approved_days or r.applied_days or r.number_of_days
         b = bal.get((r.employee_id, r.leave_type_id))
         if b is not None:   # v1.73.24 (bug): the balance was sent unrounded (Balance after 15.869999999999997)
@@ -138,6 +160,12 @@ def request_rows(request, g):
                 stage_key, stage = 'approved', tr('Approved')
             elif back is not None:
                 late = (back.rejoining_date - (r.end_date + timedelta(days=1))).days
+                if late > 0:   # v1.107.15 (K1): only the working days missed count – a leave ending on Friday, back on Monday showed "late 2 days"
+                    try:
+                        from calendars.workdays import working_days as _wd
+                        late = len(_wd(r.employee, r.end_date + timedelta(days=1), back.rejoining_date - timedelta(days=1)))
+                    except Exception:   # noqa: BLE001 – the calendar days as before
+                        pass
                 stage_key = 'returned'
                 stage = tr('Back – on time') if late <= 0 else (tr('Back – late 1 day') if late == 1 else tr('Back – late {0} days', late))
             elif r.start_date <= today <= r.end_date:
@@ -162,7 +190,9 @@ def request_rows(request, g):
             'can_act': bool(cur is not None and (_mine(cur, request.user) or getattr(request.user, 'is_superuser', False) or _is_admin)),
             'waiting_for_me': bool(cur is not None and _mine(cur, request.user)),
             # v1.67.15 lets a waiting request be cancelled (server); v1.67.19 the register offers it too
-            'can_cancel': bool(can_cancel and ((r.status == 'approved' and back is None) or r.status == 'pending')),
+            # F31: also after the leave ended while its return is only the automatic record (not settled by HR) – a leave keyed
+            # in late, or the employee who never went, could not be cancelled at all
+            'can_cancel': bool(can_cancel and ((r.status == 'approved' and (back is None or _auto_return(back))) or r.status == 'pending')),
             'history': [{'level': a.level, 'approver': names.get(a.approver_id, ''), 'status': tr(a.status),
                          'note': a.rejection_reason or a.note or '', 'date': a.updated_at} for a in st],
             'document': r.lv_document.url if r.lv_document else None,
@@ -248,11 +278,14 @@ class LeaveRequestStatsView(APIView):
     def get(self, request):
         today = _zt_today()
         rows = request_rows(request, {'from': (today - timedelta(days=45)).isoformat()})
+        pending = request_rows(request, {'status': 'pending'})
         return Response({
             'on_leave': sum(1 for r in rows if r['stage'] == 'on_leave'),
             'starting': sum(1 for r in rows if r['status'] == 'approved' and today < r['start_date'] <= today + timedelta(days=7)),
-            'waiting': sum(1 for r in rows if r['waiting_for_me']),
-            'pending': sum(1 for r in rows if r['status'] == 'pending'),
+            # v1.107.3 (F-06): every request still waiting, whatever its dates – a request that ended more than 45 days ago and
+            # was never approved was left out ("Waiting for me 0" while a row waited for the user)
+            'waiting': sum(1 for r in pending if r['waiting_for_me']),
+            'pending': len(pending),
             'not_back': sum(1 for r in rows if r['stage'] == 'not_back' and r['end_date'] >= today - timedelta(days=30)),
         })
 
@@ -337,9 +370,14 @@ class LeaveRequestActionView(APIView):
         if a is not None:
             a.status, a.rejection_reason, a.note = LA.REJECTED, why, (request.data.get('note') or a.note)
             a.save()
+        back = M('calendars', 'EmployeeRejoining').objects.filter(leave_request=lr).first()
+        if back is not None and not _auto_return(back):
+            return Response({'detail': tr('The return from this leave was settled by HR – undo the return first, or give back days.')}, status=400)
         lr.status = 'cancelled'   # v1.65.0 (item 83): its own status (was 'rejected', shown as Rejected)
         lr.save()
         lr.restore_leave_balance()
+        if back is not None:   # F31: the automatic return of a leave that did not happen goes with it
+            back.delete()
         return Response({'detail': tr('Leave {0} cancelled – the days were given back.', lr.document_number)})
 
     def _v1650(self, request, lr, action):
@@ -390,7 +428,7 @@ class BalanceGridView(APIView):
         q = (g.get('q') or '').strip()
         if q:
             emps = emps.filter(Q(emp_first_name__icontains=q) | Q(emp_last_name__icontains=q) | Q(emp_code__icontains=q))
-        emps = list(emps.order_by('emp_code')[:20000])   # v1.105.2 (7,000 employees): the register stopped at 2,000 employees without a word
+        emps = list(emps.order_by('emp_code', 'pk')[:20000])   # v1.105.2 (7,000 employees): the register stopped at 2,000 employees without a word
         LT = M('calendars', 'leave_type')
         types = {t.pk: t for t in LT.objects.all()}
         BAL = M('calendars', 'emp_leave_balance')

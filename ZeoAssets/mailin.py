@@ -4,6 +4,8 @@ any other mail opens a new ticket. An asset code in the subject or body (e.g. IT
 are skipped. Standard library only."""
 import email
 import imaplib
+from zeo import mailread as MR
+from zeo.mailread import imap_timeout as _imap_t
 import logging
 import re
 from email.header import decode_header, make_header
@@ -98,7 +100,7 @@ def check_mailbox():
         return 0
     n = 0
     try:
-        box = imaplib.IMAP4_SSL(s.mail_host, s.mail_port or 993, timeout=30) if s.mail_ssl else imaplib.IMAP4(s.mail_host, s.mail_port or 143, timeout=30)
+        box = imaplib.IMAP4_SSL(s.mail_host, s.mail_port or 993, timeout=_imap_t()) if s.mail_ssl else imaplib.IMAP4(s.mail_host, s.mail_port or 143, timeout=_imap_t())
         box.login(s.mail_user, s.mail_password)
         box.select('INBOX')
         typ, data = box.search(None, 'UNSEEN')
@@ -106,11 +108,16 @@ def check_mailbox():
             typ, parts = box.fetch(num, '(RFC822)')
             if typ != 'OK' or not parts or not parts[0]:
                 continue
+            key = MR.mail_key('assets', parts[0][1])
             try:
                 if handle(email.message_from_bytes(parts[0][1])):
                     n += 1
-            except Exception:
+                MR.done(key)
+            except Exception as exc:   # v1.107.2 (QA 7/16) a mail that failed stays unread – tried again next run (it was lost)
                 log.exception('mail to ticket failed')
+                MR.unread(box, num)   # first: also when the database is down (failed() then stops the run)
+                if not MR.failed(key, exc):
+                    continue
             box.store(num, '+FLAGS', '\\Seen')
         box.logout()
     except Exception as e:

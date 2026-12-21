@@ -30,6 +30,7 @@ from .privacy import Shield, scan
 log = logging.getLogger(__name__)
 MAX_ROUNDS = 8
 CACHE_SECONDS = 1800
+DATA_CACHE_SECONDS = 60   # v1.107.2 (QA 14): answers about company data – a figure must not stay old for 30 minutes after a change
 AI_INTENTS = {'data', 'howto', 'write', 'translate', 'quiz', 'law', 'general', 'document', 'bulk', 'map', 'sop', 'policy_setup', 'product', 'guide', 'read_doc', 'sop_app', 'write_script', 'write_module'}   # v1.73.4 (A10, A15), 1.73.5
 LEGAL_NOTE = ('This is general information about UAE labour law, not legal advice. Check with your legal adviser before you act on it.')
 LEGAL_NOTE_AR = 'هذه معلومات عامة عن قانون العمل الإماراتي وليست استشارة قانونية. راجع مستشارك القانوني قبل أن تتصرف بناءً عليها.'
@@ -353,7 +354,7 @@ def answer(request, c, conv, question, uploads, suite, branch, lang, intent):
                 out['source'], out['badges'] = 'document', []
             if tools.used and tools.used <= {'zeo_help', 'zeo_product_docs'} and out['source'] in ('data', 'general'):
                 out['source'], out['badges'] = 'help', []
-            cache.set(key, {k: v for k, v in out.items() if k != 'ai_usage'}, CACHE_SECONDS)
+            cache.set(key, {k: v for k, v in out.items() if k != 'ai_usage'}, DATA_CACHE_SECONDS if intent == 'data' or (set(tools.used) - {'zeo_help', 'zeo_product_docs', 'search_documents'}) else CACHE_SECONDS)
             return out
         used_tool = True
         msgs.append({'role': 'assistant', 'content': blocks})

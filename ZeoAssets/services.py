@@ -24,8 +24,9 @@ C2 = Decimal('0.01')
 ZERO = Decimal('0')
 
 
-def money(v):
-    return Decimal(str(v or 0)).quantize(C2, ROUND_HALF_UP)
+def money(v):   # v1.107.2 (QA 4/16) the company currency's decimals (3 for KWD, OMR, BHD), half up
+    from zeo.money import rmoney
+    return rmoney(Decimal(str(v or 0)))
 
 
 def S():
@@ -583,10 +584,17 @@ def post_run(o, user=None):
     from .models import DepreciationLine
     from django.utils import timezone as tz
     fill_category_accounts()
+    from .app import app
+    s = app.settings()
     for ln in o.lines.select_related('card'):
         c = AssetCard.objects.select_for_update().get(pk=ln.card_id)
-        if c.depreciated_to and c.depreciated_to >= o.period_from and c.method != 'units':
-            raise AppError(f'{c.code} is already depreciated up to {c.depreciated_to:%d/%m/%Y}. Calculate the run again.')
+        # v1.107.14 an asset charged up to a day inside the period (a disposal or part disposal on 16/12) is calculated from the next day;
+        # the check compared with the period's first day, so the run said "already depreciated up to 16/12 – calculate again" for ever.
+        # Now: refused only when the asset has moved on since the run was calculated (its depreciation for the period is no longer this line's)
+        if c.method != 'units' and c.depreciated_to and c.depreciated_to >= o.period_from:
+            now_amount = depreciation_for(c, o.period_from, o.period_to, s)[2]
+            if c.depreciated_to >= o.period_to or now_amount != ln.amount:
+                raise AppError(f'{c.code} is already depreciated up to {c.depreciated_to:%d/%m/%Y}. Calculate the run again.')
         c.accumulated = money(c.accumulated) + ln.amount
         c.book_value, c.depreciated_to = ln.closing, o.period_to
         f = ['accumulated', 'book_value', 'depreciated_to']

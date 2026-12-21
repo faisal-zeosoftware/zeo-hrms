@@ -39,7 +39,7 @@ def active_industries():
     app = APP['app']
     s = app.settings()
     codes = [c for c in (s.packs_installed or []) if c and c != 'general']
-    for c in Pipeline.objects.filter(is_active=True).exclude(industry='').values_list('industry', flat=True).distinct():
+    for c in Pipeline.objects.filter(is_active=True).exclude(industry='').order_by().values_list('industry', flat=True).distinct():
         if c not in codes:
             codes.append(c)
     return [(c, pack_label(c)) for c in codes if c in app.packs]

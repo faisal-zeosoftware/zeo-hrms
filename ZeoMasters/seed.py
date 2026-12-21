@@ -23,10 +23,15 @@ SPLIT = {'304030': [(30, 'advance', 0, 'Advance'), (40, 'delivery', 0, 'On deliv
 
 # country → [(code, name, kind, rate, default)]
 TAX = {
-    'AE': [('VAT5', 'VAT 5%', 'vat', 5, True), ('VAT0', 'Zero-rated 0%', 'vat', 0, False), ('EXEMPT', 'Exempt', 'none', 0, False), ('OOS', 'Out of scope', 'none', 0, False)],
-    'SA': [('VAT15', 'VAT 15%', 'vat', 15, True), ('VAT0', 'Zero-rated 0%', 'vat', 0, False), ('EXEMPT', 'Exempt', 'none', 0, False)],
-    'OM': [('VAT5', 'VAT 5%', 'vat', 5, True), ('VAT0', 'Zero-rated 0%', 'vat', 0, False), ('EXEMPT', 'Exempt', 'none', 0, False)],
-    'BH': [('VAT10', 'VAT 10%', 'vat', 10, True), ('VAT0', 'Zero-rated 0%', 'vat', 0, False), ('EXEMPT', 'Exempt', 'none', 0, False)],
+    # v1.107.2 (Retail test): VAT5I – shop shelf prices are with VAT; an item on VAT5 had 5 % added on top of its list price at the till
+    'AE': [('VAT5', 'VAT 5%', 'vat', 5, True), ('VAT5I', 'VAT 5% – price includes VAT', 'vat', 5, False, True), ('VAT0', 'Zero-rated 0%', 'vat', 0, False),
+           ('EXEMPT', 'Exempt', 'none', 0, False), ('OOS', 'Out of scope', 'none', 0, False)],
+    'SA': [('VAT15', 'VAT 15%', 'vat', 15, True), ('VAT15I', 'VAT 15% – price includes VAT', 'vat', 15, False, True), ('VAT0', 'Zero-rated 0%', 'vat', 0, False),
+           ('EXEMPT', 'Exempt', 'none', 0, False)],
+    'OM': [('VAT5', 'VAT 5%', 'vat', 5, True), ('VAT5I', 'VAT 5% – price includes VAT', 'vat', 5, False, True), ('VAT0', 'Zero-rated 0%', 'vat', 0, False),
+           ('EXEMPT', 'Exempt', 'none', 0, False)],
+    'BH': [('VAT10', 'VAT 10%', 'vat', 10, True), ('VAT10I', 'VAT 10% – price includes VAT', 'vat', 10, False, True), ('VAT0', 'Zero-rated 0%', 'vat', 0, False),
+           ('EXEMPT', 'Exempt', 'none', 0, False)],
     'QA': [('NOTAX', 'No VAT (not yet introduced)', 'none', 0, True)],
     'KW': [('NOTAX', 'No VAT (not yet introduced)', 'none', 0, True)],
     # v1.94.0 (#224) GST 2.0 from 22 September 2025: 5 % and 18 %, 40 % for luxury and sin goods; the 12 % and 28 % slabs removed
@@ -60,11 +65,12 @@ def seed(country='GEN', user=None):
                     t.lines.create(sequence=i + 1, percent=pct, basis=basis, days=dd, label=lbl)
                 added.append(f'Term {name}')
         has_default = TaxCode.objects.filter(is_default=True, is_active=True).exists()
-        for code, name, kind, rate, default in rows:
+        for code, name, kind, rate, default, *more in rows:
             if TaxCode.objects.filter(code=code).exists():
                 kept += 1
                 continue
-            TaxCode.objects.create(code=code, name=name, kind=kind, rate=Decimal(str(rate)), country=country, is_default=default and not has_default)
+            TaxCode.objects.create(code=code, name=name, kind=kind, rate=Decimal(str(rate)), country=country, is_default=default and not has_default,
+                                   inclusive=bool(more and more[0]))
             if default and not has_default:
                 has_default = True
             added.append(f'Tax {name}')

@@ -523,8 +523,41 @@ def approve_lower_advance(adv, amount, user=None, note=''):
 
 
 # ------------------------------------------------------------------ advances (item 115)
+def _as_day(v):
+    """v1.107.14: a date from a date, a datetime (local day) or 'YYYY-MM-DD'; None when empty or not a day."""
+    if not v:
+        return None
+    if hasattr(v, 'date') and callable(v.date):
+        return (timezone.localtime(v) if timezone.is_aware(v) else v).date()
+    if isinstance(v, date):
+        return v
+    try:
+        return date.fromisoformat(str(v)[:10])
+    except ValueError:
+        return None
+
+
+def advance_in_month(employee, on, exclude_pk=None):
+    """v1.107.14: an open advance of the employee for the month of `on` (by its Requested on, else the day it was keyed in)."""
+    from django.db.models import Q
+    on = _as_day(on) or _zt_today()
+    AS = M('PayrollManagement', 'AdvanceSalaryRequest')
+    start = on.replace(day=1)
+    end = add_months(start, 1)
+    return (AS.objects.filter(employee=employee)
+            .filter(Q(requested_on__gte=start, requested_on__lt=end)
+                    | Q(requested_on__isnull=True, created_at__date__gte=start, created_at__date__lt=end))
+            .exclude(status__in=ADV_CLOSED).exclude(pk=exclude_pk or 0).order_by('pk').first())
+
+
+def advance_month_message(o):
+    return tr('One salary advance a month: {0} was already asked on {1:%d/%m/%Y}.', o.document_number or o.pk,
+              o.requested_on or timezone.localtime(o.created_at).date())
+
+
 def check_advance(employee, amount, instalments=1, exclude_pk=None, on=None):
-    on = on or _zt_today()
+    """on: the day the advance is for (Requested on) – today when not given."""
+    on = _as_day(on) or _zt_today()
     st = settings()['advances']
     out = {}
     amount = q2(amount)
@@ -546,14 +579,12 @@ def check_advance(employee, amount, instalments=1, exclude_pk=None, on=None):
         if amount > top:
             out['requested_amount'] = tr('An advance is at most {0} % of the monthly wage ({1}) = {2}.', pct, money(wage), money(top))
     if st['once_a_month']:
-        AS = M('PayrollManagement', 'AdvanceSalaryRequest')
-        start = on.replace(day=1)
-        end = add_months(start, 1)
-        o = (AS.objects.filter(employee=employee, created_at__date__gte=start, created_at__date__lt=end).exclude(status__in=ADV_CLOSED)
-             .exclude(pk=exclude_pk or 0).first())
+        # v1.107.14 (QA 5/16): the month is the one the advance is for – its Requested on (1.107.13 G5), else the day it was keyed in.
+        # Before, only the day keyed in counted: two late advances for August and October keyed in the same day were refused as
+        # "one a month", and an advance for an earlier month blocked this month's.
+        o = advance_in_month(employee, on, exclude_pk)
         if o is not None:
-            out['requested_amount'] = tr('One salary advance a month: {0} was already asked on {1:%d/%m/%Y}.', o.document_number or o.pk,
-                                         timezone.localtime(o.created_at).date())
+            out['requested_amount'] = advance_month_message(o)
     return out
 
 
@@ -826,8 +857,13 @@ def skip(loan, month, user=None, note=''):
         first = date(y, m, 1)
     except (TypeError, ValueError):
         raise LendError(tr('Choose the month to skip.'), problems={'month': 'Required.'})
-    if first < _zt_today().replace(day=1):
-        raise LendError(tr('A month that has passed cannot be skipped.'), problems={'month': 'In the past.'})
+    # v1.107.3 (F-11): a past calendar month can be skipped while its payroll has not been made for the employee (payroll is often
+    # run after the month ends; a loan entered late had to be deducted for a month already gone). Refused once the employee has
+    # a payslip of that month.
+    P = M('PayrollManagement', 'Payslip')
+    if first < _zt_today().replace(day=1) and P.objects.filter(employee_id=loan.employee_id, payroll_run__year=y, payroll_run__month=m).exists():
+        raise LendError(tr('The payroll of {0} is already made for this employee – that month cannot be skipped.', f'{m:02d}/{y}'),
+                        problems={'month': 'Payroll already made.'})
     LR = M('PayrollManagement', 'LoanRepayment')
     if LR.objects.filter(loan=loan, payslip__payroll_run__year=y, payslip__payroll_run__month=m).exists():
         raise LendError(tr('The instalment of {0} is already deducted.', f'{m:02d}/{y}'), problems={'month': 'Already deducted.'})
@@ -849,8 +885,9 @@ def unskip(loan, month, user=None):
     if k not in (t.skipped or []):
         raise LendError(tr('This month is not skipped.'))
     y, m = (int(x) for x in k.split('-'))
-    if date(y, m, 1) < _zt_today().replace(day=1):
-        raise LendError(tr('A month that has passed cannot be changed.'))
+    if date(y, m, 1) < _zt_today().replace(day=1) and M('PayrollManagement', 'Payslip').objects.filter(
+            employee_id=loan.employee_id, payroll_run__year=y, payroll_run__month=m).exists():   # v1.107.3 (F-11)
+        raise LendError(tr('The payroll of {0} is already made for this employee – that month cannot be changed.', f'{m:02d}/{y}'))
     t.skipped = [x for x in t.skipped if x != k]
     t.save()
     _event(loan, 'skip', user, note=tr('{0} deducted again (skip undone)', f'{m:02d}/{y}')[:255])
@@ -1026,7 +1063,15 @@ def build_journal(kind, obj, what, ev_id=0, user=None):
         amt = q2(t.approved_amount if t.approved_amount is not None else obj.requested_amount)
         b.add(acc['advance_receivable'], tr('Salary advances to employees'), amt, 'debit', e.pk, dept, branch, group='rec')
         b.add(acc['bank'], tr('Bank – salary advance paid out'), amt, 'credit', e.pk, dept, branch, group='bank')
-    return b.save(user)
+    bt = b.save(user)
+    try:   # v1.107.15 (manual test on 1.107.14) the payout journal of a loan / advance goes into ZEO Accounting like the payroll, expense
+        # and settlement journals: it stayed "Ready to post" – the bank paid the employee, the books did not show it
+        from ZeoAccounting import services as _AS
+        if bt is not None and bt.status == 'ready' and _AS.zeo_books() and _AS.settings().connector not in ('odoo', 'zoho'):
+            transaction.on_commit(lambda pk=bt.pk: _AS._ledger_quiet(pk, user))
+    except Exception:   # noqa: BLE001
+        log.info('loan journal left ready to post', exc_info=True)
+    return bt
 
 
 def component_default_account(category):

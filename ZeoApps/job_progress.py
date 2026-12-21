@@ -545,6 +545,22 @@ def clone_watched(target, source, dest, label='Copying the data'):
         if ok:
             _remember('clone:' + source, secs)
     try:
+        from zeo import schemacopy
+        if schemacopy.available():
+            # v1.107.2 (QA 10/16 – cloud) pg_dump | psql: about 30 s whatever the number of companies (clone_schema: 37 s for the 1st
+            # cloud company, 161 s for the 19th, about 4–5 s more for each company on the server – zeo/schemacopy.py)
+            import time as _t
+            t0 = _t.time()
+            try:
+                schemacopy.copy_schema(source, dest, tables=info.get('tables') or info.get('relations'),
+                                       progress=lambda f: target.sub(f))
+            except schemacopy.CopyFailed as e:
+                if is_lock_room_error(e):
+                    raise
+                raise RuntimeError(f'The company could not be copied: {e}') from e
+            learn(True, _t.time() - t0)
+            target.sub(0, None, waiting=False)
+            return info
         with _Watch(target, _clone_probe(pid, label, info, need, seen), every=1.0, on_exit=learn):
             CloneSchema().clone_schema(source, dest, clone_mode='DATA')
         target.sub(0, None, waiting=False)   # the copy is over (the % never goes back)

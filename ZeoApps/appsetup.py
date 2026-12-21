@@ -87,7 +87,9 @@ POSTS_TO_ACCOUNTS = ('property', 'assets', 'inventory', 'accounting', 'sales', '
 # the apps' settings pointed at accounts missing from the chart (POS over / short and gift cards, Job Costing WIP and contract
 # revenue, Sales and Purchase retention, Inventory inter-company …): the first such posting stopped with "The account … is missing".
 # Now the step lists every account the app posts to and adds the missing ones to the chart (next to their neighbours, to rename).
-MASTER_KINDS = {'inventory': ('warehouse',)}   # v1.93.1 register kinds of the MASTERS above that are also numbered series
+MASTER_KINDS = {'inventory': ('warehouse',),   # v1.93.1 register kinds of the MASTERS above that are also numbered series
+                'manufacturing': ('bom',), 'garage': ('vehicle',)}   # v1.107.2 (G3) = v1.107.4 F4: the BOM and the vehicle the wizard asks for were refused
+                # "Finish the setup first" – a new company could never finish the Manufacturing or Garage setup
 ROLE_PREFIX = {'documents': ('manage_dms', 'manage_correspondence'), 'projects': ('zp_',), 'crm': ('crm_',), 'property': ('prop_',), 'maintenance': ('mnt_',), 'assets': ('am_', 'asset'),
                'people': ('ppl_',), 'hse': ('hse_',), 'inventory': ('inv_',), 'accounting': ('gl_',), 'sales': ('sal_',), 'purchase': ('pur_',), 'manufacturing': ('mfg_',), 'garage': ('gar_',), 'pos': ('pos_',), 'jobcosting': ('jc_',)}
 SLUG = {'crm': 'zeo-crm', 'property': 'zeo-property', 'maintenance': 'zeo-maintenance', 'assets': 'zeo-assets', 'people': 'zeo-people', 'inventory': 'zeo-inventory', 'accounting': 'zeo-ledger', 'sales': 'zeo-sales', 'purchase': 'zeo-purchase', 'manufacturing': 'zeo-manufacturing', 'garage': 'zeo-garage', 'pos': 'zeo-pos', 'jobcosting': 'zeo-job-costing'}
@@ -116,7 +118,10 @@ TX_EXTRA = {'pos': r'|pos/|hub/', 'manufacturing': r'|floor/'}   # the till and 
 def _tx_paths(app):
     """Regex of the app's transaction paths (writes there wait for the setup)."""
     if app == 'projects':
-        return r'^/(zeo-projects/api/(tickets|amc|contracts|dev-requests|change-requests|worklogs|projects)|project/api/|project-control/api/(timesheets|entries))'
+        # v1.107.2 (QA): "amc" also matched amc-types/ and project/api/ also matched stages/ – two Setup masters of Projects, so
+        # New AMC type and New project stage were refused with "Finish the setup of Projects first". The words now end at a "/".
+        return (r'^/(zeo-projects/api/(tickets|amc|contracts|dev-requests|change-requests|worklogs|projects)/|'
+                r'project/api/(projects|tasks|timesheets)/|project-control/api/(timesheets|entries)/)')
     if app == 'hse':
         return r'^/zeo-hse/api/(risks|permits|incidents|inspections|observations|toolbox|actions|audits|r/)'
     if app == 'documents':   # v1.105.0 registering documents and correspondence wait for the setup; categories, folders and settings stay open
@@ -411,8 +416,8 @@ def steps(app):
     return out
 
 
-def state(app, fresh=False):
-    """{enforced, allow, blocked, open: [titles], steps}"""
+def state(app, fresh=False, _keep=None):
+    """{enforced, allow, blocked, open: [titles], steps}. _keep (a list): receives the steps worked out here (full() uses them)"""
     k = CACHE.format(connection.schema_name, app)
     st = None if fresh else cache.get(k)
     if st is None:
@@ -427,6 +432,8 @@ def state(app, fresh=False):
                 on = False
             _save(app, v)
         sts = steps(app) if on or fresh else []
+        if _keep is not None:
+            _keep.extend(sts)
         # v1.106.9 (bulk test gap 2): "Who uses the app" only informs – adding a user without a role of the app (or a role that
         # could not be given) re-opened it and stopped Sales with "Finish the setup of Inventory first" in a working company
         open_ = [s['title'] for s in sts if s['key'] != 'people' and not (s['status'] == 'done' or (s['can_skip'] and s['status'] == 'skipped'))]
@@ -522,10 +529,14 @@ def wizard(app):
 
 
 def full(app):
-    st = dict(state(app, fresh=True))
+    keep = []
+    st = dict(state(app, fresh=True, _keep=keep))
     _o, v = _opt(app)
-    st['steps'] = steps(app)
+    # v1.107.10 (QA 10/16 repeat): the steps state() has just worked out – every step's checks ran twice (the Get Started card of
+    # every app home: 613 queries, 0.85–1.8 s in a company with data)
+    st['steps'] = keep if keep else steps(app)
     st['started'] = v.get('started')
+    st['reason'] = v.get('complete_reason') or ''   # v1.107.2 (QA) why the gate is off: set up here, or in use before
     return st
 
 
@@ -545,7 +556,9 @@ def overview():
             sts = f['steps']
             ok = sum(1 for x in sts if x['status'] == 'done' or (x['can_skip'] and x['status'] == 'skipped'))
             row = {'enforced': f['enforced'], 'pending': pending(a), 'done': ok, 'total': len(sts), 'link': f'/main-sidebar/settings/app-setup/{a}',
-                   'kind': 'app', 'open': f['open'], 'first': [b for b in before(a) if pending(b)]}
+                   'kind': 'app', 'open': f['open'], 'first': [b for b in before(a) if pending(b)],
+                   # v1.107.2 (QA): a wizard finished here switches the gate off – the row said "In use before" instead of "Finished"
+                   'used_before': f['reason'].startswith('in use before')}
         else:
             continue
         from .services import BY_KEY

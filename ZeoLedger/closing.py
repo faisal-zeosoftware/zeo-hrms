@@ -28,7 +28,16 @@ def ensure_account(code, name, group, name_ar=''):
     """an account a feature needs, made in the chart the first time (a company may point the role elsewhere in the set-up)"""
     a = GLAccount.objects.filter(code=code).first()
     if a is None:
-        a = GLAccount.objects.create(code=code, name=name, name_ar=name_ar, group=group)
+        # v1.107.2 (50-user test): two users posting the first revaluation (or another first use) at the same moment – the second one
+        # stopped with 'Code "3300" exists already'; it now uses the account the first one made
+        from django.db import IntegrityError, transaction
+        try:
+            with transaction.atomic():
+                a = GLAccount.objects.create(code=code, name=name, name_ar=name_ar, group=group)
+        except IntegrityError:
+            a = GLAccount._base_manager.filter(code=code).first()
+            if a is None:
+                raise
     return a
 
 
@@ -307,7 +316,9 @@ def submit_entry(e, user=None, note=''):
     fl = approval_flow()
     e.approval = 'pending'
     e.approved_by, e.approved_at = None, None
-    e.save(update_fields=['approval', 'approved_by', 'approved_at'])
+    # v1.107.2 (test finding 5): the flow's amount ("Total") was 0 on a draft, so an amount level was skipped – it is the debit total
+    e.total = r2(e.lines.aggregate(d=Sum('debit'))['d'] or D0)
+    e.save(update_fields=['approval', 'approved_by', 'approved_at', 'total'])
     if fl is not None:
         from ZeoFlow import approvals as FA
         try:
@@ -330,7 +341,24 @@ def decide_entry(e, user, approve, note=''):
     return e
 
 
+def sync_flow_decision(e):
+    """v1.107.2 (test finding 5): an entry still 'pending' whose ZEO Flow request was already decided (sent before 1.107.2 through a flow
+    without the status field) takes the decision now."""
+    if e.approval != 'pending' or e.status != 'draft' or approval_flow() is None:
+        return e
+    try:
+        from ZeoFlow.models import ApprovalRequest
+        from ZeoFlow import registry as FR
+        req = ApprovalRequest.objects.filter(model=FR.model_key(type(e)), object_id=str(e.pk)).order_by('-pk').first()
+    except Exception:   # noqa: BLE001
+        return e
+    if req is not None and req.status in ('approved', 'rejected'):
+        e.on_approval_decision(req.status, req)
+    return e
+
+
 def check_approval(e):
+    sync_flow_decision(e)
     if needs_approval(e):
         must(e.approval == 'approved', f'Journal entries above {S.settings().je_approval_above:,.2f} need approval – send it for approval first.')
 

@@ -98,6 +98,7 @@ def _payroll_users():
         from django.db import connection
         U = M('UserManagement', 'CustomUser')
         ids = set(U.objects.filter(is_active=True, is_ess=False, tenants__schema_name=connection.schema_name).values_list('pk', flat=True))
+        ids |= _payroll_right_ids()   # v1.107.14 (QA): an employee login (ESS) given payroll rights – a finance manager – counts too
         if len(ids) <= 1:
             # v1.73.4: employees with payroll rights (e.g. the payslip approvers of Payroll approval levels, or users who already
             # prepared / approved / paid a run) count too – the hint said "only one user" in a company with three payroll users
@@ -112,6 +113,75 @@ def _payroll_users():
     except Exception:
         n = 2
     return n
+
+
+def company_right_ids(codes, ess=True):
+    """v1.107.15 (QA 10/16 retest on 1.107.14) the active logins of THE OPEN COMPANY that are its administrator or hold one of `codes`
+    through a group of this company. The rights rows (permissions_usertenantpermissions) and the groups are shared by every company
+    of the server: counted without this, every login on the server whose OWN company's "Company administrators" group can run payroll
+    counted as a payroll user here – on a server with several companies the three-person rule applied in each of them, and the 14
+    demo companies could not release one salary payment ("You approved this payroll run – somebody else must release the payment").
+    Scoped as the rest of ZEO: the company's logins (and invited ones), its administrators (admin_q, not the shared flag), and no
+    group of another company (groupscope.foreign_ids)."""
+    try:
+        from django.contrib.auth.models import Group
+        from django.db import connection
+        from django.db.models import Q
+        UTP = M('permissions', 'UserTenantPermissions')
+        sch = connection.schema_name
+        try:
+            from ZeoApps.groupscope import foreign_ids
+            fx = foreign_ids()
+        except Exception:   # noqa: BLE001
+            fx = set()
+        try:
+            from ZeoCloud.companyadmin import admin_q
+            aq = admin_q()
+        except Exception:   # noqa: BLE001
+            aq = Q(is_superuser=True)
+        groups = Group.objects.filter(permissions__codename__in=codes).exclude(pk__in=fx)
+        qs = UTP.objects.filter(profile__is_active=True, profile__tenants__schema_name=sch).filter(aq | Q(groups__in=groups))
+        if not ess:
+            qs = qs.filter(profile__is_ess=False)
+        ids = set(qs.values_list('profile_id', flat=True).distinct())
+        try:   # invited logins (ZeoCloud CompanyAccess): their administrator flag and groups for this company
+            from ZeoCloud.rights import _rows
+            U = M('UserManagement', 'CustomUser')
+            for (uid, s), (adm, names) in _rows().items():
+                if s == sch and (adm or Group.objects.filter(name__in=names, permissions__codename__in=codes).exists()):
+                    if U.objects.filter(pk=uid, is_active=True).filter(**({} if ess else {'is_ess': False})).exists():
+                        ids.add(uid)
+        except Exception:   # noqa: BLE001
+            pass
+        return ids
+    except Exception:   # noqa: BLE001
+        return set()
+
+
+def _payroll_right_ids(ess=True):
+    """v1.107.14 (QA): the active users of this company whose permission groups may process or approve a payroll run. The count above
+    took only users without an employee login: a finance manager who signs in as an employee and was given the Payroll Manager group
+    was not counted, so "the preparer cannot approve" never applied and the administrator approved the run he prepared.
+    v1.107.15: of this company only (company_right_ids)."""
+    return company_right_ids(('change_payrollrun', 'approve_payrollrun'), ess=ess)
+
+
+def _settlement_approvers(exclude=None):
+    """v1.107.15 (QA): the active users who may approve a final settlement (approve right or administrator), `exclude` left out.
+    v1.107.16 of the open company only (company_right_ids) – the rights rows are shared by every company of the server."""
+    try:
+        ids = company_right_ids(('approve_exitsettlement',))
+        return ids - {exclude} if exclude is not None else ids
+    except Exception:   # noqa: BLE001
+        return {0}   # unknown: as if somebody else may approve (the stricter rule)
+
+
+def settlement_three():
+    """v1.107.14 (manual test on 1.107.13): HR submits, Finance checks, management approves – three different people only when three
+    people may do those steps. With two payroll users (HR prepared, the accountant checked) nobody could approve: the settlement stayed
+    "Waiting for the approval" for ever. With two, the one who checked may approve; the one who prepared never approves, and the
+    approver does not release the payment. v1.107.15: the people of this company only (company_right_ids)."""
+    return len(company_right_ids(('validate_exitsettlement', 'approve_exitsettlement'))) > 2
 
 
 def sod_on():
@@ -159,17 +229,36 @@ def check_run_status_change(run, new_status, user):
         raise Refused(tr('You approved this payroll run – somebody else must release the payment (segregation of duties).'), status=403)
 
 
+def settlement_step_refused(st, action, user):
+    """'' when `user` may do `action` (validate / approve / pay) on the final settlement `st`, else the reason – the screen
+    (leavers.rights) and the server (act) ask this one rule.
+    v1.106.7: a company with one payroll user does every step itself. Three or more people who may check or approve: each step by a
+    different person. v1.107.14 (two QA rounds on 1.107.13, joined): with two such people HR submitted, Finance checked and nobody could
+    approve – now the one who checked may approve, the one who prepared never approves, and the approver does not release the payment."""
+    if user is None or _payroll_users() <= 1:
+        return ''
+    done_by = {st.submitted_by_id, st.validated_by_id, st.approved_by_id} - {None}
+    if action == 'approve' and not settlement_three():
+        done_by = {st.submitted_by_id} - {None}
+        # v1.107.15 (QA): the checker may approve – but the Payroll Manager group checks and pays and has no approve right, so with an
+        # administrator who prepared and a payroll manager who checked nobody could approve ("Waiting for the approval" for ever). When
+        # nobody but the preparer may approve, the preparer approves – after somebody else checked it.
+        if (user.pk == st.submitted_by_id and st.validated_by_id and st.validated_by_id != user.pk
+                and not _settlement_approvers(exclude=user.pk)):
+            done_by = set()
+    if action in ('validate', 'approve') and user.pk in done_by:
+        return tr('Each step must be done by a different person.')
+    if action == 'pay' and user.pk == st.approved_by_id:
+        return tr('The approver may not release the payment (segregation of duties).')
+    return ''
+
+
 def three_way():
     """v1.106.9 (bulk test gap 14): the approver may not also release the payment only when a third payroll user exists. With two payroll
     users a run could never be paid (preparer, approver and payer had to be three people) – the preparer still neither approves nor pays."""
-    try:
-        from django.db.models import Q
-        UTP = M('permissions', 'UserTenantPermissions')
-        n = UTP.objects.filter(profile__is_active=True, profile__is_ess=False).filter(
-            Q(is_superuser=True) | Q(groups__permissions__codename__in=('change_payrollrun', 'approve_payrollrun'))).values('profile_id').distinct().count()
-    except Exception:   # noqa: BLE001
-        n = _payroll_users()
-    return n > 2
+    # v1.107.14 (QA): employee logins with payroll rights count too (see _payroll_right_ids)
+    # v1.107.15 (QA 10/16 retest): the payroll users of this company – it counted every login of the server (company_right_ids)
+    return len(_payroll_right_ids()) > 2
 
 
 def record_status_change(run, new_status, user, payment_ref=''):
@@ -311,6 +400,25 @@ def _last_paid_to(emp):
     return sal, inp
 
 
+def _paid_after_lwd(emp, lwd):
+    """v1.107.15 the payslips that pay salary for days after the last working day: [(run, payslip, days, amount)].
+    A run processed before the exit was approved pays its whole month – the settlement said "payroll paid the salary to 31/01"
+    and the days after the last working day were neither stopped nor recovered."""
+    PS = M('PayrollManagement', 'Payslip')
+    out = []
+    for ps in PS.objects.filter(employee=emp).exclude(payroll_run__status='pending').select_related('payroll_run'):
+        r = ps.payroll_run
+        if month_end(r.year, r.month) <= lwd:
+            continue
+        m0 = date(r.year, r.month, 1)
+        due = Decimal('0') if m0 > lwd else Decimal((lwd - m0).days + 1) - _unpaid_between(emp, m0, lwd)
+        worked = Decimal(str(ps.days_worked or 0))
+        extra = worked - max(due, Decimal('0'))
+        if extra > 0 and ps.total_working_days:
+            out.append((r, ps, extra, Decimal(str(ps.gross_salary or 0)) * extra / Decimal(str(ps.total_working_days))))
+    return out
+
+
 def _unpaid_between(emp, a, b):
     """Unpaid days between a and b: unpaid leave (attendance calendar) + days absent without leave."""
     if not a or not b or b < a:
@@ -319,12 +427,13 @@ def _unpaid_between(emp, a, b):
     from django.db.models import Sum
     v = Decimal(str(AC.objects.filter(employee=emp, date__range=(a, b)).aggregate(t=Sum('unpaid_fraction'))['t'] or 0))
     try:
-        AD = M('AttendancePlus', 'AttendanceDay')
+        M('AttendancePlus', 'AttendanceDay')
         # v1.62.2 (item 52): an absent day is in the attendance calendar too (Absent, unpaid 1 – the nightly job writes it), so
         # it was counted twice (83 days instead of 41). Only absent days the calendar does not have yet are added.
         in_cal = set(AC.objects.filter(employee=emp, date__range=(a, b)).values_list('date', flat=True))
-        v += sum(1 for d in AD.objects.filter(employee_id=emp.pk, date__range=(a, b), status='absent').values_list('date', flat=True) if d not in in_cal)
-    except LookupError:
+        from AttendancePlus.engine import tracked_absent_days   # v1.107.2: not when the company keeps no attendance
+        v += tracked_absent_days(emp.pk, a, b, exclude_dates=in_cal)
+    except (LookupError, ImportError):
         pass
     return v
 
@@ -748,6 +857,44 @@ def _stat_on_salary(emp, lines, add, wage, start, lwd):
             tr('{0:,.2f} a month × {1:.4f} of the month paid ({2:%d/%m/%Y} – {3:%d/%m/%Y})', Decimal(str(monthly)), frac, start, lwd), 'salary')
 
 
+
+def opening_balance_missing(emp, AL, lwd):
+    """v1.67.19: the leave earned before ZEO's first entry is not in the balance – the message for the settlement, or ''.
+    v1.107.14 (QA20-L02): moved out of compute() so it can be tested; the 6-month lump is no missing opening balance."""
+    try:
+        LL = M('LeavePolicy', 'LeaveLedger')
+        _ll = LL.objects.filter(employee_id=emp.pk, leave_type_id=AL.pk)
+        _first_row = _ll.order_by('date', 'id').values('date', 'kind', 'days').first()
+        _first = _first_row and _first_row['date']
+        _j = emp.emp_joined_date
+        # v1.107.14 (QA20-L02): the first credit of a UAE policy comes at 6 months of service as one lump ("6 months of service:
+        # 2 days × 6 months", Art. 29) – made by the monthly run or by the go-live catch-up from the joining date. That row covers
+        # the months since joining, so it is no missing opening balance (a leaver of 1 y 7 m was told to enter the leave of
+        # 01/06/2025 – 30/11/2025, which the 12-day row of 30/11/2025 already holds)
+        if (_first_row and _j and _first_row['kind'] == 'accrual' and (_first - _j).days <= 214
+                and Decimal(str(_first_row['days'] or 0)) >= 10):
+            _first = _j
+        # v1.106.7 not for less than 6 months of service: no annual leave is earned before (Art. 29) – a new hire was told to enter
+        # an opening balance that cannot exist
+        # v1.107.14 (manual test on 1.107.13, joined with QA20-L02): with the UAE first-year rule of the policy (nothing in the first
+        # 6 months) the first credit comes about 6 months after joining – a leaver who joined on 01/03/2024 was told that the leave
+        # of 01/03/2024 – 31/08/2024 was missing
+        _gap = 31
+        try:
+            from LeavePolicy import engine as _eng
+            _ln = _eng.line_for(emp, AL.pk)
+            if _ln is not None and getattr(_ln, 'first_year_uae', False):
+                _gap = 214
+        except Exception:   # noqa: BLE001
+            pass
+        if not _ll.filter(kind='opening').exists() and _j and (_first is None or (_first - _j).days > _gap) and (lwd - _j).days >= 183:
+            return tr('No opening leave balance: the leave earned from {0:%d/%m/%Y} to {1} is not in the balance – enter the opening '
+                      'balance (Leave › Opening balances) or the balance on this settlement before it is paid.',
+                      _j, f'{_first:%d/%m/%Y}' if _first else tr('today'))
+    except Exception:
+        log.debug('opening balance check', exc_info=True)
+    return ''
+
 def compute(st, user=None):
     """(Re)calculate every component of the settlement from the current records. Draft only."""
     E = M('EmpManagement', 'emp_master')
@@ -810,6 +957,15 @@ def compute(st, user=None):
         _uw = _sal['wage'] if _sal is not None else wage   # v1.62.11 (EOS settings): the wage of the final salary (exclusions)
         add('unpaid', tr('Unpaid leave / absence {0:%d/%m/%Y} – {1:%d/%m/%Y} ({2} days)', ua, lwd, q2(unpaid)), 'deduction', _uw / 30 * unpaid,
             tr('wage {0:,.2f} ÷ 30 × days', _uw))
+    if paid_to and paid_to > lwd:   # v1.107.15 salary paid (or about to be paid) by payroll for days after the last working day
+        for _r, _ps, _days, _amt in _paid_after_lwd(emp, lwd):
+            _mn = date(_r.year, _r.month, 1).strftime('%B %Y')
+            if _r.status == 'paid':
+                add(f'salary_over_{_r.pk}', tr('Salary paid by payroll after the last working day – {0} ({1} days)', _mn, q2(_days)), 'deduction', _amt,
+                    tr('gross {0:,.2f} ÷ {1} days × {2} days after {3:%d/%m/%Y}', _ps.gross_salary, _ps.total_working_days, q2(_days), lwd), 'salary')
+            else:
+                info(f'salary_rerun_{_r.pk}', tr('The {0} payroll pays salary after the last working day', _mn),
+                     tr('{0} days ({1:,.2f}) – process that payroll again before paying it, so the payslip stops at {2:%d/%m/%Y}', q2(_days), q2(_amt), lwd), 'salary')
     _stat_on_salary(emp, lines, add, wage, start, lwd)   # v1.106.7
     # 2. notice period
     notice = int(res.notice_period or 0)
@@ -855,21 +1011,10 @@ def compute(st, user=None):
             calc.append(tr('+ {0} days: {1}', lb['under_6m'], lb.get('under_6m_note') or ''))
         calc.append(tr('balance on {0:%d/%m/%Y}: {1} days', lwd, q2(leave_days)))
     if AL is not None:   # v1.67.19: no opening balance – the leave earned before ZEO's first entry is not in the balance
-        try:
-            LL = M('LeavePolicy', 'LeaveLedger')
-            _ll = LL.objects.filter(employee_id=emp.pk, leave_type_id=AL.pk)
-            _first = _ll.order_by('date').values_list('date', flat=True).first()
-            _j = emp.emp_joined_date
-            # v1.106.7 not for less than 6 months of service: no annual leave is earned before (Art. 29) – a new hire was told to enter
-            # an opening balance that cannot exist
-            if not _ll.filter(kind='opening').exists() and _j and (_first is None or (_first - _j).days > 31) and (lwd - _j).days >= 183:
-                _msg = tr('No opening leave balance: the leave earned from {0:%d/%m/%Y} to {1} is not in the balance – enter the opening '
-                          'balance (Leave › Opening balances) or the balance on this settlement before it is paid.',
-                          _j, f'{_first:%d/%m/%Y}' if _first else tr('today'))
-                calc.insert(0, _msg)
-                info('leave_opening', tr('Opening leave balance missing – check the unused leave days'), _msg, 'leave')
-        except Exception:
-            log.debug('opening balance check', exc_info=True)
+        _msg = opening_balance_missing(emp, AL, lwd)
+        if _msg:
+            calc.insert(0, _msg)
+            info('leave_opening', tr('Opening leave balance missing – check the unused leave days'), _msg, 'leave')
     if _ES.leave_lines(_es, basic, wage, leave_days, calc, emp, AL, lwd, add):   # v1.62.11 (EOS settings): basic / gross, rate, HR's balance
         pass
     elif leave_days > 0:
@@ -882,6 +1027,13 @@ def compute(st, user=None):
     LE = M('PayrollManagement', 'LeaveEncashment')
     for e in LE.objects.filter(employee=emp, status='approved', payroll_run__isnull=True):
         add(f'encash_{e.pk}', tr('Leave encashment approved, not paid yet ({0} days)', e.encashment_days), 'earning', e.encashment_amount, tr('approved encashment'))
+    # v1.107.2 (QA): days sent for encashment (year end) and not approved yet are still in the leave balance paid above – the request is
+    # closed with the settlement, else an approval later would pay them a second time
+    _wait = list(LE.objects.filter(employee=emp, status__in=('draft', 'pending')).values_list('pk', 'encashment_days'))
+    if _wait:
+        info('encash_waiting', tr('{0} days waiting for encashment are paid in the unused leave above – the request is closed when this settlement is paid',
+                                  q2(sum(Decimal(str(d or 0)) for _p, d in _wait))),
+             ', '.join(f'#{_p}' for _p, _d in _wait), 'leave')
     # 4. end-of-service gratuity
     try:   # v1.62.11 (item 229): a DIFC DEWS branch – gratuity only for the service before DEWS; an ADPF national – no gratuity (ADPF)
         from .branch_schemes import exit_gratuity as _v16211_eg
@@ -1036,6 +1188,15 @@ FLOW = {'submit': ('draft', 'submitted'), 'validate': ('submitted', 'validated')
 
 
 def act(st, action, user, codes, admin, data=None):
+    """v1.107.15 (QA 5/16, two users at once): the step works on the settlement locked and read again, so two people pressing Check,
+    Approve or Mark as paid at the same moment do it once – the second is told the settlement's new status. Before, both were told
+    "ok", the step's name was overwritten by the second person and paying ran the closing (loans, encashments, accruals) twice."""
+    with transaction.atomic():
+        locked = type(st).objects.select_for_update().get(pk=st.pk)
+        return _act(locked, action, user, codes, admin, data)
+
+
+def _act(st, action, user, codes, admin, data=None):
     data = data or {}
     if action == 'reject':   # v1.62.0 EOS: "Reject back to HR" with a reason = return
         action = 'return'
@@ -1060,12 +1221,9 @@ def act(st, action, user, codes, admin, data=None):
             'approve': {'approve_exitsettlement'}, 'pay': {'pay_exitsettlement'}, 'cancel': {'change_exitsettlement'}}.get(action)
     if need and not admin and not (need & codes):
         raise Refused(tr('You may not do this step.'), status=403)
-    done_by = {st.submitted_by_id, st.validated_by_id, st.approved_by_id} - {None}
-    sod = _payroll_users() > 1   # v1.106.7 a company with one payroll user does every step itself
-    if sod and action in ('validate', 'approve') and user.pk in done_by:
-        raise Refused(tr('Each step must be done by a different person.'), status=403)
-    if sod and action == 'pay' and user.pk == st.approved_by_id:
-        raise Refused(tr('The approver may not release the payment (segregation of duties).'), status=403)
+    why = settlement_step_refused(st, action, user)
+    if why:
+        raise Refused(why, status=403)
     now = timezone.now()
     with transaction.atomic():
         if action == 'submit':
@@ -1121,8 +1279,13 @@ def _close_eos(st, user):
             eos.save()     # AssetPlus refuses this while assets are outstanding (exit clearance)
     LE = M('PayrollManagement', 'LeaveEncashment')
     for l in st.lines:
-        if l['key'].startswith('encash_'):
-            LE.objects.filter(pk=int(l['key'].split('_')[1])).update(status='processed', processed_at=timezone.now())
+        # v1.107.10 (manual QA on 1.107.9): "encash_waiting" (v1.107.2, the days waiting for encashment) also starts with "encash_" – int('waiting')
+        # failed and a settlement with days waiting for encashment could not be marked paid ("A value … is not valid")
+        k_ = str(l.get('key') or '')
+        if k_.startswith('encash_') and k_.split('_')[1].isdigit():
+            LE.objects.filter(pk=int(k_.split('_')[1])).update(status='processed', processed_at=timezone.now())
+    if any(l['key'] == 'encash_waiting' for l in st.lines):   # v1.107.2: paid in the leave days of this settlement
+        LE.objects.filter(employee_id=st.employee_id, status__in=('draft', 'pending')).update(status='cancelled')
     st._v1623_closed = close_recovered(st, user)        # v1.62.3 (item 104)
     try:   # v1.62.7 (item 18): the accrued balance paid with the settlement goes to 0
         from .accruals import exit_paid as _v1627_paid

@@ -167,10 +167,16 @@ def context_for(obj, old=None, user=None, run=None):
     if obj is not None and getattr(obj, 'pk', None):
         base = ''
         try:
-            from django.conf import settings as S
-            base = (getattr(S, 'ZEO_APP_URL', '') or '').rstrip('/')
+            # v1.107.14 (retest): the same address as the sign-in links – ZEO_APP_URL, else the address users work on (an empty
+            # ZEO_APP_URL gave e-mails a link with no address)
+            from ZeoAdmin.invites import app_url
+            base = (app_url() or '').rstrip('/')
         except Exception:
-            pass
+            try:
+                from django.conf import settings as S
+                base = (getattr(S, 'ZEO_APP_URL', '') or '').rstrip('/')
+            except Exception:
+                pass
         ctx['link'] = base + R.record_link(key, obj.pk)
     if user is not None:
         ctx['user'] = _UserView(user)

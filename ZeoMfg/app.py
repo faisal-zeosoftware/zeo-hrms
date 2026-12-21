@@ -64,7 +64,7 @@ except Exception:   # noqa: BLE001
     pass
 try:
     from ZeoMasters.models import Product as _Product
-    app.option('items', lambda: _Product.objects.filter(is_active=True), lambda x: f'{x.number} {x.name}', ('number', 'name', 'code', 'barcode'), _Product)
+    app.option('items', lambda: _Product.objects.filter(is_active=True), lambda x: f'{x.number} {x.name}' + (f' · {x.code}' if x.code and x.code != x.number else ''), ('number', 'name', 'code', 'barcode'), _Product)   # v1.107.2 (G14)
 except Exception:   # noqa: BLE001
     pass
 try:
@@ -212,6 +212,8 @@ def bom_extra(o, request):
                           'qty': None, 'share': 100.0, 'cost': float(sp['joint']), 'unit_cost': None})
             out['tables'].append(tbl('Outputs of one batch', [('kind', 'Output', 'text'), ('item', 'Item', 'text'), ('qty', 'Quantity', 'number'), ('share', 'Share %', 'number'),
                                                               ('cost', 'Cost', 'number'), ('unit_cost', 'Cost per unit', 'text')], rows2))
+            if sp.get('warning'):
+                out.setdefault('warnings', []).append(sp['warning'])
         except S.MfgError as e:
             out.setdefault('warnings', []).append(e.message)
     if ops:
@@ -650,7 +652,23 @@ def bomop_check(o):
         raise AppError(f'{o.machine} is a machine of another work centre.', 'machine')
 
 
+def _hours_check(hours, per, field):
+    if not 0 < Decimal(hours or 0) <= 24:
+        raise AppError(f'Hours a day: more than 0 and at most 24{per}.', field)
+
+
 def wc_check(o, request, old):
+    # v1.107.2 (QA 4/16) the figures of the cost and capacity sums: an efficiency of 0 % was read as 100 % and 1,000 % cut the labour cost
+    # to a tenth; 0 or 25 hours a day, 8 days a week, 0 shifts or 4 shifts of 8 hours (32 hours in a day) were accepted
+    if not 0 < Decimal(o.efficiency or 0) <= 200:
+        raise AppError('Efficiency: more than 0 and at most 200 % (100 % = the standard times).', 'efficiency')
+    _hours_check(o.hours_per_day, ' (one shift)', 'hours_per_day')
+    if not 1 <= int(o.days_per_week or 0) <= 7:
+        raise AppError('Days a week: 1 to 7.', 'days_per_week')
+    if int(o.shifts or 0) < 1:
+        raise AppError('Shifts: at least 1.', 'shifts')
+    if Decimal(o.hours_per_day) * int(o.shifts) > 24:
+        raise AppError(f'{o.shifts} shifts of {Decimal(o.hours_per_day).normalize():f} hours are more than 24 hours a day.', 'shifts')
     if o.absorb_account:
         try:
             from ZeoLedger.models import GLAccount
@@ -689,6 +707,15 @@ def sub_check(o, request, old):
         raise AppError('Enter the quantity for one unit of the component.', 'ratio')
 
 
+def machine_check(o, request, old):
+    # v1.107.2 (QA 4/16) 25 hours a day and a negative ideal output (the OEE performance) were accepted
+    _hours_check(o.hours_per_day, '', 'hours_per_day')
+    if Decimal(o.ideal_per_hour or 0) < 0:
+        raise AppError('Ideal output per hour: 0 or more.', 'ideal_per_hour')
+    if Decimal(o.rate or 0) < 0:
+        raise AppError('Rate per hour: 0 or more.', 'rate')
+
+
 def machine_extra(o, request):
     t = today()
     x = S.oee(o, t.replace(day=1), t)
@@ -704,7 +731,7 @@ def a_maint(o, request, f):
 
 def downtime_check(o, request, old):
     if o.end <= o.start:
-        raise AppError('The end is after the start.', 'end')
+        raise AppError('The end must be after the start.', 'end')
 
 
 def operator_check(o, request, old):
@@ -809,7 +836,7 @@ R(Reg('bomsub', BomSubstitute, 'Substitute', 'Substitutes', 'Production', cols=(
       help='Used at release when the component is short in the warehouse – for the quantity short, in priority order.'))
 R(Reg('machine', Machine, 'Machine', 'Machines', 'Setup', cols=('code', 'name', 'work_centre', 'hours_per_day', 'rate', 'ideal_per_hour', 'asset_code', 'is_active'),
       form=('code', 'name', 'work_centre', 'hours_per_day', 'rate', 'ideal_per_hour', 'asset_code', 'maint_asset', 'is_active'), manage=MGR, view=ALL, child_of='workcentre',
-      search=('code', 'name', 'asset_code'), filters=('work_centre', 'is_active'), title='name', extra=machine_extra, deletable=True,
+      search=('code', 'name', 'asset_code'), filters=('work_centre', 'is_active'), title='name', extra=machine_extra, deletable=True, check=machine_check,
       children=(('Downtime', 'downtime', 'machine'),),
       actions=[Act('maint', 'Maintenance blocks', a_maint, lambda o, r: bool(o.maint_asset) and app.any(r, *PLAN))],
       help='A machine of a work centre: its rate replaces the work centre\'s machine rate; the ideal output per hour gives the OEE performance.'))
@@ -1001,11 +1028,16 @@ def dashboard(request):
     var = sum((float(o.variance) for o in qs.filter(status='closed', movements__kind='close', movements__date__gte=t.replace(day=1)).distinct()), 0.0)
     wip = sum((float(S.wip(o)) for o in open_), 0.0) + sum((float(S.wip(o)) for o in done), 0.0)
     load = {}
-    for op in OperationLine.objects.filter(order__status__in=OPEN, done=False).select_related('work_centre'):
+    # v1.107.2 (QA 12/16) the load of the open orders shown (a branch's orders in a branch view): it was every branch's orders' load
+    for op in OperationLine.objects.filter(order__in=open_, done=False).select_related('work_centre'):
         k = op.work_centre.code
         load[k] = load.get(k, 0) + float(op.planned_min - op.actual_min) / 60
     cards = []
-    if S.features_on('mrp'):   # v1.83.4.2 the planner workbench
+    from zeo.appkit.engine import branch_ids as _bids
+    by_branch = bool(getattr(request, '_zeo_dash_branch', None)) or _bids(request) is not None
+    # v1.107.2 (QA 12/16) the MRP run plans the whole company: its cards are left out of a branch view (each branch showed the company's
+    # 3 messages: 9 for 3 branches)
+    if S.features_on('mrp') and not by_branch:   # v1.83.4.2 the planner workbench
         lr = MrpRun.objects.filter(status='done').order_by('-id').first()
         if lr is not None:
             cards = [{'label': 'Planned orders to act on', 'value': lr.proposals.filter(status__in=('proposed', 'firm')).count(), 'link': f'r/proposal?run={lr.pk}'},
@@ -1019,7 +1051,7 @@ def dashboard(request):
                       {'label': 'Variance this month', 'value': f'{var:,.2f}', 'tone': 'bad' if var > 0 else 'ok'}],
             'bars': [{'title': 'Open hours by work centre', 'items': [{'label': k, 'value': round(v, 1)} for k, v in sorted(load.items(), key=lambda x: -x[1])]}],
             'lists': [{'title': 'In production', 'kind': 'order', 'rows': [{'id': o.pk, 'title': f'{o.number} {o.product}', 'sub': f'due {d(o.due_date)}' if o.due_date else '',
-                                                                          'badge': f'{S.n(o.done_qty)} / {S.n(o.qty)}'} for o in open_.select_related('product').order_by('due_date')[:10]]},
+                                                                          'badge': f'{S.n(o.done_qty)} / {S.n(o.qty)}'} for o in open_.select_related('product').order_by('due_date', 'pk')[:10]]},
                       {'title': 'To release', 'kind': 'order', 'rows': [{'id': o.pk, 'title': f'{o.number} {o.product}', 'badge': S.n(o.qty)}
                                                                         for o in drafts.select_related('product')[:10]]}]}
 
@@ -1296,6 +1328,41 @@ for _k, _f in (('bomline', 'bom'), ('bomop', 'bom'), ('bomoutput', 'bom'), ('bom
     _old = _r.scope_fn
     _new = _hide_secret(_f)
     _r.scope_fn = (lambda a, b: (lambda qs, rq: b(a(qs, rq) if a else qs, rq)))(_old, _new)
+
+
+# v1.107.2 (security test on 1.107.1): a production manager NOT named on a secret formula could add himself to the people named,
+# switch "secret" off or add / change its lines – and then read the formula. Changes to a secret bill and to its components,
+# operations, outputs, substitutes and engineering changes are for the people named only (and the system administrator).
+SECRET_ONLY = 'A secret formula – only the people named on it can change it or its components.'
+
+
+def _bom_of(kind, o):
+    try:
+        if kind == 'bom':
+            return o
+        if kind == 'bomsub':
+            return o.line.bom if o.line_id else None
+        return o.bom if getattr(o, 'bom_id', None) else None
+    except Exception:   # noqa: BLE001
+        return None
+
+
+def _secret_guard(kind, check):
+    def fn(o, request, old):
+        u = getattr(request, 'user', None)
+        for b in (_bom_of(kind, old) if old is not None else None, _bom_of(kind, o)):
+            if b is not None and b.pk:
+                cur = Bom.objects.filter(pk=b.pk).first()   # the stored bill: "secret" as it is now, not as sent
+                if cur is not None and cur.secret and not G.can_see(cur, u):
+                    raise AppError(SECRET_ONLY)
+        if check:
+            return check(o, request, old)
+    return fn
+
+
+for _k in ('bom', 'bomline', 'bomop', 'bomoutput', 'bomsub', 'eco'):
+    if _k in app.regs:
+        app.regs[_k].check = _secret_guard(_k, app.regs[_k].check)
 R(Reg('secretview', SecretView, 'Secret formula opened', 'Secret formulas opened', 'Setup', cols=('at', 'bom', 'user', 'what'), form=(), manage=MGR, view=MGR, create='none',
       search=('bom__code',), filters=('bom',), title='bom', files=False, help='Every opening of a secret formula by the people allowed.'))
 

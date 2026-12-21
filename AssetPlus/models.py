@@ -54,6 +54,13 @@ class AssetPlusSettings(models.Model):
     def get(cls):
         obj = cls.objects.order_by('id').first()
         cur = '' if obj else _co_currency()
+        if obj is None:
+            try:   # v1.107.2 (QA 12/16) opening a report or a dashboard saves nothing: the defaults, not a new settings row
+                from DashboardManagement.fixed_order import active as _report_open
+                if _report_open():
+                    return cls(**({'currency': cur} if cur else {}))
+            except ImportError:
+                pass
         return obj or cls.objects.create(**({'currency': cur} if cur else {}))
 
 

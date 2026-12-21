@@ -57,7 +57,7 @@ NO_DEMO_ACTS = {'ZeoProperty.budget': ('bill',), 'ZeoProperty.recurring': ('bill
 # v1.106.13 (QA 13) an asset put in the books against any account (Contract assets, Stock in transit … went below zero): the opening
 # balances, as the demo's asset register
 ACT_BODY = {'ZeoAssets.asset': {'post_books': {'account': '3900'}}}
-NEGATIVE = re.compile(r'^(reject|refuse|cancel|void|lost|disqualify|bounce|terminate|block|blacklist|dismiss|ignore|short|broken)$')
+NEGATIVE = re.compile(r'^(reject|refuse|cancel|void|lost|disqualify|bounce|terminate|block|blacklist|dismiss|ignore|short|broken|no_show|fail|faulty)$')   # v1.107.2 no show (16 of 20 garage appointments were no-shows), failed / faulty
 SKIP_FIELDS = {'status', 'state', 'stage_status', 'review_status', 'number', 'created_by', 'updated_by', 'approved_by', 'posted_by'}
 
 FIRST = ['Ahmed', 'Fatima', 'Omar', 'Layla', 'Yousef', 'Mariam', 'Khalid', 'Noura', 'Rashid', 'Sara', 'Hamad', 'Aisha', 'Rahul', 'Priya', 'John', 'Anna']
@@ -193,7 +193,9 @@ def _seq(base):
 HINTS = {
     # v1.106.16 (QA 13 on 1.106.15) the item settings and warehouses made on the screens allowed negative stock at random (the demo's own
     # school books set to "allow"): the supplier returns of the demo then took Inventory below zero – the company's rule (block) stays
-    'ZeoInventory.itemsetting': {'negative': lambda c, i: ''},
+    # v1.107.2 (QA 13) no serial / lot tracking switched on at random: a restaurant's Kunafa then needed a scanned serial number and could no
+    # longer be sold at the till (the item settings made on the screens belong to the company's own goods)
+    'ZeoInventory.itemsetting': {'negative': lambda c, i: '', 'tracking': lambda c, i: 'none'},
     'ZeoAssets.asset': {'depreciated_to': None},
     # v1.106.16 a booking is a working day (08:00 – 17:00) inside the period, at an hourly cost of plant (was months long at up to 14,400 an hour)
     'ZeoJobCost.booking': {'start': lambda c, i: f'{min(c.end, c.start + datetime.timedelta(days=(i * 5) % max(1, (c.end - c.start).days + 1))).isoformat()}T08:00:00',
@@ -320,6 +322,10 @@ def _num_for(name, label, t, rnd, i):
         return 1
     if re.search(r'qty|quantity|count|units|pieces|seats|capacity', s):
         return rnd.randint(1, 25)
+    # v1.107.2 (merge test, QA 4's kit) the measures of an estimate line multiply into its quantity: Nos × length × width × height at
+    # 10 … 500 each made 7,705,557,126 units and estimates of 499 trillion AED in the demo companies – a few pieces of a few metres
+    if re.search(r'^(nos|length|width|height|depth|kgm)\b|\bnos\b', s):
+        return {'nos': rnd.randint(1, 12), 'kgm': rnd.choice([2.5, 7.85, 12, 28])}.get(name, round(rnd.uniform(0.5, 6), 2))
     if re.search(r'days|terms|lead_time|month|period|hours|minutes|interval|frequency|level|priority|sequence|seq|order|position|weight|age', s):
         return rnd.randint(1, 30)
     if re.search(r'year', s):
@@ -338,17 +344,46 @@ def _singular(p):
     return p[:-1] if p.endswith('s') and not p.endswith('ss') else p
 
 
+_LOCAL = {}
+_AREAS = {'AE': ['Al Qusais', 'Business Bay', 'Al Nahda', 'Mussafah', 'Al Majaz', 'JLT'], 'SA': ['Al Olaya', 'Al Malaz', 'Al Rawdah', 'Al Khobar Corniche'],
+          'QA': ['West Bay', 'Al Sadd', 'Bin Mahmoud', 'Al Wakrah'], 'OM': ['Al Khuwair', 'Ruwi', 'Al Ghubra', 'Sohar Industrial Estate'],
+          'BH': ['Seef', 'Diplomatic Area', 'Juffair', 'Sitra'], 'KW': ['Sharq', 'Salmiya', 'Hawally', 'Shuwaikh'], 'IN': ['Koramangala', 'Whitefield', 'Baner', 'Hinjewadi']}
+_IBAN_LEN = {'AE': 23, 'SA': 24, 'QA': 29, 'OM': 23, 'BH': 22, 'KW': 30}
+
+
+def _local():
+    """v1.107.2 (QA 13) the country of the demo company whose screens are filled: its cities, phone prefix, country name, tax number and IBAN.
+    Every record made on the screens had UAE values in every country – a Saudi, Qatari or Indian demo company's customers were in Dubai and
+    the United Arab Emirates (its sales were all to UAE customers), with UAE phone numbers, TRNs and IBANs."""
+    from django.db import connection
+    k = connection.schema_name
+    if k not in _LOCAL:
+        try:
+            from ZeoApps.countrydefaults import current_country
+            cc = current_country()
+        except Exception:   # noqa: BLE001
+            cc = 'AE'
+        from .demo_data import COUNTRIES
+        C = COUNTRIES.get(cc) or COUNTRIES['AE']
+        from .demo_data import LEGAL
+        _LOCAL[k] = {'cc': cc if cc in COUNTRIES else 'AE', 'country': C['country'], 'legal': LEGAL.get(cc, 'LLC'), 'cities': list(C['cities']), 'mobile': C.get('mobile') or C['phone'],
+                     'areas': _AREAS.get(cc, _AREAS['AE'])}
+    return _LOCAL[k]
+
+
 def _text_for(name, label, mx, rnd, i, plural):
     s = f'{name} {label}'.lower()
+    L = _local()
     mx = mx or 120
     if 'email' in s:
         v = f'{rnd.choice(FIRST).lower()}.{i}@demo-company.example'
     elif re.search(r'phone|mobile|tel|whatsapp|fax', s):
-        v = f'+9715{rnd.randint(0, 9)}{rnd.randint(1000000, 9999999)}'
+        v = f"{L['mobile']}{rnd.randint(1000000, 9999999)}"
     elif 'iban' in s:
-        v = iban(rnd)
+        v = iban(rnd, L['cc'])
     elif re.search(r'(^|_)(trn|vat_trn|tax_registration(_no|_number)?)$', name) or re.search(r'\btrn\b', s):
-        v = f'100{rnd.randint(100000000, 999999999)}003'   # v1.106.16 (QA 2/16) a TRN has 15 digits – it took the name of the record
+        from .demo_erp import demo_tax_number
+        v = demo_tax_number(L['cc'], f'{label}{i}{rnd.randint(1, 10 ** 6)}') or f'{rnd.randint(10 ** 9, 10 ** 10 - 1)}'   # v1.106.16 a TRN has 15 digits; v1.107.2 the country's form
     elif re.search(r'(^|_)(emirates_id|eid)(_no|_number)?$', name):
         from EmployeeProfile.validators import luhn_digit
         f14 = f'784{rnd.randint(1970, 2004)}{rnd.randint(1000000, 9999999)}'
@@ -364,13 +399,13 @@ def _text_for(name, label, mx, rnd, i, plural):
     elif re.search(r'person|contact|manager|employee|driver|technician|inspector|owner|tenant|signatory|attention|holder|by$|agent', s):
         v = f'{rnd.choice(FIRST)} {rnd.choice(LAST)}'
     elif re.search(r'company|supplier|vendor|customer|bank|broker|carrier|insurer|party|lessor|lender|issuer', s):
-        v = f'{rnd.choice(COMP)} LLC'
+        v = f"{rnd.choice(COMP)} {L['legal']}"
     elif re.search(r'address|street|location|area|site', s):
-        v = f'Office {rnd.randint(101, 1909)}, {rnd.choice(["Al Qusais", "Business Bay", "Al Nahda", "Mussafah", "Al Majaz", "JLT"])}'
+        v = f'Office {rnd.randint(101, 1909)}, {rnd.choice(L["areas"])}'
     elif re.search(r'city|emirate', s):
-        v = rnd.choice(['Dubai', 'Sharjah', 'Abu Dhabi', 'Ajman'])
+        v = rnd.choice(L['cities'])
     elif re.search(r'country', s):
-        v = 'United Arab Emirates'
+        v = L['country']
     elif re.search(r'colou?r', s):
         v = rnd.choice(['#1f4e9a', '#1f7a4d', '#b38b2d'])
     elif re.search(r'note|remark|comment|description|reason|detail|instruction|purpose|summary|narration|memo|condition', s):
@@ -378,17 +413,25 @@ def _text_for(name, label, mx, rnd, i, plural):
     elif name in ('name', 'title', 'display_name', 'legal_name') and re.search(r'vendor|supplier|customer|contractor|tenant|partner|client|carrier|'
                                                                               r'broker|insurer|lessor|lender|bank|agenc|provider', str(plural).lower()):
         # v1.106.13 (QA 13) a business partner made on such a screen was "South Vendor 6" – and sales and the customer ageing showed it
-        v = f'{COMP[i % len(COMP)]} {["LLC", "FZE", "Trading LLC", "Co. LLC"][(i // len(COMP)) % 4]}'
+        sfx = ["LLC", "FZE", "Trading LLC", "Co. LLC"] if L['cc'] == 'AE' else [L['legal'], f"Trading {L['legal']}"]   # v1.107.2 the country's legal form
+        v = f'{COMP[i % len(COMP)]} {sfx[(i // len(COMP)) % len(sfx)]}'
     else:
         v = f'{rnd.choice(WORDS)} {_singular(str(plural))[:40]} {i}'
     return v[:mx]
 
 
-def iban(rnd):
-    """a UAE IBAN with correct check digits (AE kk bbb aaaaaaaaaaaaaaaa)"""
-    bban = f'{rnd.choice(["033", "026", "035", "030", "044"])}{rnd.randint(10 ** 15, 10 ** 16 - 1)}'
-    num = int(''.join(str(int(ch, 36)) for ch in bban + 'AE00'))
-    return f'AE{98 - num % 97:02d}{bban}'
+def iban(rnd, cc='AE'):
+    """an IBAN of the company's country with correct check digits (UAE: AE kk bbb aaaaaaaaaaaaaaaa); India has none – an account number"""
+    if cc not in _IBAN_LEN:
+        return f'{rnd.randint(10 ** 11, 10 ** 12 - 1)}'
+    if cc == 'AE':
+        bban = f'{rnd.choice(["033", "026", "035", "030", "044"])}{rnd.randint(10 ** 15, 10 ** 16 - 1)}'
+    else:
+        n = _IBAN_LEN[cc] - 4
+        bank = {'SA': '10', 'QA': 'QNBA', 'OM': '018', 'BH': 'NBOB', 'KW': 'NBOK'}[cc]
+        bban = bank + ''.join(str(rnd.randint(0, 9)) for _ in range(n - len(bank)))
+    num = int(''.join(str(int(ch, 36)) for ch in bban + cc + '00'))
+    return f'{cc}{98 - num % 97:02d}{bban}'
 
 
 def _pick(model, rnd, used=None):
@@ -414,7 +457,7 @@ def gl(c, kinds=None, i=0):
             from ZeoInventory import services as _inv
             st = _inv.settings()
             stock = {_inv.account(k, st=st) for k in ('inventory', 'grni')}
-            stock |= set(_apps.get_model('ZeoInventory', 'StockValue').objects.values_list('inventory_account', flat=True).distinct())
+            stock |= set(_apps.get_model('ZeoInventory', 'StockValue').objects.order_by().values_list('inventory_account', flat=True).distinct())
             qs = qs.exclude(code__in=[x for x in stock if x])
         except Exception:   # noqa: BLE001 – no Inventory in the company
             pass
@@ -770,6 +813,16 @@ def _flow(app, r, c, pk, k):
             # next month, so the demo had records dated after today; a day of the demo months is given instead (not to dates ahead)
             fill = q or (t == 'date' and not re.search(r'until|due|expir|next|review|end|_to$|follow|remind|valid', n))
             v = _value(r, {'name': n, 'label': l, 'type': {'number': 'decimal', 'money': 'decimal', 'select': 'text'}.get(t, t)}, k, c, {}) if fill else None
+            if v is not None and t == 'date':
+                # v1.107.15 (QA 10/16 retest): never before the record's own date – a payment of 08/12 was reversed "on 25/11" (the
+                # reversal in November without the payment; Accounting now refuses a reversal dated before its entry)
+                try:
+                    own = getattr(r.model.objects.filter(pk=pk).first(), 'date', None)
+                    own = own.date() if isinstance(own, datetime.datetime) else own
+                    if isinstance(own, datetime.date) and str(v)[:10] < own.isoformat():
+                        v = own.isoformat()
+                except Exception:   # noqa: BLE001
+                    pass
             if v is not None:
                 body[n] = v
         body.update(ACT_BODY.get(f'{r.app.label}.{r.kind}', {}).get(a.name, {}))
@@ -782,7 +835,8 @@ def _flow(app, r, c, pk, k):
 
 
 def _backdate(r, pk, c, k):
-    """the record was made on a day of the demo months (its history looks real)"""
+    """the record was made on a day of the demo months (its history looks real); v1.107.2 returns that day"""
+    d = None
     try:
         d = c.day()
         ts = datetime.datetime.combine(d, datetime.time(9 + k % 8, (k * 7) % 60))
@@ -823,6 +877,7 @@ def _backdate(r, pk, c, k):
             demo_record.set_date(r.model, pk, d)
     except Exception:   # noqa: BLE001
         pass
+    return d
 
 
 def _app_on(label):
@@ -901,8 +956,11 @@ def fill(schema, n=10, start=None, end=None, seed=7, only=None, user=None, passe
                     if pk:
                         rec['created'] += 1
                         c.stats['created'] += 1
-                        _backdate(r, pk, c, i)
-                        if _flow(app, r, c, pk, i):
+                        day = _backdate(r, pk, c, i)
+                        from zeo.tz import as_of   # v1.107.2 (QA 12/16) its workflow (a lease activated …) runs on the record's day
+                        with as_of(day):
+                            flowed = _flow(app, r, c, pk, i)
+                        if flowed:
                             rec['flow'] += 1
                             c.stats['flow'] += 1
                     else:

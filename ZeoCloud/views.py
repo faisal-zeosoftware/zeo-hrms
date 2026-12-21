@@ -132,7 +132,10 @@ def account_json(acc, full=False, user=None):
            'contact_name': acc.contact_name, 'contact_phone': acc.contact_phone, 'country': acc.country,   # v1.67.2 (signup)
            'status': st['status'], 'read_only': st['read_only'], 'days_left': st['days_left'], 'until': st['until'],
            'state': acc.state, 'trial_ends': _iso(acc.trial_ends), 'renews_on': _iso(acc.renews_on), 'grace_days': acc.grace_days,
-           'hosting': acc.hosting, 'hosting_label': acc.get_hosting_display(), 'created_at': acc.created_at.isoformat()}
+           'hosting': acc.hosting, 'hosting_label': acc.get_hosting_display(), 'created_at': acc.created_at.isoformat(),
+           # v1.107.2 (QA 11/16) the life-cycle: read-only → suspended → the day the data is deleted; the app names
+           'stage': st.get('stage', ''), 'locked': st.get('locked', False), 'delete_on': st.get('delete_on'),
+           'read_only_until': st.get('read_only_until'), 'data_deleted': st.get('data_deleted'), 'app_titles': S.APP_TITLES}
     if full:
         labels = _db_labels(acc)
         out.update(trn=acc.trn, country=acc.country, notes=acc.notes, allowed_email_domain=acc.allowed_email_domain,
@@ -231,7 +234,42 @@ class Base(APIView):
         return acc, None
 
 
-class ConsoleBase(APIView):
+class ConsoleLogMixin:
+    """v1.107.0 the console log: every change made in the console – who, what, when (passwords and files left out).
+    v1.107.2 (QA 11/16) a mixin, so the console pages that are not ConsoleBase views (Deleted companies › Restore, Enterprise
+    requests and licences) are logged too."""
+    def finalize_response(self, request, response, *args, **kwargs):
+        response = super().finalize_response(request, response, *args, **kwargs)
+        return console_log(request, response)
+
+
+class ConsoleLogged:
+    """v1.107.2 (QA 5/16 – history in the console): a console screen that does not stand on ConsoleBase (licences, deleted
+    companies) writes the same console log line – before, issuing / revoking a licence and restoring a deleted company were missing."""
+    def finalize_response(self, request, response, *args, **kwargs):
+        response = super().finalize_response(request, response, *args, **kwargs)
+        return console_log(request, response)
+
+
+def console_log(request, response):
+    """v1.107.0 the console log line of a change (POST / PUT / PATCH / DELETE): who, what, when – passwords and files left out."""
+    if request.method in ('POST', 'PUT', 'PATCH', 'DELETE') and getattr(request, 'user', None) is not None and request.user.is_authenticated \
+            and S.is_platform_admin(request.user):   # v1.107.2 (QA 11/16) only the console's own administrators are logged
+        try:
+            from .models import ConsoleLog
+            data = request.data if isinstance(getattr(request, 'data', None), dict) else {}
+            safe = {k: (v if isinstance(v, (str, int, float, bool, type(None), list, dict)) else str(v))
+                    for k, v in data.items() if not re.search(r'pass|secret|token|key$|iban|payout|logo', str(k), re.I)}
+            summ = ' · '.join(f'{k}={str(v)[:40]}' for k, v in list(safe.items())[:6])
+            ConsoleLog.objects.create(user=request.user, email=getattr(request.user, 'email', '')[:254], method=request.method,
+                                      path=request.path[:300], status=getattr(response, 'status_code', 0) or 0, summary=summ[:500],
+                                      data=json.loads(json.dumps(safe, default=str)))
+        except Exception:   # noqa: BLE001 – the change itself stands
+            log.exception('console log')
+    return response
+
+
+class ConsoleBase(ConsoleLogMixin, APIView):
     permission_classes = [IsAuthenticated]
 
     def initial(self, request, *args, **kwargs):
@@ -239,23 +277,6 @@ class ConsoleBase(APIView):
         if not S.is_platform_admin(request.user):
             from rest_framework.exceptions import PermissionDenied
             raise PermissionDenied(tr('The control console is for Adept staff only.'))
-
-    def finalize_response(self, request, response, *args, **kwargs):
-        """v1.107.0 the console log: every change made in the console – who, what, when (passwords and files left out)"""
-        response = super().finalize_response(request, response, *args, **kwargs)
-        if request.method in ('POST', 'PUT', 'PATCH', 'DELETE') and getattr(request, 'user', None) is not None and request.user.is_authenticated:
-            try:
-                from .models import ConsoleLog
-                data = request.data if isinstance(getattr(request, 'data', None), dict) else {}
-                safe = {k: (v if isinstance(v, (str, int, float, bool, type(None), list, dict)) else str(v))
-                        for k, v in data.items() if not re.search(r'pass|secret|token|key$|iban|payout|logo', str(k), re.I)}
-                summ = ' · '.join(f'{k}={str(v)[:40]}' for k, v in list(safe.items())[:6])
-                ConsoleLog.objects.create(user=request.user, email=getattr(request.user, 'email', '')[:254], method=request.method,
-                                          path=request.path[:300], status=getattr(response, 'status_code', 0) or 0, summary=summ[:500],
-                                          data=json.loads(json.dumps(safe, default=str)))
-            except Exception:   # noqa: BLE001 – the change itself stands
-                log.exception('console log')
-        return response
 
 
 # ------------------------------------------------------------------ company list (UserManagement.MyCompaniesView adds this)
@@ -384,7 +405,17 @@ class SignupPlansView(APIView):
                          'countries': _countries(), 'default_country': getattr(S.default_country(), 'pk', None),
                          'support_email': getattr(settings, 'ZEO_CLOUD_ADMIN_EMAIL', '') or '',
                          'support_phone': getattr(settings, 'ZEO_CLOUD_SUPPORT_PHONE', '') or '',
-                         'expected': S.expected_seconds()})
+                         'expected': S.expected_seconds(), **_signup_rules()})
+
+
+def _signup_rules():
+    """v1.107.2 (QA 11/16) the terms and privacy links and whether the e-mail is confirmed with a code"""
+    try:
+        from .signupguard import conf
+        c = conf()
+        return {'terms_url': c.terms_url, 'privacy_url': c.privacy_url, 'verify_email': c.signup_verify_email}
+    except Exception:   # noqa: BLE001
+        return {'terms_url': '', 'privacy_url': '', 'verify_email': False}
 
 
 def _needs(key):
@@ -475,14 +506,48 @@ class SignupView(APIView):
             validate_password(pw)
         except DjValidationError as e:
             errs['password'] = ' '.join(str(m) for m in e.messages)
+        # v1.107.2 (QA 11/16): a robot's hidden field, the terms and privacy policy, throw-away e-mail addresses, the e-mail confirmed
+        from . import signupguard as SG
+        sg = SG.conf()
+        if str(d.get('website') or '').strip():
+            return Response({'detail': tr('The sign-up could not be accepted.')}, status=400)
+        if str(d.get('accept_terms') or '').lower() not in ('1', 'true', 'yes', 'on'):
+            errs['accept_terms'] = tr('Accept the terms of service and the privacy policy to continue.')
+        if sg.signup_block_disposable and 'email' not in errs and SG.disposable(email):
+            errs['email'] = tr('Use a mailbox you keep – throw-away e-mail addresses are not accepted.')
         if errs:
             return Response({'detail': next(iter(errs.values())), 'errors': errs}, status=400)
+        verified = False
+        if sg.signup_verify_email:
+            code = str(d.get('code') or '').strip()
+            if not code:
+                kc = f'zeo:signup:send:{ip}'
+                if cache.get(kc, 0) >= 10:
+                    return Response({'detail': tr('Too many sign-ups from this address. Try again in an hour.')}, status=429)
+                cache.set(kc, cache.get(kc, 0) + 1, 3600)
+                try:
+                    sent = SG.send_code(email, company)
+                except Exception:   # noqa: BLE001 – the mail server refused it
+                    log.exception('sign-up code')
+                    return Response({'detail': tr('The code could not be e-mailed. Check the address or try again in a few minutes.'),
+                                     'errors': {'email': tr('The code could not be e-mailed.')}}, status=400)
+                if not sent:
+                    return Response({'detail': tr('A code was already sent 3 times this hour. Use the last code, or try again later.')}, status=429)
+                return Response({'verify': True, 'email': email, 'minutes': SG.CODE_MIN,
+                                 'message': tr('We sent a 6-digit code to {0}. Enter it to start the trial.', email)})
+            why = SG.check_code(email, code)
+            if why:
+                return Response({'detail': tr(why), 'errors': {'code': tr(why)}}, status=400)
+            verified = True
         cache.set(k, n + 1, 3600)
         user = CustomUser.objects.create_user(username=email, password=pw, email=email)
         acc = S.create_account(company, email, plan, by=None, owner=user, apps=apps, country=getattr(country, 'country_name', '') or 'United Arab Emirates')
         acc.owner_name = name
         acc.contact_name, acc.contact_phone = contact, phone   # v1.67.2 (signup)
-        acc.save(update_fields=['owner_name', 'contact_name', 'contact_phone'])
+        acc.console_flags = dict(acc.console_flags or {}, terms_accepted={   # v1.107.2 what was accepted, when and from where
+            'at': timezone.now().isoformat(), 'ip': ip, 'terms_url': sg.terms_url, 'privacy_url': sg.privacy_url},
+            email_verified=timezone.now().isoformat() if verified else None)
+        acc.save(update_fields=['owner_name', 'contact_name', 'contact_phone', 'console_flags'])
         S.event(acc, 'account', f'Sign-up – contact {contact}, {phone}, {acc.country}', None)
         src = ''
         try:   # v1.107.0 Refer & Earn / Partner Program: the code of the link (?ref=) or typed on the form; a registered partner deal wins
@@ -587,12 +652,18 @@ class StatusView(Base):
             if LIC.edition_on():
                 lst = LIC.current()
                 out['licence'] = {'status': lst['status'], 'admin': bool(u.is_superuser), 'read_only': lst['read_only']}
+                if u.is_superuser:   # v1.107.2 (QA 17, L-05) a newer ZEO version announced by Adept – shown to server administrators
+                    from ZeoLicence.online import newer_version
+                    out['licence']['update'] = newer_version()
                 if lst['message'] and lst['status'] in ('expiring', 'grace', 'expired', 'evaluation', 'missing', 'not_yet'):
                     out['banner'] = {'kind': 'readonly' if lst['read_only'] else ('grace' if lst['status'] == 'grace' else 'trial'),
                                      'text': lst['message']}
                 out['read_only'] = lst['read_only']
         except Exception:
             pass
+        m = S.maintenance_notice()   # v1.107.2 (QA 11/16) a new version being rolled out – every user sees the notice
+        if m:
+            out['maintenance'] = m
         if link is None or not u.tenants.filter(schema_name=schema).exists() and not out['platform_admin']:
             return Response(out)
         acc = link.account
@@ -913,6 +984,41 @@ class RequestView(Base):
         return Response({'ok': True})
 
 
+class AccountExportView(Base):
+    """v1.107.2 (QA 11/16) Account › Export all data (the owner; Adept): GET the files made (7 days) and whether one is being made;
+    POST makes a new export of every company of the account (.zeoc – can be installed on the customer's own server)."""
+    def get(self, request, pk):
+        acc, err = self.account(request, pk)
+        if err:
+            return err
+        from . import accountexport as AE
+        return Response(AE.state(acc))
+
+    def post(self, request, pk):
+        acc, err = self.account(request, pk)
+        if err:
+            return err
+        from . import accountexport as AE
+        if not AE.start(acc, request.user):
+            return Response(dict(AE.state(acc), detail=tr('An export is already being made.')), status=409)
+        S.event(acc, 'export', 'Export of all data started', request.user)
+        return Response(dict(AE.state(acc), detail=tr('The export is being made – each company becomes one file. This page shows them when they are ready.')), status=202)
+
+
+class AccountExportFileView(APIView):
+    """v1.107.2 GET /cloud/api/exports/<token>/ – one export file, for the account owner or Adept (7 days)"""
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request, token):
+        from django.http import FileResponse
+        from . import accountexport as AE
+        path, name, acc = AE.file_of(token)
+        if path is None or not (acc.owner_id == request.user.pk or S.is_platform_admin(request.user)):
+            return Response({'detail': tr('This download link has expired.')}, status=404)
+        S.event(acc, 'export', f'Export file downloaded – {name}', request.user)
+        return FileResponse(open(path, 'rb'), as_attachment=True, filename=name, content_type='application/octet-stream')
+
+
 class SecurityView(Base):
     def get(self, request, pk):
         acc, err = self.account(request, pk)
@@ -1126,13 +1232,20 @@ class ConsoleActionView(ConsoleBase):
             acc.state = 'suspended'
             text = 'Suspended (read-only)'
         elif a == 'reactivate':
+            was_trial = acc.state == 'trial'
             acc.state = 'active'
             if not acc.renews_on or acc.renews_on < _zt_today():
                 acc.renews_on = _zt_today() + timedelta(days=_whole(request.data, 'days', 30, 'Days', 1))
             text = f'Reactivated until {acc.renews_on}'
+            # v1.107.10 (QA 11 as a user) an ended trial shows only Reactivate: its trial apps become the paid ones, as with Activate –
+            # left as trials they stopped on the old trial day although the account was active
+            if was_trial and acc.apps.filter(trial=True).update(trial=False, valid_until=None):
+                text += '; trial apps now part of the subscription'
         elif a == 'cancel':
             acc.state = 'cancelled'
-            text = 'Cancelled – data kept 90 days'
+            keep = S.life_days()['cancelled']   # v1.107.2 (QA 11/16) the stated days, then the data is deleted by the daily job
+            acc.console_flags = dict(acc.console_flags or {}, cancelled_on=_zt_today().isoformat())
+            text = f'Cancelled – data kept {keep} days (until {_zt_today() + timedelta(days=keep)}), then deleted'
         elif a == 'extend':
             to = _d(request.data.get('until'))
             if acc.state == 'trial':
@@ -1148,6 +1261,17 @@ class ConsoleActionView(ConsoleBase):
             text = f'Activated until {acc.renews_on}'
         else:
             return Response({'detail': tr('Unknown action.')}, status=400)
+        if a in ('reactivate', 'activate'):   # v1.107.2 (QA 11/16) reactivation restores what the end of the subscription deleted
+            flags = dict(acc.console_flags or {})
+            back = []
+            if flags.get('data_deleted'):
+                from .lifecycle import restore_account_data
+                back = restore_account_data(acc, by=request.user)
+            for k in ('cancelled_on', 'data_deleted', 'deleted_companies'):
+                flags.pop(k, None)
+            acc.console_flags = flags
+            if back:
+                text += f'; companies restored: {", ".join(back)}'
         acc.save()
         S.event(acc, a, text, request.user)
         for l in S.company_links(acc, include_archived=True):
@@ -1579,6 +1703,12 @@ def plan_overuse(acc, plan):
         lim = getattr(acc, key) if getattr(acc, key) is not None else getattr(plan, key)
         if lim is not None and used > lim:
             out.append(tr('{0} {1} – the plan allows {2}', used, tr(label), lim))
+    # v1.107.2 (QA 11/16) companies above the plan's included ones become extra companies (charged) – said before the change
+    n = len(S.company_links(acc))
+    inc = plan.included_companies or 0
+    if plan.extra_companies and n > inc and (plan.max_companies is None or n <= plan.max_companies):
+        out.append(tr('{0} companies – {1} included, {2} become extra companies (charged per company)', n, inc, n - inc))
+    # apps licensed for more companies than the plan's ones are kept; the licences are not changed by a plan change
     return out
 
 
@@ -1596,7 +1726,11 @@ class ConsoleChangePlanView(ConsoleBase):
             return Response({'detail': tr('Enterprise runs on its own servers – Adept sets it up; it is not a plan change here.')}, status=409)
         links = S.company_links(acc)
         if p.max_companies is not None and len(links) > p.max_companies:
-            return Response({'detail': tr('Blocked: the account has {0} companies and {1} allows {2}.', len(links), p.name, p.max_companies)}, status=409)
+            # v1.107.2 (QA 11/16) the way out, and that nothing is lost
+            n_over = len(links) - p.max_companies
+            return Response({'detail': tr('Blocked: the account has {0} companies and {1} allows {2}. Nothing is changed or lost: archive {3} of them first '
+                                          '(Companies › Archive – their data is kept and they can be brought back), then change the plan.',
+                                          len(links), p.name, p.max_companies, n_over), 'archive': n_over}, status=409)
         from .models import MoveJob
         if MoveJob.objects.filter(account=acc, state__in=('waiting', 'running')).exists():
             return Response({'detail': tr('A move is still running for this account.')}, status=409)
@@ -1606,6 +1740,13 @@ class ConsoleChangePlanView(ConsoleBase):
                                           p.name, acc.name, '; '.join(over)),
                              'over': over, 'confirm_over': True}, status=409)
         old = acc.plan
+        inc = p.included_companies or 0   # v1.107.2 (QA 11/16) the companies above the new plan's included ones are its extra companies
+        if p.extra_companies and len(links) > inc:
+            for i, l in enumerate(sorted(links, key=lambda x: x.added_at)):
+                if l.extra != (i >= inc):
+                    l.extra = i >= inc
+                    l.save(update_fields=['extra'])
+            acc.extra_companies = max(acc.extra_companies, len(links) - inc)
         where = [bool(l.db_alias) for l in links]
         to_own = p.hosting == 'own' and (not acc.db_alias or not all(where))
         from_own = p.hosting != 'own' and (any(where) or acc.hosting == 'own')

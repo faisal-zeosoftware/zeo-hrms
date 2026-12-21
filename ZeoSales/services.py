@@ -291,7 +291,9 @@ def price_line(ln):
         ln.is_service = p.kind in ('service', 'non_stock') or not p.track_stock
         if not ln.unit_cost:
             uc = call('ZeoInventory', 'unit_cost', product_id=p.pk, warehouse_id=o.warehouse_id) if inventory_on() and p.track_stock else None
-            ln.unit_cost = Decimal(str(uc)) if uc is not None else Decimal(p.cost_price or 0)
+            # v1.107.2 (QA suggestion): no stock cost yet (nothing received) gave cost 0 and a 100 % margin – the item's cost price,
+            # else its last purchase price, is the estimate until the stock has a cost
+            ln.unit_cost = Decimal(str(uc)) if uc else Decimal(p.cost_price or getattr(p, 'purchase_price', None) or 0)
             if ln.uom_id and inventory_on():   # v1.86.0 (#222) the cost of one of the row's unit
                 try:
                     from ZeoInventory.services import unit_factor
@@ -377,10 +379,13 @@ def _own(code):
 
 
 def default_tax(product):
-    if product.tax_id:
-        rate = Decimal(product.tax.rate or 0)
-        return _own('SR' if rate > 0 else ('ZR' if getattr(product, 'tax_category', '') == 'Z' else ('EX' if getattr(product, 'tax_category', '') == 'E' else 'SR')))
-    return _own('SR')
+    # v1.107.10 (QA 4/16) the item's own tax decides (Exempt → EX, Out of scope → OS, Zero-rated → ZR): an item with Sales tax "Exempt" and no
+    # e-invoice category was invoiced with 5 % VAT
+    try:
+        from ZeoMasters.items import vat_treatment
+        return _own(vat_treatment(product))
+    except Exception:   # noqa: BLE001
+        return _own('SR')
 
 
 
@@ -518,7 +523,7 @@ def confirm(o, user=None, manager=False, release=False, reason=''):
     why = needs_approval(o)
     if why and not manager and o.status != 'approval':
         o.status = 'approval'
-        o.hold_reason = 'Needs the sales manager: ' + ', '.join(why)
+        o.hold_reason = ('Needs the sales manager: ' + ', '.join(why))[:255]
         o.save(update_fields=['status', 'hold_reason'])
         return o
     if why and not manager:
@@ -536,7 +541,7 @@ def confirm(o, user=None, manager=False, release=False, reason=''):
         c = CR.check(o)
         mode = settings().credit_control
         if c['hard'] and mode in ('block', 'approval'):
-            o.status, o.hold_reason = 'hold', ' '.join(c['hard'])
+            o.status, o.hold_reason = 'hold', ' '.join(c['hard'])[:255]
             o.save(update_fields=['status', 'hold_reason'])
             return o
         go, note = CR.gate(o, 'confirm', user, reason)
@@ -555,7 +560,9 @@ def confirm(o, user=None, manager=False, release=False, reason=''):
     if dropped:   # v1.83.3.1 the optional lines the customer did not take
         o.lines.filter(optional=True).delete()
         app().event('order', o.pk, 'Optional lines not taken: ' + ', '.join(dropped)[:400], user)
-    o.status, o.hold_reason, o.confirmed_at = 'confirmed', ' '.join(probs) if probs else '', timezone.now()
+    # v1.107.2 (50-user test): with several credit warnings taken over (limit, overdue, a note) the joined text passed the 255
+    # characters of the field – the order could not be confirmed at all ("A text is longer than its field allows")
+    o.status, o.hold_reason, o.confirmed_at = 'confirmed', (' '.join(str(p_) for p_ in probs) if probs else '')[:255], timezone.now()
     if manager and why:
         o.approved_by = user
     o.save()
@@ -597,7 +604,9 @@ def deliver(o, qtys=None, on=None, user=None, serials=None):
 
 def _status(o):
     ls = list(o.lines.all())
-    all_del = all(ln.delivered >= ln.qty for ln in ls)
+    # v1.107.4 a service line invoiced in full is done too: an order of services invoiced on what was ordered (no delivery) stayed
+    # "Confirmed" for ever after its invoice – it now becomes "Invoiced"
+    all_del = all(ln.delivered >= ln.qty or (ln.is_service and ln.invoiced_qty >= ln.qty) for ln in ls)
     any_del = any(ln.delivered > 0 for ln in ls)
     all_inv = all(ln.invoiced_qty >= ln.qty for ln in ls)
     if o.status in ('cancelled', 'closed', 'quote', 'sent', 'approval', 'hold', 'lost', 'merged'):
@@ -642,7 +651,7 @@ def invoiceable(ln, pol):
         q = Decimal(ln.qty) - ln.invoiced_qty - (D0 if pol == 'ordered' else ln.returned)
     else:
         q = ln.delivered - ln.invoiced_qty - ln.returned
-    if ln.order.consignment_warehouse_id and not ln.is_service:   # v1.83.3.2 consignment: what the customer used
+    if consigned(ln.order) and not ln.is_service:   # v1.83.3.2 consignment: what the customer used
         q = ln.used - ln.invoiced_qty
     return max(D0, q)
 
@@ -694,7 +703,7 @@ def _post_invoice(groups, on, user, deliveries=(), summary=None, kind='invoice',
                 sh += n_ + v_
                 goods += n_
                 continue
-            lines.append({'product_id': ln.product_id, 'description': f'{o.number} – {ln.description}' if multi else ln.description, 'qty': q, 'price': ln.price,
+            lines.append({'product_id': ln.product_id, 'uom_id': ln.uom_id, 'description': f'{o.number} – {ln.description}' if multi else ln.description, 'qty': q, 'price': ln.price,
                           'discount': ln.discount, 'tax_code': ln.tax_code, **({'account_code': ship_acc} if ln.is_shipping and ship_acc else {})})
             n_, v_ = _line_amounts(ln, q)
             sh += n_ + v_
@@ -863,6 +872,12 @@ def _wh(o):
     return o.warehouse_id or settings().default_warehouse_id or branch_warehouse(getattr(o, 'branch_id', None))
 
 
+def consigned(o):
+    """v1.107.14 the order sends its goods to a consignment warehouse at the customer – not when that "warehouse" is the order's own
+    (1.107.13 filled the company's only warehouse in there on every new order)"""
+    return bool(o.consignment_warehouse_id) and o.consignment_warehouse_id != _wh(o)
+
+
 def branch_warehouse(branch_id):
     """v1.106.9 (flow test): the one active warehouse of the order's branch (or the company's only warehouse) – an order made from a CRM
     opportunity had no warehouse and could not be delivered ("Choose the warehouse of the order") when Sales has no default warehouse"""
@@ -898,7 +913,7 @@ def deliver_together(orders, on=None, user=None):
     _one(os_, _wh, 'One delivery note leaves one warehouse – the orders are in',
          lambda k, v: f'{Warehouse.objects.filter(pk=k).first() or "no warehouse"} ({", ".join(x.number for x in v)})')
     on = on or timezone.localdate()
-    stock, per = [], []
+    stock, per, owners = [], [], []
     for o in os_:
         picked = []
         for ln in o.lines.filter(optional=False).select_related('product'):
@@ -908,6 +923,7 @@ def deliver_together(orders, on=None, user=None):
             picked.append((ln, q))
             if ln.product_id and ln.product.track_stock and not ln.is_service:
                 stock.append({'product_id': ln.product_id, 'qty': q, 'uom_id': ln.uom_id})
+                owners.append(ln.pk)
         must(picked, f'{o.number}: nothing left to deliver.')
         per.append((o, picked))
     doc = None
@@ -929,10 +945,14 @@ def deliver_together(orders, on=None, user=None):
         dv = Delivery.objects.create(order=o, date=on, ship_to=_ship_text(o), stock_doc_id=(doc or {}).get('id'), stock_number=(doc or {}).get('number', ''),
                                      lines=[{'line': ln.pk, 'qty': str(q)} for ln, q in picked], value=share, created_by=user,
                                      number=app().next_number('delivery', 'DN', on=on), status='shipped')   # v1.106.16 (K2) numbered by the document date
+        actual = _shipped_cost(owners, doc)   # v1.107.10 the cost of the goods that left
         for ln, q in picked:
+            _actual_cost(ln, q, actual)
             ln.delivered += q
-            ln.save(update_fields=['delivered'])
+            ln.save(update_fields=['delivered', 'unit_cost'])
             _use_reservation(o, ln, q)
+        if actual:
+            totals(o)
         _status(o)
         out.append(dv)
     return out
@@ -1067,7 +1087,7 @@ def do_return(rt, user=None):
         picked.append((ln, q))
         if rt.restock and ln.product_id and ln.product.track_stock:
             stock.append(ln)
-        credit.append({'product_id': ln.product_id, 'description': f'Return: {ln.description}', 'qty': q, 'price': ln.price, 'discount': ln.discount, 'tax_code': ln.tax_code})
+        credit.append({'product_id': ln.product_id, 'uom_id': ln.uom_id, 'description': f'Return: {ln.description}', 'qty': q, 'price': ln.price, 'discount': ln.discount, 'tax_code': ln.tax_code})
     must(picked, 'Enter the quantities returned.')
     if stock and inventory_on():
         # v1.105.3 the goods come back against the delivery they left on: at the cost they left with and into the same lots (before: at the
@@ -1682,7 +1702,7 @@ def pick(o, qtys=None, on=None, user=None, carrier=None):
         picked.append({'line': ln.pk, 'qty': str(q)})
     must(picked, 'Nothing left to deliver.')
     return Delivery.objects.create(order=o, date=on, ship_to=_ship_text(o), lines=picked, status='picking', number=app().next_number('delivery', 'DN', on=on), carrier=carrier or o.carrier,
-                                   consignment=bool(o.consignment_warehouse_id), created_by=user)
+                                   consignment=consigned(o), created_by=user)
 
 
 def picked(dv):
@@ -1724,14 +1744,15 @@ def ship(dv, on=None, user=None, tracking='', serials=None):
             sn = [str(x).strip() for x in ((serials or {}).get(str(ln.pk)) or []) if str(x).strip()]
             if inventory_on() and _tracked_by_serial(ln.product):   # v1.83.3.4 one line per serial number
                 must(len(sn) == q and len(set(sn)) == len(sn), f'{ln.description}: enter the {num(q)} serial numbers shipped.', 'serials')
-                stock += [{'product_id': ln.product_id, 'qty': 1, 'serial': x} for x in sn]
+                stock += [{'product_id': ln.product_id, 'qty': 1, 'serial': x, '_line': ln.pk} for x in sn]
             else:
-                stock.append({'product_id': ln.product_id, 'qty': q, 'uom_id': ln.uom_id})
+                stock.append({'product_id': ln.product_id, 'qty': q, 'uom_id': ln.uom_id, '_line': ln.pk})
+    owners = [x.pop('_line') for x in stock]
     doc = None
     if stock and inventory_on():
         wh = _wh(o)
         must(wh, 'Choose the warehouse of the order (or the default warehouse in the Sales set-up).', 'warehouse')
-        if o.consignment_warehouse_id:
+        if consigned(o):   # v1.107.14 the same warehouse is no consignment (orders saved by 1.107.13)
             doc = call('ZeoInventory', 'post_doc', kind='transfer', warehouse_id=wh, to_warehouse_id=o.consignment_warehouse_id, lines=stock, date=on,
                        partner_id=o.partner_id, reference=o.reference or o.number, origin_app='sales', origin_ref=dv.number or o.number, user=user)
         else:
@@ -1740,14 +1761,20 @@ def ship(dv, on=None, user=None, tracking='', serials=None):
     dv.status, dv.date = 'shipped', on
     dv.stock_doc_id, dv.stock_number = (doc or {}).get('id'), (doc or {}).get('number', '')
     dv.value = Decimal(str((doc or {}).get('value') or 0))
-    dv.consignment = bool(o.consignment_warehouse_id)
+    dv.consignment = consigned(o)
     if tracking:
         dv.tracking_no = tracking[:60]
     dv.save()
+    actual = _shipped_cost(owners, doc)
     for ln, q in pairs:
+        # v1.107.10 (QA 12) the cost of the goods that left (the COGS booked), not the estimate taken when the order was entered – a
+        # back-dated order took today's average cost and Sales by Item / Customer showed another cost than the P&L
+        _actual_cost(ln, q, actual)
         ln.delivered += q
-        ln.save(update_fields=['delivered'])
+        ln.save(update_fields=['delivered', 'unit_cost'])
         _use_reservation(o, ln, q)
+    if actual:
+        totals(o)
     _status(o)
     if any(getattr(ln, 'foc', '') == 'sample' for ln, _ in pairs):   # v1.105.4 samples and gifts: their cost and the deemed supply
         from . import gaps as G
@@ -1765,6 +1792,25 @@ def ship(dv, on=None, user=None, tracking='', serials=None):
     except Exception:   # noqa: BLE001
         log.exception('equipment in Projects')
     return dv
+
+
+def _shipped_cost(owners, doc):
+    """v1.107.10 {order line id: value of the stock that left for it} – `owners` is the order line of each stock line sent to Inventory"""
+    vals = (doc or {}).get('lines') or []
+    if not vals or len(vals) != len(owners):
+        return {}
+    out = {}
+    for pk, v in zip(owners, vals):
+        out[pk] = out.get(pk, D0) + Decimal(str(v))
+    return out
+
+
+def _actual_cost(ln, q, actual):
+    """v1.107.10 the line's unit cost after q more were delivered: the delivered goods at what they cost (the COGS), the rest at the estimate"""
+    if ln.pk not in actual or not q:
+        return
+    done = Decimal(ln.delivered or 0)
+    ln.unit_cost = (Decimal(ln.unit_cost or 0) * done + actual[ln.pk]) / (done + q) if done else actual[ln.pk] / q
 
 
 def equipment_to_projects(dv, pairs, user=None):
@@ -1897,7 +1943,7 @@ def tracking_link(dv):
 @transaction.atomic
 def consumed(o, qtys, on=None, user=None):
     """the customer reports what it used of the consignment stock: it leaves the consignment warehouse (an Inventory delivery) and becomes invoiceable"""
-    must(o.consignment_warehouse_id, 'The order has no consignment stock at the customer.')
+    must(consigned(o), 'The order has no consignment stock at the customer.')
     on = on or timezone.localdate()
     stock, pairs = [], []
     for ln in o.lines.filter(optional=False).select_related('product'):
@@ -2120,8 +2166,10 @@ def credit_note(o, amount, reason, on=None, user=None):
     on = on or timezone.localdate()
     lines = [{'description': f'Credit – {reason}'[:255], 'qty': 1, 'price': amt, 'tax_code': _main_tax(o), 'account_code': settings().discount_account or '4100'}]
     _proj_dims(lines, o.project_id)
-    must(r2(amt * (1 + vat_rate(_main_tax(o)) / 100)) <= r2(o.invoiced) + Decimal('0.01'),
-         f'More than the {o.invoiced:,.2f} invoiced on the order (after earlier credit notes).', 'amount')
+    _f = 1 + vat_rate(_main_tax(o)) / 100   # v1.107.14 the amount is typed before VAT: say the most that can be credited before VAT
+    must(r2(amt * _f) <= r2(o.invoiced) + Decimal('0.01'),
+         f'The most that can be credited is {r2(o.invoiced / _f):,.2f} before VAT ({o.invoiced:,.2f} invoiced on the order with VAT, '
+         f'after earlier credit notes).', 'amount')
     who, ad = doc_party(o)
     res = make_doc(kind='credit', partner_id=who, addresses=ad, date=on, currency=o.currency, reference=inv.doc_number or o.number, emirate=o.emirate,
                    branch_id=o.branch_id, source='sales', source_ref=o.number, original_id=inv.doc_id, user=user, lines=lines)
@@ -2154,10 +2202,20 @@ def run_dunning(on, user=None, partner_ids=None):
     Doc = apps.get_model('ZeoLedger', 'Document')
     levels = list(DunningLevel.objects.order_by('level'))
     must(levels, 'Add the dunning levels first.')
-    pids = partner_ids or list(Doc.objects.filter(kind='invoice', status__in=('posted', 'part_paid'), due_date__lt=on, balance__gt=0).values_list('partner_id', flat=True).distinct())
+    # v1.107.2 (QA 10/16) .order_by() – the default order of documents made .distinct() return one row per invoice, not per customer:
+    # a company with 16 customers and 4,445 overdue invoices ran the loop 4,445 times (each loading all the customer's invoices),
+    # 73–200 s in the request. Now each customer once, and all their overdue invoices in one query.
+    pids = partner_ids or list(Doc.objects.filter(kind='invoice', status__in=('posted', 'part_paid'), due_date__lt=on, balance__gt=0)
+                               .order_by().values_list('partner_id', flat=True).distinct())
+    pids = list(dict.fromkeys(pids))
+    by_partner = {}
+    for x in (Doc.objects.filter(partner_id__in=pids, kind='invoice', status__in=('posted', 'part_paid'), due_date__lt=on, balance__gt=0)
+              .order_by('due_date', 'pk').only('number', 'date', 'due_date', 'balance', 'currency', 'partner_id')):
+        by_partner.setdefault(x.partner_id, []).append({'number': x.number, 'date': x.date.isoformat(), 'due': x.due_date.isoformat(),
+                                                         'days': (on - x.due_date).days, 'balance': str(x.balance), 'currency': x.currency or ''})
     made = []
     for pid in pids:
-        items = overdue_items(pid, on)
+        items = by_partner.get(pid) or []
         if not items:
             continue
         days = max(x['days'] for x in items)

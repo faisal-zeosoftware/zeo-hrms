@@ -9,7 +9,7 @@ from zeo.appkit.models import AppSettingsBase, EventBase, FileBase, PackItem, Se
 
 USER = settings.AUTH_USER_MODEL
 EMP = 'EmpManagement.emp_master'
-MONEY = dict(max_digits=14, decimal_places=2)
+MONEY = dict(max_digits=18, decimal_places=3)   # v1.107.2 (QA 4/16) 3 places: KWD, OMR, BHD (the company's precision rounds it)
 
 ROLES = (('mnt_manager', 'Maintenance manager'), ('mnt_coordinator', 'Maintenance coordinator'), ('mnt_technician', 'Technician'),
          ('mnt_viewer', 'Maintenance viewer (read only)'))

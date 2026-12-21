@@ -100,6 +100,14 @@ class SettingsView(Base, APIView):
             return deny(tr('Only HR administrators can change the organisation settings.'))
         s = OrgSettings.get()
         data = request.data if isinstance(request.data, dict) else {}
+        if 'use_locations' in data and s.location_control and str(data['use_locations']).lower() not in ('true', '1', 'yes', 'on'):
+            # v1.107.2 (security test on 1.107.1): switching locations off also switches location-level control off – a location-
+            # or branch-limited HR manager lifted his own limit this way
+            from AccessControl.access import ctx as _ctx
+            from . import location as _L
+            _c = _ctx(request)
+            if not _c.admin and (_c.branches is not None or _L.allowed_locations(request) is not None):
+                return deny(tr('Only a company administrator (or a user of every branch and location) can change location control.'))
         for f in FIELDS:
             k = 'use_' + f
             if k in data:

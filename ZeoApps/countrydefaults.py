@@ -13,6 +13,7 @@ import logging
 log = logging.getLogger(__name__)
 
 VAT = {'AE': 5, 'SA': 15, 'BH': 10, 'OM': 5, 'QA': 0, 'KW': 0, 'IN': 18}
+FY_START = {'IN': (4, 1)}   # v1.107.2 (QA 13) the statutory financial year where it is not the calendar year: India 1 April – 31 March
 ALIASES = {'ARE': 'AE', 'SAU': 'SA', 'BHR': 'BH', 'OMN': 'OM', 'QAT': 'QA', 'KWT': 'KW', 'IND': 'IN'}
 NAMES = (('emirates', 'AE'), ('saudi', 'SA'), ('bahrain', 'BH'), ('oman', 'OM'), ('qatar', 'QA'), ('kuwait', 'KW'), ('india', 'IN'))
 EMIRATES = (('abu dhabi', 'AZ'), ('al ain', 'AZ'), ('dubai', 'DU'), ('sharjah', 'SH'), ('ajman', 'AJ'), ('umm al', 'UQ'), ('ras al', 'RK'),
@@ -27,6 +28,25 @@ def country_code(tenant):
         return cc
     name = (getattr(c, 'country_name', '') or '').lower()
     return next((code for w, code in NAMES if w in name), cc)
+
+
+def current_country():
+    """v1.107.2 (QA 13) the country of the company being worked in (inside its schema): the company record of the schema – the tenant on
+    the connection is not always the company (jobs, schema_context) – else the tax country of Accounting; 'AE' when unknown"""
+    try:
+        from django.db import connection
+        from UserManagement.models import company as _C
+        co = _C.objects.filter(schema_name=connection.schema_name).select_related('country').first()
+        cc = country_code(co) if co else ''
+        if cc:
+            return cc
+    except Exception:   # noqa: BLE001
+        pass
+    try:
+        from ZeoLedger import services as _S
+        return (getattr(_S.settings(), 'tax_country', '') or 'AE').upper()
+    except Exception:   # noqa: BLE001
+        return 'AE'
 
 
 def emirate_of(tenant):
@@ -57,6 +77,11 @@ def apply(tenant, keys):
             fy = getattr(tenant, 'financial_year', None)
             if fy:
                 s.fy_start_month, s.fy_start_day = fy.month, fy.day
+                upd += ['fy_start_month', 'fy_start_day']
+            elif cc in FY_START and (s.fy_start_month or 1) == 1 and (s.fy_start_day or 1) == 1:
+                # v1.107.2 (QA 13) a company that did not choose its financial year gets its country's: an Indian company's
+                # books, GST periods and yearly numbers ran January – December instead of April – March
+                s.fy_start_month, s.fy_start_day = FY_START[cc]
                 upd += ['fy_start_month', 'fy_start_day']
             if upd:
                 s.save(update_fields=upd)

@@ -14,7 +14,7 @@ from zeo.appkit.models import AppSettingsBase, EventBase, FileBase, PackItem, Se
 USER = settings.AUTH_USER_MODEL
 EMP = 'EmpManagement.emp_master'
 BRANCH = 'OrganisationManager.brnch_mstr'
-MONEY = dict(max_digits=14, decimal_places=2)
+MONEY = dict(max_digits=18, decimal_places=3)   # v1.107.2 (QA 4/16) 3 places: KWD, OMR, BHD (the company's precision rounds it)
 BRANCH_HELP = 'Branch of the record – users see the records of their branches; empty = every branch'
 
 ROLES = (('ast_manager', 'Asset manager'), ('ast_coordinator', 'Asset coordinator / storekeeper'), ('ast_finance', 'Fixed asset accountant'),

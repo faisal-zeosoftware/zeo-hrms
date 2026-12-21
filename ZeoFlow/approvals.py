@@ -85,10 +85,14 @@ def _abs_link(link):
     if not link or link.startswith('http'):
         return link or ''
     try:
-        from django.conf import settings as S
-        base = (getattr(S, 'ZEO_APP_URL', '') or '').rstrip('/')
+        from ZeoAdmin.invites import app_url   # v1.107.14: ZEO_APP_URL, else the address users work on
+        base = (app_url() or '').rstrip('/')
     except Exception:
-        base = ''
+        try:
+            from django.conf import settings as S
+            base = (getattr(S, 'ZEO_APP_URL', '') or '').rstrip('/')
+        except Exception:
+            base = ''
     return base + link if base else link
 
 
@@ -218,8 +222,24 @@ def submit(flow_id, obj, user=None, note='', callbacks=None, run=None, resubmitt
     return req
 
 
+def _record_hook(req):
+    """v1.107.2 (test finding 5): the app that owns the record hears the decision itself – a journal entry sent through a flow
+    without "Status field = approval" stayed waiting for ever. The record's model may define on_approval_decision(status, request)."""
+    if req.status not in ('approved', 'rejected'):
+        return
+    try:
+        model = R.get_model(req.model)
+        obj = model._default_manager.filter(pk=req.object_id).first() if model else None
+        fn = getattr(obj, 'on_approval_decision', None)
+        if callable(fn):
+            fn(req.status, req)
+    except Exception:   # noqa: BLE001
+        log.exception('approval decision hook %s %s', req.model, req.object_id)
+
+
 def _after_decision(req):
     """Callbacks of the rule that submitted the record (on_approved / on_rejected actions)."""
+    _record_hook(req)
     cb = req.callbacks or {}
     acts = cb.get('on_approved') if req.status == 'approved' else (cb.get('on_rejected') if req.status == 'rejected' else None)
     if not acts:

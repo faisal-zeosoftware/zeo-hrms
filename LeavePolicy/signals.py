@@ -300,3 +300,36 @@ def _v16714_fill_team(sender, instance, **kwargs):
                 .update(emp_reporting_manager_id=instance.users_id)
     except Exception:   # noqa: BLE001
         log.exception('reports-to → reporting manager of the team')
+
+
+# v1.107.2 (QA suggestion): a new employee – or a corrected joining date – had 0 days of every leave type until the night job.
+# The months the company has already credited are credited to the employee right after the save (in Celery; here if it is down).
+EMP = 'EmpManagement.emp_master'
+
+
+@receiver(pre_save, sender=EMP, dispatch_uid='v11072_emp_joined_old')
+def _emp_joined_old(sender, instance, **kwargs):
+    instance._lp_joined_old = sender.objects.filter(pk=instance.pk).values_list('emp_joined_date', flat=True).first() if instance.pk else None
+
+
+@receiver(post_save, sender=EMP, dispatch_uid='v11072_emp_leave_backfill')
+def _emp_leave_backfill(sender, instance, created=False, **kwargs):
+    if kwargs.get('raw') or not instance.emp_joined_date:
+        return
+    if not created and getattr(instance, '_lp_joined_old', None) == instance.emp_joined_date:
+        return
+    from django.db import connection, transaction
+    schema, pk = connection.schema_name, instance.pk
+    if schema == 'public':
+        return
+
+    def go():
+        try:
+            from .tasks import backfill_new_employee
+            backfill_new_employee.delay(schema, pk)
+        except Exception:   # no broker: do it now
+            try:
+                engine.backfill_employee(pk)
+            except Exception:
+                log.exception('leave backfill for employee %s', pk)
+    transaction.on_commit(go)

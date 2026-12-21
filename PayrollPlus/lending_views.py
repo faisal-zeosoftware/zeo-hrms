@@ -59,7 +59,7 @@ class CheckView(Base):
         basic, wage = LN.basic_wage(emp)
         out = {'basic': str(basic), 'wage': str(wage), 'leaving': LN.leaving(emp), 'service_months': LN.service_months(emp, LN.timezone.localdate())}
         if q.get('kind') == 'advance':
-            out['problems'] = LN.check_advance(emp, q.get('amount') or 0, q.get('instalments') or 1)
+            out['problems'] = LN.check_advance(emp, q.get('amount') or 0, q.get('instalments') or 1, on=q.get('requested_on'))   # v1.107.14
             out['settings'] = LN.settings()['advances']
             return Response(out)
         lt = M('PayrollManagement', 'LoanType').objects.filter(pk=q.get('loan_type') or 0).first()

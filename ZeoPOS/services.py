@@ -77,6 +77,12 @@ def _hook(label, name, **kw):
 
 
 # ------------------------------------------------------------------ prices and VAT
+def _default_tax():
+    from ZeoMasters.models import TaxCode
+    from zeo import reqcache
+    return reqcache.get('pos-tax', 'default', lambda: TaxCode.objects.filter(is_default=True, is_active=True).first(), models=('ZeoMasters.TaxCode',))
+
+
 def tax_of(product):
     """(TaxCode or None, rate %) of an item – Masters' sales tax code"""
     t = product.tax if product and product.tax_id else None
@@ -119,6 +125,10 @@ def tax_for(product, register=None):
     if t is None and product is not None and register is not None and register.default_tax_id and register.default_tax.is_active:
         dt = register.default_tax
         return dt, (dt.rate if dt.kind in ('vat', 'gst') else D0)
+    if t is None and product is not None and (product.tax_id is None):   # v1.107.10 else the company's default tax code, as a new item and a
+        dt = _default_tax()                                                # Sales order line take it: the same item was 5 % on a sales order, 0 % at the till
+        if dt is not None:
+            return dt, (dt.rate if dt.kind in ('vat', 'gst') else D0)
     return t, rate
 
 
@@ -142,7 +152,7 @@ def list_price_on_till(product, register=None):
     says "prices include tax" (as Sales reads it); a till with VAT-inclusive shelf prices took it as gross, so the same item sold 5 % cheaper
     at the till than on a sales order. Price lists, markdowns and the order type's prices are shelf prices and are not changed."""
     price = product.sale_price or D0
-    t, rate = tax_of(product)
+    t, rate = tax_for(product, register)
     if not price or not rate:
         return price
     item_incl, till_incl = bool(getattr(t, 'inclusive', False)), inclusive(register)
@@ -531,6 +541,10 @@ def _line(sale, x, store, cashier, st, approve_pin=None):
         needs.append(f'{ln.name}: price changed from {list_price:,.2f} to {price:,.2f}')
     if p is not None and p.min_price and price < p.min_price and qty > 0:
         needs.append(f'{ln.name}: below the minimum price {p.min_price:,.2f}')
+    if p is not None and not is_gc and qty > 0 and not price and not mod_extra and not ln.promo and cashier.role == 'cashier':
+        # v1.107.10 (QA 1 by hand, B1079-14): an item without a sales price was sold at 0.00 with no question (the stock left free);
+        # like a price change, a cashier needs a supervisor – or enters the price
+        needs.append(f'{ln.name}: no sales price (0.00)')
     if needs:
         if x.get('approved_by'):
             ln.approved_by = Cashier.objects.filter(pk=x['approved_by'], role__in=('supervisor', 'manager')).first()
@@ -747,6 +761,7 @@ def save_sale(data, register, cashier, user=None, offline=False):
     sale.save()
     if status == 'done':
         _complete(sale, user)
+        _free_table(sale)
         if sale.sales_order:
             from .more import close_order
             close_order(sale, user)
@@ -851,7 +866,19 @@ def _finish_parked(sale, data, register, cashier, user):
     sale.save()
     if sale.status == 'done':
         _complete(sale, user)
+        _free_table(sale)
     return sale
+
+
+def _free_table(sale):
+    """v1.107.4 a dine-in bill paid: its table is free again when no other bill is open on it (before, the table stayed
+    "Seated" / "Ordered" on the floor plan for the rest of the day – the till has no button to free it)"""
+    if not sale.table_id or sale.kind != 'sale':
+        return
+    if Sale.objects.filter(table_id=sale.table_id, status='parked').exclude(pk=sale.pk).exists():
+        return
+    from .models import Table
+    Table.objects.filter(pk=sale.table_id).update(status='free', seated_at=None)
 
 
 def _service_charge(sale, st=None):
@@ -951,6 +978,8 @@ def _payments(sale, pays, cashier, pin, offline, add=False):
         if offline:
             must(m.offline_ok and m.kind not in ('credit', 'giftcard', 'points', 'link', 'bnpl'), f'{m.name} waits for the internet.')
         p = SalePayment(sale=sale, method=m, tip=r2(x.get('tip')) if m.allows_tip else D0, reference=(x.get('reference') or '')[:60])
+        # v1.107.2 (QA 4/16) a tip of -5 was saved: 5 off the tips account and the drawer
+        must(p.tip >= 0, f'{m.name}: the tip cannot be below 0.', 'payments')
         if m.kind == 'foreign':
             p.currency = m.currency
             p.foreign_amount = r2(x.get('foreign_amount') or x.get('amount'))
@@ -1095,7 +1124,7 @@ def _complete(sale, user=None):
     if settings().kitchen_after_payment and sale.kind == 'sale' and sale.lines.filter(kitchen_status='').exists():
         try:   # v1.98.0 quick service: the order goes to the kitchen once it is paid
             from . import fnb as F
-            F.send_to_kitchen(sale)
+            F.send_to_kitchen(sale, at=getattr(sale, 'at', None))
         except Exception:   # noqa: BLE001
             log.exception('POS: %s not sent to the kitchen', sale.number)
     if any(p.method.kind == 'credit' for p in sale.payments.select_related('method')):
@@ -1120,6 +1149,19 @@ def _drive(sale):
         drive_mark(sale, 'pay')
     elif sale.status == 'done' and sale.drive_stage in ('', 'order', 'pay'):
         drive_mark(sale, 'pickup')
+
+
+def _has_stock_lines(sale):
+    """v1.107.2 the sale has a line Inventory should take out of stock"""
+    if sale.order_kind in ('ship',) or not (sale.from_store or sale.store).warehouse_id:
+        return False
+    from .fnb import recipe_of
+    for ln in sale.lines.select_related('product'):
+        if not ln.product_id or ln.is_giftcard or (sale.kind == 'return' and not ln.restock):
+            continue
+        if ln.product.track_stock or recipe_of(ln.product) or any(isinstance(m, dict) and m.get('product') for m in ln.modifiers or []):
+            return True
+    return False
 
 
 def post_stock(sale, user=None):
@@ -1270,6 +1312,13 @@ def post_shift(shift, user=None):
     done = Sale.objects.filter(shift=shift, status='done')
     for s in done.filter(stock_ref=''):
         post_stock(s, user)
+    # v1.107.2 (Retail test): a sale Inventory refused (no stock on its date, negative stock not allowed) was posted to Accounting all the same –
+    # the revenue without its cost of goods sold, and only the POS audit log said so. The shift waits until the stock is there.
+    missing = [s for s in done.filter(stock_ref='') if _has_stock_lines(s)]
+    if missing:
+        why = POSEvent.objects.filter(model='audit.stock', object_id=missing[0].pk).order_by('-pk').values_list('text', flat=True).first() or ''
+        raise POSError(f'{len(missing)} receipt(s) of this shift are not taken out of stock yet' + (f' – {why.split(" – ", 1)[-1]}' if why else '') +
+                       ' Receive the stock (or allow negative stock in the warehouse), press "Post Stock Again", then post the shift.')
     sales = done.filter(ledger_doc_id__isnull=True)
     posting = []
 
@@ -1288,9 +1337,12 @@ def post_shift(shift, user=None):
                 if acc and not GLAccount.objects.filter(code=acc).exists():
                     acc = ''
                 k = (treatment(ln), acc)
-                groups[k] = groups.get(k, D0) + ln.net
+                n0, v0 = groups.get(k, (D0, D0))
+                groups[k] = (n0 + ln.net, v0 + ln.vat)
+        # v1.107.3 each line carries the VAT of its receipts: before, VAT was worked out again on the shift's summed net and the
+        # VAT return differed by a few fils from the VAT printed on the receipts (Al Waha test: 157.17 posted, 157.16 on the receipts)
         lines = [{'description': f'POS {"sales" if sign > 0 else "returns"} {shift.number} – {tr}', 'qty': 1, 'price': float(r2(net * sign)), 'tax_code': tr,
-                  'account_code': acc or None} for (tr, acc), net in sorted(groups.items()) if net]
+                  'account_code': acc or None, 'vat': float(r2(vat * sign))} for (tr, acc), (net, vat) in sorted(groups.items()) if net]
         if gc:
             extra.append({'description': f'Gift cards sold {shift.number}', 'qty': 1, 'price': float(gc * sign), 'tax_code': 'OS',
                           'account_code': _acc(st.giftcard_account, 'Gift cards (liability)')})
@@ -1442,7 +1494,7 @@ def ensure_accounts():
 NOT_AT_TILL = ('charge', 'fee', 'asset_model')
 
 
-def catalogue(store, since=None):
+def catalogue(store, since=None, register=None):
     """everything a register needs to sell offline: items with their barcodes, store prices, VAT, categories, customers, PINs (hashed),
     payment methods, reasons, receipt texts"""
     from ZeoMasters.models import Partner, Product, ProductCategory
@@ -1465,10 +1517,10 @@ def catalogue(store, since=None):
     pics = item_pictures()
     from .more import pos_cats_of_items
     pcats = pos_cats_of_items()
-    for p in qs:
-        t, rate = tax_of(p)
+    for p in qs:   # v1.107.10 the VAT and the price as the register sells them (its own default VAT and price mode) – the till showed
+        t, rate = tax_for(p, register)   # a price / VAT the posting did not use
         items.append({'id': p.pk, 'number': p.number, 'code': p.code, 'name': p.name, 'name_ar': p.arabic_name, 'barcode': p.barcode,
-                      'price': float(store_price(p, store)), 'list': float(p.sale_price), 'min_price': float(p.min_price) if p.min_price else None,
+                      'price': float(store_price(p, store, register=register)), 'list': float(p.sale_price), 'min_price': float(p.min_price) if p.min_price else None,
                       'vat': float(rate), 'tax': t.code if t else '', 'category': p.category_id, 'uom': p.uom.code if p.uom_id else '',
                       'stock': p.track_stock, 'tracking': track.get(p.pk, 'none'), 'units': units.get(p.pk, []), 'kind': p.kind, 'img': pics.get(p.pk, ''),
                       'pos_cats': pcats.get(p.pk, [])})
@@ -1691,7 +1743,7 @@ def label_rows(store, products, qty=None, lots=None):
     out = []
     for p in products:
         price = store_price(p, store)
-        t, rate = tax_of(p)
+        t, rate = tax_for(p)
         base = {'product': p.pk, 'name': p.name, 'name_ar': p.arabic_name, 'barcode': p.barcode or '', 'code': p.number or p.code or '', 'price': float(price),
                 'vat': float(rate), 'unit': p.uom.code if p.uom_id else '', 'shelf': shelf.get(p.pk, ''), 'lot': '', 'expiry': ''}
         for lot in lots.get(p.pk) or [None]:

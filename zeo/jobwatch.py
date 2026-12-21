@@ -51,10 +51,12 @@ class _ErrorCatcher(logging.Handler):
     System health. The errors logged while a scheduled job runs are counted and the last one kept."""
     def __init__(self):
         super().__init__(level=logging.ERROR)
-        self.count, self.last = 0, ''
+        self.count, self.last, self.transient = 0, '', 0
 
     def emit(self, record):
         self.count += 1
+        if record.exc_info and is_transient(record.exc_info[1]):   # v1.107.2 (QA 17, J-01)
+            self.transient += 1
         try:
             self.last = (record.getMessage() + (f' – {record.exc_info[0].__name__}: {record.exc_info[1]}' if record.exc_info else ''))[:300]
         except Exception:   # noqa: BLE001
@@ -184,6 +186,48 @@ def slot_key(task_name, now=None):
     return f'{KEY}:slot:{task_name}:{slot}', int(min(every, 32 * 86400))
 
 
+# ------------------------------------------------------------------ v1.107.2 (QA 17, J-01): a job that fails for a passing reason runs again
+class TransientJobError(Exception):
+    """a company's part of a scheduled job failed because the database or Redis could not be reached – the job runs again"""
+
+
+def is_transient(exc):
+    """the database, Redis or the network was briefly unavailable (a restart, a failover, a lock wait) – not a fault in the data"""
+    if exc is None:
+        return False
+    try:
+        from django.db import InterfaceError, OperationalError
+        if isinstance(exc, (OperationalError, InterfaceError)):
+            return True
+    except Exception:   # noqa: BLE001
+        pass
+    try:
+        from redis.exceptions import ConnectionError as RedisConn, TimeoutError as RedisTimeout
+        if isinstance(exc, (RedisConn, RedisTimeout)):
+            return True
+    except Exception:   # noqa: BLE001
+        pass
+    try:
+        from kombu.exceptions import OperationalError as KombuOp
+        if isinstance(exc, KombuOp):
+            return True
+    except Exception:   # noqa: BLE001
+        pass
+    return isinstance(exc, (TransientJobError, ConnectionError, TimeoutError))
+
+
+def _transient_types():
+    out = [TransientJobError, ConnectionError, TimeoutError]
+    for mod, names in (('django.db', ('OperationalError', 'InterfaceError')), ('redis.exceptions', ('ConnectionError', 'TimeoutError')),
+                       ('kombu.exceptions', ('OperationalError',))):
+        try:
+            m = __import__(mod, fromlist=list(names))
+            out += [getattr(m, n) for n in names]
+        except Exception:   # noqa: BLE001
+            pass
+    return tuple(out)
+
+
 try:
     from celery import Task as _CeleryTask
 except Exception:   # noqa: BLE001
@@ -193,7 +237,19 @@ except Exception:   # noqa: BLE001
 class SlotTask(_CeleryTask):
     """Celery delivers a task at least once: after a worker restart, a lost acknowledgement or the Redis visibility timeout the
     same scheduled run comes again, and a daily job then sent its reminders, escalations and e-mails twice. A run sent by beat
-    (header zeo_beat) that finds its slot already taken is skipped. A job started by hand (Run now, a shell) is never skipped."""
+    (header zeo_beat) that finds its slot already taken is skipped. A job started by hand (Run now, a shell) is never skipped.
+
+    v1.107.2 (QA 17, J-01): retry on failure. Before, a job that failed because the database or Redis was briefly unavailable (a
+    restart, a failover) ended FAILED and waited for its next slot – for a daily job, the next day: the leave accrual, the
+    absences, the reminders of that day were never done. Now such a job – or a company's part of it that failed for that reason
+    (the error is logged and the other companies go on) – runs again after 1, 2, 4 minutes (at most 3 times, then FAILED in System
+    health as before). Its slot is given back when it fails, so the retry is not skipped as a second delivery. The jobs keep
+    their own guards (what was sent or posted is marked), so the companies that had finished are not done twice."""
+    autoretry_for = _transient_types()
+    max_retries = 3
+    retry_backoff = 60
+    retry_backoff_max = 600
+    retry_jitter = True
 
     def __call__(self, *args, **kwargs):
         beat = None
@@ -212,5 +268,22 @@ class SlotTask(_CeleryTask):
                         return 'skipped: already ran in this slot'
                 except Exception:   # noqa: BLE001 – without the cache the job runs as before
                     pass
-        return super().__call__(*args, **kwargs)
+        else:
+            key = None
+        try:
+            out = super().__call__(*args, **kwargs)
+            h = _catchers.get(getattr(self.request, 'id', None))
+            if h is not None and h.transient and not getattr(self.request, 'called_directly', True):
+                n = int(getattr(self.request, 'retries', 0) or 0)
+                raise self.retry(exc=TransientJobError(f'{h.transient} company part(s) failed for a passing reason – {h.last}'),
+                                 countdown=min(self.retry_backoff_max, self.retry_backoff * 2 ** n), max_retries=self.max_retries)
+            return out
+        except Exception:
+            if key:
+                try:
+                    from django.core.cache import cache
+                    cache.delete(key)
+                except Exception:   # noqa: BLE001
+                    pass
+            raise
 

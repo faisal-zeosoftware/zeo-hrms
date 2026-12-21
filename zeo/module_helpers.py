@@ -136,6 +136,52 @@ def next_document_number(model, field, prefix, width=4):
     return f"{base}{n:0{width}d}"
 
 
+
+def save_numbered(obj, field, make, save, *args, **kwargs):
+    """v1.107.17 (QA block 5): a number made from the highest one so far (last + 1) – users saving at the same moment got the same
+    number and all but one had a server error (job openings: 8 at once, 7 refused by the unique job code). The number is now worked
+    out by one save at a time (a lock of the table's numbers, held until the save is committed); a number taken meanwhile by an
+    import is skipped and the save tried again. A number the user typed is kept as it is."""
+    from django.db import IntegrityError, connection, transaction
+    if getattr(obj, field, None):
+        return save(*args, **kwargs)
+    key = f'zeo-code:{getattr(connection, "schema_name", "public")}:{type(obj)._meta.db_table}'
+    for attempt in range(6):
+        try:
+            with transaction.atomic():
+                with connection.cursor() as cur:
+                    cur.execute('SELECT pg_advisory_xact_lock(hashtext(%s))', [key])
+                setattr(obj, field, make())
+                return save(*args, **kwargs)
+        except IntegrityError:
+            setattr(obj, field, '')
+            if attempt == 5 or not getattr(obj._state, 'adding', True):
+                raise
+
+
+class ServerSetFields:
+    """v1.107.17 (QA blocks 4–6): a request (leave, loan, advance) sent with status "approved" was saved approved – its approval
+    steps and the leave rules (balance, overlap, documents) never ran – and a new loan kept an EMI or a balance typed by the client
+    (balance −5, EMI 9,999 on 3,000 over 6 months). Put this class first in a ModelSerializer's bases:
+      server_set_on_create – fields the client may not set on a new record (the model's default / the save works them out);
+      kept_on_update       – fields an edit may send back unchanged but not change (they change by Approve, Reject, Pause …)."""
+    server_set_on_create = ('status',)
+    kept_on_update = ('status',)
+
+    def create(self, validated_data):
+        for f in self.server_set_on_create:
+            validated_data.pop(f, None)
+        return super().create(validated_data)
+
+    def update(self, instance, validated_data):
+        for f in self.kept_on_update:
+            if f in validated_data and str(validated_data[f] or '').lower() != str(getattr(instance, f, '') or '').lower():
+                from rest_framework import serializers as _s
+                from Translations.i18n import tr
+                raise _s.ValidationError({f: [tr('The status changes by approving, rejecting, pausing or closing the request – '
+                                                 'not by editing it.')]})
+        return super().update(instance, validated_data)
+
 def notify(*, user=None, employee=None, title='', message='', notification_type='general', template_type=''):
     """Best effort: never raises, never blocks the business transaction."""
     if not user and employee is not None:

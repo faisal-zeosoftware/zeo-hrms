@@ -17,6 +17,9 @@ from email.utils import getaddresses, parseaddr
 from django.core.files.base import ContentFile
 from django.utils import timezone
 
+from zeo import mailread as MR
+from zeo.mailread import imap_timeout as _imap_t
+
 from . import services as S
 from .models import Contact, Customer, ProjectsSettings, SupportTeam, Ticket
 
@@ -121,6 +124,9 @@ def process(msg):
                 contact = None
         S.add_message(t, body or '(empty e-mail)', contact=contact, via='email', files=files, author_name=name or sender)
         return 'reply'
+    mid = (msg.get('Message-ID') or '').strip()[:255]
+    if mid and Ticket.objects.filter(email_message_id=mid).exists():   # v1.107.2 the same mail read again: one ticket
+        return 'skipped'
     customer, contact = match_sender(sender)
     S.create_ticket(subject=subject, description=body, channel='email', customer=customer, contact=contact,
                     team=match_team(msg), requester_email=sender, requester_name=name or sender, files=files,
@@ -135,22 +141,32 @@ def check_mailbox():
         return {'skipped': 'mailbox off'}
     out = {'new': 0, 'reply': 0, 'skipped': 0, 'failed': 0}
     try:
-        box = imaplib.IMAP4_SSL(s.mailbox_host, s.mailbox_port or 993, timeout=30) if s.mailbox_ssl else imaplib.IMAP4(s.mailbox_host, s.mailbox_port or 143, timeout=30)   # v1.106.17
+        box = imaplib.IMAP4_SSL(s.mailbox_host, s.mailbox_port or 993, timeout=_imap_t()) if s.mailbox_ssl else imaplib.IMAP4(s.mailbox_host, s.mailbox_port or 143, timeout=_imap_t())   # v1.106.17
         box.login(s.mailbox_user, s.mailbox_password)
         box.select(s.mailbox_folder or 'INBOX')
         typ, data = box.search(None, 'UNSEEN')
         ids = (data[0] or b'').split()[:MAX_PER_RUN]
+        given_up = []
         for num in ids:
             typ, raw = box.fetch(num, '(RFC822)')
+            key, msg = None, None
             try:
                 msg = email.message_from_bytes(raw[0][1])
+                key = MR.mail_key('projects', msg)
                 out[process(msg)] += 1
-            except Exception:
+                MR.done(key)
+            except Exception as exc:   # v1.107.2 (QA 7/16) a mail that failed stays unread – tried again next run (it was lost)
                 log.exception('mail %s could not be turned into a ticket', num)
                 out['failed'] += 1
+                MR.unread(box, num)   # first: also when the database is down (failed() then stops the run)
+                if not MR.failed(key or MR.mail_key('projects', raw), exc):
+                    continue
+                given_up.append(_h(msg.get('Subject')) if msg is not None else str(num))
             box.store(num, '+FLAGS', '\\Seen')
         box.logout()
-        s.mailbox_last_error = ''
+        s.mailbox_last_error = (f'{len(given_up)} e-mail(s) could not be read after {MR.TRIES} tries and were left: ' + '; '.join(given_up))[:300] if given_up else ''
+    except MR.DatabaseDown:
+        raise   # the database is down: nothing more is read (or saved) – the next run takes the mail
     except Exception as exc:
         log.exception('mailbox check failed')
         s.mailbox_last_error = str(exc)[:300]

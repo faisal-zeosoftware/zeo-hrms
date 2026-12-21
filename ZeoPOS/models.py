@@ -97,10 +97,10 @@ class POSSettings(AppSettingsBase):
     supervisor_discount = models.DecimalField('supervisor discount limit %', max_digits=5, decimal_places=2, default=25)
     blind_close = models.BooleanField('blind close (the cashier does not see the expected cash)', default=False)
     over_short_account = models.CharField('cash over / short account', max_length=20, default='6995')
-    giftcard_account = models.CharField('gift cards account (liability)', max_length=20, default='2450')
+    giftcard_account = models.CharField('gift cards account (liability)', max_length=20, default='2455')   # v1.107.2 (G4) 2450 is rent received in advance
     storecredit_account = models.CharField('store credit account (liability)', max_length=20, default='2451')
     deposit_account = models.CharField('customer deposits account (layaway)', max_length=20, default='2460')
-    tips_account = models.CharField('tips payable account', max_length=20, default='2470')
+    tips_account = models.CharField('tips payable account', max_length=20, default='2475')   # v1.107.2 (G4) 2470 is government fees collected
     sync_minutes = models.PositiveSmallIntegerField('offline data refreshed every (minutes)', default=5)
     offline_hours = models.PositiveSmallIntegerField('warn after offline for (hours)', default=12)
     offline_stop_hours = models.PositiveSmallIntegerField('stop selling after offline for (hours, 0 = never)', default=72)
@@ -112,7 +112,7 @@ class POSSettings(AppSettingsBase):
     punch_attendance = models.BooleanField('opening and closing a shift punches attendance (HR)', default=False)
     commission_component = models.CharField('commission paid through the monthly input (component code)', max_length=20, default='ZCOMM')
     staff_discount = models.DecimalField('staff discount %', max_digits=5, decimal_places=2, default=0)
-    staff_meal_account = models.CharField('staff meals account (expense)', max_length=20, default='6150')
+    staff_meal_account = models.CharField('staff meals account (expense)', max_length=20, default='6165')   # v1.107.2 (G4) 6150 is gratuity expense
     tourist_refund = models.BooleanField('tourist VAT refund (Planet tag) – switched on when the operator is confirmed', default=False)
     b2c_einvoice = models.BooleanField('B2C e-invoices – switched on when the mandate covers retail', default=False)
     service_charge_pct = models.DecimalField('service charge % (dine-in)', max_digits=5, decimal_places=2, default=0)

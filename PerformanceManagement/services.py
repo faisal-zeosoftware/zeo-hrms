@@ -7,6 +7,7 @@ from django.apps import apps
 from django.core.exceptions import ValidationError
 from django.db import transaction
 from django.utils import timezone
+from Translations.i18n import tr   # v1.107.10 (QA 14)
 
 from zeo.module_helpers import notify
 from .models import (DEFAULT_BANDS, AppraisalOutcome, CalibrationLog, GoalSheet, IncrementBand,
@@ -152,9 +153,15 @@ def distribution(cycle):
 
 @transaction.atomic
 def lock_ratings(cycle):
-    pending = cycle.goal_sheets.exclude(status__in=('reviewed', 'calibrated', 'acknowledged')).count()
-    if pending:
-        raise ValidationError(f"{pending} goal sheet(s) are not reviewed yet.")
+    # a sheet with no goals has nothing to rate (e.g. the general manager with no one above) – it no longer blocks the whole cycle
+    waiting = list(cycle.goal_sheets.exclude(status__in=('reviewed', 'calibrated', 'acknowledged')).filter(goals__isnull=False).distinct()
+                   .select_related('employee')[:200])
+    if waiting:
+        # v1.107.10 (QA 14): name the sheets that block the lock (the tiles showed nobody waiting while two draft sheets blocked it)
+        names = ', '.join(f"{' '.join(x for x in (s.employee.emp_first_name, s.employee.emp_last_name) if x)} ({s.employee.emp_code}) – {tr(s.get_status_display()).lower()}"
+                          for s in waiting[:8])
+        more = tr(' and {0} more', len(waiting) - 8) if len(waiting) > 8 else ''
+        raise ValidationError(tr('{0} goal sheet(s) are not reviewed yet: {1}.', len(waiting), names + more))
     cycle.goal_sheets.filter(status='reviewed').update(status='calibrated')
     cycle.status = 'calibration'
     cycle.save(update_fields=['status'])

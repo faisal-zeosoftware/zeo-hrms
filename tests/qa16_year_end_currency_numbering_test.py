@@ -154,7 +154,7 @@ with schema_context(SCHEMA):
             di, dp = date(2025, 5, 5), date(2025, 6, 20)
             FxRate.objects.create(currency=cur, date=di, rate=Decimal('3.6725'), rate_type='spot')
             FxRate.objects.create(currency=cur, date=dp, rate=Decimal('3.7000'), rate_type='spot')
-            vat = Tax.objects.filter(rate=5).first()
+            vat = Tax.objects.filter(rate=5, use='sale').order_by('pk').first()   # v1.107.15 (QA 21) a customer invoice takes a sales code (1.107.14 refuses BL / IM / SR-P)
             doc = Document.objects.create(kind='invoice', partner=cust, date=di, currency=cur, journal=sale_j)
             DocumentLine.objects.create(doc=doc, description='QA service', qty=1, price=Decimal('1000'), tax=vat, account=inc)
             S.post_doc(doc)

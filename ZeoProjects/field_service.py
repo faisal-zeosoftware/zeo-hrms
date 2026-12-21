@@ -185,7 +185,8 @@ def finish(v, data, user=None, lat=None, lng=None, at=None):
             S.event(t, 'visit', f'Ticket not resolved: {ex}', user, public=False)
     if t.ticket_kind == 'visit' and t.equipment_id:
         x = t.equipment
-        x.last_pm_date = S.local_today()
+        x.last_pm_date = _local_day(at) if at else S.local_today()   # v1.107.2 (QA 13) a visit recorded after the fact: its own day (the next
+        # preventive date was counted from the day it was typed in)
         months = x.category.pm_months if x.category_id else None
         x.next_pm_date = S.add_months(x.last_pm_date, months) if months else None
         x.save(update_fields=['last_pm_date', 'next_pm_date'])

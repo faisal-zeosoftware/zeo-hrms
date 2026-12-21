@@ -227,6 +227,7 @@ def _cname():
 
 
 # ------------------------------------------------------------------ the ways
+@essential_mail   # v1.107.14 (QA as a user) the set-password link was dropped when the company's e-mails were off, and the screen said "Link sent"
 def do_link(e, user, by, p):
     email = email_of(e)
     if not email:
@@ -464,7 +465,7 @@ def rows(flt='', q='', limit=500, branches=None):
         pins = set()
     mon = messaging_on()
     out = []
-    for e in qs.order_by('emp_code')[:limit]:
+    for e in qs.order_by('emp_code', 'pk')[:limit]:
         u = e.users
         g = last.get(e.pk)
         out.append({'id': e.pk, 'code': e.emp_code, 'name': _name(e), 'email': email_of(e), 'mobile': bool(mobile_of(e)) if mon else bool(e.emp_mobile_number_1),

@@ -567,4 +567,4 @@ class PartnersView(Base):
                 if any(x.name == fld for x in P._meta.get_fields()):
                     f |= Q(**{fld + '__icontains': q})
             qs = qs.filter(f)
-        return Response([{'id': p.pk, 'name': str(p)} for p in qs.order_by('name')[:30]])
+        return Response([{'id': p.pk, 'name': str(p)} for p in qs.order_by('name', 'pk')[:30]])

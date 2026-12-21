@@ -26,8 +26,15 @@ def _b64d(s):
 
 
 def public_keys():
+    """The keys a licence file may be signed with.
+    v1.107.2 (QA 17, L-01 – security): on an Enterprise server (ZEO_EDITION=enterprise, the client's own server) only Adept's keys
+    in the code count. Before, ZEO_LICENCE_PUBLIC_KEYS in .env added keys there too: the client made a key pair with the shipped
+    `zeo_licence keys --generate`, put the public key in .env, signed its own licence (any end date, every app, no limits) and the
+    upload screen accepted it. .env keys and the test keys remain for Adept's own servers (the issuing console, test servers)."""
     from .keys import ADEPT_PUBLIC_KEYS, TEST_KEYS
     keys = dict(ADEPT_PUBLIC_KEYS)
+    if str(getattr(settings, 'ZEO_EDITION', '') or '').lower() == 'enterprise':
+        return keys
     for part in (getattr(settings, 'ZEO_LICENCE_PUBLIC_KEYS', '') or '').split(','):
         if ':' in part:
             k, v = part.split(':', 1)

@@ -199,7 +199,7 @@ _wc.extra = wc_extra197
 
 def to_check(o, request, old):
     if o.end <= o.start:
-        raise AppError('The time off ends after it starts.', 'end')
+        raise AppError('The time off must end after it starts.', 'end')
 
 
 R(Reg('timeoff', WorkCentreTimeOff, 'Time off', 'Work centre time off', 'Setup', cols=('work_centre', 'start', 'end', 'reason', 'note'),
@@ -257,7 +257,7 @@ def a_pin(o, request, f):
 R(Reg('shopop', ShopOperator, 'Shop floor operator', 'Shop floor operators', 'Setup', cols=('employee', 'badge', 'locked', 'last_in', 'is_active'),
       form=('employee', 'badge', 'is_active'), manage=MGR, view=MGR, search=('employee__emp_first_name', 'employee__emp_last_name', 'employee__emp_code', 'badge'),
       filters=('locked', 'is_active'), title='employee', files=False, deletable=True, info=('wrong', 'locked', 'last_in'),
-      actions=[Act('pin', 'Set the PIN', a_pin, lambda o, r: app.any(r, *MGR), style='primary', fields=(('pin', 'PIN (4 to 8 digits)', 'text', True),),
+      actions=[Act('pin', 'Set the PIN', a_pin, lambda o, r: app.any(r, *MGR), style='primary', fields=(('pin', 'PIN (4 to 8 digits)', 'password', True),),
                    confirm='The operator signs in on the shop floor screen with this PIN (it is kept as a hash). A locked operator is unlocked.')],
       help='Who signs in on the shop floor screen (Manufacturing › Shop floor) with a PIN or a badge – the time logs and steps are theirs.'))
 

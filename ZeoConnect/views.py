@@ -117,7 +117,7 @@ class OverviewView(Base):
             c['app_label'] = 'Company' if c['app'] == 'core' else (APPS.get(c['app'], (None, None, c['app']))[2])
         try:
             from OrganisationManager.models import brnch_mstr
-            branches = [{'id': b.pk, 'name': b.branch_name} for b in brnch_mstr.objects.all().order_by('branch_name')[:200]]
+            branches = [{'id': b.pk, 'name': b.branch_name} for b in brnch_mstr.objects.all().order_by('branch_name', 'pk')[:200]]
         except Exception:   # noqa: BLE001
             branches = []
         return Response({'connections': [conn_json(c, counts) for c in Connection.objects.all()],

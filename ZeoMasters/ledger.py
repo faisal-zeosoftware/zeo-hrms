@@ -47,8 +47,9 @@ def _tables():
     return _TABLES[key]
 
 
-def d2(v):
-    return Decimal(str(v or 0)).quantize(Decimal('0.01'), rounding='ROUND_HALF_UP')
+def d2(v):   # v1.107.2 (QA 4/16) the company currency's decimals (3 for KWD, OMR, BHD), half up
+    from zeo.money import rmoney
+    return rmoney(Decimal(str(v or 0)))
 
 
 def group_ids(partner):

@@ -69,6 +69,24 @@ from UserManagement.models import CustomUser
 from EmpManagement.utils import send_notification_email,get_employee_context
 
 
+
+def _qlist(data, key):
+    """v1.107.2 (QA 7/16) a list field of a report request: form data (the screens) or JSON (the API, any client) – request.data.getlist
+    answered "'dict' object has no attribute 'getlist'" to every JSON call"""
+    if hasattr(data, 'getlist'):
+        return data.getlist(key)
+    v = data.get(key) if isinstance(data, dict) else None
+    if v in (None, ''):
+        return []
+    return v if isinstance(v, list) else [v]
+
+
+def _report_error(e):
+    """v1.107.2 (QA 7/16) a report that failed: logged for support, the caller gets plain words (not the Python error)"""
+    import logging
+    logging.getLogger('zeo.reports').exception('report request failed: %s', e)
+    return 'The report request is not valid – choose the fields again and retry.'
+
 def get_model_permissions(model):
     content_type = ContentType.objects.get_for_model(model)
     permissions = Permission.objects.filter(
@@ -803,12 +821,28 @@ class permissionviewset(viewsets.ModelViewSet):
             return Response({'profile': ['This login is not a user of this company – add it in Settings › Users first.']}, status=status.HTTP_400_BAD_REQUEST)
         if 'groups' in request.data:   # v1.62.0 isolation: only groups of this company
             from ZeoApps import groupscope
-            raw = request.data.getlist('groups') if hasattr(request.data, 'getlist') else request.data.get('groups')
+            raw = _qlist(getattr(request, 'data', request.POST), 'groups') if hasattr(request.data, 'getlist') else request.data.get('groups')
             ids = [g.get('id') if isinstance(g, dict) else g for g in (raw or [])]
             ok = groupscope.visible_ids() | set(groupscope.rows()) | set(groupscope.copy_map())
             if any(str(i).isdigit() and int(i) not in ok for i in ids):
                 from Translations.i18n import tr
                 return Response({'groups': [tr('Choose permission groups of this company only.')]}, status=status.HTTP_400_BAD_REQUEST)
+        # v1.107.15 (manual retest of 1.107.14): the rights row of a login is shared by all its companies. A login of another
+        # company that accepted an invitation here already has a row – with no group of THIS company – and Assign permissions ›
+        # New refused it: "This user already has permission groups – change that row instead." Its groups for this company go
+        # on that row (the other companies' groups are kept, as when the row is changed).
+        ex = UserTenantPermissions.objects.filter(profile_id=pid).first()
+        if ex is not None:
+            from ZeoApps import groupscope
+            cm = groupscope.copy_map()
+            here = groupscope.visible_ids() | set(groupscope.rows()) | set(cm) | set(cm.values())
+            from ZeoCloud import companyadmin as CA
+            if not (set(ex.groups.values_list('id', flat=True)) & here) and not CA.is_admin(ex.profile_id, connection.schema_name):
+                self.kwargs[self.lookup_url_kwarg or self.lookup_field] = ex.pk
+                resp = self.update(request, partial=True)
+                if getattr(resp, 'status_code', 500) == 200:
+                    resp.status_code = status.HTTP_201_CREATED
+                return resp
         return super().create(request, *args, **kwargs)
 
     def _isolated_update(self, request, instance, partial):
@@ -874,7 +908,7 @@ class permissionviewset(viewsets.ModelViewSet):
         if c.admin:
             return None
         from django.contrib.auth.models import Group, Permission
-        raw = request.data.getlist('groups') if hasattr(request.data, 'getlist') else request.data.get('groups')
+        raw = _qlist(getattr(request, 'data', request.POST), 'groups') if hasattr(request.data, 'getlist') else request.data.get('groups')
         ids = [int(i) for i in [g.get('id') if isinstance(g, dict) else g for g in (raw or [])] if str(i).isdigit()]
         need = set(f'{a}.{cn}' for a, cn in Permission.objects.filter(group__id__in=ids).values_list('content_type__app_label', 'codename'))
         if need - set(c.qcodes):
@@ -936,6 +970,31 @@ class permissionviewset(viewsets.ModelViewSet):
     def get_serializer_class(self):
         return PermissionSerializer
 
+    def _mine_compact_cached(self, request):
+        """v1.107.10 (QA 10/16 repeat): ?me=1 is part of every app start and read the ~5,600 rights of an administrator's groups each
+        time (0.6–0.8 s of server time in a company with data, 123 KB). Kept per company and user under the rights version that every
+        change of groups, rights or a user's groups moves on (AccessControl/access.py forget_rights), so a change shows at once."""
+        from django.core.cache import cache
+        from django.db import connection
+        try:
+            from AccessControl.access import _shared_version
+            ver = _shared_version()
+        except Exception:   # noqa: BLE001
+            return self._mine_compact(request)
+        key = f'zeo:me_rights:{getattr(connection, "schema_name", "public")}:{request.user.pk}:{ver}'
+        try:
+            hit = cache.get(key)
+        except Exception:   # noqa: BLE001 – no cache: work it out
+            hit = None
+        if hit is not None:
+            return hit
+        out = self._mine_compact(request)
+        try:
+            cache.set(key, out, 600)
+        except Exception:   # noqa: BLE001
+            pass
+        return out
+
     def _mine_compact(self, request):
         """v1.38.0: ?me=1 is asked by every page for the menu and the list rights, and it only needs the codenames.
         The full rows (name / app / model of ~1,600 permissions per group) were ~1 MB per page load; this is ~30 KB."""
@@ -954,6 +1013,12 @@ class permissionviewset(viewsets.ModelViewSet):
                 codes.update(_menu_codes(g.permissions.select_related('content_type')))   # v1.105.1 a kit app's tick never stands for another app's screen of that name (rights team 1.105.2)
                 codes.update(_kit_open_codes(g.permissions.filter(codename__startswith='view_').select_related('content_type')))   # v1.105.1 the app screens opened by a ticked "view" (menu); v1.105.4 one query
             codes.update(_menu_codes(r.user_permissions.select_related('content_type')))
+            try:   # v1.107.3 (F-03): a member of "Company administrators" sees the company-administrator screens (HR setup wizard …)
+                from ZeoApps.adminbranches import every_branch
+                if every_branch(r.profile):
+                    codes.add('zeo_company_admin')
+            except Exception:   # noqa: BLE001
+                pass
             # one de-duplicated list of codenames (the groups repeat the same ones; 45 groups were 5,000 entries)
             out.append({'id': r.pk, 'user': r.profile.username, 'is_superuser': r.is_superuser, 'is_staff': r.is_staff,
                         'profile': r.profile_id, 'groups': groups, 'user_permissions': [], 'codes': sorted(codes)})
@@ -961,7 +1026,7 @@ class permissionviewset(viewsets.ModelViewSet):
 
     def list(self, request, *args, **kwargs):
         if request.query_params.get('me') in ('1', 'true') and request.user.is_authenticated:
-            resp = Response(self._mine_compact(request))
+            resp = Response(self._mine_compact_cached(request))
         else:
             resp = super().list(request, *args, **kwargs)
         try:   # v1.70.7: the caller's own row first – about 160 screens read "my rights" as the first row, and a company
@@ -1481,9 +1546,15 @@ class AnnouncementViewSet(viewsets.ModelViewSet):
 
     def perform_create(self, serializer):
         instance = serializer.save()
-        self.send_announcement_emails(instance)
+        # v1.107.2 (QA 8/16): the people it is for, each their own e-mail and bell, when it is published (a scheduled one: by the job)
+        from .announcements import send_due
+        transaction.on_commit(lambda: send_due([instance.pk]))
 
-    def send_announcement_emails(self, announcement):
+    def send_announcement_emails(self, announcement):   # v1.107.2 no longer used (kept for old callers): see announcements.send_due
+        from .announcements import send_due
+        return send_due([announcement.pk])
+
+    def _old_send_announcement_emails(self, announcement):
         
 
         if not announcement.send_email:
@@ -1778,19 +1849,13 @@ class AssetEmailTemplateViewset(viewsets.ModelViewSet):
     # Custom action to fetch the available From and To addresses
     @action(detail=False, methods=['get'], url_path='from-to-addresses')
     def from_to_list(self, request):
-        # Fetch active email configurations for "From" addresses
+        # v1.107.2 (security test): only for logins who may see the template screen; employees of their branches (template_recipients)
+        from AccessControl.access import template_recipients
+        to_list = template_recipients(request, self)
+        if to_list is None:
+            from Translations.i18n import tr as _tr
+            return Response({'detail': _tr('You do not have permission to see the e-mail addresses of the employees.')}, status=403)
         from_addresses = EmailConfiguration.objects.filter(is_active=True).values_list('email_host_user', flat=True)
-
-        # Fetch employee emails for "To" addresses
-        to_addresses = emp_master.objects.all().values_list('emp_personal_email', 'emp_company_email')
-
-        to_list = []
-        for emp_personal, emp_company in to_addresses:
-            if emp_personal:
-                to_list.append(emp_personal)
-            if emp_company:
-                to_list.append(emp_company)
-
         return Response({
             'from_addresses': from_addresses,
             'to_addresses': to_list
@@ -2081,9 +2146,9 @@ class AssetReportViewset(BranchReportMixin, viewsets.ModelViewSet):  # v1.22.0 b
         if request.method == 'POST':
             try:
                 file_name = request.POST.get('file_name', 'reports')  # Default to 'report' if 'file_name' is not provided
-                fields_to_include = request.POST.getlist('fields', [])
+                fields_to_include = _qlist(getattr(request, 'data', request.POST), 'fields')
             except Exception as e:
-                return JsonResponse({'status': 'error', 'message': str(e)})
+                return JsonResponse({'status': 'error', 'message': _report_error(e)}, status=400)
 
             if not fields_to_include:
                 fields_to_include = list(self.get_available_fields().keys())
@@ -2099,12 +2164,12 @@ class AssetReportViewset(BranchReportMixin, viewsets.ModelViewSet):  # v1.22.0 b
             AssetReport.objects.create(file_name=file_name, report_data=report_rel(file_name, 'AssetReport'))
             return JsonResponse({
                 'status': 'success',
-                'file_path': file_path,
+                'file': str(file_path).replace('\\', '/').rsplit('/', 1)[-1],
                 'selected_fields_data': fields_to_include,
                 
             })
 
-        return JsonResponse({'status': 'error', 'message': 'Invalid request method'})
+        return JsonResponse({'status': 'error', 'message': 'Invalid request method'}, status=405)
     
     def ensure_standard_report_exists(self):
         # Update the standard report if it exists, otherwise create a new one
@@ -2195,7 +2260,7 @@ class AssetReportViewset(BranchReportMixin, viewsets.ModelViewSet):  # v1.22.0 b
     @csrf_exempt
     @action(detail=False, methods=['post'])
     def generate_employee_filter_table(self, request, *args, **kwargs):
-        selected_fields = request.POST.getlist('selected_fields')
+        selected_fields = _qlist(getattr(request, 'data', request.POST), 'selected_fields')
         report_id = request.POST.get('report_id')
         available_fields = self.get_available_fields()
        
@@ -2209,7 +2274,7 @@ class AssetReportViewset(BranchReportMixin, viewsets.ModelViewSet):  # v1.22.0 b
             with open(report_file_path, 'r') as file:
                 report_content = json.load(file)  # Load content of the report file as JSON
         except AssetReport.DoesNotExist:
-            return JsonResponse({'status': 'error', 'message': 'Report not found'})
+            return JsonResponse({'status': 'error', 'message': 'Report not found'}, status=404)
         print("reportcontnt",report_content)
         # If no fields are selected for filtration, default to all existing fields in the report
         if not selected_fields:
@@ -2280,7 +2345,7 @@ class AssetReportViewset(BranchReportMixin, viewsets.ModelViewSet):  # v1.22.0 b
         filter_criteria = {}
 
         for field in selected_fields:
-            values = [val.strip() for val in request.data.getlist(field) if val.strip()]
+            values = [str(val).strip() for val in _qlist(request.data, field) if str(val).strip()]
             if values:
                 filter_criteria[field] = values
 
@@ -2367,11 +2432,11 @@ class AssetTransactionReportViewset(BranchReportMixin, viewsets.ModelViewSet):  
         if request.method == 'POST':
             try:
                 file_name = request.POST.get('file_name', 'report')
-                fields_to_include = request.POST.getlist('fields', [])
+                fields_to_include = _qlist(getattr(request, 'data', request.POST), 'fields')
                 # from_date = parse_date(request.POST.get('from_date'))
                 # to_date = parse_date(request.POST.get('to_date'))
             except Exception as e:
-                return JsonResponse({'status': 'error', 'message': str(e)})
+                return JsonResponse({'status': 'error', 'message': _report_error(e)}, status=400)
             
             if not fields_to_include:
                 fields_to_include = list(self.get_available_fields().keys())
@@ -2386,8 +2451,8 @@ class AssetTransactionReportViewset(BranchReportMixin, viewsets.ModelViewSet):  
 
 
             AssetTransactionReport.objects.create(file_name=file_name, report_data=report_rel(file_name, 'AssetTransactionReport'))
-            return JsonResponse({'status': 'success', 'file_path': file_path,'selected_fields_data': fields_to_include,})
-        return JsonResponse({'status': 'error', 'message': 'Invalid request method'})
+            return JsonResponse({'status': 'success', 'file': str(file_path).replace('\\', '/').rsplit('/', 1)[-1],'selected_fields_data': fields_to_include,})
+        return JsonResponse({'status': 'error', 'message': 'Invalid request method'}, status=405)
 
    
     def general_standard_report_exists(self):
@@ -2521,7 +2586,7 @@ class AssetTransactionReportViewset(BranchReportMixin, viewsets.ModelViewSet):  
     
     @action(detail=False, methods=['post'])
     def generate_filter_table(self, request, *args, **kwargs):
-        selected_fields = request.POST.getlist('selected_fields')
+        selected_fields = _qlist(getattr(request, 'data', request.POST), 'selected_fields')
         report_id = request.data.get('report_id')
 
         # Fetch previously filtered date data from the `apply_date_filter` method

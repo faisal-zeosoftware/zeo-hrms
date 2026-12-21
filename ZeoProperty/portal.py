@@ -80,10 +80,12 @@ def invite(person, schema, reset=False):
         UserTenantPermissions.objects.get_or_create(profile=user, defaults={'is_superuser': False, 'is_staff': False})
     cache.delete(cache_key(schema, user.pk))
     s = app.settings()
-    app.send_mail([email], _msg('Your portal login'),   # v1.106.16 (QA 11) in English and Arabic
-                  _msg('Dear {0},\n\nYou can now see your leases, payments, statements and maintenance requests in our portal.\n\n'
-                       'Address: {1}\nCompany code: {2}\nUser name: {3}\nPassword: {4}\n\nPlease keep it safe.\n',
-                       person.name, s.portal_url or '-', schema, user.username, password or '-'))
+    from zeo.mailguard import essential   # v1.107.14 (QA as a user) a login / code e-mail goes even when the company's e-mails are switched off
+    with essential():
+        app.send_mail([email], _msg('Your portal login'),   # v1.106.16 (QA 11) in English and Arabic
+                      _msg('Dear {0},\n\nYou can now see your leases, payments, statements and maintenance requests in our portal.\n\n'
+                           'Address: {1}\nCompany code: {2}\nUser name: {3}\nPassword: {4}\n\nPlease keep it safe.\n',
+                           person.name, s.portal_url or '-', schema, user.username, password or '-'))
     return user.username, password
 
 
@@ -171,7 +173,7 @@ class TenantView(PortalBase):
         p = request.pp_party
         if p is None:
             raise Http404
-        leases = Lease.objects.filter(party=p).exclude(status='cancelled').select_related('unit__building').order_by('-start')[:10]   # v1.40.0 drafts shown for e-acceptance
+        leases = Lease.objects.filter(party=p).exclude(status='cancelled').select_related('unit__building').order_by('-start', '-pk')[:10]   # v1.40.0 drafts shown for e-acceptance
         units = [x.unit_id for x in leases if x.status in ('active', 'notice')]
         reqs = call(app, 'ZeoMaintenance', 'requests_for', unit_ids=units, email=p.email) or []
         return Response(jsonable({'leases': [lease_row(x) for x in leases], 'requests': reqs, 'maintenance': linked(app, 'ZeoMaintenance'),
@@ -380,7 +382,7 @@ class DepositView(PortalBase):
         if p is None:
             raise Http404
         out = []
-        for l in Lease.objects.filter(party=p).exclude(status__in=('draft', 'cancelled')).select_related('unit__building').order_by('-start')[:10]:
+        for l in Lease.objects.filter(party=p).exclude(status__in=('draft', 'cancelled')).select_related('unit__building').order_by('-start', '-pk')[:10]:
             dep = sum((b.paid for b in l.bills.filter(charge__kind='deposit').exclude(status='void')), 0)
             mo = l.moveouts.exclude(status='cancelled').order_by('-id').first()
             out.append({'lease': l.number, 'unit': l.unit.label, 'held': float(dep), 'status': l.get_status_display(),

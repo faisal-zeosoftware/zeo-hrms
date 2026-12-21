@@ -846,11 +846,13 @@ class AssetRequestSerializer(serializers.ModelSerializer):
 class AssetReportSerializer(serializers.ModelSerializer):
     class Meta:
         model = AssetReport
-        fields = '__all__' 
+        fields = '__all__'
+        extra_kwargs = {'file_name': {'required': True, 'allow_null': False, 'allow_blank': False}}   # v1.107.2 (QA 7/16) an empty body made a nameless report 
 class AssetTransactionReportSerializer(serializers.ModelSerializer):
     class Meta:
         model = AssetTransactionReport
         fields = '__all__'
+        extra_kwargs = {'file_name': {'required': True, 'allow_null': False, 'allow_blank': False}}   # v1.107.2 (QA 7/16) an empty body made a nameless report
 
 class GratuityTableSerializer(serializers.ModelSerializer):
     class Meta:

@@ -72,6 +72,19 @@ def src(obj):
 DAY_LIMITED = {'attendance': 92, 'attendance-summary': 92, 'missing-punch': 92, 'late-arrivals': 92, 'early-departures': 92, 'absence': 92}
 
 
+def _company_line():
+    """v1.107.14 the company's name (Arabic when the user reads Arabic) – the list tools' PDF and Excel of a report carry it with the
+    period: a trial balance was printed with no company and no dates"""
+    try:
+        from PrintTemplates.contexts import branding, company_ctx
+        from Translations.i18n import current_lang
+        lang = current_lang() or 'en'
+        co = company_ctx(None, lang, branding())
+        return (co.get('name_ar') or co.get('name')) if lang == 'ar' else co.get('name')
+    except Exception:   # noqa: BLE001
+        return None
+
+
 def drill(report, f=None, **period):
     """Drill from a total / count to the rows of another report, filtered (v1.8.1)."""
     lim = DAY_LIMITED.get(report)
@@ -82,9 +95,16 @@ def drill(report, f=None, **period):
                 return None
         except (TypeError, ValueError):
             pass
-    d = {'report': report, 'f': {k: v for k, v in (f or {}).items() if v not in (None, '')}}
+    d = {'report': report, 'f': {k: _none_or_blank(v) for k, v in (f or {}).items() if v not in (None, '')}}
     d.update({k: str(v) for k, v in period.items() if v})
     return d
+
+
+def _none_or_blank(v):
+    """v1.107.15 (retest): a group "(no department)" / "(no branch)" drilled to rows whose department is empty – the drill-down kept
+    only rows reading "(no department)" and opened an empty list (Headcount: 3 active employees → 0). "A|" also matches the empty value."""
+    s = str(v)
+    return s + '|' if s.startswith('(no ') and s.endswith(')') and '|' not in s else v
 
 
 def emp_cols(e):
@@ -554,10 +574,14 @@ def r_leave_balance(run):
     qs = M('calendars', 'emp_leave_balance').objects.filter(run.emp_q()).filter(employee__is_active=True).select_related(
         'employee__emp_branch_id', 'employee__emp_dept_id', 'employee__emp_desgntn_id', 'employee__emp_ctgry_id', 'leave_type')
     year_start = run.today.replace(month=1, day=1)
+    year_end = run.today.replace(month=12, day=31)
     taken, pending = defaultdict(float), defaultdict(float)
     for l in M('calendars', 'employee_leave_request').objects.filter(run.emp_q(), status__in=('approved', 'pending'), start_date__gte=year_start).values(
-            'employee_id', 'leave_type_id', 'approved_days', 'applied_days', 'status'):
+            'employee_id', 'leave_type_id', 'approved_days', 'applied_days', 'status', 'start_date'):
         if l['status'] == 'approved':
+            if l['start_date'] and l['start_date'] > year_end:
+                continue   # v1.107.15 (retest): leave approved for next year is not "Taken this year" (in December, January's leave
+                #            was counted, and the figure's drill-down – this year's leave – opened an empty list)
             taken[(l['employee_id'], l['leave_type_id'])] += float(l['approved_days'] or l['applied_days'] or 0)
         else:
             pending[(l['employee_id'], l['leave_type_id'])] += float(l['applied_days'] or 0)
@@ -617,8 +641,10 @@ def r_leave_balance(run):
                                                 **{'from': '2000-01-01', 'to': '2099-12-31'}),
                                # v1.106.16 (QA 12) "Earned" and "Encashed" open only their own entries of the statement – they opened the whole
                                # statement (opening balance 12 + earned 2.5 under a figure of 2.5); "Balance" still opens every entry
+                               # v1.107.15 (retest): "Balance" already takes off leave approved for next year – its statement runs on to
+                               # that leave (it stopped at 31/12 and ended on a balance higher than the one clicked)
                                **{c: drill('leave-statement', {'employee': full_name(b.employee), 'type': str(b.leave_type), **({'entry': e} if e else {})},
-                                           **{'from': year_start, 'to': run.today.replace(month=12, day=31)})
+                                           **{'from': year_start, 'to': '2099-12-31' if c == 'balance' else run.today.replace(month=12, day=31)})
                                   for c, e in (('earned', 'Earned|Yearly reset'), ('encashed', 'Encashed'), ('balance', ''))}}})
     return EMP_COLS + [('policy', 'Leave policy', 'text'), ('type', 'Leave type', 'text'), ('per_year', 'Days a year now', 'number'),
                        ('service_year', 'Service year', 'number'), ('earned', 'Earned this year', 'number'),
@@ -1005,6 +1031,11 @@ def _r_gratuity(run):
     except ImportError:
         gratuity_service_years = None
     wage = wage_by_employee([e.id for e in emps])
+    try:   # v1.107.2 (F25): the provision counts the service days the way the final settlement does
+        from PayrollPlus.eos_settings import settings as _eos_s
+        _eos_diff = _eos_s().get('service_days') == 'difference'
+    except Exception:   # noqa: BLE001
+        _eos_diff = False
     try:
         from PayrollManagement.signals import last_working_days
         lwds = last_working_days(emps)   # v1.105.2 for every employee at once
@@ -1026,7 +1057,10 @@ def _r_gratuity(run):
         except ImportError:
             pass
         if _gs and gratuity_service_years and _gs <= end:
-            yrs = round(float(gratuity_service_years(_gs, end, unpaid.get(e.id, 0), e.emp_branch_id_id)), 4)
+            _gy = gratuity_service_years(_gs, end, unpaid.get(e.id, 0), e.emp_branch_id_id)
+            if _eos_diff:   # v1.107.2 (F25): End of service › Service days "difference" – as the final settlement counts it
+                _gy = max(_gy - Decimal('1') / Decimal('365'), Decimal('0'))
+            yrs = round(float(_gy), 4)
         else:
             yrs = years_between(e.emp_joined_date, run.today) or 0
         nat = is_uae_national(e)
@@ -1149,11 +1183,19 @@ def r_assets(run):
 
 def r_asset_transactions(run):
     rows = []
-    for a in M('OrganisationManager', 'AssetAllocation').objects.filter(run.emp_q()).select_related(
+    qs = M('OrganisationManager', 'AssetAllocation').objects.filter(run.emp_q())
+    to = getattr(run, 'date_to', None)
+    if to:
+        # v1.107.15 (QA 12 report totals on 1.107.14): the hand-overs up to the report's date – a report to 30/11 listed the hand-overs of
+        # December (9 rows against 0), and a return after that date showed as returned
+        qs = qs.filter(Q(assigned_date__lte=to) | Q(assigned_date__isnull=True))
+    for a in qs.select_related(
             'asset', 'employee__emp_branch_id', 'employee__emp_dept_id', 'employee__emp_desgntn_id', 'employee__emp_ctgry_id').order_by('assigned_date', 'pk'):   # v1.106.17
-        rows.append({**emp_cols(a.employee), 'asset': str(a.asset), 'serial': a.asset.serial_number or '', 'assigned': a.assigned_date, 'returned': a.returned_date or '',
-                     'days': ((a.returned_date or run.today) - a.assigned_date).days if a.assigned_date else '', 'condition': nice(a.return_condition or ''),
-                     'state': 'Returned' if a.returned_date else 'With employee', **src(a), '_cell': {'asset': src(a.asset), 'serial': src(a.asset)}})
+        back = a.returned_date if a.returned_date and (not to or a.returned_date <= to) else None
+        end = back or (min(run.today, to) if to else run.today)
+        rows.append({**emp_cols(a.employee), 'asset': str(a.asset), 'serial': a.asset.serial_number or '', 'assigned': a.assigned_date, 'returned': back or '',
+                     'days': (end - a.assigned_date).days if a.assigned_date else '', 'condition': nice(a.return_condition or '') if back else '',
+                     'state': 'Returned' if back else 'With employee', **src(a), '_cell': {'asset': src(a.asset), 'serial': src(a.asset)}})
     rows.sort(key=lambda r: r['assigned'] or date.min)
     return EMP_COLS + [('asset', 'Asset', 'text'), ('serial', 'Serial number', 'text'), ('assigned', 'Assigned', 'date'), ('returned', 'Returned', 'date'),
                        ('days', 'Days held', 'number'), ('condition', 'Return condition', 'text'), ('state', 'Now', 'text')], rows
@@ -1706,6 +1748,23 @@ def _ec_memo(key, fn):
     return v
 
 
+def _employer_codes():
+    """v1.107.10 the codes of the employer-share components of the statutory schemes (STE_GPSSA …)"""
+    codes = set()
+    try:
+        from PayrollPlus.statutory import active_schemes
+        for s in active_schemes():
+            codes.add(((s.employer_component or '') or ('STE_' + s.code.upper())[:20]).upper())
+    except Exception:   # noqa: BLE001 – no statutory schemes
+        pass
+    try:
+        from PayrollManagement.models import SalaryComponent
+        codes |= {(c or '').upper() for c in SalaryComponent.objects.filter(code__istartswith='STE_').values_list('code', flat=True)}
+    except Exception:   # noqa: BLE001
+        pass
+    return frozenset(codes)
+
+
 def employer_cost(p, struct_basic=0.0):
     """One payslip → gross, employer-side monthly accruals (gratuity, leave salary, GPSSA pension) and total labour cost."""
     comps = list(p.components.all())
@@ -1734,6 +1793,12 @@ def employer_cost(p, struct_basic=0.0):
     leave = daily * 30 / 12
     contributory = sum(money(c.amount) for c in comps if c.component.payroll_category in PENSION_CATS and c.component.component_type != 'deduction') or basic
     pension = contributory * PENSION_EMPLOYER if uae_pension and is_national(p.employee) else 0
+    # v1.107.10 (QA 4/16): the employer share the payroll worked out (Payroll › Statutory schemes, hidden 'others' components STE_…)
+    # is the cost – the estimate above was 12.5 % of basic and allowances, while GPSSA asks 15 % from AED 20,000 (Law 57 of 2023):
+    # the payslip and the payroll liability said 8,550, the cost reports 7,125
+    er = [c for c in comps if c.component.component_type == 'others' and (c.component.code or '').upper() in _ec_memo('er_codes', _employer_codes)]
+    if er:
+        pension = sum(money(c.amount) for c in er)
     gross = money(p.gross_salary)
     gratuity, leave, pension = round(gratuity, 2), round(leave, 2), round(pension, 2)   # v1.106.9 (F12) the cost is the sum of the parts shown
     return {'basic': round(basic, 2), 'gross': gross, 'gratuity': gratuity, 'leave_accrual': leave, 'pension': pension,
@@ -2340,7 +2405,41 @@ class ReportListView(APIView):
         except Exception:
             import logging as _lg
             _lg.getLogger(__name__).exception('developer reports list')
-        return Response({'reports': out, 'ui': home_meta()})
+        return Response({'reports': _distinct_titles(out, request), 'ui': home_meta()})
+
+
+def _distinct_titles(out, request=None):
+    """v1.107.15 (QA 12) two reports of one section had the same name ("Commissions", "Allocations", "Warranties" … 15 pairs) and the
+    report centre and the dashboard designer could not tell them apart. The record list ("Every … you may see") is called "<name> – records";
+    two of the same kind get the name of what they list from their description."""
+    try:
+        from Translations.i18n import tr
+    except Exception:   # noqa: BLE001
+        tr = lambda x, *a, **k: x   # noqa: E731
+    seen = defaultdict(list)
+    for r in out:
+        seen[(r.get('section'), r.get('title'))].append(r)
+    for (_sec, _t), rs in seen.items():
+        if len(rs) < 2:
+            continue
+        lists = [r for r in rs if re.match(r'^every .+ you may see', str(r.get('description') or ''), re.I)]
+        if len(lists) == len(rs):   # all record lists: the thing each lists ("Every allocation rule you may see" → "Allocation rules")
+            for r in rs:
+                m = re.match(r'^every (.+?) you may see', str(r.get('description') or ''), re.I)
+                if m:
+                    noun = m.group(1).strip()
+                    r['title'] = (noun[:1].upper() + noun[1:] + ('' if noun.endswith('s') else 's'))[:120]
+        else:
+            for r in lists:
+                r['title'] = f"{r['title']} – {tr('records')}"
+    left = defaultdict(list)
+    for r in out:
+        left[(r.get('section'), r.get('title'))].append(r)
+    for rs in left.values():   # still the same name (two analyses): the key tells them apart
+        if len(rs) > 1:
+            for r in rs[1:]:
+                r['title'] = f"{r['title']} ({r['key']})"
+    return out
 
 
 # v1.14.0: country packs – the WPS SIF report only where the feature is on, captions of the company's country
@@ -2465,8 +2564,11 @@ class ReportView(APIView):
             shown = None
         else:
             shown = {'from': run.date_from, 'to': run.date_to}
+        from .fixed_order import fixed_order, install as _fo_install   # v1.107.2 (QA 12/16) a fixed row order
+        _fo_install()
         try:
-            res = fn(run)
+            with fixed_order():
+                res = fn(run)
         except ValueError as exc:
             return Response({'detail': str(exc)}, status=status.HTTP_400_BAD_REQUEST)
         cols, rows = res[0], res[1]
@@ -2482,17 +2584,26 @@ class ReportView(APIView):
         skip = set(extra.get('no_totals') or ())
         columns = [{'key': k, 'label': l, 'type': t} for k, l, t in cols]
         totals = {}
+        try:
+            from zeo.money import places as _places
+            _dp = max(2, _places())
+        except Exception:   # noqa: BLE001
+            _dp = 2
         for k, l, t in cols:
             # v1.106.16 (QA 12) a sequence / position number is never added up (the shop-floor steps totalled their step numbers)
             if k in ('seq', 'sequence', 'sort_order', 'position', 'line_no', 'step_no'):
                 continue
             if t == 'number' and k not in skip and not re.search(r'(%|days left|days open|days waiting|days in period|working days|days worked|notice|instalments left|\bage\b|level|years\b|rating|score|service|daily|balance after|limit)', l, re.I):
                 vals = [r.get(k) for r in rows if isinstance(r.get(k), (int, float)) and not isinstance(r.get(k), bool)]
-                if vals:
-                    totals[k] = round(sum(vals), 2)
+                if vals:   # v1.107.2 (QA 12/16) in the currency's decimals: a KWD total showed 8,222.30 for 8,222.298
+                    totals[k] = round(sum(vals), _dp)
         # v1.62.0 reports: presentation hints (dates, Yes / No, people's names, status words, main totals, chart …) – figures unchanged
         from .report_present import present, title_of
         columns, totals, ui = present(key, columns, rows, totals, request)
+        if _dp > 2:   # v1.107.2 (QA 12/16) the screen shows money in the currency's decimals, as the PDF (KWD 8,222.298, not 8,222.30)
+            ui = {**(ui or {}), 'dp': _dp}
+        if extra.get('empty_ok') and not rows:   # v1.107.14 a check report with no findings: say that it passed, not "Nothing in …"
+            ui = {**(ui or {}), 'empty_ok': extra['empty_ok']}
         if extra.get('tree'):   # v1.79.6 a report that opens as a tree: grouped by these columns in the report's order
             ui = {**ui, 'tree': [k for k in extra['tree'] if any(c['key'] == k for c in columns)]}
         filters = [f for f in (extra.get('filters') or []) if any(c['key'] == f for c in columns)]
@@ -2511,11 +2622,21 @@ class ReportView(APIView):
                                           'notes': [n for n in (extra.get('notes') or []) if n],
                                           'options': extra.get('options') or None,   # v1.79.3 report options (buttons): [{key, label, value, choices}]
                                           'subtitle': extra.get('subtitle') or None,   # v1.79.4 designed statements: the line under the title
+                                          'company': _company_line(),   # v1.107.14 (QA 12) for the PDF / Excel made by the list tools
                                           'basis': extra.get('basis') or None,         # v1.79.4 designed statements: period / position
                                           'filters': filters, 'ui': ui,
                                           'col_mode': (('item' if request.query_params.get('cols') == 'item' else 'category')
                                                        if key in COL_MODE_REPORTS or key in LEAVE_MERGE else None),
                                           'col_labels': ['Leave category', 'Leave type'] if key in LEAVE_MERGE else ['Payroll category', 'Salary component']}), request)   # v1.16.0 filter row; v1.73.7 columns by category / item
+        # v1.107.10 (QA 6/16 on 1.107.9) Settings › Field access: the employee fields hidden from the user leave the employee reports
+        # (rows and columns) – the Employees report sent a hidden mobile number as "mobile"
+        if any(isinstance(r_, dict) and ('_emp' in r_ or 'emp_code' in r_) for r_ in (out.get('rows') or [])[:50]):
+            from AccessControl.fieldaccess import strip_emp
+            _k = __import__('AccessControl.fieldaccess', fromlist=['emp_hidden_keys']).emp_hidden_keys(request)
+            if _k:
+                out['rows'] = strip_emp(request, out.get('rows') or [], _k)
+                out['columns'] = [c for c in (out.get('columns') or []) if not (isinstance(c, dict) and c.get('key') in _k)]
+                out['filters'] = [f for f in (out.get('filters') or []) if f not in _k]
         # v1.79.1 a very long report (the screen asks with paged=1) stays on the server; the screen reads it a page at a time
         if request.query_params.get('paged') == '1' and len(out.get('rows') or []) > PAGED_ROWS:
             from .report_store import keep

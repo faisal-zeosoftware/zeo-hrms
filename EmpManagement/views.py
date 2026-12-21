@@ -47,7 +47,7 @@ from rest_framework.parsers import MultiPartParser, FormParser
 from openpyxl import Workbook
 from openpyxl.styles import PatternFill,Alignment,Font,NamedStyle,Border, Side
 from rest_framework import status,generics,viewsets,permissions
-from .permissions import EmployeePermission
+from .permissions import EmployeePermission, EmplistPermission
 from DataTools.permissions import CustomFieldDesignPermission, CustomFieldValuePermission  # v1.12.0 form designer
 from datetime import datetime, timedelta
 from OrganisationManager.models import DocumentNumbering
@@ -82,6 +82,24 @@ from AccessControl.access import limit_by_branch, check_branch, allowed_branches
 
 
 r = redis.StrictRedis(host='localhost', port=6379, db=0)
+
+
+def _qlist(data, key):
+    """v1.107.2 (QA 7/16) a list field of a report request: form data (the screens) or JSON (the API, any client) – request.data.getlist
+    answered "'dict' object has no attribute 'getlist'" to every JSON call"""
+    if hasattr(data, 'getlist'):
+        return data.getlist(key)
+    v = data.get(key) if isinstance(data, dict) else None
+    if v in (None, ''):
+        return []
+    return v if isinstance(v, list) else [v]
+
+
+def _report_error(e):
+    """v1.107.2 (QA 7/16) a report that failed: logged for support, the caller gets plain words (not the Python error)"""
+    import logging
+    logging.getLogger('zeo.reports').exception('report request failed: %s', e)
+    return 'The report request is not valid – choose the fields again and retry.'
 
 class CustomAuthentication(BaseAuthentication):
     def authenticate(self, request):
@@ -720,7 +738,9 @@ class EmpViewSet(viewsets.ModelViewSet):
         # v1.26.0: the leave types this employee can request – every line of their leave policy (gender rule applied), also
         # per-event and unpaid types that never have a balance row (maternity, parental, bereavement, unpaid, Hajj …), plus
         # every type that has a balance. The screens offered only types with a balance, so those could never be requested.
-        applicable = set(b.leave_type_id for b in leave_balance)
+        # F13: a type of another branch (its balance still shown when it holds days) is not offered for a new request
+        applicable = set(b.leave_type_id for b in leave_balance.select_related('leave_type')
+                         if not user.emp_branch_id_id or getattr(b.leave_type, 'branch_id', None) in (None, user.emp_branch_id_id))
         try:
             from LeavePolicy.engine import policy_for, emp_lines
             pol = policy_for(user)
@@ -960,6 +980,7 @@ class EmpViewSet(viewsets.ModelViewSet):
     @action(detail=False, methods=['get'])
     def export_employee_data(self, request):
         excluded_fields = {'id', 'is_ess', 'created_at', 'created_by', 'updated_at', 'updated_by', 'emp_profile_pic'}
+        excluded_fields |= _fa_hidden(request)   # v1.107.2 (security test): Settings › Field access – a hidden field is not exported
         display_names = {
             "emp_code": "Employee Code",
             "emp_first_name": "First Name",
@@ -1060,6 +1081,7 @@ class EmpViewSet(viewsets.ModelViewSet):
             'id', 'is_ess', 'created_at', 'created_by',
             'updated_at', 'updated_by', 'emp_profile_pic'
         }
+        excluded_fields |= _fa_hidden(request)   # v1.107.2 (security test): Settings › Field access – a hidden field is not exported
         display_names = {
             "emp_code": "Employee Code",
             "emp_first_name": "First Name",
@@ -1167,6 +1189,7 @@ class ReportViewset(BranchReportMixin, viewsets.ModelViewSet):  # v1.22.0 branch
 
     def get_available_fields(self):
         excluded_fields = {'id', 'is_ess','created_at', 'created_by', 'updated_at', 'updated_by', 'emp_profile_pic'}
+        excluded_fields |= _fa_hidden(getattr(self, 'request', None))   # v1.107.2 field access: a hidden field is not offered
         display_names = {
             "emp_code": "Employee Code",
             "emp_first_name": "First Name",
@@ -1234,9 +1257,9 @@ class ReportViewset(BranchReportMixin, viewsets.ModelViewSet):  # v1.22.0 branch
         if request.method == 'POST':
             try:
                 file_name = request.POST.get('file_name', 'reports')  # Default to 'report' if 'file_name' is not provided
-                fields_to_include = request.POST.getlist('fields', [])
+                fields_to_include = _qlist(getattr(request, 'data', request.POST), 'fields')
             except Exception as e:
-                return JsonResponse({'status': 'error', 'message': str(e)})
+                return JsonResponse({'status': 'error', 'message': _report_error(e)}, status=400)
 
             if not fields_to_include:
                 fields_to_include = list(self.get_available_fields().keys())
@@ -1253,12 +1276,12 @@ class ReportViewset(BranchReportMixin, viewsets.ModelViewSet):  # v1.22.0 branch
             Report.objects.create(file_name=file_name, report_data=report_rel(file_name, 'Report'))
             return JsonResponse({
                 'status': 'success',
-                'file_path': file_path,
+                'file': str(file_path).replace('\\', '/').rsplit('/', 1)[-1],
                 'selected_fields_data': fields_to_include,
                 
             })
 
-        return JsonResponse({'status': 'error', 'message': 'Invalid request method'})
+        return JsonResponse({'status': 'error', 'message': 'Invalid request method'}, status=405)
     
     def ensure_standard_report_exists(self):
         # Update the standard report if it exists, otherwise create a new one
@@ -1305,6 +1328,8 @@ class ReportViewset(BranchReportMixin, viewsets.ModelViewSet):  # v1.22.0 branch
     
 
     def generate_report_data(self, fields_to_include, employees):
+        _hid = _fa_hidden(getattr(self, 'request', None))   # v1.107.2 field access: a hidden field is never written into the report
+        fields_to_include = [f for f in fields_to_include if f not in _hid]
         emp_master_fields = [field.name for field in emp_master._meta.get_fields() if isinstance(field, Field) and field.name != 'id']
         custom_fields = list(Emp_CustomFieldValue.objects.filter(emp_master__in=employees).values_list('emp_custom_field', flat=True).distinct())
 
@@ -1349,7 +1374,7 @@ class ReportViewset(BranchReportMixin, viewsets.ModelViewSet):  # v1.22.0 branch
     @csrf_exempt
     @action(detail=False, methods=['post'])
     def generate_employee_filter_table(self, request, *args, **kwargs):
-        selected_fields = request.POST.getlist('selected_fields')
+        selected_fields = _qlist(getattr(request, 'data', request.POST), 'selected_fields')
         report_id = request.POST.get('report_id')
         available_fields = self.get_available_fields()
        
@@ -1363,7 +1388,7 @@ class ReportViewset(BranchReportMixin, viewsets.ModelViewSet):  # v1.22.0 branch
             with open(report_file_path, 'r') as file:
                 report_content = json.load(file)  # Load content of the report file as JSON
         except Report.DoesNotExist:
-            return JsonResponse({'status': 'error', 'message': 'Report not found'})
+            return JsonResponse({'status': 'error', 'message': 'Report not found'}, status=404)
         print("reportcontnt",report_content)
         # If no fields are selected for filtration, default to all existing fields in the report
         if not selected_fields:
@@ -1434,7 +1459,7 @@ class ReportViewset(BranchReportMixin, viewsets.ModelViewSet):  # v1.22.0 branch
         filter_criteria = {}
 
         for field in selected_fields:
-            values = [val.strip() for val in request.data.getlist(field) if val.strip()]
+            values = [str(val).strip() for val in _qlist(request.data, field) if str(val).strip()]
             if values:
                 filter_criteria[field] = values
 
@@ -2416,11 +2441,11 @@ class Doc_ReportViewset(BranchReportMixin, viewsets.ModelViewSet):  # v1.22.0 br
         if request.method == 'POST':
             try:
                 file_name = request.data.get('file_name', 'report')
-                fields_to_include = request.data.getlist('fields', [])
+                fields_to_include = _qlist(getattr(request, 'data', request.POST), 'fields')
                 # from_date = request.data.get('from_date')
                 # to_date = request.data.get('to_date')
             except Exception as e:
-                return JsonResponse({'status': 'error', 'message': str(e)})
+                return JsonResponse({'status': 'error', 'message': _report_error(e)}, status=400)
 
             if not fields_to_include:
                 fields_to_include = list(self.get_available_fields().keys())
@@ -2431,22 +2456,22 @@ class Doc_ReportViewset(BranchReportMixin, viewsets.ModelViewSet):  # v1.22.0 br
             report_data = self.doc_report_data(fields_to_include, documents)
 
             if not report_data:
-                return JsonResponse({'status': 'error', 'message': 'No data to write into report'})
+                return JsonResponse({'status': 'error', 'message': 'No data to write into report'}, status=400)
 
             file_path = report_file(file_name, 'Doc_Report')
             try:
                 with open(file_path, 'w') as file:
                     json.dump(report_data, file, default=str)
             except Exception as e:
-                return JsonResponse({'status': 'error', 'message': f'Failed to write file: {str(e)}'})
+                return JsonResponse({'status': 'error', 'message': 'Failed to write file – ' + _report_error(e)}, status=500)
 
             try:
                 Doc_Report.objects.create(file_name=file_name, report_data=report_rel(file_name, 'Doc_Report'))
             except Exception as e:
-                return JsonResponse({'status': 'error', 'message': f'Failed to save report: {str(e)}'})
+                return JsonResponse({'status': 'error', 'message': 'Failed to save report – ' + _report_error(e)}, status=500)
 
-            return JsonResponse({'status': 'success', 'file_path': file_path, 'selected_fields_data': fields_to_include})
-        return JsonResponse({'status': 'error', 'message': 'Invalid request method'})
+            return JsonResponse({'status': 'success', 'file': str(file_path).replace('\\', '/').rsplit('/', 1)[-1], 'selected_fields_data': fields_to_include})
+        return JsonResponse({'status': 'error', 'message': 'Invalid request method'}, status=405)
 
     def doc_report_data(self, fields_to_include, documents):
         column_headings = {
@@ -2543,7 +2568,7 @@ class Doc_ReportViewset(BranchReportMixin, viewsets.ModelViewSet):  # v1.22.0 br
       
     @action(detail=False, methods=['post'])
     def generate_doc_filter_table(self, request, *args, **kwargs):
-        selected_fields = request.POST.getlist('selected_fields')
+        selected_fields = _qlist(getattr(request, 'data', request.POST), 'selected_fields')
         report_id = request.data.get('report_id')
 
         # Save selected fields to session
@@ -2561,7 +2586,7 @@ class Doc_ReportViewset(BranchReportMixin, viewsets.ModelViewSet):  # v1.22.0 br
                 with open(report_file_path, 'r') as file:
                     report_content = json.load(file)
             except Doc_Report.DoesNotExist:
-                return JsonResponse({'status': 'error', 'message': 'Report not found'})
+                return JsonResponse({'status': 'error', 'message': 'Report not found'}, status=404)
 
             date_filtered_data = report_content
 
@@ -2890,7 +2915,7 @@ class EmplistViewSet(BranchAccessMixin,viewsets.ReadOnlyModelViewSet):  # Read-o
     # v1.26.0: linked names in the same query (was 4 queries per employee); ordered by code
     queryset = emp_master.objects.filter(is_active=True).select_related('emp_branch_id', 'emp_dept_id', 'emp_desgntn_id', 'emp_ctgry_id').order_by('emp_code')
     serializer_class = EmplistSerializer
-    permission_classes = [EmployeePermission]
+    permission_classes = [EmplistPermission]   # 1.107.14 (O-1): approvers without the employee right get their team only (was 403)
 
     # v1.40.1: employee pickers on big companies – `?search=` (or `?q=`) matches the code or the name, and
     # `?page_size=` (+ `?page=`) returns a page as {count, page, page_size, results}. Without page_size the
@@ -2898,7 +2923,14 @@ class EmplistViewSet(BranchAccessMixin,viewsets.ReadOnlyModelViewSet):  # Read-o
     def get_queryset(self):
         from django.db.models import Q, Value as V, F
         from django.db.models.functions import Concat, Coalesce
+        if str(self.request.query_params.get('include_left') or '').lower() in ('1', 'true', 'yes'):
+            # F34: HR letters (experience letter, final NOC) are also issued to employees who have left – still only in the
+            # user's branches (the branch filter of the mixin applies to this list too)
+            self.queryset = emp_master.objects.all().select_related('emp_branch_id', 'emp_dept_id', 'emp_desgntn_id', 'emp_ctgry_id').order_by('-is_active', 'emp_code')
         qs = super().get_queryset()
+        from .team_scope import has_full_employee_view, team_employee_ids
+        if not has_full_employee_view(self.request.user):
+            qs = qs.filter(id__in=team_employee_ids(self.request.user))   # 1.107.14 (O-1): own team only
         q = (self.request.query_params.get('search') or self.request.query_params.get('q') or '').strip()
         if q:
             qs = qs.annotate(_full=Concat(Coalesce(F('emp_first_name'), V('')), V(' '), Coalesce(F('emp_last_name'), V(''))))
@@ -3034,19 +3066,13 @@ class EmailTemplateViewset(viewsets.ModelViewSet):
     # Custom action to fetch the available From and To addresses
     @action(detail=False, methods=['get'], url_path='from-to-addresses')
     def from_to_list(self, request):
-        # Fetch active email configurations for "From" addresses
+        # v1.107.2 (security test): only for logins who may see the template screen; employees of their branches (template_recipients)
+        from AccessControl.access import template_recipients
+        to_list = template_recipients(request, self)
+        if to_list is None:
+            from Translations.i18n import tr as _tr
+            return Response({'detail': _tr('You do not have permission to see the e-mail addresses of the employees.')}, status=403)
         from_addresses = EmailConfiguration.objects.filter(is_active=True).values_list('email_host_user', flat=True)
-
-        # Fetch employee emails for "To" addresses
-        to_addresses = emp_master.objects.all().values_list('emp_personal_email', 'emp_company_email')
-
-        to_list = []
-        for emp_personal, emp_company in to_addresses:
-            if emp_personal:
-                to_list.append(emp_personal)
-            if emp_company:
-                to_list.append(emp_company)
-
         return Response({
             'from_addresses': from_addresses,
             'to_addresses': to_list
@@ -3446,11 +3472,11 @@ class GeneralReportViewset(BranchReportMixin, viewsets.ModelViewSet):  # v1.22.0
         if request.method == 'POST':
             try:
                 file_name = request.POST.get('file_name', 'report')
-                fields_to_include = request.POST.getlist('fields', [])
+                fields_to_include = _qlist(getattr(request, 'data', request.POST), 'fields')
                 # from_date = parse_date(request.POST.get('from_date'))
                 # to_date = parse_date(request.POST.get('to_date'))
             except Exception as e:
-                return JsonResponse({'status': 'error', 'message': str(e)})
+                return JsonResponse({'status': 'error', 'message': _report_error(e)}, status=400)
             
             if not fields_to_include:
                 fields_to_include = list(self.get_available_fields().keys())
@@ -3465,8 +3491,8 @@ class GeneralReportViewset(BranchReportMixin, viewsets.ModelViewSet):  # v1.22.0
 
 
             GeneralRequestReport.objects.create(file_name=file_name, report_data=report_rel(file_name, 'GeneralRequestReport'))
-            return JsonResponse({'status': 'success', 'file_path': file_path,'selected_fields_data': fields_to_include,})
-        return JsonResponse({'status': 'error', 'message': 'Invalid request method'})
+            return JsonResponse({'status': 'success', 'file': str(file_path).replace('\\', '/').rsplit('/', 1)[-1],'selected_fields_data': fields_to_include,})
+        return JsonResponse({'status': 'error', 'message': 'Invalid request method'}, status=405)
 
    
     def general_standard_report_exists(self):
@@ -3602,7 +3628,7 @@ class GeneralReportViewset(BranchReportMixin, viewsets.ModelViewSet):  # v1.22.0
     
     @action(detail=False, methods=['post'])
     def generate_filter_table(self, request, *args, **kwargs):
-        selected_fields = request.POST.getlist('selected_fields')
+        selected_fields = _qlist(getattr(request, 'data', request.POST), 'selected_fields')
         report_id = request.data.get('report_id')
 
         # Fetch previously filtered date data from the `apply_date_filter` method
@@ -3695,12 +3721,22 @@ class UpdateESSUserView(APIView):
         return Response({'detail': 'Selected employees updated successfully.'}, status=status.HTTP_200_OK)
 
 
+def _fa_hidden(request):
+    """v1.107.2 (security test on 1.107.1): the fields Settings › Field access hides from this login on the employee master – the
+    employee exports (CSV / Excel) still wrote them (a hidden date of birth was in the export)."""
+    try:
+        from AccessControl.fieldaccess import for_model
+        return set(for_model(emp_master, request)[0])
+    except Exception:   # noqa: BLE001
+        return set()
+
+
 class ESSUserListView(APIView):
     def get(self, request, *args, **kwargs):
         ess_users = limit_by_branch(request, emp_master.objects.filter(is_ess=True), branch_path='emp_branch_id')  # v1.22.0 branch rights
         from zeo.paging import page_of, respond   # v1.106.17 ?page= / ?page_size= (1,500 employees took 50 s in one answer)
         rows, h = page_of(request, ess_users.order_by('id'))
-        serializer = EmpSerializer(rows, many=True)
+        serializer = EmpSerializer(rows, many=True, context={'request': request})   # v1.107.2 the request: field access applies
         return respond(serializer.data, h, status.HTTP_200_OK)
 
 class NotificationSettingsViewSet(BranchAccessMixin,viewsets.ModelViewSet):
@@ -4655,19 +4691,13 @@ class ResignationEmailTemplateViewset(viewsets.ModelViewSet):
     # Custom action to fetch the available From and To addresses
     @action(detail=False, methods=['get'], url_path='from-to-addresses')
     def from_to_list(self, request):
-        # Fetch active email configurations for "From" addresses
+        # v1.107.2 (security test): only for logins who may see the template screen; employees of their branches (template_recipients)
+        from AccessControl.access import template_recipients
+        to_list = template_recipients(request, self)
+        if to_list is None:
+            from Translations.i18n import tr as _tr
+            return Response({'detail': _tr('You do not have permission to see the e-mail addresses of the employees.')}, status=403)
         from_addresses = EmailConfiguration.objects.filter(is_active=True).values_list('email_host_user', flat=True)
-
-        # Fetch employee emails for "To" addresses
-        to_addresses = emp_master.objects.all().values_list('emp_personal_email', 'emp_company_email')
-
-        to_list = []
-        for emp_personal, emp_company in to_addresses:
-            if emp_personal:
-                to_list.append(emp_personal)
-            if emp_company:
-                to_list.append(emp_company)
-
         return Response({
             'from_addresses': from_addresses,
             'to_addresses': to_list

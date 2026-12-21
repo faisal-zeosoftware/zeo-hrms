@@ -263,7 +263,76 @@ def t(text, lang=None, args=None, **params):
                 v = d.get(k)
             if v:
                 s = v
+            elif not args and not params:
+                # v1.107.2 (QA 8/16): a sentence filled in already ("A leave request Annual of Ali Tester (Document No: L-7) is waiting for
+                # your approval.") matched by its "{0}" template – the bell of an Arabic reader and the {{ message }} of the e-mail stayed
+                # English; the screen did this already (i18n-core.ts), now the notices saved for the reader do too
+                hit = _by_template(code, d, norm(s))
+                if hit is not None:
+                    return hit
     return fill(s, args, params)
+
+
+_PATS = {}
+
+
+def _pats(code, d):
+    """the "{0}" templates of a pack as regular expressions (made once per pack load); a template needs a substantial literal part
+    (two words, eight letters) so that "{0} of {1}" never translates a sentence"""
+    key = (code, id(d), len(d))
+    got = _PATS.get(code)
+    if got and got[0] == key:
+        return got[1]
+    out = {'first': {}, 'last': {}}
+    for k, v in d.items():
+        if '{' not in k or not re.search(r'\{\d+\}', k):
+            continue
+        lit = re.sub(r'\{\d+\}', ' ', k)
+        if len(re.findall(r'[A-Za-z]', lit)) < 8 or len(re.findall(r'[A-Za-z]+', lit)) < 2:
+            continue
+        parts = re.split(r'(\{\d+\})', k)
+        order, rx = [], ''
+        for p in parts:
+            m = re.fullmatch(r'\{(\d+)\}', p)
+            if m:
+                order.append(int(m.group(1)))
+                rx += '(.+?)'
+            else:
+                rx += re.escape(p)
+        try:
+            pat = (re.compile('^' + rx + '$', re.S), order, v, len(lit))
+        except re.error:
+            continue
+        words = k.split()
+        if words and not re.search(r'\{\d+\}', words[0]):          # indexed by the first whole word, else the last (as the screen)
+            out['first'].setdefault(words[0], []).append(pat)
+        elif words and not re.search(r'\{\d+\}', words[-1]):
+            out['last'].setdefault(words[-1], []).append(pat)
+    for side in out.values():
+        for lst in side.values():
+            lst.sort(key=lambda x: -x[3])   # the most specific template first
+    _PATS[code] = (key, out)
+    return out
+
+
+def _by_template(code, d, s):
+    if not s or len(s) > 600 or not re.search(r'[A-Za-z]', s):
+        return None
+    p = _pats(code, d)
+    w = s.split()
+    for rx, order, v, _n in (p['first'].get(w[0], []) + p['last'].get(w[-1], [])):
+        m = rx.match(s)
+        if not m:
+            continue
+        vals = {}
+        for i, n in enumerate(order):
+            a = m.group(i + 1)
+            vals[n] = d.get(a) or d.get(norm(a)) or a   # a leave type, a request type … in the reader's language when known
+        try:
+            return re.sub(r'\{(\d+)\}', lambda x: str(vals.get(int(x.group(1)), x.group(0))), v)
+        except Exception:   # noqa: BLE001
+            return None
+    return None
 
 
 def t_lazy(text, **params):
@@ -436,6 +505,7 @@ def load_packs(force=False, only=None, pack_dir=None, source_path=None, log=None
         with transaction.atomic():
             L, created = Language.objects.get_or_create(code=code, defaults={
                 'name': p.get('name') or code, 'english_name': p.get('english_name') or code})
+            _was = (L.name, L.english_name, L.dir, L.date_format, L.number, L.active, L.sequence)
             L.name = p.get('name') or L.name
             L.english_name = p.get('english_name') or L.english_name
             L.dir = 'rtl' if p.get('dir') == 'rtl' else 'ltr'
@@ -444,7 +514,8 @@ def load_packs(force=False, only=None, pack_dir=None, source_path=None, log=None
             if 'active' in p:
                 L.active = bool(p['active'])
             L.sequence = 0 if code == SOURCE_LANG else (p.get('sequence') or L.sequence)
-            L.save()
+            if (L.name, L.english_name, L.dir, L.date_format, L.number, L.active, L.sequence) != _was:
+                L.save()   # v1.107.2: only when the pack changed it (every load used to save the row)
             if code == SOURCE_LANG and not p.get('terms'):
                 stats[code] = st
                 continue

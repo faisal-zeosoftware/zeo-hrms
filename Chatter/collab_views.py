@@ -13,11 +13,13 @@ GET/PUT mail-settings/           the reply mailbox (admins);  POST mail-settings
 """
 from zeo.tz import today as _zt_today   # v1.73.16 the user's / company's day, not the server's UTC day
 import datetime
+import re
 
 import datetime as _dt
 from django.db import connection
 from django.db.models import Count, Q
 from django.utils import timezone
+from Translations.i18n import tr   # v1.107.10 (QA 14)
 from rest_framework import status
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
@@ -109,7 +111,32 @@ def _approvals(user):
 HR_PAGES = {'leave': 'leave-options/leave-approvals', 'general': 'general-sidebar/approvals', 'document': 'general-sidebar/document-request-approval',
             'latein': 'attendance-sidebar/latein-earlyout-approvals', 'asset': 'asset-options/asset-approval', 'loan': 'loan-sidebar/loan-approval',
             'advance': 'salary-options/advance-salary-approvals', 'airticket': 'air-ticket-options/airticket-approvals',
-            'resignation': 'sub-sidebar/resignation-approvals'}
+            'resignation': 'sub-sidebar/resignation-approvals',
+            # v1.107.10 (QA 14): goal sheets, training nominations and manpower requisitions came into the inbox with no page to open
+            'nomination': 'learning-options/nominations', 'requisition': 'recruitment-options/requisitions'}
+
+
+def _made_at(rows):
+    """v1.107.10 (QA 14): when each waiting request was made – the inbox showed the request's own date (the leave's or late-in's day)
+    at a made-up 08:00."""
+    from django.apps import apps as _apps
+    by = {}
+    for a in rows:
+        if a.get('_m') and a.get('_id'):
+            by.setdefault(a['_m'], set()).add(a['_id'])
+    out = {}
+    for label, ids in by.items():
+        try:
+            M = _apps.get_model(label)
+        except Exception:   # noqa: BLE001
+            continue
+        f = next((n for n in ('created_at', 'created_on', 'requested_at', 'submitted_at', 'date_created') if n in {x.name for x in M._meta.concrete_fields}), None)
+        if not f:
+            continue
+        for pk, v in M.objects.filter(pk__in=ids).values_list('pk', f):
+            if isinstance(v, datetime.datetime):
+                out[(label, pk)] = v
+    return out
 
 
 def _hr_approvals(user, request=None):
@@ -125,16 +152,49 @@ def _hr_approvals(user, request=None):
         rows = DS.pending_approvals(user, request)
     except Exception:
         return []
+    made = _made_at(rows)
     for a in rows:
         m = a.get('module') or ''
         page = ('/main-sidebar/' + HR_PAGES[m]) if m in HR_PAGES else ((LINKS.get(m) or {}).get('approval') or '')
+        if m == 'goals':
+            page = '/main-sidebar/performance-options/' + ('manager-review' if 'self appraisal' in (a.get('summary') or '') else 'goal-setting')
         d = a.get('date')
-        at = timezone.make_aware(datetime.datetime.combine(d, datetime.time(8, 0))) if isinstance(d, datetime.date) and not isinstance(d, datetime.datetime) else (d or None)
+        at = made.get((a.get('_m'), a.get('_id'))) or (
+            timezone.make_aware(datetime.datetime.combine(d, datetime.time(8, 0))) if isinstance(d, datetime.date) and not isinstance(d, datetime.datetime) else (d or None))
         label = DS.module_label(m)
         out.append({'key': f'h{m}{a.get("approval_id")}', 'id': a.get('approval_id'), 'source': 'approval', 'kind': 'approval', 'kind_label': 'Approval',
-                    'app': 'HRMS', 'title': f'Approve {label.lower()} – {a.get("employee") or ""}'.strip(' –'), 'body': a.get('summary') or '',
+                    'app': 'HR and Payroll', 'title': f'Approve {label.lower()} – {a.get("employee") or ""}'.strip(' –'), 'body': a.get('summary') or '',
                     'from': a.get('employee') or '', 'record': a.get('document_number') or label, 'page': page, 'model': m,
-                    'object_id': str(a.get('request_id') or ''), 'at': at, 'unread': True, 'done': False, 'level': a.get('level')})
+                    'object_id': str(a.get('request_id') or ''), 'at': at, 'unread': True, 'done': False, 'level': a.get('level'),
+                    # v1.107.10 a request known only by its date is shown without the 08:00 used to sort it
+                    'date_only': (a.get('_m'), a.get('_id')) not in made and isinstance(d, datetime.date) and not isinstance(d, datetime.datetime)})
+    out += _air_ticket_entitlements(user)
+    return out
+
+
+def _air_ticket_entitlements(user):
+    """v1.107.10 (QA 14): air ticket entitlements HR added wait for approval before the employee may use them, but nobody was told –
+    they now come into the Approvals tab of anyone allowed to approve them (same right as the Approve button)."""
+    try:
+        from ZeoAdmin.delegation import user_codes
+        from PayrollManagement.models import AirTicketAllocation
+        admin, codes = user_codes(user.pk)
+        if not (admin or {'change_airticketallocation', 'approve_airticketallocation'} & codes):
+            return []
+        rows = list(AirTicketAllocation.objects.filter(status='PENDING').select_related('employee')[:200])
+    except Exception:   # noqa: BLE001
+        return []
+    out = []
+    for a in rows:
+        e = a.employee
+        name = ' '.join(x for x in (getattr(e, 'first_name', ''), getattr(e, 'last_name', '')) if x).strip() or str(e)
+        at = getattr(a, 'created_at', None) or getattr(a, 'allocated_date', None)
+        if isinstance(at, datetime.date) and not isinstance(at, datetime.datetime):
+            at = timezone.make_aware(datetime.datetime.combine(at, datetime.time(8, 0)))
+        out.append({'key': f'hairalloc{a.id}', 'id': a.id, 'source': 'approval', 'kind': 'approval', 'kind_label': 'Approval', 'app': 'HR and Payroll',
+                    'title': tr('Approve air ticket entitlement – {0}', name), 'body': f'{a.amount:,.2f}' if a.amount else '', 'from': name,
+                    'record': tr('Air ticket entitlement'), 'page': '/main-sidebar/air-ticket-options/airticket-allocation', 'model': 'airticket_allocation',
+                    'object_id': str(a.id), 'at': at, 'unread': True, 'done': False, 'level': 1})
     return out
 
 
@@ -153,7 +213,8 @@ def _erp_approvals(user, request=None):
         out.append({'key': f'e{a.get("module")}{a.get("document_number")}', 'id': a.get('document_number'), 'source': 'approval', 'kind': 'approval',
                     'kind_label': 'Approval', 'app': a.get('module_label') or 'ERP', 'title': f'Approve {(a.get("module_label") or "").lower()} {a.get("document_number") or ""}'.strip(),
                     'body': a.get('summary') or '', 'from': '', 'record': a.get('document_number') or '', 'page': a.get('route') or '',
-                    'model': a.get('module'), 'object_id': str(a.get('document_number') or ''), 'at': at, 'unread': True, 'done': False})
+                    'model': a.get('module'), 'object_id': str(a.get('document_number') or ''), 'at': at, 'unread': True, 'done': False,
+                    'date_only': isinstance(d, datetime.date) and not isinstance(d, datetime.datetime)})   # v1.107.10
     return out
 
 
@@ -181,6 +242,10 @@ class InboxView(APIView):
             C.send_reminders(u)   # v1.46.0 reminders due today appear at once (the hourly job does it for everyone)
         except Exception:
             pass
+        if q.get('only') == 'count':
+            # v1.107.10 (QA 10/16 repeat): the top-bar badge on every app start needs this number only – the whole inbox (messages,
+            # activities and four kinds of approvals: 281 queries, 230 KB in a company with two years of data) was built for it
+            return Response({'unread_messages': InboxItem.objects.filter(user=u, is_read=False, done=False).count()})
         items = InboxItem.objects.filter(user=u)
         if q.get('done') != '1':
             items = items.filter(done=False)
@@ -471,6 +536,12 @@ class AuditView(APIView):
                         continue
                     _p = _ep(_m)
                     if _p is None:
+                        # v1.107.14 (QA 6/16 on 1.107.13) an employee kept as a number (privacy exports): by that employee's branch
+                        if any(f.name == 'employee_id' and not f.is_relation for f in _m._meta.concrete_fields):
+                            from EmpManagement.models import emp_master as _E
+                            _mine = list(_E.objects.filter(emp_branch_id__in=list(_c.branches)).values_list('pk', flat=True))
+                            _ok = [str(x) for x in _m._default_manager.filter(employee_id__in=_mine).values_list('pk', flat=True)]
+                            _cut |= _Q(model=k) & ~_Q(object_id__in=_ok)
                         continue
                     _f = (_p + '__' if _p else '') + 'emp_branch_id__in'
                     _ok = [str(x) for x in _m._default_manager.filter(**{_f: list(_c.branches)}).values_list('pk', flat=True)]
@@ -505,7 +576,19 @@ class AuditView(APIView):
         total = qs.count()
         off = int(p.get('offset') or 0) if str(p.get('offset') or '0').isdigit() else 0
         lim = min(int(p.get('limit') or 200) if str(p.get('limit') or '').isdigit() else 200, 5000)
-        rows = [_audit_row(l) for l in qs.select_related('user')[off:off + lim]]
+        page_logs = list(qs.select_related('user')[off:off + lim])
+        _hides = {}
+        try:   # v1.107.14 the fields hidden from a user who is not an administrator
+            if not _zctx(request).admin:
+                from .views import hidden_in_history
+                for k in {l.model for l in page_logs}:
+                    try:
+                        _hides[k] = hidden_in_history(request, _apps2.get_model(k), None)
+                    except Exception:   # noqa: BLE001
+                        _hides[k] = frozenset()
+        except Exception:   # noqa: BLE001
+            _hides = {}
+        rows = [_audit_row(l, _hides.get(l.model, frozenset())) for l in page_logs]
         if p.get('export') == 'csv':
             import csv
             from io import StringIO
@@ -536,17 +619,50 @@ def _model_label(key):
     return _LABELS[key]
 
 
-def _audit_row(l):
+def _audit_row(l, hide=frozenset()):
     ch = []
     from .tracking import SECRET_FIELD
     for k, v in (l.changes or {}).items():
         if isinstance(v, dict):
+            if hide and (k in hide or str(k).removesuffix('_id') in hide):
+                # v1.107.14 (QA 6/16 on 1.107.13) a field hidden from this user (Settings › Field access, a register's restricted
+                # fields): shown as changed, never its values
+                ch.append({'field': k, 'label': v.get('label', k), 'old': '•••' if v.get('old') not in (None, '') else None, 'new': '•••'})
+                continue
             if SECRET_FIELD.search(str(k)):   # v1.106.16 rows written before: the field is shown as changed, never its value
                 ch.append({'field': k, 'label': v.get('label', k), 'old': '•••' if v.get('old') not in (None, '') else None, 'new': '•••'})
                 continue
-            ch.append({'field': k, 'label': v.get('label', k), 'old': v.get('old'), 'new': v.get('new')})
-    return {'id': l.id, 'at': l.at, 'user': l.user_name or uname(l.user), 'action': l.action, 'model': l.model, 'model_label': _model_label(l.model),
-            'object_id': l.object_id, 'record': l.record_label, 'changes': ch[:60], 'ip': l.ip, 'path': l.path}
+            ch.append({'field': k, 'label': v.get('label', k), 'old': _audit_val(v.get('old')), 'new': _audit_val(v.get('new'))})
+    ml = _model_label(l.model)
+    return {'id': l.id, 'at': l.at, 'user': l.user_name or uname(l.user), 'action': l.action, 'model': l.model, 'model_label': ml,
+            'object_id': l.object_id, 'record': _audit_record(l.record_label, ml, l.object_id), 'changes': ch[:60], 'ip': l.ip, 'path': l.path}
+
+
+_OBJ_LABEL = re.compile(r'^\w+ object \((\w+)\)$')
+
+
+def _audit_record(label, model_label, object_id):
+    """v1.107.14 (QA): settings records without a name of their own showed Django's "ArchiveSettings object (1)" in the audit log
+    – now the record type and its number ("Archive settings #1")."""
+    if label and _OBJ_LABEL.match(label.strip()):
+        kind = (model_label or '').split(' · ')[-1].strip() or 'Record'
+        return f'{kind} #{object_id}'
+    return label
+
+
+def _audit_val(v):
+    """v1.107.14 (QA): a stored setting such as {'on': True, 'since': '19/12/2026'} is shown as "on: Yes, since: 19/12/2026"."""
+    if not isinstance(v, str) or not v.startswith('{') or not v.endswith('}') or len(v) > 4000:
+        return v
+    import ast
+    try:
+        d = ast.literal_eval(v)
+    except (ValueError, SyntaxError):
+        return v
+    if not isinstance(d, dict):
+        return v
+    yn = lambda x: 'Yes' if x is True else 'No' if x is False else '–' if x in (None, '') else str(x)
+    return ', '.join(f'{str(k).replace("_", " ")}: {yn(x)}' for k, x in d.items())
 
 
 # ------------------------------------------------------------------ v1.46.0 print any record
@@ -609,8 +725,12 @@ class PrintView(APIView):
         story = [Paragraph(esc(company), st['Normal']), Paragraph(esc(f'{what}: {label}'), st['Title']),
                  Paragraph(esc(f'{SO.app_of(rec.key)} · printed {timezone.localtime().strftime("%d/%m/%Y %H:%M")} by {uname(request.user)}'), small), Spacer(1, 4 * mm)]
         rows = []
+        from .views import hidden_in_history   # v1.107.14 (QA 6/16 on 1.107.13) the fields hidden from this user are not printed
+        hide = hidden_in_history(request, rec.model, obj)
         for f in rec.model._meta.concrete_fields:
             if f.primary_key or any(s in f.name.lower() for s in SECRET) or f.name in ('search_keys', 'used_in'):
+                continue
+            if f.name in hide or f.attname in hide:
                 continue
             v = _val(obj, f)
             if v:
@@ -624,20 +744,22 @@ class PrintView(APIView):
             t.setStyle(TableStyle([('GRID', (0, 0), (-1, -1), .3, colors.HexColor('#DCDFEA')), ('BACKGROUND', (0, 0), (0, -1), colors.HexColor('#F4F5FA')),
                                    ('VALIGN', (0, 0), (-1, -1), 'TOP')]))
             story += [Paragraph('Details', h), t]
-        notes = Message.objects.filter(model=rec.key, object_id=rec.id).select_related('author').order_by('created_at')[:100]
+        notes = Message.objects.filter(model=rec.key, object_id=rec.id).select_related('author').order_by('created_at', 'pk')[:100]
         if notes:
             story.append(Paragraph('Notes and messages', h))
             for m in notes:
                 kind = {'message': 'message', 'email_in': 'e-mail reply'}.get(m.kind, 'note')
                 story.append(Paragraph(esc(f'{timezone.localtime(m.created_at).strftime("%d/%m/%Y %H:%M")} · {uname(m.author) or m.from_name} · {kind}' + (' · reply' if m.parent_id else '')), small))
                 story.append(Paragraph(esc(C.plain(m.body)).replace('\n', '<br/>'), st['BodyText']))
-        logs = RecordLog.objects.filter(model=rec.key, object_id=rec.id).order_by('-at')[:60]
+        logs = RecordLog.objects.filter(model=rec.key, object_id=rec.id).order_by('-at', '-pk')[:60]
         if logs:
             story.append(Paragraph('Change history', h))
             hr = [['When', 'Who', 'What']]
             for l in logs:
                 ch = '; '.join(f"{v.get('label', k)}: {v.get('old') if v.get('old') not in (None, '') else '–'} → {v.get('new') if v.get('new') not in (None, '') else '–'}"
-                               for k, v in (l.changes or {}).items() if isinstance(v, dict))
+                               for k, v in (l.changes or {}).items() if isinstance(v, dict) and k not in hide and k.removesuffix('_id') not in hide)
+                if l.action == 'updated' and l.changes and not ch:
+                    continue   # only hidden fields changed
                 hr.append([Paragraph(esc(timezone.localtime(l.at).strftime('%d/%m/%Y %H:%M')), small), Paragraph(esc(l.user_name or uname(l.user)), small),
                            Paragraph(esc(l.get_action_display() + (': ' + ch[:600] if ch and l.action == 'updated' else '')), small)])
             t = Table(hr, colWidths=[30 * mm, 35 * mm, 110 * mm], repeatRows=1)

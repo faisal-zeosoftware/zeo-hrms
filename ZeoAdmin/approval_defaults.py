@@ -300,18 +300,54 @@ CHOICES = [
     ('Resignation', 'EmpManagement.ResignationApprovalWorkflow', 'Resignation'),
     ('Asset requests', 'OrganisationManager.AssetApprovalWorkflow', 'Asset requests'),
 ]
+# v1.107.10 (QA 1 by hand, B1079-06): expense reports were missing from the choice – a company that chose "Reporting manager" for
+# every request still had its expense claims approved by nobody (the default expense policy is "No approval", #203). Expense
+# reports have no chain table: the choice sets the approval roles of the expense policies (["none"] / ["reporting_manager"]).
+EXPENSE = ('Expense reports', 'ExpenseManagement.ExpensePolicy', None)
+
+
+def all_choices():
+    """the request kinds of setup guide › Approvals: the chains (CHOICES) and expense reports"""
+    return CHOICES + [EXPENSE]
+
+
+def _expense_kind(roles):
+    roles = list(roles or [])
+    if roles == ['none']:
+        return 'no_approval'
+    if roles == ['reporting_manager']:
+        return 'reporting_manager'
+    return 'multi_approval' if roles else ('no_approval' if no_approval_mode() else 'multi_approval')
+
+
 KIND_LABEL = {'no_approval': 'No approval', 'reporting_manager': 'Reporting manager', 'multi_approval': 'Approval levels'}
 
 
 def current(label):
     """{kind: number of chains} of one request type"""
-    wf = next((w for l, w, _ in CHOICES if l == label), None)
+    wf = next((w for l, w, _ in all_choices() if l == label), None)
     W = _m(wf) if wf else None
     if W is None:
         return {}
     out = {}
+    if label == EXPENSE[0]:   # v1.107.10 the expense policies
+        for roles in W.objects.filter(active=True).values_list('approval_roles', flat=True):
+            k = _expense_kind(roles)
+            out[k] = out.get(k, 0) + 1
+        return out
     for k in W.objects.values_list('approval_type', flat=True):
         out[k] = out.get(k, 0) + 1
+    return out
+
+
+def summary():
+    """v1.107.10 (QA 1 by hand, B1079-02): ['Leave: Reporting manager', 'Late in / early out: No approval', …] – what each request kind
+    really is now (setup_zeo printed "Approval chains (reporting manager): Late in …, Resignation …" for chains made "No approval")"""
+    out = []
+    for label, _wf, _e in all_choices():
+        cur = current(label)
+        if cur:
+            out.append(f'{label}: ' + ', '.join(KIND_LABEL.get(k, k) + (f' ({n})' if n > 1 else '') for k, n in sorted(cur.items())))
     return out
 
 
@@ -319,7 +355,7 @@ def plan_choices(choices):
     """[(label, now text, new text)] of the request types whose choice changes something; choices {label: kind | 'keep'}"""
     from Translations.i18n import tr
     rows = []
-    for label, wf, _ in CHOICES:
+    for label, wf, _ in all_choices():
         k = (choices or {}).get(label)
         if k not in ('no_approval', 'reporting_manager'):
             continue
@@ -336,7 +372,7 @@ def apply_choices(choices, user=None):
     """every chain of the chosen request types becomes the chosen kind; branches / types without one get it too"""
     done = []
     remember_choices(choices, user)   # v1.106.13 (QA 14): types and branches made later get the chosen kind too
-    for label, wf, ens in CHOICES:
+    for label, wf, ens in all_choices():
         k = (choices or {}).get(label)
         if k not in ('no_approval', 'reporting_manager'):
             continue
@@ -344,6 +380,15 @@ def apply_choices(choices, user=None):
         if W is None:
             continue
         n = 0
+        if label == EXPENSE[0]:   # v1.107.10 (B1079-06) the expense policies: no approval / the reporting manager
+            want = ['none'] if k == 'no_approval' else ['reporting_manager']
+            for pol in W.objects.all():
+                if list(pol.approval_roles or []) != want:
+                    pol.approval_roles = want
+                    pol.save(update_fields=['approval_roles', 'updated_at'])
+                    n += 1
+            done.append(f'{label}: {n} expense polic{"y" if n == 1 else "ies"} changed')
+            continue
         for w in W.objects.exclude(approval_type=k):
             w.approval_type = k
             w.save(update_fields=['approval_type'])
@@ -396,7 +441,19 @@ def new_company():
                 W.objects.exclude(approval_type='no_approval').update(approval_type='no_approval')
     except Exception:   # noqa: BLE001
         log.exception('no approval chains')
+    try:   # v1.107.2 (QA, agreed 06 Dec 2026): the money and time-off requests go to the reporting manager (no manager: branch HR →
+        # company HR → administrator); every other request stays "No approval". One click in the setup guide's step 10 turns them off.
+        from ZeoApps.hrfeatures import save as _feat_save
+        _feat_save({'approvals': True})   # the hierarchy is on (step 10 shows the chains); the other chains stay "No approval"
+        apply_choices({k: 'reporting_manager' for k in MANAGER_DEFAULT})
+    except Exception:   # noqa: BLE001
+        log.exception('manager approval by default')
     return True
+
+
+# v1.107.2: the request kinds a new company has approved by the reporting manager (the rest start as "No approval", #203)
+# v1.107.10 (B1079-06): expense reports too – an expense claim is money paid to the employee
+MANAGER_DEFAULT = ('Leave', 'Loans', 'Advance salary', 'Air ticket', 'Expense reports')
 
 
 @transaction.atomic

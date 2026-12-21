@@ -68,6 +68,13 @@ def run(fn):
         raise AppError(e.message, e.field)
 
 
+def _doc_link(x):
+    """v1.107.10 the page of the invoice made from an order (the Accounting document, or the ZEO Sales tax invoice) – opened from the order"""
+    if not x.doc_id:
+        return ''
+    return {'ledger': f'/main-sidebar/zeo-ledger/r/doc/{x.doc_id}', 'export': f'/main-sidebar/zeo-sales/r/tax_invoice/{x.doc_id}'}.get(x.made_in, '')
+
+
 def tbl(label, cols, rows):
     return {'name': '_' + label.lower().replace(' ', '_')[:30], 'label': label, 'columns': [{'key': k, 'label': lb, 'type': t} for k, lb, t in cols], 'rows': rows}
 
@@ -84,7 +91,7 @@ except Exception:   # noqa: BLE001
 try:
     from ZeoMasters.models import PaymentTerm as _PT, PriceBook as _PB, Product as _Product, ProductCategory as _Cat, UOM as _UOM
     app.option('units', lambda: _UOM.objects.filter(is_active=True), lambda x: f'{x.code} – {x.name}', ('code', 'name'), _UOM)   # v1.93.1: the line's unit picker was empty
-    app.option('items', lambda: _Product.objects.filter(is_active=True, is_sold=True), lambda x: f'{x.number} {x.name}', ('number', 'name', 'code', 'barcode'), _Product)
+    app.option('items', lambda: _Product.objects.filter(is_active=True, is_sold=True), lambda x: f'{x.number} {x.name}' + (f' · {x.code}' if x.code and x.code != x.number else ''), ('number', 'name', 'code', 'barcode'), _Product)   # v1.107.2 (G14)
     app.option('price-books', lambda: _PB.objects.filter(is_active=True), lambda x: f'{x.code} {x.name}', ('code', 'name'), _PB)
     app.option('payment-terms', lambda: _PT.objects.filter(is_active=True), lambda x: x.name, ('code', 'name'), _PT)
     app.option('categories', lambda: _Cat.objects.all(), lambda x: x.name, ('name', 'code'), _Cat)
@@ -200,8 +207,9 @@ def order_extra(o, request):
                                  [{'number': x.quote_number, 'date': d(x.date), 'reference': x.reference, 'total': money(x.total)} for x in src]))
     out['tables'] += [tbl('Fulfilment', [('item', 'Item', 'text'), ('ordered', 'Ordered', 'number'), ('delivered', 'Delivered', 'number'), ('invoiced', 'Invoiced', 'number'),
                                         ('returned', 'Returned', 'number'), ('backorder', 'To deliver', 'number')], rows)]
-    dv = [{'date': d(x.date), 'number': x.stock_number or '(services)', 'value': money(x.value), 'invoice': x.invoice_number} for x in o.deliveries.all()]
-    iv = [{'date': d(x.date), 'number': x.doc_number, 'kind': x.get_kind_display(), 'total': money(x.total)} for x in o.invoices.all()]
+    dv = [{'date': d(x.date), 'number': x.stock_number or '(services)', 'value': money(x.value), 'invoice': x.invoice_number,
+           '_to_number': f'/main-sidebar/zeo-inventory/r/doc/{x.stock_doc_id}' if x.stock_doc_id else ''} for x in o.deliveries.all()]
+    iv = [{'date': d(x.date), 'number': x.doc_number, 'kind': x.get_kind_display(), 'total': money(x.total), '_to_number': _doc_link(x)} for x in o.invoices.all()]
     if dv:
         out['tables'].append(tbl('Deliveries', [('date', 'Date', 'text'), ('number', 'Delivery', 'text'), ('value', 'Cost of goods', 'number'), ('invoice', 'Invoiced on', 'text')], dv))
     if iv:
@@ -417,10 +425,48 @@ def a_copy(o, request, f):
     return {'message': f'Copied as quotation {n.quote_number}.', 'open': f'r/order/{n.pk}'}
 
 
+def _qn(x):
+    x = Decimal(x or 0)
+    return int(x) if x == int(x) else float(x)
+
+
+def return_rows(o):
+    """v1.107.10 (manual QA on 1.107.9) the lines that can come back, by item name – the quantity starts at 0"""
+    return [{'line': ln.pk, 'item': ln.description, 'delivered': _qn(ln.delivered), 'returned': _qn(ln.returned), 'qty': 0}
+            for ln in o.lines.all() if ln.delivered > ln.returned]
+
+
+RETURN_COLS = [('item', 'Item', 'ro'), ('delivered', 'Delivered', 'ro'), ('returned', 'Returned', 'ro'), ('qty', 'Quantity coming back', 'number')]
+
+
 def a_return(o, request, f):
-    rt = Return.objects.create(order=o, date=today(), reason=f.s('note'),
-                               lines=[{'line': ln.pk, 'qty': str(ln.delivered - ln.returned)} for ln in o.lines.all() if ln.delivered > ln.returned])
-    return {'message': 'Return drafted with everything delivered – change the quantities and press Done.', 'open': f'r/return/{rt.pk}'}
+    # v1.107.10 (manual QA on 1.107.9): the return was drafted with everything delivered and its lines showed order-line ids without the
+    # item – Done right away took back all the goods and credited the whole order. The quantities are now entered by item here; the API
+    # without lines keeps the old draft (everything delivered).
+    lines = f.j('lines') if f.has('lines') else None
+    names = {ln.pk: ln for ln in o.lines.all()}
+    if isinstance(lines, list):
+        rows = []
+        for x in lines:
+            if not isinstance(x, dict):
+                continue
+            try:
+                q, ln = Decimal(str(x.get('qty') or 0)), names.get(int(x.get('line')))
+            except (TypeError, ValueError, ArithmeticError):
+                raise AppError('Enter the quantities coming back as numbers.', 'lines')
+            if ln is None or q <= 0:
+                continue
+            if q > ln.delivered - ln.returned:
+                raise AppError(f'{ln.description}: {_qn(q)} is more than delivered and not yet returned ({_qn(ln.delivered - ln.returned)}).', 'lines')
+            rows.append({'line': ln.pk, 'item': ln.description, 'qty': str(q)})
+        if not rows:
+            raise AppError('Enter the quantity coming back on at least one line.', 'lines')
+        msg = 'Return drafted – check it and press Done.'
+    else:
+        rows = [{'line': ln.pk, 'item': ln.description, 'qty': str(ln.delivered - ln.returned)} for ln in names.values() if ln.delivered > ln.returned]
+        msg = 'Return drafted with everything delivered – change the quantities and press Done.'
+    rt = Return.objects.create(order=o, date=today(), reason=f.s('note'), lines=rows)
+    return {'message': msg, 'open': f'r/return/{rt.pk}'}
 
 
 def a_from_crm(o, request, f):
@@ -461,6 +507,11 @@ def line_saver(o, request, creating, old):
     return o
 
 
+def _qty_text(q):
+    t = format(Decimal(q), 'f')
+    return t.rstrip('0').rstrip('.') if '.' in t else t
+
+
 def ret_check(o, request, old):
     if old is not None and old.status != 'draft':
         raise AppError('A done return is not changed.')
@@ -470,12 +521,18 @@ def ret_check(o, request, old):
         names = {ln.pk: ln for ln in o.order.lines.all()}
         rows = [x for x in (o.lines or []) if isinstance(x, dict) and (x.get('line') not in (None, '') or x.get('qty') not in (None, ''))]
         if not rows:
-            rows = [{'line': ln.pk, 'qty': str(ln.delivered - ln.returned)} for ln in names.values() if ln.delivered > ln.returned]
+            rows = [{'line': ln.pk, 'qty': _qty_text(ln.delivered - ln.returned)} for ln in names.values() if ln.delivered > ln.returned]
         for x in rows:
+            if x.get('line') in (None, ''):   # v1.107.10 a row added by hand has no order line (the lines come from the order)
+                raise AppError('The lines come from the order – remove the empty row (set a quantity of 0 for an item not returned).', 'lines')
             try:
                 ln = names.get(int(x.get('line')))
             except (TypeError, ValueError):
                 ln = None
+            try:   # v1.107.10 (QA 12) "40" not "40.0000"
+                x['qty'] = _qty_text(Decimal(str(x.get('qty')).replace(',', '').strip()))
+            except Exception:   # noqa: BLE001 – not a number: the return's own check says so
+                pass
             if ln is None:
                 raise AppError(f'Line {x.get("line")} is not a line of order {o.order.number or "(not confirmed yet)"}.', 'lines')   # v1.106.10 fix: a draft order read "order ." 
             x['item'] = ln.description
@@ -539,6 +596,36 @@ def own_orders(qs, request):
     return qs.filter(Q(partner_id__in=ids) | Q(seller=sp))
 
 
+# v1.107.14 (manual test on 1.107.13): an Inventory storekeeper / manager may press Deliver (v1.106.13) but could not open the sales
+# order ("No pages available for your rights" / "Not found") – the same gap 1.107.13 closed for purchase receipts. The orders that
+# are or were to be delivered are now visible to them, read-only apart from Deliver; their lines and the deliveries too.
+STORE_SEES = ('confirmed', 'part_delivered', 'delivered', 'invoiced', 'closed')
+
+
+def store_only(request):
+    """v1.107.14 (joined with QA 6/16 on 1.107.13, as Purchase) a user who sees sales orders only as store staff (no sales role, no rights
+    on orders): they deliver the goods, they do not get the prices, totals, margins, invoices or the printed order"""
+    try:
+        return bool(store_staff(request) and not app.is_admin(request) and not app.any(request, *ALL)
+                    and not app.regs['order'].model_right(request, 'view'))
+    except Exception:   # noqa: BLE001
+        return False
+
+
+def store_q(request, path):
+    """v1.107.14 store staff see the orders of the warehouses of their warehouse rights only (Inventory › Warehouses › users; managers,
+    accountants and viewers of Inventory: all) – the rule QA 6/16 set for the purchase orders to receive"""
+    from ZeoInventory.wh_scope import limited
+    ids = limited(request)
+    return Q() if ids is None else Q(**{f'{path}_id__in': list(ids)})
+
+
+PRICE_FIELDS = ('net', 'vat', 'total', 'cost', 'margin', 'invoiced', 'down_payment', 'retention_pct', 'retention_held', 'retention_released',
+                'cash_discount_pct', 'split_pct',
+                'hold_reason')   # v1.107.15 the credit-hold reason names the customer's overdue amount: the order page shows it without amounts
+LINE_PRICE_FIELDS = ('price', 'discount', 'tax_code', 'net', 'vat', 'unit_cost')
+
+
 R = app.reg
 QUOTE_ST = ('quote', 'sent', 'approval', 'hold', 'credit')
 R(Reg('order', Order, 'Quotation / order', 'Quotations and orders', 'Sales',
@@ -547,6 +634,8 @@ R(Reg('order', Order, 'Quotation / order', 'Quotations and orders', 'Sales',
       form=('partner', 'bill_to', 'bill_to_addr', 'ship_to_addr', 'ship_to_once', 'save_ship_to', 'date', 'valid_until', 'delivery_date', 'seller', 'split_seller', 'split_pct', 'shares', 'salesperson', 'team', 'reference', 'warehouse', 'price_book', 'payment_term', 'currency', 'emirate',
             'invoice_policy', 'branch', 'project', 'notes', 'terms'),
       manage=MGR, view=VIEW, create=USERS, own=(('salesperson', 'emp'), ('created_by', 'user')), own_edit=True,
+      public=lambda r: (Q(status__in=STORE_SEES) & store_q(r, 'warehouse')) if store_staff(r) else Q(pk__in=[]),   # v1.107.14 the storekeeper opens the orders to deliver (of their warehouses)
+      restricted=PRICE_FIELDS, can_restricted=lambda r, o=None: not store_only(r),   # v1.107.14 no prices for store staff (as Purchase)
       search=('number', 'quote_number', 'reference', 'partner__name'), filters=('status', 'partner', 'salesperson', 'team', 'warehouse', 'branch'),
       title='number', subtitle='partner', defaults=order_defaults, check=order_check, saver=order_saver, extra=order_extra, deletable=True, pdf='Quotation', tables={'shares': [('seller', 'Salesperson', 'opt', 'sellers'), ('pct', 'Share %', 'decimal')]},
       edit_when=lambda o: o.status in QUOTE_ST,
@@ -571,8 +660,8 @@ R(Reg('order', Order, 'Quotation / order', 'Quotations and orders', 'Sales',
                Act('invoice_together', 'One invoice for the selected orders', a_invoice_together, lambda o, r: app.any(r, *BILL), many=True,
                    fields=(('date', 'Invoice date (empty: today)', 'date', False),),
                    confirm='One invoice in Accounting for everything that can be invoiced on the selected orders of one customer.'),
-               Act('return', 'Return', a_return, lambda o, r: o.status in ('part_delivered', 'delivered', 'invoiced', 'closed') and app.any(r, *BILL), fields=(('note', 'Reason', 'text', False),),
-                   shown=lambda r: _feature_on('returns')),   # v1.82.0 fix: no Return button while Customer returns (Settings › Features) is off
+               Act('return', 'Return', a_return, lambda o, r: o.status in ('part_delivered', 'delivered', 'invoiced', 'closed') and app.any(r, *BILL), fields=(('note', 'Reason', 'text', False), ('lines', 'Lines coming back', 'json', False)),
+                   tables={'lines': (RETURN_COLS, return_rows)}, shown=lambda r: _feature_on('returns')),   # v1.82.0 fix: no Return button while Customer returns (Settings › Features) is off
                Act('copy', 'Copy', a_copy, lambda o, r: app.any(r, *USERS)),
                Act('make_project', 'Make project', a_make_project, lambda o, r: not o.project_id and o.status not in ('quote', 'sent', 'approval', 'cancelled', 'lost')
                    and app.any(r, *MGR), shown=lambda r: _feature_on('projects') or _projects_app(),   # v1.106.5 also whenever the Projects app is on
@@ -590,16 +679,20 @@ R(Reg('order', Order, 'Quotation / order', 'Quotations and orders', 'Sales',
       help='A quotation becomes the sales order when it is confirmed; deliver (Inventory) and invoice (Accounting) all of it or part; returns give the stock back and a credit note.'))
 R(Reg('line', OrderLine, 'Line', 'Lines', 'Sales', cols=('product', 'description', 'qty', 'uom', 'price', 'discount', 'tax_code', 'net', 'vat', 'delivered', 'invoiced_qty', 'returned', 'origin'),
       form=('order', 'row_type', 'product', 'description', 'qty', 'uom', 'price', 'discount', 'tax_code', 'optional'), manage=MGR, view=VIEW, create=USERS, child_of='order', search=('description', 'product__name'),
+      public=lambda r: (Q(order__status__in=STORE_SEES) & store_q(r, 'order__warehouse')) if store_staff(r) else Q(pk__in=[]),   # v1.107.14 the lines of an order to deliver
+      restricted=LINE_PRICE_FIELDS, can_restricted=lambda r, o=None: not store_only(r),   # v1.107.14 no prices for store staff
       filters=(), title='description', defaults=line_defaults, check=line_check, saver=line_saver, edit_when=lambda o: o.order.status in QUOTE_ST, files=False, deletable=True,
       info=('rule', 'net', 'vat', 'unit_cost', 'delivered', 'invoiced_qty', 'returned', 'origin')))
 R(Reg('return', Return, 'Customer return', 'Customer returns', 'Sales', cols=('number', 'date', 'order', 'reason', 'total', 'stock_number', 'credit_number', 'status'),
       form=('order', 'date', 'reason', 'lines', 'refund', 'restock'), manage=MGR, view=VIEW, create=BILL, search=('number', 'order__number', 'reason'), filters=('status',),
       title='number', subtitle='order', check=ret_check, edit_when=lambda o: o.status == 'draft', info=('stock_number', 'credit_number', 'total'),
-      tables={'lines': [('item', 'Item', 'ro'), ('line', 'Order line', 'int'), ('qty', 'Quantity', 'decimal')]},
+      tables={'lines': [('item', 'Item', 'ro'), ('line', 'Order line', 'hidden'), ('qty', 'Quantity', 'decimal')]},   # v1.107.10 the line's id not shown or typed
       actions=[Act('done', 'Done', a_ret_done, lambda o, r: o.status == 'draft' and app.any(r, *BILL), style='primary',
                    confirm='The stock comes back (Inventory) and a credit note is made (Accounting).')],
       help='Goods the customer sends back: back to stock and a credit note against the invoice.'))
 R(Reg('delivery', Delivery, 'Delivery', 'Deliveries', 'Sales', cols=('order', 'date', 'stock_number', 'value', 'invoice_number'), form=(), manage=MGR, view=ALL, create='none',
+      public=lambda r: store_q(r, 'order__warehouse') if store_staff(r) else Q(pk__in=[]),   # v1.107.14 the storekeeper sees the deliveries made (of their warehouses)
+      restricted=('value',), can_restricted=lambda r, o=None: not store_only(r),   # v1.107.14 no cost of goods for store staff
       search=('order__number', 'stock_number', 'invoice_number'), filters=(), title='stock_number', files=False,
       actions=[Act('invoice_deliveries', 'One invoice for the selected deliveries', a_invoice_deliveries, lambda o, r: app.any(r, *BILL), many=True,
                    fields=(('date', 'Invoice date (empty: today)', 'date', False),),
@@ -800,8 +893,12 @@ def _target_bars(t):
 
 def dashboard(request):
     t = today()
-    qs = in_branches(Order.objects.all(), request)
-    month = qs.filter(confirmed_at__date__gte=t.replace(day=1), status__in=('confirmed', 'part_delivered', 'delivered', 'invoiced', 'closed'))
+    # v1.107.10 (QA 6/16 on 1.107.9) the orders the Orders list shows the user: a salesperson's own (own_orders), in their branches – the
+    # cards showed the branch's sales and quotations while the card's link opened an empty list
+    qs = in_branches(own_orders(Order.objects.all(), request), request)
+    # v1.107.14 (QA 12) the orders dated in this month (the order date, as the P&L, the sales reports and the returns below): an order
+    # entered today with a November date counted as this month's sales (3,630.00 shown, 1,150.00 in the P&L of December)
+    month = qs.filter(date__gte=t.replace(day=1), date__lte=t, status__in=('confirmed', 'part_delivered', 'delivered', 'invoiced', 'closed'))
     quotes = qs.filter(status__in=('quote', 'sent'))
     to_deliver = qs.filter(status__in=('confirmed', 'part_delivered'))
     to_invoice = [o for o in qs.filter(status__in=('part_delivered', 'delivered', 'confirmed')) if o.lines.filter(invoiced_qty__lt=F('delivered')).exists() or (S.policy(o) == 'ordered' and o.invoiced < o.total)]
@@ -837,7 +934,7 @@ def dashboard(request):
             'bars': [{'title': 'Sales this month by salesperson', 'items': [{'label': k, 'value': round(v, 2)} for k, v in sorted(by_sp.items(), key=lambda x: -x[1])]}]
                     + _target_bars(t),
             'lists': [{'title': 'To deliver', 'kind': 'order', 'rows': [{'id': o.pk, 'title': f'{o.number} {o.partner}', 'sub': f'promised {d(o.delivery_date)}' if o.delivery_date else '', 'badge': f'{o.total:,.2f}'}
-                                                                        for o in to_deliver.select_related('partner').order_by('delivery_date')[:10]]},
+                                                                        for o in to_deliver.select_related('partner').order_by('delivery_date', 'pk')[:10]]},
                       {'title': 'Waiting for approval / on hold', 'kind': 'order', 'rows': [{'id': o.pk, 'title': f'{o.quote_number} {o.partner}', 'sub': o.hold_reason[:80], 'badge': f'{o.total:,.2f}'}
                                                                                            for o in approval.select_related('partner')[:10]]}]}
 
@@ -1285,7 +1382,7 @@ def order_extra3(o, request):
     if sch:
         out['tables'].append(tbl('Delivery schedule', [('item', 'Item', 'text'), ('date', 'Date', 'text'), ('qty', 'Quantity', 'number'), ('delivered', 'Delivered', 'number'),
                                                        ('open', 'Open', 'number'), ('late', '', 'text')], sch))
-    if o.consignment_warehouse_id:
+    if S.consigned(o):
         out['tables'].append(tbl('Consignment at the customer', [('item', 'Item', 'text'), ('sent', 'Sent', 'number'), ('used', 'Used', 'number'),
                                                                  ('at_customer', 'At the customer', 'number'), ('invoiced', 'Invoiced', 'number')],
                                  [{k: (float(v) if not isinstance(v, str) else v) for k, v in r.items()} for r in S.consignment_rows(o)]))
@@ -1358,14 +1455,15 @@ ro.actions = list(ro.actions) + [
     Act('shipping', 'Add shipping', a_shipping, lambda o, r: o.status in QUOTE_ST and app.any(r, *USERS), fields=(('carrier', 'Carrier (empty: the order\'s)', 'opt:carriers', False),)),
     Act('deliver_due', 'Deliver what is due', a_deliver_due, lambda o, r: o.status in CONF and o.lines.exclude(schedule=[]).exists() and app.any(r, *BILL),
         fields=(('date', 'Due up to (empty: today)', 'date', False),)),
-    Act('consumed', 'Customer used', a_consumed, lambda o, r: bool(o.consignment_warehouse_id) and o.status in ('part_delivered', 'delivered', 'invoiced') and app.any(r, *BILL),
+    Act('consumed', 'Customer used', a_consumed, lambda o, r: S.consigned(o) and o.status in ('part_delivered', 'delivered', 'invoiced') and app.any(r, *BILL),
         fields=(('qtys', 'Quantities used', 'json', True), ('date', 'Date (empty: today)', 'date', False)),
         tables={'qtys': ([('item', 'Item', 'ro'), ('at_customer', 'At the customer', 'ro'), ('qty', 'Used', 'number')], consumed_rows)}),
     Act('cash_sale', 'Counter sale (paid now)', a_cash_sale, lambda o, r: o.status in ('quote', 'sent') and o.kind == 'standard' and app.any(r, *USERS), style='primary',
         fields=(('journal', 'Paid into', 'opt:cash-journals', True), ('method', 'How', 'choice:cash=Cash|card=Card|transfer=Bank transfer', False),
                 ('date', 'Date (empty: today)', 'date', False)),
         confirm='Confirmed, handed over, invoiced and paid at once.'),
-    Act('comm_invoice', 'Commercial invoice (PDF)', a_comm_invoice, lambda o, r: o.status not in ('lost', 'cancelled') and bool(o.number))]
+    # v1.107.15 (QA): not for store staff – the PDF shows the prices and totals hidden from them on the order (the printed order was refused)
+    Act('comm_invoice', 'Commercial invoice (PDF)', a_comm_invoice, lambda o, r: o.status not in ('lost', 'cancelled') and bool(o.number) and not store_only(r))]
 rl = app.regs['line']
 rl.check = line_check3
 rl.form = tuple(rl.form) + ('schedule',)
@@ -1573,7 +1671,7 @@ ro.actions = list(ro.actions) + [
         fields=(('amount', 'Amount (empty: all that is held)', 'decimal', False), ('date', 'Invoice date (empty: today)', 'date', False))),
     Act('recurring', 'Invoice the periods due', a_recurring, lambda o, r: o.billing == 'recurring' and o.status in CONF + ('delivered',) and app.any(r, *BILL),
         fields=(('date', 'Up to (empty: today)', 'date', False),)),
-    Act('proforma', 'Pro-forma (PDF)', a_proforma, lambda o, r: o.status not in ('lost', 'cancelled')),
+    Act('proforma', 'Pro-forma (PDF)', a_proforma, lambda o, r: o.status not in ('lost', 'cancelled') and not store_only(r)),   # v1.107.15 (QA) prices: not for store staff
     Act('accept_link', 'Acceptance link for the customer', a_accept_link, lambda o, r: o.status in ('quote', 'sent') and app.any(r, *USERS))]
 
 
@@ -1632,7 +1730,7 @@ def a_lv_run(o, request, f):
 R(Reg('dunninglevel', DunningLevel, 'Dunning level', 'Dunning levels', 'Setup', cols=('level', 'name', 'days', 'hold'), form=('level', 'name', 'days', 'text', 'hold'),
       manage=MGR, view=ALL, search=('name',), filters=(), title='name', deletable=True, files=False,
       actions=[Act('run', 'Run dunning', a_lv_run, lambda o, r: app.any(r, *BILL), fields=(('date', 'Overdue at (empty: today)', 'date', False),),
-                   confirm='A reminder for every customer with overdue invoices, at the level of its oldest one.')],
+                   confirm='A reminder for every customer with overdue invoices, at the level of its oldest one.', long=True)],
       help='Payment reminders: the level reached by the oldest overdue invoice, its letter, and whether it puts the customer on credit hold.'))
 
 
@@ -1833,7 +1931,7 @@ R(Reg('webstore', WebStore, 'Online store', 'Online stores', 'Setup', cols=('nam
       search=('name', 'url'), filters=('platform', 'is_active'), title='name', subtitle='platform', check=ws_check, extra=ws_extra, files=False,
       info=('last_order_sync', 'last_stock_sync', 'last_result'),
       actions=[Act('keys', 'Keys', a_ws_keys, lambda o, r: app.any(r, *MGR), fields=(('key', 'Consumer key (WooCommerce)', 'text', False),
-                                                                                      ('secret', 'Consumer secret / Shopify access token', 'text', False))),
+                                                                                      ('secret', 'Consumer secret / Shopify access token', 'password', False))),
                Act('test', 'Test the connection', a_ws_test, lambda o, r: bool(o.key_enc or o.secret_enc)),
                Act('orders', 'Bring in the orders', a_ws_orders, lambda o, r: bool(o.key_enc or o.secret_enc) and o.is_active, style='primary'),
                Act('stock', 'Send stock and prices', a_ws_stock, lambda o, r: bool(o.key_enc or o.secret_enc) and o.is_active and (o.push_stock or o.push_prices))],
@@ -2122,3 +2220,51 @@ _steps(app, 'giftcard', [
 
 
 from . import app3  # noqa: E402,F401  v1.105.4 revisions, quotation reminders, free of charge / samples, WhatsApp and document links
+
+
+# v1.107.14 (joined with QA 6/16 on 1.107.13) store staff deliver without prices: the order page keeps only what to deliver, the printed
+# quotation / order is refused, and the Sales home shows them the orders to deliver – as Purchase does for the orders to receive
+_order_extra_all = app.regs['order'].extra
+
+
+import re as _re
+_AMOUNT_PAREN = _re.compile(r'\s*\([^()]*\d[\d,]*\.\d{2}[^()]*\)')
+_AMOUNT = _re.compile(r'\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+\.\d{2}')
+
+
+def no_amounts(text):
+    """v1.107.15 (QA 6/16 on 1.107.14) the amounts left out of a text shown to store staff: the credit-hold reason named the customer's
+    overdue amount ("an invoice is 89 days overdue (grace 30 days; 2,580.90 overdue)")"""
+    return _AMOUNT.sub('•••', _AMOUNT_PAREN.sub('', str(text))).strip() if text else text
+
+
+def _order_extra_store(o, request):
+    out = _order_extra_all(o, request)
+    if store_only(request):
+        out = {'tables': [t for t in (out.get('tables') or []) if isinstance(t, dict) and t.get('label') == 'Fulfilment'],
+               'warnings': [no_amounts(w) for w in (out.get('warnings') or []) if 'argin' not in str(w)],
+               'hold_reason': no_amounts(o.hold_reason), 'hold_reason_label': no_amounts(o.hold_reason),   # v1.107.15 the reason, not the amount
+               'history': [dict(h, text=no_amounts(h.get('text'))) for h in app.history('order', o.pk)]}
+    return out
+
+
+app.regs['order'].extra = _order_extra_store
+app.regs['order'].pdf_restricted = True
+_dashboard_all = app.dashboard
+
+
+def _dashboard_store(request):
+    if not store_only(request):
+        return _dashboard_all(request)
+    t = today()
+    qs = in_branches(Order.objects.filter(store_q(request, 'warehouse')), request)
+    to_deliver = qs.filter(status__in=('confirmed', 'part_delivered'))
+    late = to_deliver.filter(delivery_date__lt=t)
+    return {'cards': [{'label': 'Orders to deliver', 'value': to_deliver.count(), 'link': 'r/order?status=confirmed'},
+                      {'label': 'Late deliveries', 'value': late.count(), 'tone': 'bad' if late.exists() else 'ok'}],
+            'lists': [{'title': 'To deliver', 'kind': 'order', 'rows': [{'id': o.pk, 'title': f'{o.number} {o.partner}',
+                                                                         'sub': f'due {d(o.delivery_date)}' if o.delivery_date else ''}
+                                                                        for o in to_deliver.select_related('partner').order_by('delivery_date', 'pk')[:10]]}]}
+
+
+app.dashboard = _dashboard_store

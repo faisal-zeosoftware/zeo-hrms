@@ -167,6 +167,21 @@ class emp_master(models.Model):
                 if old_instance.is_ess and not self.is_ess:
                     deactivate_user_required = True
 
+        # v1.107.14 (H3): the self-service login takes the employee's e-mail. When that e-mail is already the login of a ZEO user
+        # of another company, the employee was saved, no login was made and the screen said only "Already used." – now nothing is
+        # saved and the e-mail field says why
+        if (create_or_reactivate_user_required or (created and self.is_ess)) and not self.users_id:
+            _mail = (self.emp_personal_email or self.emp_company_email or '').strip()
+            if _mail:
+                from django.contrib.auth import get_user_model as _gum
+                _other = _gum().objects.filter(email__iexact=_mail).exclude(tenants__schema_name=connection.schema_name).first()
+                if _other is not None:
+                    from rest_framework.exceptions import ValidationError as _VE
+                    from Translations.i18n import tr as _tr
+                    _f = 'emp_personal_email' if self.emp_personal_email else 'emp_company_email'
+                    raise _VE({_f: [_tr('The e-mail {0} is already the login of another ZEO user, so no self-service login can be '
+                                        'made with it. Use another e-mail, or untick Give Self-Service.', _mail)]})
+
         super().save(*args, **kwargs)
 
         # Case 1: New employee created with is_ess=True
@@ -1039,12 +1054,48 @@ class EmailTemplate(models.Model):
         return f"{self.template_type} - {self.subject}"
 
 
+class SecretCharField(models.CharField):
+    """v1.107.2 (QA 11/16) a password kept encrypted in its column (Fernet, key from ZEO_SECRET_KEY): read and written as plain
+    text by the code, stored as 'zenc1:<token>'. Old plain values are read as they are and encrypted at their next save
+    (zeo_fix_1_107_2_cloud encrypts them all). The column and its migration stay a CharField (deconstruct), so no migration."""
+    PREFIX = 'zenc1:'
+
+    @staticmethod
+    def _f():
+        import base64
+        from cryptography.fernet import Fernet
+        from cryptography.hazmat.primitives import hashes
+        from cryptography.hazmat.primitives.kdf.hkdf import HKDF
+        from django.conf import settings
+        key = HKDF(algorithm=hashes.SHA256(), length=32, salt=b'zeo-mail-password', info=b'smtp-v1').derive(settings.SECRET_KEY.encode())
+        return Fernet(base64.urlsafe_b64encode(key))
+
+    def from_db_value(self, value, expression, connection):
+        if isinstance(value, str) and value.startswith(self.PREFIX):
+            from cryptography.fernet import InvalidToken
+            try:
+                return self._f().decrypt(value[len(self.PREFIX):].encode()).decode()
+            except (InvalidToken, ValueError):
+                return ''   # the server's secret key changed: the password must be typed again
+        return value
+
+    def get_prep_value(self, value):
+        value = super().get_prep_value(value)
+        if value and isinstance(value, str) and not value.startswith(self.PREFIX):
+            return self.PREFIX + self._f().encrypt(value.encode()).decode()
+        return value
+
+    def deconstruct(self):
+        name, path, args, kwargs = super().deconstruct()
+        return name, 'django.db.models.CharField', args, kwargs
+
+
 class EmailConfiguration(models.Model):
     email_host            = models.CharField(max_length=255, default='smtp.gmail.com')
     email_port            = models.IntegerField(default=587)
     email_use_tls         = models.BooleanField(default=True)
     email_host_user       = models.CharField(max_length=255, blank=True, null=True)
-    email_host_password   = models.CharField(max_length=255, blank=True, null=True)
+    email_host_password   = SecretCharField(max_length=255, blank=True, null=True)   # v1.107.2 encrypted in the database
     is_active             = models.BooleanField(default=False)
     created_at            = models.DateTimeField(auto_now_add=True)
     created_by            = models.ForeignKey('UserManagement.CustomUser', on_delete=models.SET_NULL, null=True, related_name='%(class)s_created_by')

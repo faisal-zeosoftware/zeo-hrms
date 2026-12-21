@@ -784,6 +784,23 @@ def assigned_only():
         _ASSIGNED_ONLY.on = old
 
 
+# v1.107.2 (F-16): a formula paid from the month's inputs (absence, unpaid leave, late, overtime …) is 0 for everybody without
+# that input, so it is given to every employee of its branch even when saved on the Salary components screen. Before, an
+# "Absence deduction" changed to a formula there was only worked out for employees it had been assigned to by hand – an
+# absent employee without it was paid in full.
+_INPUT_NAMES = ('absent_days', 'unpaid_leave_days', 'days_without_pay', 'late_count', 'late_minutes', 'late_penalty_days',
+                'early_count', 'early_minutes', 'missing_punch_days', 'half_day_count', 'ot_weighted_hours', 'ot_hours',
+                'normal_ot_hours', 'weekend_ot_hours', 'holiday_ot_hours', 'night_ot_hours', 'normal_ot_weighted_hours',
+                'weekend_ot_weighted_hours', 'holiday_ot_weighted_hours')
+
+
+def _input_driven(formula):
+    if not formula:
+        return False
+    names = set(re.findall(r"[A-Za-z_][A-Za-z0-9_]*", formula))
+    return bool(names & set(_INPUT_NAMES))
+
+
 @receiver(post_save, sender=SalaryComponent)
 def update_employee_salary_structure(sender, instance, created, **kwargs):
     # if not instance.is_fixed and instance.formula:
@@ -800,7 +817,7 @@ def update_employee_salary_structure(sender, instance, created, **kwargs):
             from django.db.models import Q
             employees = employees.filter(Q(emp_branch_id_id=instance.branch_id) |
                                          Q(pk__in=EmployeeSalaryStructure.objects.filter(component=instance).values('employee_id'))).distinct()
-        if getattr(_ASSIGNED_ONLY, 'on', False):   # v1.67.19
+        if getattr(_ASSIGNED_ONLY, 'on', False) and not _input_driven(instance.formula):   # v1.67.19
             employees = employees.filter(pk__in=EmployeeSalaryStructure.objects.filter(component=instance).values('employee_id'))
 
         from .perf import payroll_cache   # v1.16.0 (D15): one shift plan / rule / calendar read for all employees
@@ -1480,6 +1497,50 @@ def _get_formula_variables(employee, start_date=None, end_date=None):
                     variables[_k] = Decimal('0.00')
     except Exception:
         logger.exception("pension variables failed for %s", employee.pk)
+
+    # v1.107.2 (F-07/F-20): overtime hourly rate from the payroll rule's overtime basis – basic only (default) or basic plus the
+    # components the client chose, over the planned hours of the month (default, as before) or a fixed days × hours.
+    #   ot_basis_amount = basic (+ chosen components)      ot_hourly_rate = ot_basis_amount / OT hours
+    # Formula:  ot_hourly_rate * ot_weighted_hours  (basic_salary / standard_hours * ot_weighted_hours gives the same as before)
+    # v1.107.9: one overtime hourly rate for both teams' settings – a payroll rule with an overtime basis of its own (basic + chosen
+    # components, or fixed days × hours) wins; else the company method of Payroll controls (v1.107.2 F16: MOHRE ÷ 30 ÷ 8, × 12 ÷ 365 …)
+    # once a company has chosen one; else basic ÷ the planned hours of the month, as before. Pay changes only when someone chooses.
+    try:
+        from PayrollPlus.payrules import options as _ot_opts
+        from PayrollPlus import ot_rate as _OTR
+        _o = _ot_opts(pay_structure) if pay_structure else {'ot_basis': 'basic', 'ot_components': [], 'ot_hours_basis': 'planned'}
+        if not _OTR.rule_explicit(_o) and _OTR.company_method():
+            _basic_ids = {id(_b) for _b in basic_rows(salary_structs)}
+            _fixed_earn = sum((Decimal(str(_r.amount)) for _r in salary_structs
+                               if _r.amount is not None and id(_r) not in _basic_ids and _r.component.component_type == "addition"
+                               and _r.component.component_value_type == "fixed" and _r.component.payroll_category != "overtime"), Decimal("0"))
+            _OTR.add_variables(variables, end_date, _fixed_earn)
+        else:
+            _amt = Decimal(str(variables.get("basic_salary") or 0))
+            if _o.get('ot_basis') == 'selected':
+                for _c in _o.get('ot_components') or []:
+                    if _c in ('BAS',) or _c == variables.get('_basic_code'):
+                        continue
+                    _amt += Decimal(str(variables.get(_c) or 0))
+            if _o.get('ot_hours_basis') == 'fixed':
+                _hrs = Decimal(str(_o.get('ot_fixed_days') or 30)) * Decimal(str(_o.get('ot_hours_per_day') or 8))
+            else:
+                _hrs = Decimal(str(variables.get("standard_hours") or 0))
+            variables["ot_basis_amount"] = _amt.quantize(Decimal("0.01"))
+            variables["ot_divisor_hours"] = _hrs
+            variables["ot_hourly_rate"] = (_amt / _hrs) if _hrs else Decimal("0")
+    except Exception:
+        logger.exception("overtime basis failed for %s", employee.pk)
+        variables.setdefault("ot_basis_amount", Decimal(str(variables.get("basic_salary") or 0)))
+        variables.setdefault("ot_divisor_hours", Decimal(str(variables.get("standard_hours") or 0)))
+        _h = variables["ot_divisor_hours"]
+        variables.setdefault("ot_hourly_rate", (variables["ot_basis_amount"] / _h) if _h else Decimal("0"))
+    # v1.107.9: the names of both teams' formula variables always mean the same rate
+    variables.setdefault("ot_basis_amount", variables.get("ot_rate_base_pay", Decimal(str(variables.get("basic_salary") or 0))))
+    variables.setdefault("ot_divisor_hours", variables.get("ot_rate_hours", Decimal(str(variables.get("standard_hours") or 0))))
+    variables.setdefault("ot_rate_base_pay", variables["ot_basis_amount"])
+    variables.setdefault("ot_rate_hours", variables["ot_divisor_hours"])
+    variables.setdefault("ot_amount", (Decimal(str(variables.get("ot_hourly_rate") or 0)) * Decimal(str(variables.get("ot_weighted_hours") or 0))).quantize(Decimal("0.01")))
 
     # ========================================================
     # FORMULA COMPONENTS
@@ -2731,10 +2792,22 @@ def _process_payroll(
             .filter(
                 Q(status__in=LOAN_DEDUCTED)   # v1.62.3 (item 108): Disbursed / In Progress loans too (only Approved before)
                 # v1.67.11 (loans, item 60): a pause that starts after this period does not stop this month's instalment
-                | Q(status="Paused", pause_start_date__isnull=False, pause_start_date__gt=_v16711_end),
+                | Q(status="Paused", pause_start_date__isnull=False, pause_start_date__gt=_v16711_end)
+                # v1.107.2 (QA 4/16): a pause with a resume date ends in the period of that date
+                | Q(status="Paused", resume_date__isnull=False, resume_date__lte=_v16711_end),
                 employee=employee,
             )
         )
+        # v1.107.2 (G2): a loan is deducted only from a pay period that ends on or after it was paid out (disbursement
+        # date; without one, the day it was approved, else the day it was asked). A run for an earlier month – entered
+        # later, as when two years of payroll are caught up – deducted loans asked for today from every past month.
+        try:
+            from django.db.models.functions import Coalesce, TruncDate
+            active_loans = active_loans.annotate(
+                _v1072_start=Coalesce("disbursement_date", TruncDate("approved_on"), TruncDate("applied_on"))
+            ).filter(Q(_v1072_start__isnull=True) | Q(_v1072_start__lte=_v16711_end))
+        except Exception:
+            logger.exception("loan start filter")
         try:
             from PayrollPlus import lending as _v16711_lend
         except ImportError:
@@ -2924,10 +2997,20 @@ def _process_payroll(
             .filter(
                 Q(status="Approved")
                 # v1.67.11 (loans, item 60): a pause that starts after this period does not stop this month's deduction
-                | Q(status="Paused", pause_start_date__isnull=False, pause_start_date__gt=_v16711_end),
+                | Q(status="Paused", pause_start_date__isnull=False, pause_start_date__gt=_v16711_end)
+                # v1.107.2 (QA 4/16): a pause with a resume date ends in the period of that date
+                | Q(status="Paused", resume_date__isnull=False, resume_date__lte=_v16711_end),
                 employee=employee,
             )
         )
+        # v1.107.2 (G2): an advance is deducted only from a pay period that ends on or after the day it was asked for
+        # v1.107.10 (G5): "asked for" = the Requested On date when it is filled, else the day it was keyed in
+        try:
+            approved_advances = approved_advances.filter(
+                Q(requested_on__isnull=False, requested_on__lte=_v16711_end)
+                | Q(requested_on__isnull=True, created_at__date__lte=_v16711_end))
+        except Exception:
+            logger.exception("advance start filter")
         if _pp_skip_events and _v16722_f is None:   # v1.55.0 once a month: in the last period of the month (v1.67.22: unless every period)
             approved_advances = AdvanceSalaryRequest.objects.none()
 

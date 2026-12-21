@@ -536,3 +536,38 @@ def create_default_groups(sender, **kwargs):
     
 
 
+
+
+# v1.107.10 (QA19-N02): the HR document prefixes of a branch are made from its code when the branch is saved (DXB-LEA …). The
+# first branch is made by the company save with a provisional code and renamed by setup (Head Office SHJ), and HR may correct a
+# code in Setup › Branches – the 28 prefixes kept the old code (ZEO-LEA-0001 for a leave of the SHJ head office). Now a change of
+# the code moves the prefixes the old code made to the new code, for counters not used yet; numbers already given keep theirs.
+from django.db.models.signals import pre_save as _pre_save
+
+
+@receiver(_pre_save, sender=brnch_mstr)
+def _branch_code_before(sender, instance, **kwargs):
+    instance._old_branch_code = None
+    if instance.pk:
+        instance._old_branch_code = brnch_mstr.objects.filter(pk=instance.pk).values_list('branch_code', flat=True).first()
+
+
+@receiver(post_save, sender=brnch_mstr)
+def _branch_code_prefixes(sender, instance, created, **kwargs):
+    import re
+    old = getattr(instance, '_old_branch_code', None)
+    if created or not old or old == instance.branch_code:
+        return
+    part = lambda c: re.sub(r'^BR(?=[A-Z0-9])', '', re.sub(r'[^A-Z0-9]', '', (c or '').upper()))[:3]
+    o, n = part(old), part(instance.branch_code)
+    if not o or not n or o == n:
+        return
+    try:
+        for d in DocumentNumbering.objects.filter(branch_id=instance, current_number=0, prefix__startswith=o + '-'):
+            new = branch_doc_prefix(instance, d.type)
+            if new != d.prefix:
+                d.prefix = new
+                d.save(update_fields=['prefix'])
+    except Exception:
+        import logging
+        logging.getLogger(__name__).exception('Document prefixes not moved to the new branch code')

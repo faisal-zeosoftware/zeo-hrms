@@ -57,6 +57,16 @@ def custom_exception_handler(exc, context):
         req = (context or {}).get('request')
         return Response(answer(exc.info, getattr(req, 'user', None)), status=status.HTTP_409_CONFLICT)
 
+    # v1.107.10 (QA 6/16 on 1.107.9) a stored file that is no longer on the disk (media/ not copied with an update, a file removed by
+    # hand): "The file is no longer on the server." (404) instead of a server error
+    if isinstance(exc, FileNotFoundError):
+        try:
+            from Translations.i18n import tr as _tr
+            msg = _tr('The file is no longer on the server.')
+        except Exception:   # noqa: BLE001
+            msg = 'The file is no longer on the server.'
+        return Response({'detail': msg}, status=status.HTTP_404_NOT_FOUND)
+
     # v1.106.17 (QA 7/16 – every write endpoint sent a JSON list, a number or broken JSON): some 330 endpoints answered 500 "Server
     # error" ("'list' object has no attribute 'get'", "cannot convert dictionary update sequence …"). When the body is not a JSON
     # object and the view stumbled on it: 400 that says what to send. An endpoint that takes a list still gets its list.

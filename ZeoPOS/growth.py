@@ -231,7 +231,7 @@ def birthday_offers():
 def history(customer, limit=10):
     from .models import Sale
     return [{'number': s.number, 'date': s.business_date.isoformat(), 'store': s.store.code, 'total': float(s.total), 'items': s.lines.count()}
-            for s in Sale.objects.filter(customer=customer, status='done').select_related('store').order_by('-at')[:limit]]
+            for s in Sale.objects.filter(customer=customer, status='done').select_related('store').order_by('-at', '-pk')[:limit]]
 
 
 def e_receipt_link(sale):

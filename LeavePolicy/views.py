@@ -254,6 +254,8 @@ class PolicySerializer(serializers.ModelSerializer):
             req = self.context.get('request')
             chk = CH.check(ch, (req.data.get('change') if req is not None and hasattr(req, 'data') else None))
 
+        # v1.107.14 (H4): only a policy made the default takes the default off the others – saving Labour took it off Office staff
+        if data.get('is_default'):
             LeavePolicy.objects.exclude(pk=inst.pk).update(is_default=False)
         for k, v in data.items():
             setattr(inst, k, v)
@@ -416,15 +418,52 @@ class UAESetupView(APIView):
         return Response(setup.load(request.user))
 
 
+def _all_branches(request):
+    """v1.107.2 (F-09): a user with branch rows that cover every branch may run the company-wide accrual / year end (before,
+    any branch row – even one for each branch – refused it, and the screen then showed "Nothing to do")"""
+    a = allowed_branches(request)
+    if a is None:
+        return True
+    try:
+        from django.apps import apps as _apps
+        ids = set(_apps.get_model('OrganisationManager', 'brnch_mstr').objects.values_list('pk', flat=True))
+        return bool(ids) and ids <= set(a)
+    except Exception:   # noqa: BLE001
+        return False
+
+
 class AccrualView(APIView):
     permission_classes = [IsAuthenticated]
 
     def post(self, request):
         if not can(request, RUN):
             return Response({'detail': tr('You may not run leave accrual.')}, status=403)
-        if allowed_branches(request) is not None:   # v1.22.0 branch rights: the run covers every branch (no employee filter)
-            return Response({'detail': tr('Only the company administrator can run leave accrual for the whole company.')}, status=403)
+        if not _all_branches(request):   # v1.22.0 branch rights: the run covers every branch (no employee filter)
+            return Response({'detail': tr('Leave accrual runs for the whole company – your user is limited to some branches. '
+                                          'Ask the company administrator to run it, or give your user every branch.')}, status=403)
         m = request.data.get('month')       # 'YYYY-MM' (the month to credit)
+        frm = request.data.get('from')      # v1.107.2 (G6): 'YYYY-MM' – every month from this one to `month` (default last month)
+        if frm:
+            try:
+                fy, fm = map(int, str(frm).split('-')[:2])
+                start = date(fy, fm, 1)
+                if m:
+                    ty, tm = map(int, str(m).split('-')[:2])
+                else:
+                    last = date.today().replace(day=1) - timedelta(days=1)
+                    ty, tm = last.year, last.month
+                end = date(ty, tm, 1)
+            except ValueError:
+                return Response({'detail': tr('Month as YYYY-MM.')}, status=400)
+            if start > end or (end.year - start.year) * 12 + end.month - start.month >= 120:
+                return Response({'detail': tr('Choose up to 120 months, the first one before the last one.')}, status=400)
+            months, total, d = [], 0, start
+            while d <= end:
+                r = engine.run_accrual(date(d.year, d.month, cal.monthrange(d.year, d.month)[1]), request.user.pk, preview=bool(request.data.get('preview')))
+                months.append({'month': r.get('month'), 'count': r.get('count', 0)})
+                total += r.get('count', 0) or 0
+                d = date(d.year + (d.month // 12), d.month % 12 + 1, 1)
+            return Response({'months': months, 'count': total, 'preview': bool(request.data.get('preview'))})
         on = None
         if m:
             try:
@@ -441,7 +480,7 @@ class YearEndView(APIView):
     def post(self, request):
         if not can(request, RUN):
             return Response({'detail': tr('You may not run the leave year end.')}, status=403)
-        if allowed_branches(request) is not None:   # v1.22.0 branch rights: the run covers every branch (no employee filter)
+        if not _all_branches(request):   # v1.22.0 branch rights: the run covers every branch (no employee filter)
             return Response({'detail': tr('Only the company administrator can run the leave year end for the whole company.')}, status=403)
         d = parse_date(str(request.data.get('date') or '')) if request.data.get('date') else None
         r = engine.run_year_end(d, request.user.pk, preview=bool(request.data.get('preview')))
@@ -528,13 +567,19 @@ class OpeningsView(APIView):
                 days = None
             line = r.get('_line') or i + 1   # the line of the file (the header is line 1)
             if e is not None and not branch_allows(request, employee_id=e.pk):   # v1.22.0 branch rights
-                errors.append(tr('Row {0}: ', i) + tr(BRANCH_DENIED))
+                errors.append(tr('Row {0}: ', line) + tr(BRANCH_DENIED))   # v1.107.14 (QA): the file's line, as in the table (was the data row, one less)
                 problems.append({'row': line, 'ok': False, 'employee_code': r.get('employee_code'), 'errors': [tr(BRANCH_DENIED)]})
                 continue
             if not e or not t or days is None:
                 why = (tr('Employee code: no employee "{0}"', r.get('employee_code')) if not e else tr('Leave type: "{0}" not found', r.get('leave_type')) if not t
                        else tr('Days: "{0}" is not a number', r.get('days')))
-                errors.append(tr('Row {0}: ', i) + (tr('employee not found') if not e else tr('leave type not found') if not t else tr('days must be a number')))
+                if e and not t:   # v1.107.14 (QA): "did you mean", as the other imports say
+                    import difflib
+                    near = difflib.get_close_matches(str(r.get('leave_type', '')).strip().lower(), [x.name.lower() for x in LT.objects.all()], n=1, cutoff=0.75)
+                    if near:
+                        nm = next(x.name for x in LT.objects.all() if x.name.lower() == near[0])
+                        why += ' – ' + tr('did you mean “{0}”?', nm)
+                errors.append(tr('Row {0}: ', line) + (tr('employee not found') if not e else tr('leave type not found') if not t else tr('days must be a number')))
                 problems.append({'row': line, 'ok': False, 'employee_code': r.get('employee_code'), 'errors': [why]})
                 continue
             if dry:
@@ -671,10 +716,19 @@ class EncashmentView(APIView):
         return Response({'rows': out})
 
     def post(self, request):
+        return self.decide(request, request.data)
+
+    def decide(self, request, data):
+        """v1.107.2: also used by the phone app's approvals (ZeoMobile) – data {id, action, remarks}."""
         if not can(request, ENCASH | {'approve_leaveencashment_final'}):
             return Response({'detail': tr('You may not approve encashments.')}, status=403)
+        with transaction.atomic():   # v1.107.3: one decision – two clicks at the same moment encashed the days twice
+            return self._decide(request, data)
+
+    def _decide(self, request, data):   # v1.107.2 data: the screen or the phone app (QA 14)
         LE = M('PayrollManagement', 'LeaveEncashment')
-        e = LE.objects.select_related('employee', 'leave_type').filter(pk=request.data.get('id')).first()
+        pk = data.get('id')
+        e = LE.objects.select_for_update().filter(pk=pk).first() if str(pk or '').isdigit() else None
         if e is None:
             return Response({'detail': tr('Encashment not found.')}, status=404)
         c = _ctx(request)
@@ -682,10 +736,17 @@ class EncashmentView(APIView):
             return Response({'detail': tr('Encashment not found.')}, status=404)
         if e.status not in ('draft', 'pending'):
             return Response({'detail': tr('This encashment is already {0}.', e.get_status_display().lower())}, status=400)
-        act = request.data.get('action')
+        if e.employee.users_id and e.employee.users_id == request.user.pk:   # v1.107.3: never one's own (admins included)
+            return Response({'detail': tr('You cannot approve or reject your own leave encashment.')}, status=403)
+        act = data.get('action')
+        what = f'{float(e.encashment_days):g} days of {e.leave_type.name}'
         if act == 'reject':
-            e.status, e.remarks = 'rejected', (request.data.get('remarks') or e.remarks or '')[:500]
+            why = str(data.get('remarks') or '').strip()
+            if not why:   # v1.107.3: the employee is told why
+                return Response({'remarks': [tr('Say why the encashment is rejected.')]}, status=400)
+            e.status, e.remarks = 'rejected', why[:500]
             e.save(update_fields=['status', 'remarks'])
+            _tell_encashment(e, 'Leave encashment rejected', f'Your request to encash {what} is rejected: {why}')
             return Response({'status': e.get_status_display()})
         if act != 'approve':
             return Response({'detail': tr('action is approve or reject.')}, status=400)
@@ -707,14 +768,25 @@ class EncashmentView(APIView):
                 e.basic_salary = basic
                 e.encashment_amount = round(basic / float(e.fixed_days or 30) * days, 2)
             e.status, e.approved_by, e.approved_at = 'approved', request.user, timezone.now()
-            if request.data.get('remarks'):
-                e.remarks = str(request.data['remarks'])[:500]
+            if data.get('remarks'):
+                e.remarks = str(data['remarks'])[:500]
             e.save()
             engine.post(e.employee_id, e.leave_type_id, _zt_today(), 'encashed', -days, ref=e,
                         note=f'Encashed {days:g} days – AED {float(e.encashment_amount):,.2f} (paid with the next payroll)', user_id=request.user.pk, move_balance=True)
             if _pp:
-                _pp.record_final_encashment(e, request.user, request.data.get('remarks') or '')
+                _pp.record_final_encashment(e, request.user, data.get('remarks') or '')
+            transaction.on_commit(lambda: _tell_encashment(e, 'Leave encashment approved',
+                                                           f'Your request to encash {what} is approved – AED {float(e.encashment_amount):,.2f}, paid with the next payroll.'))
         return Response({'status': e.get_status_display(), 'amount': float(e.encashment_amount)})
+
+
+def _tell_encashment(e, title, message):
+    """v1.107.3: the employee hears of the decision on the encashment."""
+    try:
+        from zeo.module_helpers import notify
+        notify(employee=e.employee, title=title, message=message, notification_type='leave')
+    except Exception:   # noqa: BLE001
+        pass
 
 
 # ------------------------------------------------------------------ v1.11.0: approvers by role, escalation, compensatory off
@@ -931,7 +1003,13 @@ class BalanceExplainedView(APIView):
                 cap = float(l.encash_max_per_year) if l.encash_max_per_year is not None else None
                 enc_now = round(max(0, min(bal, (cap - done) if cap is not None else bal)), 2)
             lim = engine.cf_limit(l, emp, ye)
-            out.append({'leave_type_id': l.leave_type_id, 'leave_type': names.get(l.leave_type_id), 'accrual': l.get_accrual_display(),
+            try:   # v1.107.2 (QA suggestion) days sent for encashment and not approved yet – still in the balance
+                LE = apps.get_model('PayrollManagement', 'LeaveEncashment')
+                enc_wait = round(float(LE.objects.filter(employee=emp, leave_type_id=l.leave_type_id, status__in=('draft', 'pending'))
+                                       .aggregate(s=Sum('encashment_days'))['s'] or 0), 2)
+            except Exception:   # noqa: BLE001
+                enc_wait = 0
+            out.append({'encash_pending': enc_wait,'leave_type_id': l.leave_type_id, 'leave_type': names.get(l.leave_type_id), 'accrual': l.get_accrual_display(),
                         'unit': apps.get_model('calendars', 'leave_type').objects.filter(pk=l.leave_type_id).values_list('unit', flat=True).first() or 'days',   # v1.62.4 (item 81)
                         'days_per_year': per_year, 'first_year_uae': l.first_year_uae, 'after_probation': l.after_probation,
                         'carry_forward_max': lim, 'carry_forward_expiry_months': l.carry_forward_expiry_months, 'excess_action': l.get_excess_action_display(),
@@ -940,7 +1018,10 @@ class BalanceExplainedView(APIView):
                         'opening': by.get('opening', 0), 'earned': by.get('accrual', 0), 'taken': -by.get('taken', 0) - by.get('cancelled', 0),
                         'encashed': -by.get('encashed', 0), 'lapsed': -by.get('lapsed', 0), 'adjusted': by.get('adjustment', 0) + by.get('reset', 0),
                         'balance': bal, 'to_earn_by_year_end': to_earn, 'balance_at_year_end': round(bal + to_earn, 2),
-                        'carry_at_year_end': round(min(bal + to_earn, lim), 2) if lim is not None else round(bal + to_earn, 2),
+                        # v1.107.10 (QA 1 by hand): "Keep (flag for HR)" keeps the days above the cap – the card said 60 carried while
+                        # 111.5 stay in the balance (Labour policy); the days above the cap are shown as kept for HR
+                        'carry_at_year_end': round(min(bal + to_earn, lim), 2) if lim is not None and l.excess_action != 'keep' else round(bal + to_earn, 2),
+                        'kept_above_cap': round(max(bal + to_earn - lim, 0), 2) if lim is not None and l.excess_action == 'keep' else 0,
                         'carried_expiry': cf_exp, 'carried_left_to_use': cf_left, 'encashable_now': enc_now})
         return Response({'employee': person(emp), 'employee_id': emp.pk, 'policy': p.name, 'service_months': engine.months_of_service(emp, today),
                          'types': out})
@@ -987,6 +1068,10 @@ class LeaveCheckView(APIView):
             res = check(emp, lt, a, b, str(d.get('half_day')).lower() in ('1', 'true'), exclude_id=d.get('request') or None, created_by_id=by,
                         document=str(d.get('has_document')).lower() in ('1', 'true'), hours=d.get('hours') or d.get('leave_duration'))   # v1.62.4 (item 81)
         res['unit'] = lt.unit or 'days'   # v1.62.4 (item 81)
+        from .engine import scheduled_days as _sched
+        if res.get("unit") != "hours" and not _sched(emp, a, b):
+            # v1.107.10 (QA 14): a Saturday–Sunday leave showed "2 day(s) of leave" above "the request would take 0 days"
+            res['days'] = 0
         return Response(res)
 
 

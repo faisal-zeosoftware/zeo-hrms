@@ -138,6 +138,11 @@ def alloc_row(a, today, ticket_taken=False):
     e = a.employee
     amount = a.amount or ZERO
     remaining = a.remaining_amount if a.remaining_amount is not None else amount
+    # v1.107.15 (manual QA on 1.107.14): an entitlement whose ticket was approved showed "Ticket taken" but "Remaining AED 1,500,
+    # used AED 0" (on My air ticket and in Air ticket allocation), and My requests offered it again as "remaining 1500.00" – only for
+    # the server to refuse it. A ticket taken leaves nothing (a partial-use allocation with travellers left is not "taken").
+    if ticket_taken:
+        remaining = ZERO
     nxt = next_eligible(a, today)
     return {
         'id': a.id, 'employee_id': e.pk, 'employee': emp_name(e), 'code': e.emp_code,
@@ -292,7 +297,7 @@ class ApprovalsView(AtBase):
                 qs = qs.filter(mine)
         else:
             qs = qs.filter(mine, status='Pending')
-        steps = list(qs.order_by('-created_at')[:300])
+        steps = list(qs.order_by('-created_at', '-pk')[:300])
         reqs = [s.request for s in steps]
         names = names_for_requests(reqs)
         names.update(user_names([s.approver for s in steps if s.approver_id]))

@@ -46,8 +46,9 @@ STAFF = ('mnt_manager', 'mnt_coordinator', 'mnt_technician', 'mnt_viewer')
 OPEN = ('new', 'assigned', 'quoting', 'approval', 'in_progress', 'on_hold')
 
 
-def money(v):
-    return Decimal(v or 0).quantize(C2, ROUND_HALF_UP)
+def money(v):   # v1.107.2 (QA 4/16) the company currency's decimals (3 for KWD, OMR, BHD), half up
+    from zeo.money import rmoney
+    return rmoney(Decimal(str(v or 0)))
 
 
 def cur():
@@ -102,6 +103,9 @@ def sla(o):
 
 
 def wo_defaults(o, request):
+    if not o.category_id and o.asset_id and o.asset.category_id:
+        # v1.107.15 a work order for an asset took the asset's location but not its category, so the category's priority, SLA and who-pays were skipped
+        o.category = o.asset.category
     if o.category_id:
         if o.priority == 'normal' and o.category.priority != 'normal':
             o.priority = o.category.priority
@@ -299,6 +303,9 @@ def a_done(o, request, f):
 
 
 def a_close(o, request, f):
+    if f.s('rating') and not (f.i('rating') and 1 <= f.i('rating') <= 5):
+        # v1.107.15 a rating of 7 (or 0) was saved as 5 (or left out) without a word
+        raise AppError('Give the rating as a whole number from 1 to 5.', 'rating')
     o.cost = total_cost(o)
     msg = ''
     if o.who_pays in ('tenant', 'owner') and o.cost > 0 and o.property_unit_id and not o.recharge_bill_id and not f.b('no_recharge'):
@@ -363,7 +370,23 @@ def inv_hook(name, **kw):
         raise
 
 
+def cost_defaults(o, request):
+    """v1.107.15 a material line with an item from the item master still asked for a description and a rate – the rate typed was then
+    replaced by the store's value when the item was issued from Inventory. The item now gives both when they are left empty."""
+    if o.item_id:
+        if not (o.description or '').strip():
+            o.description = (o.item.name or '')[:200]
+        if o.rate in (None, ''):
+            o.rate = o.item.cost_price or o.item.purchase_price or 0
+    miss = [lbl for lbl, v in (('Description', (o.description or '').strip()), ('Rate', o.rate)) if v in (None, '')]
+    if miss:
+        raise AppError(', '.join(miss) + ' required.', 'description' if 'Description' in miss else 'rate')
+
+
 def cost_saver(o, request, creating, old):
+    # v1.107.2 (QA 4/16) a cost line of quantity 0 was saved (an amount of 0 on the work order)
+    if Decimal(o.qty or 0) <= 0:
+        raise AppError('The quantity must be more than zero.', 'qty')
     if not creating and old is not None and old.inv_doc:   # v1.101.2 issued from Inventory: only the description and invoice no. change
         if (o.item_id, Decimal(o.qty or 0), Decimal(o.rate or 0), o.kind) != (old.item_id, Decimal(old.qty or 0), Decimal(old.rate or 0), old.kind):
             raise AppError(f'This material was issued from Inventory ({old.inv_doc}) – use "Return to the store" for what was not used, '
@@ -543,8 +566,9 @@ R(Reg('cost', CostLine, 'Cost line', 'Cost lines', 'Work', cols=('work_order', '
       actions=[Act('return_store', 'Return to the store', a_cost_return,
                    lambda o, r: bool(o.inv_doc) and Decimal(o.qty) > Decimal(o.returned) and o.work_order.status not in ('closed', 'cancelled') and app.any(r, *COORD),
                    fields=(('qty', 'Quantity', 'decimal', True),))], manage=COORD, view=VIEW + ('mnt_technician',), create=('mnt_technician',),
-      child_of='work_order', search=('description',), filters=('kind',), title='description', subtitle='work_order', saver=cost_saver, files=False,
+      child_of='work_order', search=('description',), filters=('kind',), title='description', subtitle='work_order', saver=cost_saver, defaults=cost_defaults, files=False,
       edit_when=lambda o: o.work_order.status not in ('closed', 'cancelled')))
+app.regs['cost'].filled = ('description', 'rate')   # v1.107.15 the item fills them (cost_defaults)
 R(Reg('inspection', Inspection, 'Inspection', 'Inspections', 'Work',
       cols=('number', 'kind', 'property_unit_id', 'location', 'scheduled_on', 'inspector', 'status', 'findings', 'deductions'),
       form=('kind', 'property_unit_id', 'location', 'property_lease_id', 'reference', 'scheduled_on', 'inspector', 'checklist', 'note'),
@@ -652,7 +676,7 @@ def h_inspection(*, kind, unit_id, lease_id=None, date=None, ref='', note='', mo
 
 
 def h_unit_work_orders(unit_id):
-    return [wo_public(o) for o in WorkOrder.objects.filter(property_unit_id=unit_id).order_by('-created_at')[:20]]
+    return [wo_public(o) for o in WorkOrder.objects.filter(property_unit_id=unit_id).order_by('-created_at', '-pk')[:20]]
 
 
 def h_asset_upsert(*, mnt_id=None, code='', title='', serial='', make='', model_no='', warranty_until=None, status='working', branch_id=None,
@@ -675,7 +699,7 @@ def h_asset_upsert(*, mnt_id=None, code='', title='', serial='', make='', model_
 
 
 def h_asset_work_orders(asset_id):
-    return [wo_public(o) for o in WorkOrder.objects.filter(asset_id=asset_id).order_by('-created_at')[:20]]
+    return [wo_public(o) for o in WorkOrder.objects.filter(asset_id=asset_id).order_by('-created_at', '-pk')[:20]]
 
 
 def h_work_order_status(work_order_id):
@@ -711,7 +735,7 @@ def dashboard(request):
             'bars': [{'title': 'Open by status', 'items': [{'label': lbl, 'value': by_status.get(k, 0)} for k, lbl in WorkOrder._meta.get_field('status').choices if k in OPEN]},
                      {'title': 'Open by category', 'items': [{'label': x['category__name'] or 'No category', 'value': x['n']} for x in cats]}],
             'lists': [{'title': 'Past fix time', 'kind': 'work_order', 'rows': [{'id': o.pk, 'title': f'{o.number} {o.title}', 'sub': place(o), 'badge': o.get_priority_display()}
-                                                                             for o in late.order_by('resolve_due')[:10]]},
+                                                                             for o in late.order_by('resolve_due', 'pk')[:10]]},
                       {'title': 'Preventive jobs due', 'kind': 'plan', 'rows': [{'id': p.pk, 'title': f'{p.number} {p.name}', 'sub': emp_name(p.technician), 'badge': d(p.next_due)}
                                                                                 for p in in_branches(PreventivePlan.objects.all(), request).filter(is_active=True, next_due__lte=t + timedelta(days=14))[:10]]}]}
 

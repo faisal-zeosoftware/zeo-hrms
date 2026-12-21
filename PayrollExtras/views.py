@@ -815,6 +815,16 @@ class TemplateDefaultsView(Base):
         for r in bal:
             if r.component_id not in adds:
                 probs[str(r.component_id)] = tr('The balance must be an addition (an allowance), not a deduction.')
+        # v1.107.10 (manual test) Basic offered "% of Basic": a component that is a % of its own payroll category counts itself – it came
+        # out as 0 (nothing of that category is known yet when it is worked out)
+        # Refused only when no other line of the template gives that category a value (an allowance left on the "basic" category as a
+        # % of the real Basic keeps working).
+        cat = dict(st.components.values_list('pk', 'payroll_category'))
+        def _self_pct(r):
+            return r.percent is not None and r.of_category not in ('total', 'balance') and (cat.get(r.component_id) or '') == (r.of_category or 'basic')
+        for r in rows:
+            if _self_pct(r) and not any(o is not r and (cat.get(o.component_id) or '') == (r.of_category or 'basic') and not _self_pct(o) for o in rows):
+                probs[str(r.component_id)] = tr('A % of its own category is not possible – use an amount, a % of the total salary or the balance.')
         tot = sum((r.percent for r in rows if r.of_category == 'total' and r.percent is not None), Decimal('0'))
         if tot > 100:
             for r in rows:

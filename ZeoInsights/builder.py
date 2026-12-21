@@ -81,7 +81,11 @@ def nice(label, link=False):
         if not out or out[-1] != w:
             out.append(w)
     t = ' '.join(out) or str(label or '')
+    t = ABBR_RE.sub(lambda m: m.group(0).upper(), t)   # v1.107.15 (QA 12) "VAT", "TDS deducted", "TCS %" – they read "Vat", "Tds", "Tcs"
     return t[:1].upper() + t[1:]
+
+
+ABBR_RE = re.compile(r'\b(vat|tds|tcs|trn|iban|swift|po|lpo|grn|uom|sku|wps|gl|pdc|aed|hr|ceo|eos|mohre|gpssa|iloe|url|api|pos|crm|cbm|gst|gstin|ytd|mtd)\b', re.I)
 
 
 def models_for(c):
@@ -95,19 +99,92 @@ def models_for(c):
     return out
 
 
-def fields_for(key):
+def blocked(key, c=None, request=None):
+    """v1.107.2 (QA 12/16) the fields of a record type this person may not see in a report they build or run:
+    * a field hidden from them in Settings › Field access (the lists and forms already left it out – the builder offered it),
+    * a field of a linked record type they may not view (one level: "Employee › Passport number" on a record type they may view).
+    Administrators see every field."""
+    from ZeoFlow.registry import fields_of, get_model
+    if c is None or c.admin or request is None:
+        return set()
+    m = get_model(key or '')
+    if m is None:
+        return set()
+    try:
+        from AccessControl.fieldaccess import for_model
+    except Exception:   # noqa: BLE001
+        for_model = None
+
+    def hidden(model):
+        if for_model is None or model is None:
+            return set()
+        try:
+            h = set(for_model(model, request)[0])
+        except Exception:   # noqa: BLE001
+            return set()
+        return h | {x[:-3] for x in h if x.endswith('_id')} | {x + '_id' for x in h}
+
+    out = set()
+    base_hidden = hidden(m)
+    sub_hidden = {}
+    for f in fields_of(key):
+        k = f['key']
+        if not f.get('related'):
+            if k in base_hidden:
+                out.add(k)
+            continue
+        link, sub = k.split('__', 1)
+        if link in base_hidden:
+            out.add(k)
+            continue
+        try:
+            lm = m._meta.get_field(link).related_model
+        except Exception:   # noqa: BLE001
+            lm = None
+        if lm is None:
+            continue
+        if f'view_{lm._meta.model_name}' not in c.codes:
+            out.add(k)
+            continue
+        if lm not in sub_hidden:
+            sub_hidden[lm] = hidden(lm)
+        if sub in sub_hidden[lm]:
+            out.add(k)
+    return out
+
+
+def used_fields(d):
+    """Every field a definition reads: columns, filters, grouping, totals, sort and the period field."""
+    keys = {x.get('field') for x in d.get('columns') or [] if isinstance(x, dict)}
+    keys |= {f.get('field') for f in d.get('filters') or [] if isinstance(f, dict)}
+    keys |= {a.get('field') for a in d.get('aggregates') or [] if isinstance(a, dict) and a.get('field')}
+    keys |= {d.get('group_by') or '', (d.get('sort') or '').lstrip('-'), d.get('date_field') or ''}
+    return {k for k in keys if k}
+
+
+def fields_for(key, c=None, request=None):
     from ZeoFlow.registry import fields_of
     out = []
+    no = blocked(key, c, request)
     for f in fields_of(key):
         if re.search(r'password|secret|token|otp|key_hash|totp|recovery|face_encoding', f['key'], re.I):
+            continue
+        if f['key'] in no:   # v1.107.2 (QA 12/16) hidden from this person, or of a record type they may not view
             continue
         if ' › ' in f['label']:
             a, b = f['label'].split(' › ', 1)
             f = dict(f, label=f"{nice(a, True)} › {nice(b)}")
         else:
             f = dict(f, label=nice(f['label'], f['type'] == 'link'))
+        if f['type'] == 'number' and NO_SUM.search(f'{f["key"]} {f["label"]}'):
+            f = dict(f, no_sum=True)   # v1.107.14 (QA 12) a rate, a percent or a counter: an average makes sense, a total does not
         out.append(f)
     return out
+
+
+# v1.107.14 (QA 12) the builder offered "Total Rate", "Total Tcs %" and "Total Invoice Counter Value" – sums that mean nothing
+NO_SUM = re.compile(r'(^|_|\b)(rate|percent|percentage|pct|ratio|factor|counter|sequence|seq|priority|level|year|month|age|limit|float|price|unit cost|unit_cost)(_|\b|$)|%|\(days\)|'
+                    r'period days|number of payments|(^|__)id$', re.I)
 
 
 def col_key(path):
@@ -115,12 +192,26 @@ def col_key(path):
 
 
 # ------------------------------------------------------------------ checking a definition
-def clean(d, c):
+def clean(d, c, request=None, running=False):
     """The definition from the screen → (fields, error)."""
     m = model_allowed(c, d.get('model'))
     if m is None:
         return None, 'Choose a record type you may view.'
     fmap = {f['key']: f for f in fields_for(d['model'])}
+    no = blocked(d['model'], c, request) & used_fields(d)
+    if no and running:   # a shared report run by someone with fewer rights: the hidden columns are left out of their copy
+        cols_only = no - (used_fields(dict(d, columns=[])))
+        d['columns'] = [x for x in d.get('columns') or [] if not (isinstance(x, dict) and x.get('field') in cols_only)]
+        no -= cols_only
+        if not d['columns']:
+            no |= cols_only
+    if no:   # v1.107.2 (QA 12/16) a field hidden from this person: never in a column, a filter, a total, a grouping or the sort
+        names = ', '.join(sorted(fmap[k]['label'] if k in fmap else k for k in no))
+        try:
+            from Translations.i18n import tr
+            return None, tr('This report uses fields you may not see: {0}.', names)
+        except Exception:   # noqa: BLE001
+            return None, f'This report uses fields you may not see: {names}.'
     cols = [x for x in (d.get('columns') or []) if isinstance(x, dict) and x.get('field') in fmap]
     if not cols:
         return None, 'Choose at least one column.'
@@ -299,12 +390,40 @@ def queryset(d, fmap, request, date_from=None, date_to=None):
     return qs.distinct() if '__' in ''.join(f['field'] for f in d.get('filters') or []) else qs
 
 
+def _cur():
+    try:
+        from ZeoLedger.services import base_currency
+        return (base_currency() or 'AED').upper()
+    except Exception:   # noqa: BLE001
+        return 'AED'
+
+
+def _is_money(model_key, path):
+    """v1.107.10 an amount field (a decimal with 2 or 3 places that is not a rate, a percent, a quantity or a counter)"""
+    from django.db import models as M
+    from ZeoFlow.registry import get_model
+    try:
+        m = get_model(model_key or '')
+        f = None
+        for part in (path or '').split('__'):
+            f = m._meta.get_field(part)
+            if f.is_relation and f.related_model is not None:
+                m = f.related_model
+        if not isinstance(f, M.DecimalField) or f.decimal_places not in (2, 3):
+            return False
+        txt = f'{f.name} {f.verbose_name}'.lower()
+        return not re.search(r'rate|percent|pct|%|qty|quantity|hours|days|counter|factor|ratio|weight|score', txt)
+    except Exception:   # noqa: BLE001
+        return False
+
+
 def run(d, request, date_from=None, date_to=None, limit=None):
     """(cols, rows, extra) like the report functions of DashboardManagement.reports."""
     from AccessControl.access import ctx
     from DashboardManagement.reports import src
     c = ctx(request)
-    fmap, err = clean(d, c)
+    d = dict(d)
+    fmap, err = clean(d, c, request, running=True)   # v1.107.2 as the person running it (a shared report never shows a field hidden from them)
     if err:
         raise ValueError(err)
     qs = queryset(d, fmap, request, date_from, date_to)
@@ -319,6 +438,9 @@ def run(d, request, date_from=None, date_to=None, limit=None):
         r.update(src(obj))
         rows.append(r)
     cols = [(col_key(cdef['field']), (cdef.get('label') or fmap[cdef['field']]['label'])[:80], col_type(fmap[cdef['field']])) for cdef in cols_def]
+    # v1.107.10 (QA 12) an amount column shows as money (two decimals and the currency in its caption)
+    cols = [(k, f'{lab} ({_cur()})'[:80] if t == 'number' and _is_money(d.get('model'), cdef['field']) and '(' not in lab else lab, t)
+            for (k, lab, t), cdef in zip(cols, cols_def)]
     g = d.get('group_by') or ''
     if not g:
         return cols, rows, {'notes': [f'The first {n:,} rows are shown.'] if len(rows) >= n and n == MAX_ROWS else []}
@@ -340,7 +462,17 @@ def run(d, request, date_from=None, date_to=None, limit=None):
             gcols.append(('count', 'Number', 'number'))
         else:
             lab = {'sum': 'Total', 'avg': 'Average', 'min': 'Lowest', 'max': 'Highest'}[a['fn']]
-            gcols.append((f"{a['fn']}_{a['field'].replace('__', '_')}", f"{lab} {fmap[a['field']]['label']}"[:80], 'number'))
+            fl = fmap[a['field']]['label']
+            # v1.107.10 (QA 12) "Total" of the field Total read "Total Total"; a sum of money shows as money (3,496.50, not 3,496.5)
+            cap = fl if fl.lower() == lab.lower() else f'{lab} {fl}'
+            if _is_money(d.get('model'), a['field']):
+                cap = f'{cap} ({_cur()})'
+            gcols.append((f"{a['fn']}_{a['field'].replace('__', '_')}", cap[:80], 'number'))
+    try:   # v1.107.2 (QA 12/16) totals in the currency's decimals (KWD 3)
+        from zeo.money import places
+        dp = max(2, places())
+    except Exception:   # noqa: BLE001
+        dp = 2
     out = []
     for key in order:
         objs = groups[key]
@@ -352,7 +484,7 @@ def run(d, request, date_from=None, date_to=None, limit=None):
             vals = [value_of(o, a['field'], fmap[a['field']]) for o in objs]
             vals = [float(v) for v in vals if isinstance(v, (int, float)) and not isinstance(v, bool)]
             k = f"{a['fn']}_{a['field'].replace('__', '_')}"
-            r[k] = round(sum(vals), 2) if a['fn'] == 'sum' else (round(sum(vals) / len(vals), 2) if vals and a['fn'] == 'avg' else
+            r[k] = round(sum(vals), dp) if a['fn'] == 'sum' else (round(sum(vals) / len(vals), 2) if vals and a['fn'] == 'avg' else
                                                                   (min(vals) if vals and a['fn'] == 'min' else (max(vals) if vals and a['fn'] == 'max' else None)))
         out.append(r)
     sk = next((k for k, _, t in gcols[1:] if t == 'number'), None)

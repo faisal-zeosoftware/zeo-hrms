@@ -413,4 +413,4 @@ def statement(emp_id, lt_id=None):
     if lt_id:
         qs = qs.filter(leave_type_id=lt_id)
     return [{'date': g.occasion_date, 'reason': g.reason, 'days': g.days, 'pay': pay_label(g.pay), 'used': g.used, 'lapsed': g.lapsed,
-             'expires_on': g.expires_on, 'status': g.status} for g in qs.order_by('-occasion_date')[:200]]
+             'expires_on': g.expires_on, 'status': g.status} for g in qs.order_by('-occasion_date', '-pk')[:200]]

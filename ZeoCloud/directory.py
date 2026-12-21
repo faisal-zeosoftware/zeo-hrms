@@ -218,9 +218,12 @@ def provision(p, email, first='', last='', groups=None, active=True, external_id
         raise O.SSOError(f'{email} is not an e-mail of the domains of "{p.name}".')
     user = U.objects.filter(email__iexact=email).order_by('-is_active', 'pk').first()
     if user is not None:
-        ok, why = O.may_use(p, user)
-        if not ok and user.is_active:
-            raise O.SSOError(why)
+        # v1.107.2 (security test on 1.107.1): a SWITCHED-OFF login was not checked – SCIM of another company's sign-in switched a
+        # login of Beta back on and linked it (then changed its e-mail and reset its password). Every existing login must belong
+        # only to the sign-in's companies, active or not.
+        if not O.covered(p, user):
+            ok, why = O.may_use(p, user)
+            raise O.SSOError(why or 'This login also works in companies that do not use this sign-in.')
     else:
         comp, emp = _employee(p, email)
         mapped = mapped_groups(p, groups or [])
@@ -257,7 +260,7 @@ def set_active(user, active):
     if not active:
         from .models import LoginSession
         from .security import revoke
-        revoke(LoginSession.objects.filter(user=user), 'switched off in the directory')
+        revoke(LoginSession.objects.filter(user=user), 'switched off in the directory', lock_phones=True)
 
 
 # ------------------------------------------------------------------ nightly LDAP sync
@@ -265,6 +268,7 @@ def sync(p, dry=False):
     """New users (create logins on), groups and disabled accounts from the directory. Returns the report."""
     rep = {'at': timezone.now().isoformat(timespec='seconds'), 'seen': 0, 'created': 0, 'updated': 0, 'disabled': 0, 'skipped': 0,
            'missing_off': 0, 'errors': []}
+    from ldap3.core.exceptions import LDAPException
     server, c = _service(p)
     seen = set()
     try:
@@ -282,7 +286,7 @@ def sync(p, dry=False):
             if user is None and (e['disabled'] or not p.create_users):
                 rep['skipped'] += 1
                 continue
-            if user is not None and not O.may_use(p, user)[0] and user.is_active:
+            if user is not None and not O.covered(p, user):   # v1.107.2 also a switched-off login of another company
                 rep['skipped'] += 1
                 continue
             if dry:
@@ -298,11 +302,30 @@ def sync(p, dry=False):
                     rep['updated'] += 1
             except O.SSOError as ex:
                 rep['errors'].append(f"{e['email']}: {ex}")
+    except LDAPException as ex:   # v1.107.2 (QA 7/16) the connection dropped during the search: it stopped the nightly run of every
+        # provider with a server error and nothing was noted; now the provider shows it and – the list being incomplete – no login is
+        # switched off for being "missing"
+        SSOProvider.objects.filter(pk=p.pk).update(last_sync=timezone.now(), sync_report={**rep, 'errors': rep['errors'][:50] + [f'stopped: {str(ex)[:150]}']})
+        raise DirectoryError(f'The directory stopped answering during the sync ({str(ex)[:120]}) – {rep["seen"]} user(s) read; no login was switched off. ZEO tries again next night.')
     finally:
-        c.unbind()
+        try:
+            c.unbind()
+        except Exception:   # noqa: BLE001
+            pass
     if p.ldap_deactivate_missing and not dry and rep['seen']:
-        for u in U.objects.filter(is_active=True, is_superuser=False):
-            if O.domain_of(u.email) in [d.lower() for d in p.domains or []] and u.email.lower() not in seen and O.may_use(p, u)[0]:
+        doms = [d.lower() for d in p.domains or []]
+        gone = [u for u in U.objects.filter(is_active=True, is_superuser=False)
+                if O.domain_of(u.email) in doms and u.email.lower() not in seen and O.may_use(p, u)[0]]
+        active = sum(1 for u in U.objects.filter(is_active=True, is_superuser=False).only('email') if O.domain_of(u.email) in doms)
+        # v1.107.2 (QA 7/16) a directory that answers only part of its users one night (a replication fault, a changed base DN, a
+        # size limit) switched off every login it did not list – 8 of 10 in the test. More than 5 logins and more than a quarter of the
+        # domain's logins at once are not switched off: the report says so and an administrator decides.
+        if len(gone) > 5 and len(gone) > active // 4:
+            rep['errors'].append(f'{len(gone)} of {active} login(s) are not in the directory any more – not switched off (too many at once; '
+                                 'check the base DN and the filter, or switch them off on Settings › Users).')
+            rep['missing_held'] = len(gone)
+        else:
+            for u in gone:
                 set_active(u, False)
                 rep['missing_off'] += 1
     rep['errors'] = rep['errors'][:50]

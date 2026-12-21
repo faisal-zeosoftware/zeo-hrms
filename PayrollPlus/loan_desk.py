@@ -105,6 +105,8 @@ def loan_stage(r, paid, bal):
         return 'in_approval'
     if r.status == 'Rejected':
         return 'rejected'
+    if r.status == 'Cancelled':   # v1.107.14 (manual QA on 1.107.13): a loan the employee withdrew showed "approved" with the whole amount left
+        return 'cancelled'
     if r.status == 'Closed' or (r.status in LOAN_RUNNING and paid > 0 and bal <= 0):
         return 'closed'
     if r.status == 'Paused':
@@ -115,7 +117,7 @@ def loan_stage(r, paid, bal):
 def loan_row(r, paid_map, wfs, names):
     amount = Decimal(str(r.amount_requested or 0))
     paid = paid_map.get(r.pk, ZERO)
-    bal = max(ZERO, amount - paid) if r.status != 'Rejected' else ZERO
+    bal = max(ZERO, amount - paid) if r.status not in ('Rejected', 'Cancelled') else ZERO   # v1.107.14: nothing is owed on a withdrawn loan
     steps = list(r.approvals.all())
     e = r.employee
     emi = Decimal(str(r.emi_amount or 0))
@@ -130,6 +132,7 @@ def loan_row(r, paid_map, wfs, names):
             asked = d2(_t.requested_amount)
     except Exception:
         pass
+    prog = progress(steps, loan_workflow(r, wfs), 'loan_levels', names)
     return {
         'asked': asked,
         'id': r.pk, 'kind': 'loan', 'number': r.document_number or str(r.pk), 'employee_id': e.pk, 'employee': emp_name(e),
@@ -137,7 +140,8 @@ def loan_row(r, paid_map, wfs, names):
         'amount': d2(amount), 'instalment': d2(emi), 'months': r.repayment_period, 'months_left': months_left,
         'paid': d2(paid), 'remaining': d2(bal), 'status': r.status, 'stage': loan_stage(r, paid, bal),
         'applied': timezone.localtime(r.applied_on).date() if r.applied_on else None, 'disbursed': r.disbursement_date,
-        'reason': r.rejection_reason or '', 'progress': progress(steps, loan_workflow(r, wfs), 'loan_levels', names),
+        # v1.107.15: loans rejected before 1.107.15 kept the reason only on the approval row – shown from there
+        'reason': r.rejection_reason or (prog.get('reason') if r.status == 'Rejected' else '') or '', 'progress': prog,
     }
 
 
@@ -272,7 +276,12 @@ class ApprovalsView(DeskBase):
         qs = (loans_qs() if loan else advs_qs()).filter(pk__in=[x for x in req_ids if x])
         if box == 'open':
             qs = qs.filter(status='Pending')
-        qs = self.in_branches(qs, 'employee__emp_branch_id', request)
+            qs = self.in_branches(qs, 'employee__emp_branch_id', request)
+        else:   # v1.107.10 (QA 1 by hand, B1079-08): the steps name this user – not cut by the branches of the rights (top-bar choice only)
+            from .air_tickets import branch_ids as _bids
+            b = _bids(request)
+            if b:
+                qs = qs.filter(employee__emp_branch_id__in=b)
         reqs = list(qs)
         names = step_names(reqs)
         if loan:

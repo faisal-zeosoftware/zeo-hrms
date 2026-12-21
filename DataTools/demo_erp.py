@@ -97,9 +97,30 @@ def _d(y, m, day):
     return D(y, m, max(1, min(day, last))).isoformat()
 
 
+def demo_tax_number(cc, code):
+    """v1.107.2 an invented tax registration number in the country's form: UAE TRN 100…0003, Saudi VAT 3…3 (15 digits), Bahrain VAT
+    15 digits, Oman VAT OM + 10 digits, India GSTIN (Karnataka 29 + PAN + 1Z + check); none in Qatar and Kuwait (no VAT)"""
+    import hashlib
+    h = ''.join(str(int(c, 16) % 10) for c in hashlib.sha256(f'demo-tax-{code}'.encode()).hexdigest())
+    if cc == 'AE':
+        return '100' + h[:8] + '0003'
+    if cc == 'SA':
+        return '3' + h[:13] + '3'
+    if cc == 'BH':
+        return '2' + h[:14]
+    if cc == 'OM':
+        return 'OM11' + h[:8]
+    if cc == 'IN':
+        letters = ''.join(chr(65 + int(x) * 2) for x in h[:5])
+        return f'29{letters}{h[5:9]}{chr(65 + int(h[9]))}1Z{h[10]}'
+    return ''
+
+
 def add(B, spec, level, today, ctx, rows, months, br, br_of, customers):
     _LAST.clear(); _LAST.update({(y_, m_): l_ for (y_, m_, l_) in months})   # v1.106.9 (sweep)
     key, cc, ind, name, code, cities, sub = unpack(spec)
+    from .demo_data import CONTENT_OF
+    ind = CONTENT_OF.get(ind, ind)   # v1.107.2 General / other: the goods, suppliers and flow of Services
     # v1.106.9 (test 11, F14): no document after the demo's last day (the current month stops at yesterday) – invoices dated up to the
     # 26th of the current month made the dashboards' "today" figures differ from the reports
     _last = {(y_, m_): l_ for y_, m_, l_ in months}
@@ -165,6 +186,13 @@ def add(B, spec, level, today, ctx, rows, months, br, br_of, customers):
               {'@endpoint': '/zeo-admin/api/setup-guide/approvals/', '@body': {'action': 'standard_chains',
                                                                               'values': {'chain_0': 'reporting_manager', 'chain_1': 'reporting_manager'}}}],
              'Setup guide › Approvals: the reporting manager approves leave', 'Approvals', 'HRMS')
+    # v1.107.2 (QA 13) the company's tax registration number (Accounting › Setup) – the demo companies were VAT registered without one:
+    # their tax invoices printed no TRN / VAT number and a Saudi invoice's ZATCA QR code had an empty VAT number; an Indian company had
+    # no GSTIN and no GST state (its invoices could not give an e-invoice JSON). Invented numbers in each country's form.
+    tax_no = demo_tax_number(cc, code)
+    if tax_no and acc:
+        act.append({'@method': 'PATCH', '@endpoint': '/zeo-ledger/api/app/', '@body': dict({'trn': tax_no}, **({'gst_state': tax_no[:2]} if cc == 'IN' else {})),
+                    '@note': 'Accounting › Setup: the tax registration number'})
     B.nsheet('ERP – apps', 'action', '', 'setup', A, act, 'Settings › Apps: Inventory, Accounting, Purchase, Sales and the industry app activated', 'Apps', 'Apps')
     B.nsheet('ERP – features', 'action', '', 'setup', A, feat, 'Settings › Features of the app: what the demo uses beyond the standard features',
              'Features', 'Apps')
@@ -389,6 +417,12 @@ def add(B, spec, level, today, ctx, rows, months, br, br_of, customers):
               {'@ref': 'CSH1', '@skip_if': '{q:ZeoPOS.Cashier?user=' + cash_user + '}', '@endpoint': '/zeo-pos/api/r/cashier/', '@body': {'user': cash_user, 'name': 'Counter cashier',
                                                                                  'role': 'supervisor'}},
               {'@endpoint': '/zeo-pos/api/r/cashier/{ref:CSH1}/do/pin/', '@body': {'pin': '4826'}}]
+        if ind == 'FNB':   # v1.107.2 (QA 13) the restaurant's orders go to the kitchen: a kitchen station (printer) and quick service – the
+            # demo restaurant had sales and closed shifts but no kitchen ticket at all (POS → kitchen → closing)
+            ps += [{'@method': 'PATCH', '@endpoint': '/zeo-pos/api/features/', '@body': {'kitchen_plus': True}},
+                   {'@method': 'PATCH', '@endpoint': '/zeo-pos/api/app/', '@body': {'kitchen_after_payment': True}},
+                   {'@ref': 'STN1', '@skip_if': _q('ZeoPOS.Station', code=f'{code}-K1'), '@endpoint': '/zeo-pos/api/r/station/',
+                    '@body': {'store': '{ref:STORE1}', 'code': f'{code}-K1', 'name': 'Hot kitchen', 'all_items': True, 'screen': False, 'printer_route': 'epos', 'printer_address': '192.168.1.50', 'target_minutes': 12}}]
         B.nsheet('POS – setup', 'action', '', 'setup', AS, ps, 'POS › Store, register and the cashier (PIN)', 'POS', 'POS')
         tl = []
         tz = {'AE': '+04:00', 'OM': '+04:00', 'IN': '+05:30'}.get(cc, '+03:00')   # the store's local time

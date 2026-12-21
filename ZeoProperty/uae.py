@@ -181,8 +181,13 @@ def on_bill_save(sender, instance, **kw):
             if not b.vat_treatment:
                 b.vat_treatment = treatment(b)
             # B1 a scheduled instalment is a tax invoice of its due date, not of the day the lease was activated
+            # v1.107.2 (QA 12/16) "today" of sample data is the business day of its row: a demo lease activated in March 2025 dated its
+            # instalments due before the day the data was made on that day (Dec 2026), after the receipts of them – tenant receivable
+            # went negative over the demo months. A real activation is unchanged (no business day).
+            from zeo.tz import business_day
+            ref = business_day() or today()
             if b.source in ('lease', 'sale', 'recurring', 'service') and b.charge.kind not in ('deposit', 'government') and b.due_date \
-                    and b.status in ('issued', 'part_paid', 'paid') and b.due_date > today():
+                    and b.status in ('issued', 'part_paid', 'paid') and b.due_date > ref:
                 b.invoice_date = b.due_date
 
 
@@ -800,7 +805,15 @@ def gov_charge(code, name):
     from .models import ChargeType
     ch = ChargeType.objects.filter(code=code).first()
     if ch is None:
-        ch = ChargeType.objects.create(code=code, name=name, kind='government', vat_percent=0, review_status='reviewed')
+        # v1.107.2 (50-user test): two leases registered at the same moment – the second stopped with 'Code "RAK_FEE" exists already'
+        from django.db import IntegrityError, transaction
+        try:
+            with transaction.atomic():
+                ch = ChargeType.objects.create(code=code, name=name, kind='government', vat_percent=0, review_status='reviewed')
+        except IntegrityError:
+            ch = ChargeType._base_manager.filter(code=code).first()
+            if ch is None:
+                raise
     return ch
 
 
@@ -1066,7 +1079,7 @@ R(Reg('booking', Booking, 'Holiday home booking', 'Holiday home bookings', 'Deal
 def fb_saver(o, request, creating, old):
     f = o.facility
     if o.time_to <= o.time_from:
-        raise AppError('The booking ends after it starts.', 'time_to')
+        raise AppError('The booking must end after it starts.', 'time_to')
     if (f.opens and o.time_from < f.opens) or (f.closes and o.time_to > f.closes):
         raise AppError(f'{f.name} is open {f.opens or ""} – {f.closes or ""}.', 'time_from')
     taken = FacilityBooking.objects.filter(facility=f, date=o.date, time_from__lt=o.time_to, time_to__gt=o.time_from).exclude(status='cancelled').exclude(pk=o.pk)

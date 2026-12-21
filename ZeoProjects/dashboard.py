@@ -75,7 +75,7 @@ def support_block(request, frm, to):
         'weekly': weeks,
         'breached_list': [RW.ticket_row(t) for t in open_qs.filter(Q(resolution_breached=True) | Q(response_breached=True))
                           .select_related('customer', 'contact', 'product', 'category', 'contract', 'team', 'assigned_to', 'requester_employee')
-                          .order_by('resolution_due')[:10]],
+                          .order_by('resolution_due', 'pk')[:10]],
     }
 
 
@@ -118,7 +118,7 @@ def amc_block(request, frm, to):
         'contract_value': float(sum((x['value'] for x in contracts), 0)),
         'by_profit': sorted(contracts, key=lambda x: x['margin'])[:10],
         'expiring_list': [RW.contract_row(c) for c in live.filter(end_date__lte=today + timedelta(days=90)).exclude(renewal_status='won')
-                          .select_related('customer', 'sla_policy', 'account_manager', 'previous', 'renewal_owner').prefetch_related('products').order_by('end_date')[:15]],
+                          .select_related('customer', 'sla_policy', 'account_manager', 'previous', 'renewal_owner').prefetch_related('products').order_by('end_date', 'pk')[:15]],
     }
 
 
@@ -275,11 +275,11 @@ class MyWorkView(Base):
                               'status_label': t.get_status_display(), 'end_date': RW.d(t.end_date), 'start_date': RW.d(t.start_date),
                               'overdue': bool(t.end_date and t.end_date < today), 'days_late': (today - t.end_date).days if t.end_date and t.end_date < today else 0,
                               'planned_hours': RW.num(dd.estimated_hours) if dd else 0, 'progress': dd.progress if dd else 0})
-        requested = A.in_branches(Ticket.objects.all(), request).filter(requester_employee=e).select_related(*rel).order_by('-created_at')[:20] if e else []
+        requested = A.in_branches(Ticket.objects.all(), request).filter(requester_employee=e).select_related(*rel).order_by('-created_at', '-pk')[:20] if e else []
         return Response({
             'employee': RW.emp_ref(e), 'rights': A.rights(request),
             'tickets': [RW.ticket_row(t) for t in mine[:100]],
-            'unassigned': [RW.ticket_row(t) for t in team_q.select_related(*rel).order_by('resolution_due')[:50]],
+            'unassigned': [RW.ticket_row(t) for t in team_q.select_related(*rel).order_by('resolution_due', 'pk')[:50]],
             'worklogs_week': [RW.worklog_row(w) for w in logs],
             'hours_week': float(sum((w.hours for w in logs), D0)) if e else 0,
             'dev_requests': [RW.dev_row(d) for d in devs],

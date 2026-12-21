@@ -168,6 +168,15 @@ def payslip_saved(sender, instance, created, raw=False, **kw):
     new = str(getattr(instance, 'status', '') or '').lower()
     if new not in RELEASED or old in RELEASED:
         return
+    # v1.107.10 (QA19-P02): only when its payroll run is approved / paid too – a payslip without approval levels is approved
+    # when it is calculated ("ready" was pushed for a run still to be checked); run_saved pushes when the run is approved
+    r = getattr(instance, 'payroll_run', None)
+    if r is not None and str(getattr(r, 'status', '') or '').lower() not in RELEASED:
+        return
+    _push_payslip(instance)
+
+
+def _push_payslip(instance):
     try:
         e = getattr(instance, 'employee', None)
         uid = getattr(e, 'users_id', None) if e is not None else None
@@ -178,6 +187,22 @@ def payslip_saved(sender, instance, created, raw=False, **kw):
         _push(uid, 'payslip', 'Your payslip for {0} is ready', '', '/m/payslips', _schema(), period)
     except Exception:
         log.exception('push payslip')
+
+
+def run_saved(sender, instance, created, raw=False, **kw):
+    """v1.107.10 (QA19-P02): a payroll run approved (or paid without the approval step) releases its approved payslips."""
+    if raw or created:
+        return
+    old = str(getattr(instance, '_zeo_old_status', '') or '').lower()
+    new = str(getattr(instance, 'status', '') or '').lower()
+    if new not in RELEASED or old in RELEASED:
+        return
+    try:
+        for p in instance.payslips.all():
+            if str(p.status or '').lower() in RELEASED:
+                _push_payslip(p)
+    except Exception:
+        log.exception('push payslips of run')
 
 
 def connect():
@@ -207,5 +232,8 @@ def connect():
         PS = apps.get_model('PayrollManagement', 'Payslip')
         pre_save.connect(payslip_pre_save, sender=PS, dispatch_uid='zeomobile_payslip_pre')
         post_save.connect(payslip_saved, sender=PS, dispatch_uid='zeomobile_payslip')
+        PR = apps.get_model('PayrollManagement', 'PayrollRun')
+        pre_save.connect(payslip_pre_save, sender=PR, dispatch_uid='zeomobile_run_pre')
+        post_save.connect(run_saved, sender=PR, dispatch_uid='zeomobile_run')
     except Exception:
         log.exception('payslip push signal')

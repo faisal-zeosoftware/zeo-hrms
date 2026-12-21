@@ -126,11 +126,25 @@ def usage(obj, skip=()):
     return sum(counts.values()), kinds
 
 
+# v1.107.10 (manual test) the parts of a record entered with it on its own form – not a use: an employee saved twice by mistake,
+# salary entered, could not be deleted ("used in employee salary structures (4)"). Payslips, leave, attendance … still count.
+OWN_PARTS = {'EmpManagement.emp_master': ('PayrollManagement.EmployeeSalaryStructure',)}
+
+
 def usage_counts(obj, skip=()):
     """v1.67.9 (screens): {kind: n} – where obj is used (the rows behind usage())."""
     from django.db import router
     from django.db.models.deletion import Collector, ProtectedError, RestrictedError
     counts = {}
+    if type(obj)._meta.label in OWN_PARTS:
+        from django.apps import apps as _apps
+        extra = []
+        for lbl in OWN_PARTS[type(obj)._meta.label]:
+            try:
+                extra.append(_apps.get_model(lbl))
+            except (LookupError, ValueError):
+                pass
+        skip = tuple(skip) + tuple(extra)
 
     def add(model, n):
         if n and model is not type(obj) and model not in skip and _is_tx(model):
@@ -407,10 +421,25 @@ class UsageView(APIView):
             return Response(out)
         objs = list(qs.filter(pk__in=ids))
         many = usage_many(qs.model, objs)   # v1.62.1 ui – grouped counts (a 46-row list took 8.7 s with one Collector per row)
+        ew = getattr(reg, 'edit_when', None) if reg is not None else None
         for o in objs:
             n, kinds = many[o.pk]
             out[str(o.pk)] = {'used': n, 'kinds': kinds[:3], 'active_field': af, 'active': bool(getattr(o, af)) if af else None,
                               'message': used_message(o, n, kinds) if n else ''}
+            # v1.107.14 a record that is no longer a draft (a posted journal entry made by Inventory or Payroll, a posted stock
+            # document …) is refused on delete (409 "is posted – it cannot be deleted"), but its row still offered Delete: the row
+            # now shows "In use" with the reason, like a record other records point to
+            if ew is not None and not n:
+                try:
+                    locked = not ew(o)
+                except Exception:   # noqa: BLE001 – never stop the list
+                    locked = False
+                if locked:
+                    from Translations.i18n import tr
+                    st = getattr(o, 'get_status_display', None)
+                    out[str(o.pk)].update({'used': 1, 'active_field': None, 'active': None,
+                                           'message': tr('{0} – it cannot be deleted; reverse or cancel it instead.',
+                                                         st() if callable(st) else tr('No longer a draft'))})
         return Response(out)
 
 

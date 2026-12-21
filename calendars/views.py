@@ -95,6 +95,24 @@ from .utils import get_or_create_applicable_leave_balance
 
 # Create your views here.
 
+
+def _qlist(data, key):
+    """v1.107.2 (QA 7/16) a list field of a report request: form data (the screens) or JSON (the API, any client) – request.data.getlist
+    answered "'dict' object has no attribute 'getlist'" to every JSON call"""
+    if hasattr(data, 'getlist'):
+        return data.getlist(key)
+    v = data.get(key) if isinstance(data, dict) else None
+    if v in (None, ''):
+        return []
+    return v if isinstance(v, list) else [v]
+
+
+def _report_error(e):
+    """v1.107.2 (QA 7/16) a report that failed: logged for support, the caller gets plain words (not the Python error)"""
+    import logging
+    logging.getLogger('zeo.reports').exception('report request failed: %s', e)
+    return 'The report request is not valid – choose the fields again and retry.'
+
 class WeekendDetailsViewset(viewsets.ModelViewSet):
     queryset = WeekendDetail.objects.all()
     serializer_class = WeekendDetailSerializer
@@ -190,6 +208,14 @@ class LeaveTypeviewset(BranchAccessMixin,viewsets.ModelViewSet):
     serializer_class = LeaveTypeSerializer
     permission_classes = [LeaveTypePermission] 
 
+    def get_permissions(self):
+        # v1.107.10 (manual QA on 1.107.9): a manager opening Leave planner got 403 on the leave types and the planner had no
+        # types to filter by. Reading the list needs only a sign-in in the company; adding, changing and deleting keep their right.
+        if self.request.method in ('GET', 'HEAD', 'OPTIONS'):
+            from rest_framework.permissions import IsAuthenticated
+            return [IsAuthenticated()]
+        return super().get_permissions()
+
     def get_queryset(self):
         # v1.10.0: a leave type without a branch is for every branch (the UAE setup adds them like that)
         qs = super().get_queryset()
@@ -231,19 +257,13 @@ class LvEmailTemplateviewset(viewsets.ModelViewSet):
     # Custom action to fetch the available From and To addresses
     @action(detail=False, methods=['get'], url_path='from-to-addresses')
     def from_to_list(self, request):
-        # Fetch active email configurations for "From" addresses
+        # v1.107.2 (security test): only for logins who may see the template screen; employees of their branches (template_recipients)
+        from AccessControl.access import template_recipients
+        to_list = template_recipients(request, self)
+        if to_list is None:
+            from Translations.i18n import tr as _tr
+            return Response({'detail': _tr('You do not have permission to see the e-mail addresses of the employees.')}, status=403)
         from_addresses = EmailConfiguration.objects.filter(is_active=True).values_list('email_host_user', flat=True)
-
-        # Fetch employee emails for "To" addresses
-        to_addresses = emp_master.objects.all().values_list('emp_personal_email', 'emp_company_email')
-
-        to_list = []
-        for emp_personal, emp_company in to_addresses:
-            if emp_personal:
-                to_list.append(emp_personal)
-            if emp_company:
-                to_list.append(emp_company)
-
         return Response({
             'from_addresses': from_addresses,
             'to_addresses': to_list
@@ -257,10 +277,12 @@ class LvApprovalNotifyviewset(viewsets.ModelViewSet):
 
         # Admin / staff / superuser → see all request notifications
         if (user.is_superuser or user.is_staff or __import__('AccessControl.access', fromlist=['ctx']).ctx(self.request).admin) and self.request.query_params.get('all') == '1':   # v1.73.19 (item 11): the bell lists the user's own notices – everybody's only when asked (?all=1)
-            return LvApprovalNotify.objects.all().order_by('-created_at')
+            return LvApprovalNotify.objects.select_related('recipient_user', 'recipient_employee').order_by('-created_at')
 
         # Normal user → show request notifications assigned directly to them
-        qs = LvApprovalNotify.objects.filter(
+        # v1.107.10 (QA 10/16 repeat): with the user and the employee of each notice in the same query – two queries a notice (152 on
+        # every app start of an administrator with 75 notices)
+        qs = LvApprovalNotify.objects.select_related('recipient_user', 'recipient_employee').filter(
             Q(recipient_user=user) |
             Q(recipient_employee__users=user) & (Q(recipient_user__isnull=True) | Q(recipient_user=user))   # v1.73.1 (ESS test B19) the employee's own notifications – not the copies sent to his approvers (they name him too)
         ).order_by('-created_at')
@@ -363,6 +385,16 @@ class LeaveRequestviewset(viewsets.ModelViewSet):
     queryset = employee_leave_request.objects.all()
     serializer_class = LeaveRequestSerializer
     permission_classes = [EmployeeLeaveRequestPermission]
+
+    def destroy(self, request, *args, **kwargs):
+        # v1.107.2 (QA 4/16) an approved leave was deleted (204) and its days stayed: the unpaid days in the attendance calendar
+        # (payroll still deducted them) and the days taken from the balance. An approved leave is cancelled – that gives both back.
+        obj = self.get_object()
+        if (obj.status or '').lower() == 'approved':
+            from Translations.i18n import tr as _tr
+            return Response({'detail': _tr('An approved leave is not deleted – cancel it: the days go back to the balance and to payroll.')},
+                            status=status.HTTP_400_BAD_REQUEST)
+        return super().destroy(request, *args, **kwargs)
     def get_serializer_context(self):   # v1.106.17 (QA 10/16) ?lite=1 – the list without the approvers' conflict notes
         ctx = super().get_serializer_context()
         if self.action == 'list' and str(self.request.query_params.get('lite', '')).lower() in ('1', 'true'):
@@ -1481,6 +1513,15 @@ class AttendanceViewSet(viewsets.ModelViewSet):
         to_date = request.query_params.get("to_date")
 
         qs = _recent_only(request, Attendance.objects.all().select_related("employee", "shift").prefetch_related("logs"))   # v1.105.2
+        # v1.107.2 (security test on 1.107.1): every employee's attendance went to any login (a login without rights read the check-in /
+        # check-out times of the whole company) – the same rows as the attendance list: own, the team, or the branches of the right
+        from AccessControl.access import scope_queryset
+        qs = scope_queryset(request, self, qs)
+        try:   # and the user's locations (location-level control)
+            from OrgStructure.location import filter_qs as _loc
+            qs = _loc(request, qs, Attendance)
+        except Exception:   # noqa: BLE001
+            pass
 
         # ------------------------------------------------------------
         # 1️⃣ IF EMPLOYEE SELECTED → SHOW ONLY THAT EMPLOYEE
@@ -1789,7 +1830,18 @@ class ImportAttendanceViewSet(viewsets.ModelViewSet):
 
             # ---------- CSV ----------
             elif filename.endswith('.csv'):
-                file_data = upload_file.read().decode('utf-8-sig')
+                raw = upload_file.read()
+                # v1.107.2 (G17): a program or another file renamed .csv was refused with "'utf-8' codec can't decode byte 0x90 …"
+                if raw[:2] == b'MZ' or raw[:4] in (b'PK\x03\x04', b'%PDF') or b'\x00' in raw[:2048]:
+                    return Response({"error": "This is not a CSV file – save the attendance sheet as CSV (UTF-8) or as Excel (.xlsx) and upload it again."},
+                                    status=400)
+                try:
+                    file_data = raw.decode('utf-8-sig')
+                except UnicodeDecodeError:
+                    try:
+                        file_data = raw.decode('cp1252')
+                    except UnicodeDecodeError:
+                        return Response({"error": "The file is not readable text – save it as CSV (UTF-8) and upload it again."}, status=400)
                 dataset.load(file_data, format='csv')
 
             else:
@@ -1811,7 +1863,7 @@ class ImportAttendanceViewSet(viewsets.ModelViewSet):
     def download_default_attendance_excel_file(self, request):
         resource = MonthlyAttendanceResource()
         headers = ["Identifier Code", "Year", "Month"]
-        for day in range(1, 31):
+        for day in range(1, 32):   # v1.107.2 (G17): day 31 too – the template stopped at day 30
             headers.append(f"{day}_In")
             headers.append(f"{day}_Out")
 
@@ -1868,7 +1920,7 @@ class ImportAttendanceViewSet(viewsets.ModelViewSet):
     def download_default_attendance_csv_file(self, request):
         resource = MonthlyAttendanceResource()
         headers = ["Identifier Code", "Year", "Month"]
-        for day in range(1, 31):
+        for day in range(1, 32):   # v1.107.2 (G17): day 31 too – the template stopped at day 30
             headers.append(f"{day}_In")
             headers.append(f"{day}_Out")
 
@@ -1935,11 +1987,11 @@ class Leave_ReportViewset(BranchReportMixin, viewsets.ModelViewSet):  # v1.22.0 
         if request.method == 'POST':
             try:
                 file_name = request.POST.get('file_name', 'report')
-                fields_to_include = request.POST.getlist('fields', [])
+                fields_to_include = _qlist(getattr(request, 'data', request.POST), 'fields')
                 # from_date = parse_date(request.POST.get('from_date'))
                 # to_date = parse_date(request.POST.get('to_date'))
             except Exception as e:
-                return JsonResponse({'status': 'error', 'message': str(e)})
+                return JsonResponse({'status': 'error', 'message': _report_error(e)}, status=400)
             
             if not fields_to_include:
                 fields_to_include = list(self.get_available_fields().keys())
@@ -1954,8 +2006,8 @@ class Leave_ReportViewset(BranchReportMixin, viewsets.ModelViewSet):  # v1.22.0 
 
 
             LeaveReport.objects.create(file_name=file_name, report_data=report_rel(file_name, 'LeaveReport'))
-            return JsonResponse({'status': 'success', 'file_path': file_path,'selected_fields_data': fields_to_include,})
-        return JsonResponse({'status': 'error', 'message': 'Invalid request method'})
+            return JsonResponse({'status': 'success', 'file': str(file_path).replace('\\', '/').rsplit('/', 1)[-1],'selected_fields_data': fields_to_include,})
+        return JsonResponse({'status': 'error', 'message': 'Invalid request method'}, status=405)
 
    
     def leave_standard_report_exists(self):
@@ -2093,7 +2145,7 @@ class Leave_ReportViewset(BranchReportMixin, viewsets.ModelViewSet):  # v1.22.0 
     
     @action(detail=False, methods=['post'])
     def generate_filter_table(self, request, *args, **kwargs):
-        selected_fields = request.POST.getlist('selected_fields')
+        selected_fields = _qlist(getattr(request, 'data', request.POST), 'selected_fields')
         report_id = request.data.get('report_id')
 
         # Save selected fields to session
@@ -2111,7 +2163,7 @@ class Leave_ReportViewset(BranchReportMixin, viewsets.ModelViewSet):  # v1.22.0 
                 with open(report_file_path, 'r') as file:
                     report_content = json.load(file)
             except LeaveReport.DoesNotExist:
-                return JsonResponse({'status': 'error', 'message': 'Report not found'})
+                return JsonResponse({'status': 'error', 'message': 'Report not found'}, status=404)
 
             date_filtered_data = report_content
 
@@ -2210,6 +2262,16 @@ class LvRejectionViewset(viewsets.ModelViewSet):
     queryset=LvRejectionReason.objects.all()
     serializer_class=LvRejectionReasonSerializer
     permission_classes = [LvRejectionReasonPermission]
+    self_service_actions = {'list', 'retrieve'}   # v1.107.10 (B1079-09) the Reject dialog of every approver lists the reasons
+
+    def get_permissions(self):
+        # v1.107.10 (manual QA on 1.107.9): a manager rejecting a leave on Leave approvals could not read the reasons list (403,
+        # "Error fetching categories" in the browser) – the reasons HR set up were never offered to managers. Reading the list
+        # needs only a sign-in in the company; adding, changing and deleting reasons keep their right.
+        if self.request.method in ('GET', 'HEAD', 'OPTIONS'):
+            from rest_framework.permissions import IsAuthenticated
+            return [IsAuthenticated()]
+        return super().get_permissions()
 
 class LvApprovalViewset(viewsets.ModelViewSet):
     queryset=LeaveApproval.objects.all()
@@ -2563,11 +2625,11 @@ class Lv_Approval_ReportViewset(BranchReportMixin, viewsets.ModelViewSet):  # v1
         if request.method == 'POST':
             try:
                 file_name = request.POST.get('file_name', 'report')
-                fields_to_include = request.POST.getlist('fields', [])
+                fields_to_include = _qlist(getattr(request, 'data', request.POST), 'fields')
                 # from_date = parse_date(request.POST.get('from_date'))
                 # to_date = parse_date(request.POST.get('to_date'))
             except Exception as e:
-                return JsonResponse({'status': 'error', 'message': str(e)})
+                return JsonResponse({'status': 'error', 'message': _report_error(e)}, status=400)
             
             if not fields_to_include:
                 fields_to_include = list(self.get_available_fields().keys())
@@ -2582,8 +2644,8 @@ class Lv_Approval_ReportViewset(BranchReportMixin, viewsets.ModelViewSet):  # v1
 
 
             LeaveApprovalReport.objects.create(file_name=file_name, report_data=report_rel(file_name, 'LeaveApprovalReport'))
-            return JsonResponse({'status': 'success', 'file_path': file_path,'selected_fields_data': fields_to_include,})
-        return JsonResponse({'status': 'error', 'message': 'Invalid request method'})
+            return JsonResponse({'status': 'success', 'file': str(file_path).replace('\\', '/').rsplit('/', 1)[-1],'selected_fields_data': fields_to_include,})
+        return JsonResponse({'status': 'error', 'message': 'Invalid request method'}, status=405)
 
    
     def lv_apprvl_std_report_exists(self):
@@ -2732,7 +2794,7 @@ class Lv_Approval_ReportViewset(BranchReportMixin, viewsets.ModelViewSet):  # v1
 
     @action(detail=False, methods=['post'])
     def approval_filter_table(self, request, *args, **kwargs):
-        selected_fields = request.POST.getlist('selected_fields')
+        selected_fields = _qlist(getattr(request, 'data', request.POST), 'selected_fields')
         report_id = request.data.get('report_id')
 
         # Save selected fields to session
@@ -2750,7 +2812,7 @@ class Lv_Approval_ReportViewset(BranchReportMixin, viewsets.ModelViewSet):  # v1
                 with open(report_file_path, 'r') as file:
                     report_content = json.load(file)
             except LeaveApprovalReport.DoesNotExist:
-                return JsonResponse({'status': 'error', 'message': 'Report not found'})
+                return JsonResponse({'status': 'error', 'message': 'Report not found'}, status=404)
 
             date_filtered_data = report_content
 
@@ -2861,11 +2923,11 @@ class AttendanceReportViewset(BranchReportMixin, viewsets.ModelViewSet):  # v1.2
         if request.method == 'POST':
             try:
                 file_name = request.POST.get('file_name', 'report')
-                fields_to_include = request.POST.getlist('fields', [])
+                fields_to_include = _qlist(getattr(request, 'data', request.POST), 'fields')
                 # from_date = parse_date(request.POST.get('from_date'))
                 # to_date = parse_date(request.POST.get('to_date'))
             except Exception as e:
-                return JsonResponse({'status': 'error', 'message': str(e)})
+                return JsonResponse({'status': 'error', 'message': _report_error(e)}, status=400)
             
             if not fields_to_include:
                 fields_to_include = list(self.get_available_fields().keys())
@@ -2880,8 +2942,8 @@ class AttendanceReportViewset(BranchReportMixin, viewsets.ModelViewSet):  # v1.2
 
 
             AttendanceReport.objects.create(file_name=file_name, report_data=report_rel(file_name, 'AttendanceReport'))
-            return JsonResponse({'status': 'success', 'file_path': file_path,'selected_fields_data': fields_to_include,})
-        return JsonResponse({'status': 'error', 'message': 'Invalid request method'})
+            return JsonResponse({'status': 'success', 'file': str(file_path).replace('\\', '/').rsplit('/', 1)[-1],'selected_fields_data': fields_to_include,})
+        return JsonResponse({'status': 'error', 'message': 'Invalid request method'}, status=405)
 
    
     def attendance_standard_report_exists(self):
@@ -3005,7 +3067,7 @@ class AttendanceReportViewset(BranchReportMixin, viewsets.ModelViewSet):  # v1.2
 
     @action(detail=False, methods=['post'])
     def attendance_filter_table(self, request, *args, **kwargs):
-        selected_fields = request.POST.getlist('selected_fields')
+        selected_fields = _qlist(getattr(request, 'data', request.POST), 'selected_fields')
         report_id = request.data.get('report_id')
 
         # Save selected fields to session
@@ -3023,7 +3085,7 @@ class AttendanceReportViewset(BranchReportMixin, viewsets.ModelViewSet):  # v1.2
                 with open(report_file_path, 'r') as file:
                     report_content = json.load(file)
             except AttendanceReport.DoesNotExist:
-                return JsonResponse({'status': 'error', 'message': 'Report not found'})
+                return JsonResponse({'status': 'error', 'message': 'Report not found'}, status=404)
 
             date_filtered_data = report_content
 
@@ -3133,11 +3195,11 @@ class LvBalanceReportViewset(BranchReportMixin, viewsets.ModelViewSet):  # v1.22
         if request.method == 'POST':
             try:
                 file_name = request.POST.get('file_name', 'report')
-                fields_to_include = request.POST.getlist('fields', [])
+                fields_to_include = _qlist(getattr(request, 'data', request.POST), 'fields')
                 # from_date = parse_date(request.POST.get('from_date'))
                 # to_date = parse_date(request.POST.get('to_date'))
             except Exception as e:
-                return JsonResponse({'status': 'error', 'message': str(e)})
+                return JsonResponse({'status': 'error', 'message': _report_error(e)}, status=400)
             
             if not fields_to_include:
                 fields_to_include = list(self.get_available_fields().keys())
@@ -3152,8 +3214,8 @@ class LvBalanceReportViewset(BranchReportMixin, viewsets.ModelViewSet):  # v1.22
 
 
             lvBalanceReport.objects.create(file_name=file_name, report_data=report_rel(file_name, 'lvBalanceReport'))
-            return JsonResponse({'status': 'success', 'file_path': file_path,'selected_fields_data': fields_to_include,})
-        return JsonResponse({'status': 'error', 'message': 'Invalid request method'})
+            return JsonResponse({'status': 'success', 'file': str(file_path).replace('\\', '/').rsplit('/', 1)[-1],'selected_fields_data': fields_to_include,})
+        return JsonResponse({'status': 'error', 'message': 'Invalid request method'}, status=405)
 
    
     def lvbalance_standard_report_exists(self):
@@ -3235,7 +3297,7 @@ class LvBalanceReportViewset(BranchReportMixin, viewsets.ModelViewSet):  # v1.22
     @action(detail=False, methods=['post'])
     def generate_balance_filter_table(self, request, *args, **kwargs):
         
-        selected_fields = request.POST.getlist('selected_fields')
+        selected_fields = _qlist(getattr(request, 'data', request.POST), 'selected_fields')
         report_id = request.POST.get('report_id')
 
         try:
@@ -3244,7 +3306,7 @@ class LvBalanceReportViewset(BranchReportMixin, viewsets.ModelViewSet):  # v1.22
             with open(report_file_path, 'r') as file:
                 report_content = json.load(file)
         except lvBalanceReport.DoesNotExist:
-            return JsonResponse({'status': 'error', 'message': 'Report not found'})
+            return JsonResponse({'status': 'error', 'message': 'Report not found'}, status=404)
 
         if not selected_fields:
             selected_fields = list(report_content[0].keys()) if report_content else []
@@ -3371,12 +3433,80 @@ class CompensatoryLeaveRequestviewset(viewsets.ModelViewSet):
     serializer_class = CompensatoryLeaveRequestSerializer
     permission_classes = [CompensatoryLeaveRequestPermission]
 
+    # v1.107.2 (QA 14): an employee could not claim a day worked on a weekend / holiday from self service (403 for every
+    # employee). Without the HR rights the employee now sees and raises only their own work requests, which stay pending
+    # until HR decides; nobody decides their own request.
+    def _hr(self, request):
+        try:
+            return CompensatoryLeaveRequestPermission().has_permission(request, self)
+        except Exception:
+            return False
+
+    def _me(self, request):
+        from SelfService.services import my_employee
+        return my_employee(request)
+
+    def get_permissions(self):
+        return [IsAuthenticated()]
+
+    def initial(self, request, *args, **kwargs):
+        super().initial(request, *args, **kwargs)
+        if self._hr(request):
+            return
+        if self.action in ('approve', 'reject', 'update', 'partial_update', 'destroy') or self._me(request) is None:
+            from rest_framework.exceptions import PermissionDenied
+            raise PermissionDenied('You may not decide or change compensatory work requests.')
+
+    def get_queryset(self):
+        qs = super().get_queryset().select_related('employee')
+        if not self._hr(self.request):
+            me = self._me(self.request)
+            return qs.filter(employee=me) if me is not None else qs.none()
+        try:   # branch rights of the HR user
+            from AccessControl.access import allowed_branches
+            mine = allowed_branches(self.request)
+            if mine is not None:
+                qs = qs.filter(employee__emp_branch_id__in=mine)
+        except Exception:
+            pass
+        return qs
+
+    def create(self, request, *args, **kwargs):
+        if not self._hr(request):
+            me = self._me(request)
+            data = request.data.copy() if hasattr(request.data, 'copy') else dict(request.data)
+            if str(data.get('employee') or me.pk) != str(me.pk):
+                return Response({'detail': 'You can only raise requests for yourself.'}, status=status.HTTP_403_FORBIDDEN)
+            wd = str(data.get('work_date') or '')
+            try:
+                wdd = datetime.strptime(wd, '%Y-%m-%d').date()
+            except ValueError:
+                return Response({'work_date': ['Enter the day you worked (YYYY-MM-DD).']}, status=status.HTTP_400_BAD_REQUEST)
+            today = timezone.localdate()
+            if wdd > today:
+                return Response({'work_date': ['The day you worked cannot be in the future.']}, status=status.HTTP_400_BAD_REQUEST)
+            if (today - wdd).days > 90:
+                return Response({'work_date': ['Claim a worked day within 90 days.']}, status=status.HTTP_400_BAD_REQUEST)
+            if CompensatoryLeaveRequest.objects.filter(employee=me, work_date=wdd).exclude(status='rejected').exists():
+                return Response({'work_date': ['You already claimed this day.']}, status=status.HTTP_400_BAD_REQUEST)
+            if not str(data.get('reason') or '').strip():
+                return Response({'reason': ['Say what you worked on.']}, status=status.HTTP_400_BAD_REQUEST)
+            data['employee'] = me.pk; data['status'] = 'pending'; data['request_type'] = 'work_request'
+            ser = self.get_serializer(data=data)
+            ser.is_valid(raise_exception=True)
+            ser.save(created_by=request.user)
+            return Response(ser.data, status=status.HTTP_201_CREATED)
+        return super().create(request, *args, **kwargs)
+
     # v1.73.4: the compensatory work requests had no screen to approve them (the requests imported from a file stayed
     # pending); Leave › Compensatory work requests approves / rejects here – an approved request credits the day (model save)
     def _decide(self, request, to):
         obj = self.get_object()
         if (obj.status or '').lower() != 'pending':
             return Response({'detail': 'This request is already decided.'}, status=status.HTTP_400_BAD_REQUEST)
+        me = self._me(request)
+        if me is not None and obj.employee_id == me.pk and not getattr(request.user, 'is_superuser', False):   # v1.107.2
+            return Response({'detail': 'You cannot decide your own request.'}, status=status.HTTP_403_FORBIDDEN)
         obj.status = to
         obj.save()
         return Response(self.get_serializer(obj).data)
@@ -3765,11 +3895,89 @@ class ApplyOpeningsAPIView(APIView):
 class EmployeeRejoiningViewset(viewsets.ModelViewSet):
     queryset = EmployeeRejoining.objects.all()
     serializer_class = EmployeeRejoiningSerializer
+
+    # v1.107.2 (QA 14): an employee could record a return for a leave that had not started yet, link a rejoin to another
+    # employee's leave and choose which balance to take unpaid days from. The employee now records only their own return,
+    # on or after the first day of their approved leave and not in the future; HR changes, deletes and deducts.
+    def _hr(self, request):
+        try:
+            from AccessControl.access import ctx
+            c = ctx(request)
+            return bool(c.admin or c.model_right('change', EmployeeRejoining))
+        except Exception:
+            return bool(getattr(request.user, 'is_superuser', False))
+
+    def get_queryset(self):
+        qs = super().get_queryset().select_related('employee', 'leave_request')
+        if self._hr(self.request):
+            return qs
+        from SelfService.services import my_employee
+        me = my_employee(self.request)
+        return qs.filter(employee=me) if me is not None else qs.none()
+
+    def create(self, request, *args, **kwargs):
+        from SelfService.services import my_employee
+        hr = self._hr(request)
+        me = my_employee(request)
+        lr = employee_leave_request.objects.filter(pk=request.data.get('leave_request')).select_related('employee').first()
+        if lr is None:
+            return Response({'leave_request': ['Choose the leave you are back from.']}, status=status.HTTP_400_BAD_REQUEST)
+        emp_id = request.data.get('employee') or lr.employee_id
+        if str(emp_id) != str(lr.employee_id):
+            return Response({'leave_request': ['This leave belongs to another employee.']}, status=status.HTTP_400_BAD_REQUEST)
+        if not hr and (me is None or lr.employee_id != me.pk):
+            return Response({'detail': 'You can only record your own return from leave.'}, status=status.HTTP_403_FORBIDDEN)
+        if (lr.status or '').lower() != 'approved':
+            return Response({'leave_request': ['Only an approved leave can be closed with a return to work.']}, status=status.HTTP_400_BAD_REQUEST)
+        if EmployeeRejoining.objects.filter(leave_request=lr).exists():
+            return Response({'leave_request': ['Your return from this leave is already recorded.']}, status=status.HTTP_400_BAD_REQUEST)
+        try:
+            rd = datetime.strptime(str(request.data.get('rejoining_date') or ''), '%Y-%m-%d').date()
+        except ValueError:
+            return Response({'rejoining_date': ['Enter the day you were back at work (YYYY-MM-DD).']}, status=status.HTTP_400_BAD_REQUEST)
+        if rd < lr.start_date:
+            return Response({'rejoining_date': ['The return date cannot be before the leave started.']}, status=status.HTTP_400_BAD_REQUEST)
+        if rd > timezone.localdate():
+            return Response({'rejoining_date': ['You can record your return on the day you are back, not before.']}, status=status.HTTP_400_BAD_REQUEST)
+        data = request.data.copy() if hasattr(request.data, 'copy') else dict(request.data)
+        data['employee'] = lr.employee_id
+        if not hr:
+            for k in ('deduct_from_leave_type', 'deducted', 'unpaid_leave_days'):
+                data.pop(k, None)
+        ser = self.get_serializer(data=data)
+        ser.is_valid(raise_exception=True)
+        ser.save(created_by=request.user)
+        return Response(ser.data, status=status.HTTP_201_CREATED)
+
+    @action(detail=False, methods=['get'], url_path='my-open')
+    def my_open(self, request):
+        """v1.107.2 self service › Back from leave: my approved leaves that have started and have no return recorded."""
+        from SelfService.services import my_employee
+        me = my_employee(request)
+        if me is None:
+            return Response({'rows': []})
+        done = EmployeeRejoining.objects.filter(employee=me).values_list('leave_request_id', flat=True)
+        qs = (employee_leave_request.objects.filter(employee=me, status='approved', start_date__lte=timezone.localdate())
+              .exclude(pk__in=list(done)).select_related('leave_type').order_by('-start_date')[:20])
+        return Response({'rows': [{'id': l.pk, 'number': l.document_number, 'leave_type': getattr(l.leave_type, 'name', ''),
+                                   'start_date': l.start_date, 'end_date': l.end_date} for l in qs]})
+
+    def update(self, request, *args, **kwargs):
+        if not self._hr(request):
+            return Response({'detail': 'Only HR can change a recorded return.'}, status=status.HTTP_403_FORBIDDEN)
+        return super().update(request, *args, **kwargs)
+
+    def destroy(self, request, *args, **kwargs):
+        if not self._hr(request):
+            return Response({'detail': 'Only HR can delete a recorded return.'}, status=status.HTTP_403_FORBIDDEN)
+        return super().destroy(request, *args, **kwargs)
     @action(detail=True, methods=['post'], url_path='deduct-leave-balance')
     def deduct_leave_balance(self, request, pk=None):
         """
         Custom action to choose from which leave type unpaid days should be deducted.
         """
+        if not self._hr(request):   # v1.107.2 HR decides which balance pays the extra days
+            return Response({'error': 'Only HR can deduct the extra days from a leave balance.'}, status=status.HTTP_403_FORBIDDEN)
         try:
             rejoining = self.get_object()
             deduct_from_leave_type = request.data.get('deduct_from_leave_type')
@@ -4041,19 +4249,13 @@ class LatinEarlyoutEmailTemplateViewset(viewsets.ModelViewSet):
     # Custom action to fetch the available From and To addresses
     @action(detail=False, methods=['get'], url_path='from-to-addresses')
     def from_to_list(self, request):
-        # Fetch active email configurations for "From" addresses
+        # v1.107.2 (security test): only for logins who may see the template screen; employees of their branches (template_recipients)
+        from AccessControl.access import template_recipients
+        to_list = template_recipients(request, self)
+        if to_list is None:
+            from Translations.i18n import tr as _tr
+            return Response({'detail': _tr('You do not have permission to see the e-mail addresses of the employees.')}, status=403)
         from_addresses = EmailConfiguration.objects.filter(is_active=True).values_list('email_host_user', flat=True)
-
-        # Fetch employee emails for "To" addresses
-        to_addresses = emp_master.objects.all().values_list('emp_personal_email', 'emp_company_email')
-
-        to_list = []
-        for emp_personal, emp_company in to_addresses:
-            if emp_personal:
-                to_list.append(emp_personal)
-            if emp_company:
-                to_list.append(emp_company)
-
         return Response({
             'from_addresses': from_addresses,
             'to_addresses': to_list

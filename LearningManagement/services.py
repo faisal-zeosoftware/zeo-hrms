@@ -101,16 +101,26 @@ def _try_confirm(nom):
     nom.seat_status = 'confirmed' if taken < nom.session.seats else 'waitlist'
 
 
+def _open_level(nom, level):
+    """v1.107.3 (QA 8/16 follow-up): a level is decided once; a cancelled / rejected nomination is not approved afterwards."""
+    if level not in ('manager', 'ld'):
+        raise ValidationError("level must be 'manager' or 'ld'.")
+    if nom.seat_status == 'cancelled' or 'rejected' in (nom.manager_status, nom.ld_status):
+        raise ValidationError("This nomination is rejected or cancelled – nominate again if needed.")
+    if getattr(nom, f'{level}_status') != 'pending':
+        raise ValidationError("The manager has already decided this nomination." if level == 'manager' else "L&D has already decided this nomination.")
+
+
 @transaction.atomic
 def approve(nom, level, user=None):
+    nom = type(nom).objects.select_for_update().get(pk=nom.pk)
+    _open_level(nom, level)
     if level == 'manager':
         nom.manager_status = 'approved'
-    elif level == 'ld':
+    else:
         if nom.manager_status != 'approved':
             raise ValidationError("Manager approval is needed first.")
         nom.ld_status = 'approved'
-    else:
-        raise ValidationError("level must be 'manager' or 'ld'.")
     _try_confirm(nom)
     nom.save()
     if level == 'manager' and nom.ld_status == 'pending':
@@ -129,19 +139,24 @@ def approve(nom, level, user=None):
     return nom
 
 
+@transaction.atomic
 def reject(nom, level, reason, user=None):
-    if not reason:
+    if not (reason or '').strip():
         raise ValidationError("A reason is required.")
+    nom = type(nom).objects.select_for_update().get(pk=nom.pk)
+    _open_level(nom, level)
     setattr(nom, 'manager_status' if level == 'manager' else 'ld_status', 'rejected')
     nom.seat_status, nom.rejection_reason = 'cancelled', reason
     nom.save()
     _promote_waitlist(nom.session)
+    notify(employee=nom.employee, title="Training nomination rejected", notification_type='learning',   # v1.107.3: the employee is told why
+           message=f"Your nomination for {nom.session.course.title} ({nom.session.code}) is rejected: {reason}")
     return nom
 
 
 def _promote_waitlist(session):
     free = session.seats - session.nominations.filter(seat_status='confirmed').count()
-    for w in session.nominations.filter(seat_status='waitlist').order_by('created_at')[:max(free, 0)]:
+    for w in session.nominations.filter(seat_status='waitlist').order_by('created_at', 'pk')[:max(free, 0)]:
         w.seat_status = 'confirmed'
         w.save(update_fields=['seat_status'])
 

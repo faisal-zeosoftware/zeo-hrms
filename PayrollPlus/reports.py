@@ -33,6 +33,10 @@ def r_wps_status(run):
         c = S.control_for(r)
         due = me + timedelta(days=s.wps_late_days)
         slips = PS.objects.filter(payroll_run=r)
+        if run.branches is not None:   # v1.107.2 (N11): a run of several branches shows only the user's branches' payslips
+            slips = slips.filter(employee__emp_branch_id__in=run.branches)
+            if not slips.exists():
+                continue
         paid_on = c.paid_at.date() if c and c.paid_at else None
         st = str(r.status or '').lower()
         if st == 'paid':

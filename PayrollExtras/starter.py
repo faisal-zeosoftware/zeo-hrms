@@ -33,9 +33,12 @@ COMPONENTS = [
     ('transport', 'TRANSPORT', 'Transport allowance', 'addition', 'transport_allowance', ''),
     ('food', 'FOOD', 'Food allowance', 'addition', 'food_allowance', ''),
     ('other', 'OTHER', 'Other allowance', 'addition', 'other_allowance', ''),
-    ('overtime', 'OT', 'Overtime', 'addition', 'overtime', 'basic_salary / 30 / 8 * ot_normal_rate * normal_ot_hours'),
+    ('overtime', 'OT', 'Overtime', 'addition', 'overtime', 'ot_hourly_rate * ot_weighted_hours'),   # v1.107.2: all overtime (normal, rest day, holiday) at the payroll rule's overtime basis
     ('unpaid', 'UNPAID', 'Unpaid leave deduction', 'deduction', 'other_allowance', 'basic_salary / 30 * unpaid_leave_days'),
-    ('absence', 'ABSENT', 'Absence deduction', 'deduction', 'other_allowance', 'basic_salary / 30 * absent_days'),
+    ('absence', 'ABSENT', 'Absence deduction', 'deduction', 'other_allowance', 'basic_salary / 30 * (absent_days + ABSDAYS)'),
+    # v1.107.3 (F-10): a company without punches (manual attendance) had no way to enter an absent day – the absent days typed in
+    # Payroll › Monthly inputs (this column appears there because the Absence deduction formula uses it) are added to absent_days
+    ('absent_input', 'ABSDAYS', 'Absent days (manual)', 'others', 'other_allowance', ''),
 ]
 # template lines: component key, kind (amount | percent | percent_total | balance), value, of (category for percent)
 TEMPLATES = [
@@ -56,6 +59,8 @@ def _find_component(key):
     by_code = SC.objects.filter(code__iexact=k[1]).order_by('id').first()
     if by_code:
         return by_code
+    if key == 'absent_input':   # v1.107.3 (F-10): only the input itself (category match would find any 'others' item)
+        return None
     if k[5]:   # formula items: same formula or same name
         return SC.objects.filter(formula=k[5]).order_by('id').first() or SC.objects.filter(name__iexact=k[2]).order_by('id').first()
     cats = ['hra', 'housing_allowance'] if key == 'housing' else [k[4]]
@@ -134,6 +139,8 @@ def load(data, user=None):
     for t in data.get('templates') or []:
         if t.get('checked'):
             need |= {ln.get('component') for ln in t.get('lines') or []}
+    if (wanted.get('absence') or {}).get('checked') or 'absence' in need:   # v1.107.3 (F-10): the absence deduction needs its input
+        need.add('absent_input')
     for key, code, name, typ, cat, fx in COMPONENTS:
         c = _find_component(key)
         w = wanted.get(key) or {}
@@ -141,7 +148,9 @@ def load(data, user=None):
             nm = (w.get('name') or _tr(name)).strip()[:100]
             if SC.objects.filter(name__iexact=nm, branch__isnull=True).exists():
                 nm = f'{nm} ({code})'
-            c = SC.objects.create(name=nm, code=code, component_type=typ, payroll_category=cat, component_value_type='fixed',
+            c = SC.objects.create(name=nm, code=code, component_type=typ, payroll_category=cat, component_value_type='variable' if ((fx and key != 'unpaid') or key == 'absent_input') else 'fixed',
+                                  # v1.107.2 (F-22): a default with a formula is a formula component – not the unpaid leave
+                                  # deduction, which "Deduct leave" on each component already does (it would be taken twice)
                                   formula=fx or None, deduct_leave=False, show_in_payslip=True,
                                   description=_tr('Added by Load defaults'))
             added.append(_tr('Salary component {0} ({1})', c.name, c.code))

@@ -160,8 +160,8 @@ class SavedViewListView(APIView):
             if d:
                 if qs.filter(pk=d.view_id).exists():
                     default_id = d.view_id
-                else:   # the view was deleted or unshared
-                    d.delete()
+                # v1.107.2 (QA 12/16) a default whose view was deleted or unshared is simply not applied: opening a list never
+                # saves or deletes anything (the default goes when the view is deleted or unshared, or a new default is chosen)
         else:
             qs = qs.filter(owner_id=request.user.id)
         rows = sorted(qs, key=lambda v: (not v.owner_id == request.user.id, v.name.lower(), v.id))

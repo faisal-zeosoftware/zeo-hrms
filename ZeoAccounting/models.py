@@ -152,6 +152,8 @@ SOURCES = (('payroll', 'Payroll run'), ('provision', 'Month-end provisions'), ('
            ('prj_invoice', 'Projects tax invoices'), ('prj_payment', 'Projects payments'),   # v1.67.14 (billing connectors)
            ('recovery', 'Recoveries (settled early, written off)'),   # v1.67.15 (C11)
            ('payroll_pay', 'Salary payments'),   # v1.67.22 (pending C3): Payroll run › Payments › Mark paid
+           ('settlement_pay', 'Final settlement payments'),   # v1.107.2 (G8)
+           ('expense_pay', 'Expense reimbursements'),   # v1.107.2 (G10)
            ('air_ticket', 'Air tickets bought'),
            ('sal_invoice', 'Sales invoices / credit notes'), ('pur_bill', 'Purchase bills / debit notes'),
            ('sal_payment', 'Payments of Sales tax invoices'), ('pur_payment', 'Payments of Purchase bills'))   # v1.106.13 (H14)   # v1.89.0 (#192)   # v1.67.22 (pending C12): agency invoice / company card

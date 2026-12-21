@@ -53,18 +53,26 @@ class MetaView(APIView):
                 if ok:
                     targets.append({'value': t, 'label': TARGET_LABELS[t]})
             out['kinds'].append({'value': k, 'label': label, 'targets': targets, 'allowed': bool(targets)})
-        try:   # v1.96.0 (#242) the open purchase orders a supplier bill can be matched to
-            from ZeoPurchase.models import Order as _PO
-            out['orders'] = [{'id': o.pk, 'label': f'{o.number} – {o.supplier} – {o.date:%d/%m/%Y} ({o.total:,.2f})'}
-                             for o in _PO.objects.filter(status__in=('approved', 'sent', 'part_received', 'received')).select_related('supplier').order_by('-date')[:80]]
-        except Exception:   # noqa: BLE001
-            out['orders'] = []
-        try:
-            from ZeoPurchase.models import Rfq
-            out['rfqs'] = [{'id': r.pk, 'label': f'{r.number} – {r.date:%d/%m/%Y} ({len(r.lines or [])} items)'}
-                           for r in Rfq.objects.exclude(status__in=('awarded', 'cancelled', 'closed')).order_by('-date')[:50]]
-        except Exception:   # noqa: BLE001
-            out['rfqs'] = []
+        # v1.107.15 (QA 6/16 on 1.107.14) the open purchase orders (supplier, total) and RFQs were listed to every member of the company –
+        # an employee or a login without rights read them here. Now only to a user who may capture a supplier bill / purchase document,
+        # within the user's branches.
+        allowed = {k['value'] for k in out['kinds'] if k['allowed']}
+        out['orders'], out['rfqs'] = [], []
+        if allowed & {'supplier_bill', 'purchase_quote', 'purchase_request'}:
+            from zeo.appkit.engine import in_branches
+            try:   # v1.96.0 (#242) the open purchase orders a supplier bill can be matched to
+                from ZeoPurchase.models import Order as _PO
+                qs = in_branches(_PO.objects.filter(status__in=('approved', 'sent', 'part_received', 'received')), request)
+                out['orders'] = [{'id': o.pk, 'label': f'{o.number} – {o.supplier} – {o.date:%d/%m/%Y} ({o.total:,.2f})'}
+                                 for o in qs.select_related('supplier').order_by('-date', '-pk')[:80]]
+            except Exception:   # noqa: BLE001
+                out['orders'] = []
+            try:
+                from ZeoPurchase.models import Rfq
+                out['rfqs'] = [{'id': r.pk, 'label': f'{r.number} – {r.date:%d/%m/%Y} ({len(r.lines or [])} items)'}
+                               for r in in_branches(Rfq.objects.exclude(status__in=('awarded', 'cancelled', 'closed')), request).order_by('-date', '-pk')[:50]]
+            except Exception:   # noqa: BLE001
+                out['rfqs'] = []
         out['recent'] = [{'id': j.id, 'kind': j.get_kind_display(), 'source': j.source_name, 'status': j.status, 'number': j.target_number,
                           'link': j.target_link, 'at': j.created_at} for j in mine(request)[:12]]
         return Response(out)
@@ -224,13 +232,13 @@ class SearchView(APIView):
             qs = Partner.objects.exclude(status='archived')
             if q:
                 qs = qs.filter(Q(name__icontains=q) | Q(number__icontains=q) | Q(email__icontains=q) | Q(tax_id__icontains=q))
-            return Response([M._pinfo(p) for p in qs.order_by('name')[:20]])
+            return Response([M._pinfo(p) for p in qs.order_by('name', 'pk')[:20]])
         from ZeoMasters.models import Product
         qs = Product.objects.filter(is_active=True)
         qs = qs.filter(is_sold=True) if kind in M.SALES else qs.filter(is_purchased=True)
         if q:
             qs = qs.filter(Q(name__icontains=q) | Q(code__icontains=q) | Q(number__icontains=q) | Q(barcode__icontains=q) | Q(manufacturer_no__icontains=q))
-        rows = [M._iinfo(p) for p in qs.select_related('uom').order_by('name')[:25]]
+        rows = [M._iinfo(p) for p in qs.select_related('uom').order_by('name', 'pk')[:25]]
         from .images import item_images
         pics = item_images([r['id'] for r in rows])
         for r in rows:

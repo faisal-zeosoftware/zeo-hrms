@@ -699,7 +699,7 @@ def import_file(f, name, m, branch_id=None, apply=False, allowed=None, user=None
 def months_offered(branch_id):
     """The months to choose: the open runs (not paid) and the month after the last run of the branch."""
     out = {}
-    runs = list(_runs_of_branch(branch_id).order_by('-year', '-month')[:24])
+    runs = list(_runs_of_branch(branch_id).order_by('-year', '-month', '-pk')[:24])
     for r in runs:
         if r.status != 'paid':
             m = date(int(r.year), int(r.month), 1)

@@ -1155,7 +1155,7 @@ def seen(who, doc):
     Mo.Distribution.objects.filter(document=doc, user_id=who.uid, viewed_at__isnull=True).update(viewed_at=timezone.now())
 
 
-def make_link(who, doc, days=7, recipient='', max_downloads=None, allow_download=True):
+def make_link(who, doc, days=7, recipient='', max_downloads=None, allow_download=True, password=''):
     r = doc_rights(doc, who)
     need(r, 'share', tr('You may not share this document.'))
     if doc.confidentiality in ('confidential', 'restricted', 'internal') and not who.dms_admin:
@@ -1168,10 +1168,15 @@ def make_link(who, doc, days=7, recipient='', max_downloads=None, allow_download
         raise Refused(tr('A link is valid for 1 to 90 days.'), problems={'days': tr('Invalid.')})
     if doc.controlled and not doc.published_id:
         raise Refused(tr('Only a published document can be shared.'))
+    # v1.107.2 (QA 8/16): a password for the link (the receiver types it before the file opens); kept hashed
+    pw = str(password or '')
+    if pw and len(pw) < 6:
+        raise Refused(tr('The password needs at least 6 characters.'), problems={'password': tr('Too short.')})
+    from django.contrib.auth.hashers import make_password
     lk = Mo.ShareLink.objects.create(document=doc, version=None, token=secrets.token_urlsafe(32), recipient=str(recipient or '')[:200],
                                      expires_at=timezone.now() + timedelta(days=days), max_downloads=_int(max_downloads) or None,
-                                     allow_download=bool(allow_download), created_by_id=who.uid)
-    log_act(who, 'link_created', f'{days} day(s)' + (f' – {recipient}' if recipient else ''), document=doc)
+                                     allow_download=bool(allow_download), created_by_id=who.uid, password=make_password(pw) if pw else '')
+    log_act(who, 'link_created', f'{days} day(s)' + (f' – {recipient}' if recipient else '') + (' – with a password' if pw else ''), document=doc)
     return lk
 
 
@@ -1238,10 +1243,10 @@ def search(who, p):
         for k in want:
             if k in defs:
                 qs = qs.filter(fields__has_key=k)
-        docs = [d for d in qs.order_by('-updated_at')[:5000]
+        docs = [d for d in qs.order_by('-updated_at', '-pk')[:5000]
                 if all(k in defs and F.matches(defs[k], (d.fields or {}).get(k), v) for k, v in want.items())]
         return visible_documents(who, Mo.Document.objects.filter(pk__in=[d.pk for d in docs[:2000]]).order_by('-updated_at'))[:500]
-    return visible_documents(who, qs.order_by('-updated_at')[:2000])[:500]
+    return visible_documents(who, qs.order_by('-updated_at', '-pk')[:2000])[:500]
 
 
 # ================================================================== zip in / out

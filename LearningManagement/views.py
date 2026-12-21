@@ -124,8 +124,20 @@ class NominationViewSet(EmployeeScopedQuerysetMixin, BaseViewSet):
         nom = run(services.nominate, d['session'], emp, by, d.get('reason', ''), d.get('need'), user, d.get('allow_leave_clash', False), admin)
         return Response(NominationSerializer(nom).data, status=201)
 
+    def _nom(self):
+        """v1.107.3 (QA 8/16 follow-up): the reporting manager decides without a Learning right of their own – the record rule
+        ("only your own records") refused them, so managers could not approve their team's nominations. The nomination must be
+        one the user can see (own, team, or all with the right); who may decide is checked in _level."""
+        nom = self.filter_queryset(self.get_queryset()).filter(pk=self.kwargs.get('pk')).first()
+        if nom is None:
+            from django.http import Http404
+            raise Http404
+        return nom
+
     def _level(self, nom):
         user = self.request.user
+        if nom.employee.users_id and nom.employee.users_id == user.id:   # v1.107.3: never one's own nomination (admins included)
+            raise PermissionDenied("You cannot approve or reject your own nomination.")
         if is_tenant_admin(user) or user_has_codename(user, 'change_nomination'):
             return self.request.data.get('level') or ('manager' if nom.manager_status == 'pending' else 'ld')
         if nom.employee.emp_reporting_manager_id == user.id:
@@ -134,12 +146,12 @@ class NominationViewSet(EmployeeScopedQuerysetMixin, BaseViewSet):
 
     @action(detail=True, methods=['post'])
     def approve(self, request, pk=None):
-        nom = self.get_object()
+        nom = self._nom()
         return Response(NominationSerializer(run(services.approve, nom, self._level(nom), request.user)).data)
 
     @action(detail=True, methods=['post'])
     def reject(self, request, pk=None):
-        nom = self.get_object()
+        nom = self._nom()
         return Response(NominationSerializer(run(services.reject, nom, self._level(nom), request.data.get('reason'), request.user)).data)
 
 

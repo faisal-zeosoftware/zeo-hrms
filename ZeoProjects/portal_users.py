@@ -57,10 +57,12 @@ def invite(contact, schema, reset=False):
                 user.tenants.add(tenant)
         UserTenantPermissions.objects.get_or_create(profile=user, defaults={'is_superuser': False, 'is_staff': False})
     cache.delete(cache_key(schema, user.pk))
-    S.send_mail([email], _msg('Your customer portal login'),   # v1.106.16 (QA 11) in English and Arabic
-                _msg('Dear {0},\n\nYou can now follow your support tickets, contracts and projects in our customer portal.\n\n'
-                     'Address: {1}\nCompany code: {2}\nUser name: {3}\nPassword: {4}\n\nPlease keep this password safe.\n',
-                     contact.name, S.settings().portal_url or '-', schema, user.username, password))
+    from zeo.mailguard import essential   # v1.107.14 (QA as a user) a login / code e-mail goes even when the company's e-mails are switched off
+    with essential():
+        S.send_mail([email], _msg('Your customer portal login'),   # v1.106.16 (QA 11) in English and Arabic
+                    _msg('Dear {0},\n\nYou can now follow your support tickets, contracts and projects in our customer portal.\n\n'
+                         'Address: {1}\nCompany code: {2}\nUser name: {3}\nPassword: {4}\n\nPlease keep this password safe.\n',
+                         contact.name, S.settings().portal_url or '-', schema, user.username, password))
     return user.username, password
 
 

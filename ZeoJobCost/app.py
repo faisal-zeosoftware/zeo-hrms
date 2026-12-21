@@ -117,7 +117,32 @@ except Exception:   # noqa: BLE001
 
 
 # ------------------------------------------------------------------ cost structure
+def gl_code_check(o, request, old):
+    """v1.107.15 the GL account of a cost type / category / sub-category is typed as a code: a code that is not in the chart of
+    accounts (or is a heading) was saved without a word, and only the posting of a cost on it failed later (a subcontract bill, an
+    equipment or overhead charge)"""
+    code = (o.account or '').strip()
+    o.account = code
+    if not code or (old is not None and (getattr(old, 'account', '') or '').strip() == code):
+        return   # only a code the user typed now (a saved record keeps its code – the packs' own codes are made on first use)
+    from .packs import TYPES as _T
+    if code in {t['account'] for t in _T} | {'5150', '5200', '5300', '5400'}:
+        return   # ZEO's own job cost accounts: made in the chart the first time a cost posts to them
+    from django.apps import apps as _apps
+    try:
+        G = _apps.get_model('ZeoLedger', 'GLAccount')
+    except LookupError:   # Accounting not installed: nothing to check against
+        return
+    from Translations.i18n import tr
+    a = G.objects.filter(code=code).first()
+    if a is None:
+        raise AppError(tr('{0} is not an account of the chart of accounts (Accounting › Chart of accounts).', code), 'account')
+    if a.is_heading or not a.is_active:
+        raise AppError(tr('{0} {1} is a heading or not active – choose an account that takes postings.', code, a.name), 'account')
+
+
 def cat_check(o, request, old):
+    gl_code_check(o, request, old)
     if o.is_default:
         CostCategory.objects.filter(cost_type=o.cost_type, is_default=True).exclude(pk=o.pk).update(is_default=False)
 
@@ -140,7 +165,7 @@ def layout_check(o, request, old):
 
 R(Reg('costtype', CostType, 'Cost type', 'Cost types', 'Setup', cols=('code', 'name', 'name_ar', 'kind', 'account', 'sequence', 'is_active'),
       form=('code', 'name', 'name_ar', 'kind', 'account', 'sequence', 'is_active'), manage=MGR, view=ALL, search=('code', 'name'), filters=('kind', 'is_active'),
-      title='name', deletable=True, review=True, children=(('Categories', 'category', 'cost_type'),),
+      title='name', deletable=True, review=True, children=(('Categories', 'category', 'cost_type'),), check=gl_code_check,
       help='Material, labour, subcontract, equipment and overheads – each with its default GL account.'))
 R(Reg('category', CostCategory, 'Cost category', 'Cost categories', 'Setup', cols=('code', 'name', 'name_ar', 'cost_type', 'account', 'is_default', 'is_active'),
       form=('cost_type', 'code', 'name', 'name_ar', 'account', 'is_default', 'is_active'), manage=MGR, view=ALL, search=('code', 'name'),
@@ -149,7 +174,7 @@ R(Reg('category', CostCategory, 'Cost category', 'Cost categories', 'Setup', col
       help='Where a cost is budgeted and reported (SUB-CIV, MAT-MEP …); the GL account of the category, else of its type.'))
 R(Reg('subcategory', CostSubCategory, 'Sub-category', 'Sub-categories', 'Setup', cols=('code', 'name', 'category', 'account', 'is_active'),
       form=('category', 'code', 'name', 'account', 'is_active'), manage=MGR, view=ALL, child_of='category', search=('code', 'name'), filters=('is_active',),
-      title='name', deletable=True, files=False))
+      title='name', deletable=True, files=False, check=gl_code_check))
 R(Reg('contracttype', ContractType, 'Contract type', 'Contract types', 'Setup', cols=('code', 'name', 'billing', 'is_active'), form=('code', 'name', 'billing', 'is_active'),
       manage=MGR, view=ALL, search=('code', 'name'), filters=(), title='name', deletable=True, review=True, files=False))
 R(Reg('layout', LineLayout, 'Line layout', 'Line layouts', 'Setup', cols=('code', 'name', 'measurement', 'is_active'),

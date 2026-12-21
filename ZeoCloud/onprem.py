@@ -119,28 +119,32 @@ def version_check(m):
 
 
 def free_schema(name):
-    """name, or name_2, name_3 … – free on ZEO Cloud (companies, every database, addresses)."""
+    """name, or name_2, name_3 … – free on ZEO Cloud (companies, every database, addresses).
+    v1.107.2: a database that cannot be reached stops the import with its name (it used to count every
+    name as taken, so the search never ended)."""
     from UserManagement.models import company as Company, Domain
     keys = [''] + list(DatabaseServer.objects.filter(state__in=('ready', 'creating')).values_list('key', flat=True))
+    down = []
+    for k in keys:
+        try:
+            owndb.schema_exists(k, name)
+        except Exception:   # noqa: BLE001
+            down.append(k or 'shared')
+    if down:
+        raise ImportError_('These company databases cannot be reached, so a free schema name cannot be chosen: '
+                           + ', '.join(down) + '. Fix them (or set them to retired in the console) and try again.')
 
     def taken(s):
         if Company.objects.filter(schema_name=s).exists() or Domain.objects.filter(domain=f'{s}.localhost').exists():
             return True
-        for k in keys:
-            try:
-                if owndb.schema_exists(k, s):
-                    return True
-            except Exception:   # noqa: BLE001 – a database that cannot be reached counts as taken
-                return True
-        return False
+        return any(owndb.schema_exists(k, s) for k in keys)
     if not taken(name):
         return name
-    n = 2
-    while True:
+    for n in range(2, 1000):
         s = f'{name[:58]}_{n}'
         if not taken(s):
             return s
-        n += 1
+    raise ImportError_(f'No free schema name for {name} (tried {name}_2 to {name}_999); give --schema.')
 
 
 # ---------------------------------------------------------------- shared rows
@@ -581,9 +585,17 @@ def import_company(path, account, to='shared', schema=None, name=None, by=None, 
         if missing:
             raise ImportError_(tr('The export is from a newer ZEO version than this server ({0}); update ZEO Cloud first.',
                                   ', '.join(f'{a}.{b}' for a, b in missing[:5])))
-        ok, extra, msg = S.check_company_add(account, admin=True)
-        if not ok:
-            raise ImportError_(msg)
+        if account is not None:
+            ok, extra, msg = S.check_company_add(account, admin=True)
+            if not ok:
+                raise ImportError_(msg)
+        else:   # v1.107.2 (QA 11/16) an on-premise server (ZEO Cloud → on-premise): this database, within the server's licence
+            extra = False
+            if to not in ('', 'shared', None):
+                raise ImportError_(tr('On a server without ZEO Cloud the company goes into this database.'))
+            why = onprem_limit()
+            if why:
+                raise ImportError_(why)
         # where it goes
         if to in ('', 'shared', None):
             key = ''
@@ -608,7 +620,7 @@ def import_company(path, account, to='shared', schema=None, name=None, by=None, 
         # shared rows
         say('Matching logins, roles and master lists', 8)
         mapper = Mapper(m, new, by)
-        mapper.fallback_user = account.owner_id or getattr(by, 'pk', None)
+        mapper.fallback_user = (account.owner_id if account is not None else None) or getattr(by, 'pk', None)
         mapper.run()
         say(f'Logins: {len(mapper.users_matched)} matched by e-mail, {len(mapper.users_new)} new', 12)
         # data under the new name
@@ -665,8 +677,9 @@ def import_company(path, account, to='shared', schema=None, name=None, by=None, 
                 owndb.sync_shared(key)
         say('Roles and their members', 95)
         _roles(m, new, key, mapper)
-        S.event(account, 'company', f'Company imported from an on-premise server – {comp.name} ({new})'
-                + (f' into {key}' if key else ''), by, schema=new)
+        if account is not None:
+            S.event(account, 'company', f'Company imported from an on-premise server – {comp.name} ({new})'
+                    + (f' into {key}' if key else ''), by, schema=new)
         rep = {'company_id': comp.pk, 'company': comp.name, 'schema': new, 'renamed_from': old if new != old else '',
                'database': key or '', 'tables': len(m['tables']), 'rows': sum(m['tables'].values()),
                'logins_new': mapper.users_new, 'logins_matched': mapper.users_matched, 'usernames_changed': mapper.renamed,
@@ -727,7 +740,8 @@ def _register(m, schema, key, account, mapper, extra, name, files, by):
             comp.country = S.default_country()
         comp.auto_create_schema = False
         comp.save()
-        AccountCompany.objects.create(company=comp, account=account, extra=bool(extra), db_alias=key or '')
+        if account is not None:   # v1.107.2 an on-premise server has no cloud account
+            AccountCompany.objects.create(company=comp, account=account, extra=bool(extra), db_alias=key or '')
         rows = m.get('company_rows') or {}
         sysadmins = {u['id'] for u in m['shared'].get('UserManagement_customuser') or [] if u.get('is_superuser')}
         explicit = {r['user_id']: r for r in rows.get('ZeoCloud_companyadmin', [])}
@@ -772,9 +786,25 @@ def _register(m, schema, key, account, mapper, extra, name, files, by):
             for label, pk in mapper.owned:
                 copy('ZeoCloud_sharedrowowner', {'model': label, 'object_id': pk, 'created_at': timezone.now()}, schema_name=schema,
                      created_by=getattr(by, 'pk', None))
-    if account.owner_id:
+    if account is not None and account.owner_id:
         S.grant_admin(account.owner, comp)
+    elif account is None and getattr(by, 'pk', None):   # v1.107.2 on-premise: the administrator who imported it
+        S.grant_admin(by, comp)
     return comp
+
+
+def onprem_limit():
+    """v1.107.2 an on-premise server: '' when one more company fits the server's licence (Enterprise), else the reason."""
+    try:
+        from ZeoLicence import licence as LIC
+        if not LIC.edition_on():
+            return ''
+        LIC.check_add('companies', LIC.usage()['companies'])
+    except Exception as e:   # noqa: BLE001
+        if type(e).__name__ == 'LimitReached':
+            return str(e)
+        log.debug('on-premise licence limit', exc_info=True)
+    return ''
 
 
 def _roles(m, schema, key, mapper):

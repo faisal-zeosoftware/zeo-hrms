@@ -406,8 +406,8 @@ def catalogue():
         for f in m._meta.fields + m._meta.many_to_many:
             if f.primary_key or f.name in ('created_at', 'updated_at', 'created_by', 'updated_by'):
                 continue
-            lab = str(f.verbose_name)
-            fields.append({'name': f.name, 'label': lab[:1].upper() + lab[1:],
+            lab = nice_label(str(f.verbose_name))
+            fields.append({'name': f.name, 'label': lab,
                            'required': not (getattr(f, 'blank', True) or f.has_default() or getattr(f, 'null', False)), 'title': False})
         if fields:
             out.append({'key': mk, 'app': app, 'screen': title, 'model': mk, 'fields': fields})
@@ -421,6 +421,46 @@ REST_APPS = {'EmpManagement': 'HR', 'calendars': 'Leave and attendance', 'LeaveP
              'LearningManagement': 'Learning', 'LearningPlus': 'Learning', 'SelfService': 'Self-service', 'EmployeeProfile': 'HR',
              'ProjectManagement': 'Projects', 'ProjectControl': 'Projects', 'ZeoProjects': 'Projects', 'OrganisationManager': 'Company',
              'ZeoDocs': 'Documents', 'ZeoFlow': 'Workflows'}
+
+
+# v1.107.10 (QA 6/16 on 1.107.9) Settings › Field access listed the HR screens by their table names ("Emp_masters", "Emp_ documentss",
+# "Employee_leave_requests") and fields as "Emp Mobile Number 1", "Emp Relegion": the names a user knows instead
+SCREEN_NAMES = {'EmpManagement.emp_master': 'Employees', 'EmpManagement.emp_family': 'Employee family', 'EmpManagement.emp_documents':
+                'Employee documents', 'EmpManagement.emp_qualification': 'Employee qualifications', 'EmpManagement.emp_job_history':
+                'Employee job history', 'calendars.employee_leave_request': 'Leave requests', 'calendars.emp_leave_balance': 'Leave balances'}
+_WORDS = {'emp': 'Employee', 'lv': 'Leave', 'relegion': 'religion', 'permenent': 'permanent', 'desgntn': 'designation', 'ctgry': 'category',
+          'dept': 'department', 'brnch': 'branch', 'mstr': '', 'ot': 'overtime', 'latin': 'late in', 'applicablity': 'applicability',
+          'critireas': 'criteria', 'lang': 'language', 'fam': 'family', 'exp': 'expiry'}
+
+
+def _words(t, drop_emp=False):
+    import re as _re
+    parts = [w for w in _re.split(r'[\s_]+', str(t or '').strip()) if w]
+    out = []
+    for i, w in enumerate(parts):
+        lw = w.lower()
+        if drop_emp and i == 0 and lw == 'emp' and len(parts) > 1:
+            continue
+        if lw == 'id' and i == len(parts) - 1 and len(parts) > 1:
+            continue
+        out.append(_WORDS.get(lw, w) if lw in _WORDS else w)
+    t = ' '.join(x for x in out if x)
+    t = _re.sub(r'(\w*[bcdfgklmnprtvz]s)s\b', r'\1', t)      # "documentss" → "documents" (not "address")
+    t = _re.sub(r'([bcdfghjklmnpqrstvwxz])ys\b', r'\1ies', t)  # "Historys", "Policys" → "Histories", "Policies" (not "holidays")
+    t = t.replace('Employee Employee', 'Employee')
+    return t[:1].upper() + t[1:].lower() if t else t
+
+
+def nice_screen(model):
+    mk = model_key(model)
+    names = {k.lower(): v for k, v in SCREEN_NAMES.items()}
+    if mk in names:
+        return names[mk]
+    return _words(str(model._meta.verbose_name_plural))
+
+
+def nice_label(label):
+    return _words(label, drop_emp=True)
 
 
 def _rest_models():
@@ -454,8 +494,7 @@ def _rest_models():
                 pass
             mk = model_key(m)
             if mk not in out:
-                t = str(m._meta.verbose_name_plural)
-                out[mk] = (mk, t[:1].upper() + t[1:], REST_APPS[m._meta.app_label])
+                out[mk] = (mk, nice_screen(m), REST_APPS[m._meta.app_label])
     walk(get_resolver().url_patterns)
     return list(out.values())
 
@@ -482,3 +521,57 @@ def new_rule(d, user=None):
     return {'id': d.get('id') or uuid.uuid4().hex[:12], 'model': model_key(m), 'field': _field_name(m, field), 'mode': mode,
             'users': users, 'groups': groups, 'note': str(d.get('note') or '')[:200], 'active': bool(d.get('active', True)),
             'by': getattr(user, 'username', ''), 'at': _now()}
+
+
+# ---------------------------------------------------------------------- v1.107.10 the employee in answers built by hand
+# (QA 6/16 on 1.107.9) the employee page (employee-profile record: sections such as "contact" without an id), the employee directory and
+# the report centre's employee reports sent a field hidden by Field access – nested in a section, or under a short name ("mobile").
+EMP_ALIASES = {
+    'emp_mobile_number_1': {'mobile', 'mobile_1', 'mobile_number', 'phone'}, 'emp_mobile_number_2': {'mobile_2', 'phone_2'},
+    'emp_personal_email': {'personal_email'}, 'emp_company_email': {'company_email', 'work_email', 'email'},
+    'emp_date_of_birth': {'dob', 'date_of_birth', 'birth_date', 'birthday', 'age'}, 'emp_gender': {'gender'},
+    'emp_nationality': {'nationality'}, 'emp_marital_status': {'marital_status'}, 'emp_blood_group': {'blood_group'},
+    'emp_relegion': {'religion'}, 'emp_father_name': {'father_name'}, 'emp_mother_name': {'mother_name'},
+    'emp_permenent_address': {'permanent_address'}, 'emp_present_address': {'present_address'},
+    'emp_profile_pic': {'photo', 'profile_pic', 'avatar'}, 'emp_city': {'city'},
+}
+
+
+def emp_hidden_keys(request):
+    """the answer keys of the employee fields hidden from this user (empty: none)"""
+    if not any_rules():
+        return set()
+    try:
+        from EmpManagement.models import emp_master
+        hide, _read = for_model(emp_master, request)
+    except Exception:   # noqa: BLE001
+        return set()
+    keys = set()
+    for n in hide or ():
+        keys |= keys_of(n) | EMP_ALIASES.get(n, set())
+        if n.startswith('emp_'):
+            keys |= keys_of(n[4:])
+    return keys - NEVER
+
+
+def strip_emp(request, data, keys=None):
+    """remove the hidden employee fields from an answer at any depth; a report's columns lose them too"""
+    keys = emp_hidden_keys(request) if keys is None else keys
+    if not keys:
+        return data
+
+    def walk(x, depth=0):
+        if depth > 8:
+            return
+        if isinstance(x, dict):
+            for k in [k for k in x if k in keys]:
+                x.pop(k, None)
+            if isinstance(x.get('columns'), list):
+                x['columns'] = [c for c in x['columns'] if not (isinstance(c, dict) and c.get('key') in keys)]
+            for v in x.values():
+                walk(v, depth + 1)
+        elif isinstance(x, list):
+            for v in x:
+                walk(v, depth + 1)
+    walk(data)
+    return data

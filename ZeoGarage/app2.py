@@ -223,7 +223,7 @@ def a_pin(o, request, f):
 
 rt = app.regs['technician']
 rt.form = tuple(rt.form) + ('week_hours',)
-rt.actions = list(rt.actions or []) + [Act('pin', 'Set the screen PIN', a_pin, lambda o, r: app.any(r, *MGR), fields=(('pin', 'PIN (4–8 digits)', 'text', True),))]
+rt.actions = list(rt.actions or []) + [Act('pin', 'Set the screen PIN', a_pin, lambda o, r: app.any(r, *MGR), fields=(('pin', 'PIN (4–8 digits)', 'password', True),))]
 
 rr = app.regs['reminder']
 rr.cols = ('vehicle', 'kind', 'due_date', 'due_km', 'reason', 'status', 'sent_at')

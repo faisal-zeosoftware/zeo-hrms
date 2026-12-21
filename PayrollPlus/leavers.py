@@ -171,6 +171,13 @@ def case(res, c, user):
     out['deleted_settlements'] = _ES.deleted_for(res.pk)
     out['eos_rules'] = {k: v for k, v in _ES.settings().items() if k in _ES.DEFAULTS}
     out['rights'] = rights(st, c, user)
+    try:   # v1.107.15 (manual test on 1.107.14) "Waiting for approval" did not say by whom: with three payroll people the one who
+        # checked may not approve, and neither Maria nor the administrator saw who could – the step now names the people who may do it
+        who = next_step_people(st)
+        if who:
+            out['stage_label'] = tr('{0} – {1}', out.get('stage_label') or '', ', '.join(who))
+    except Exception:   # noqa: BLE001
+        pass
     try:   # v1.67.8 (fixes) items 3 / 14: department, designation and branch names in Arabic for an Arabic reader (screen and print)
         from Translations.i18n import current_lang
         if str(current_lang() or '').startswith('ar'):
@@ -192,6 +199,41 @@ def _company_name():
         return ''
 
 
+NEXT_ACTION = {'submitted': ('validate', 'validate_exitsettlement'), 'validated': ('approve', 'approve_exitsettlement'),
+               'approved': ('pay', 'pay_exitsettlement')}
+
+
+def next_step_people(st, limit=4):
+    """v1.107.15 the names of the active users who may do the settlement's next step (check / approve / pay) under the rule of
+    services.settlement_step_refused – shown under the current step"""
+    if st is None or st.status not in NEXT_ACTION:
+        return []
+    action, code = NEXT_ACTION[st.status]
+    from django.db.models import Q
+    from .services import settlement_step_refused
+    UTP = M('permissions', 'UserTenantPermissions')
+    from .services import company_right_ids
+    # v1.107.16 the people of the open company only (the rights rows are shared by every company of the server)
+    qs = UTP.objects.filter(profile_id__in=company_right_ids((code,))).select_related('profile').distinct()
+    names = []
+    for u in qs:
+        p = u.profile
+        if settlement_step_refused(st, action, p):
+            continue
+        n = ''
+        try:
+            E = M('EmpManagement', 'emp_master')
+            e = E.objects.filter(Q(users=p) if any(f.name == 'users' for f in E._meta.get_fields()) else Q(emp_company_email__iexact=p.email)).first()
+            if e is not None:
+                n = f'{e.emp_first_name or ""} {e.emp_last_name or ""}'.strip()
+        except Exception:   # noqa: BLE001
+            n = ''
+        n = n or (p.get_full_name() if hasattr(p, 'get_full_name') else '') or getattr(p, 'username', '') or getattr(p, 'email', '')
+        if n and n not in names:
+            names.append(n)
+    return names[:limit]
+
+
 def rights(st, c, user):
     codes, admin = c.codes, c.admin
     hr = admin or bool({'add_exitsettlement', 'change_exitsettlement'} & codes)
@@ -203,10 +245,15 @@ def rights(st, c, user):
             done_by = set()
     except Exception:   # noqa: BLE001
         pass
+    try:   # v1.107.14 (QA): the same rule as the server (services.settlement_step_refused) – two payroll users alternate the steps
+        from .services import settlement_step_refused as _refused
+        ok = (lambda a: st is not None and not _refused(st, a, user))
+    except Exception:   # noqa: BLE001
+        ok = (lambda a: user.pk not in done_by)
     return {'calculate': hr and st is None, 'edit': hr and status == 'draft', 'submit': hr and status == 'draft',
-            'validate': status == 'submitted' and (admin or 'validate_exitsettlement' in codes) and user.pk not in done_by,
-            'approve': status == 'validated' and (admin or 'approve_exitsettlement' in codes) and user.pk not in done_by,
-            'pay': status == 'approved' and (admin or 'pay_exitsettlement' in codes) and (not done_by or user.pk != (st.approved_by_id if st is not None else None)),
+            'validate': status == 'submitted' and (admin or 'validate_exitsettlement' in codes) and ok('validate'),
+            'approve': status == 'validated' and (admin or 'approve_exitsettlement' in codes) and ok('approve'),
+            'pay': status == 'approved' and (admin or 'pay_exitsettlement' in codes) and ok('pay'),
             'reject': status in ('submitted', 'validated') and (admin or bool({'validate_exitsettlement', 'approve_exitsettlement'} & codes)),
             'new_leaver': hr, 'pdf': st is not None,
             # v1.62.11 (EOS settings): HR's entries (draft), accounting date, reset / cancel / delete
@@ -244,6 +291,10 @@ def new_leaver(data, user, c):
     E = M('EmpManagement', 'emp_master')
     R = M('EmpManagement', 'EmployeeResignation')
     problems = {}
+    try:   # v1.107.15 (QA 5/16): the employee is locked, so two users adding the same leaver at once make one exit, not two
+        E.objects.select_for_update().filter(pk=data.get('employee')).values_list('pk', flat=True).first()
+    except (TypeError, ValueError):
+        pass
     emp = E.objects.filter(pk=data.get('employee')).select_related('emp_branch_id').first()
     if emp is None:
         problems['employee'] = tr('Choose the employee.')

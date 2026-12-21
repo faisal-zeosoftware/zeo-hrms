@@ -94,7 +94,7 @@ class FieldsView(Base):
         key = request.query_params.get('model') or ''
         if B.model_allowed(self.c, key) is None:
             return bad('Choose a record type you may view.', 403)
-        return Response(B.fields_for(key))
+        return Response(B.fields_for(key, self.c, request))   # v1.107.2 without the fields hidden from this person
 
 
 class ReportsView(Base):
@@ -107,7 +107,7 @@ class ReportsView(Base):
         cr = CustomReport.objects.filter(pk=d.get('id')).first() if d.get('id') else CustomReport(owner=request.user)
         if cr is None or (cr.pk and cr.owner_id != request.user.pk and not self.c.admin):
             return bad('Only the person who made the report (or an administrator) can change it.', 403)
-        _, err = B.clean(d, self.c)
+        _, err = B.clean(d, self.c, request)
         if err:
             return bad(err)
         name = (d.get('name') or '').strip()[:120]
@@ -167,7 +167,7 @@ def _suite(cards):
             apps.append(app_of(k) or 'hrms')
     if not apps:
         return ''
-    top = max(set(apps), key=apps.count)
+    top = max(sorted(set(apps)), key=apps.count)   # v1.107.2 (QA 12/16) a tie goes to the first app by name (a set's order changed between runs)
     return top
 
 

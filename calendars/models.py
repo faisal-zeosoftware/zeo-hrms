@@ -20,11 +20,12 @@ logging.basicConfig(level=logging.DEBUG)
 logger = logging.getLogger(__name__)
 
 
-def _lp_approver(level, employee, default):
-    """v1.11.0: approver for a level by role (Leave policies → Approvers), with a fallback instead of auto-approval."""
+def _lp_approver(level, employee, default, exclude=()):
+    """v1.11.0: approver for a level by role (Leave policies → Approvers), with a fallback instead of auto-approval.
+    F27: `exclude` = users who may not decide this step (the HR user who keyed the request in for someone else)."""
     try:
         from LeavePolicy.approvers import resolve
-        return resolve(level, employee)[0]
+        return resolve(level, employee, exclude_ids=tuple(x for x in exclude if x))[0]
     except Exception:
         logger.exception('approver lookup failed')
         return default
@@ -227,11 +228,11 @@ class assign_weekend(models.Model):
         ("designation", "Designation"),
     ]
     related_to    = models.CharField(max_length=20, choices=EMP_CHOICES,null=True)
-    branch        = models.ManyToManyField('OrganisationManager.brnch_mstr',  null=True, blank=True)
-    department    = models.ManyToManyField('OrganisationManager.dept_master',  null=True, blank=True)
-    category      = models.ManyToManyField('OrganisationManager.ctgry_master', null=True, blank=True)
-    designation      = models.ManyToManyField('OrganisationManager.desgntn_master',  null=True, blank=True)    
-    employee      = models.ManyToManyField('EmpManagement.emp_master',  null=True, blank=True)
+    branch        = models.ManyToManyField('OrganisationManager.brnch_mstr', blank=True)
+    department    = models.ManyToManyField('OrganisationManager.dept_master', blank=True)
+    category      = models.ManyToManyField('OrganisationManager.ctgry_master', blank=True)
+    designation      = models.ManyToManyField('OrganisationManager.desgntn_master', blank=True)    
+    employee      = models.ManyToManyField('EmpManagement.emp_master', blank=True)
     weekend_model = models.ForeignKey(weekend_calendar,on_delete=models.CASCADE)
     created_at    = models.DateTimeField(auto_now_add=True)
     created_by    = models.ForeignKey('UserManagement.CustomUser', on_delete=models.SET_NULL, null=True, related_name='%(class)s_created_by')
@@ -359,11 +360,11 @@ class assign_holiday(models.Model):
         ("employee", "Employee"),
     ]
     related_to     = models.CharField(max_length=20, choices=EMP_CHOICES,null=True)
-    branch         = models.ManyToManyField('OrganisationManager.brnch_mstr',  null=True, blank=True)
-    department    = models.ManyToManyField('OrganisationManager.dept_master',  null=True, blank=True)
-    category      = models.ManyToManyField('OrganisationManager.ctgry_master', null=True, blank=True)
-    designation    = models.ManyToManyField('OrganisationManager.desgntn_master', null=True, blank=True)
-    employee       = models.ManyToManyField('EmpManagement.emp_master',  null=True, blank=True)
+    branch         = models.ManyToManyField('OrganisationManager.brnch_mstr', blank=True)
+    department    = models.ManyToManyField('OrganisationManager.dept_master', blank=True)
+    category      = models.ManyToManyField('OrganisationManager.ctgry_master', blank=True)
+    designation    = models.ManyToManyField('OrganisationManager.desgntn_master', blank=True)
+    employee       = models.ManyToManyField('EmpManagement.emp_master', blank=True)
     holiday_model  = models.ForeignKey(holiday_calendar,on_delete=models.CASCADE)
     created_at     = models.DateTimeField(auto_now_add=True)
     created_by     = models.ForeignKey('UserManagement.CustomUser', on_delete=models.SET_NULL, null=True, related_name='%(class)s_created_by')
@@ -1119,7 +1120,7 @@ class CompensatoryLeaveRequest(models.Model):
 
         if next_level:
             last_approval = self.approvals.order_by('-level').first()
-            _cap = _lp_approver(next_level, self.employee, next_level.approver)   # v1.73.19 (item 5): the same person is told
+            _cap = _lp_approver(next_level, self.employee, next_level.approver, exclude=(self.created_by_id,))   # v1.73.19 (item 5): the same person is told
             LeaveApproval.objects.create(
                 compensatory_request=self,
                 approver=_cap,   # v1.15.1: role / fallback when the level names nobody
@@ -1630,7 +1631,7 @@ class employee_leave_request(models.Model):
         # ---------------- REPORTING MANAGER ---------------- #
         if approval_type == 'reporting_manager':
 
-            manager = _lp_approver(None, self.employee, self.employee.emp_reporting_manager)
+            manager = _lp_approver(None, self.employee, self.employee.emp_reporting_manager, exclude=(self.created_by_id,))
 
             if not manager:
                 self.status = 'approved'
@@ -1722,7 +1723,7 @@ class employee_leave_request(models.Model):
 
         if next_level:
 
-            approver = _lp_approver(next_level, self.employee, next_level.approver)
+            approver = _lp_approver(next_level, self.employee, next_level.approver, exclude=(self.created_by_id,))
 
             # ✅ SAFETY (avoid NULL crash)
             if not approver:
@@ -2122,7 +2123,7 @@ def create_initial_leave_approval(sender, instance, created, **kwargs):
     # ---------------- REPORTING MANAGER ----------------
     if approval_type == 'reporting_manager':
 
-        manager = _lp_approver(None, employee, employee.emp_reporting_manager)
+        manager = _lp_approver(None, employee, employee.emp_reporting_manager, exclude=(instance.created_by_id,))
 
         if not manager:
             instance.status = 'approved'
@@ -2202,7 +2203,7 @@ def create_initial_leave_approval(sender, instance, created, **kwargs):
 
             return
 
-        approver = _lp_approver(first_level, employee, first_level.approver)
+        approver = _lp_approver(first_level, employee, first_level.approver, exclude=(instance.created_by_id,))
 
         if not approver:
             instance.status = 'approved'
@@ -3839,10 +3840,10 @@ class OvertimePolicy(models.Model):
     ot_type = models.CharField(max_length=10,choices=OT_TYPE_CHOICES,null=True, blank=True,)
     rate_multiplier = models.DecimalField( max_digits=4, decimal_places=2,help_text="Example: 1.5, 2.0")
     # Applicability (ALL OPTIONAL)
-    branch = models.ManyToManyField( 'OrganisationManager.brnch_mstr', null=True, blank=True)
-    department = models.ManyToManyField('OrganisationManager.dept_master',null=True, blank=True)
-    designation = models.ManyToManyField('OrganisationManager.desgntn_master',null=True, blank=True)
-    category = models.ManyToManyField('OrganisationManager.ctgry_master',null=True, blank=True)
+    branch = models.ManyToManyField( 'OrganisationManager.brnch_mstr', blank=True)
+    department = models.ManyToManyField('OrganisationManager.dept_master', blank=True)
+    designation = models.ManyToManyField('OrganisationManager.desgntn_master', blank=True)
+    category = models.ManyToManyField('OrganisationManager.ctgry_master', blank=True)
 
     # priority = models.PositiveIntegerField(
     #     default=1,
@@ -4270,3 +4271,26 @@ class AttendancePolicyAssignment(models.Model):
     def __str__(self):
         return f"Assignment for {self.attendance_policy.name}"
 
+
+@receiver(post_delete, sender=employee_leave_request)
+def _v1072_leave_deleted(sender, instance, **kwargs):
+    """v1.107.2 (QA 4/16) a leave request deleted outside the screens (a script, the admin): its dates in the attendance calendar are
+    worked out again, so payroll does not keep deducting the days of a leave that no longer exists"""
+    if (instance.status or '').lower() != 'approved' or not instance.start_date or not instance.end_date:
+        return
+    try:
+        # v1.107.10 (QA 4/16 by hand): the days are taken out as a cancellation does (LeavePolicy sync_calendar). The attendance resync
+        # used before marked every past day without a punch "Absent – No punch", unpaid: deleting a leave of 7–11 December took five
+        # days' pay off the next payroll instead of giving them back
+        from django.db import transaction as _tx
+        emp_id, lt_id, a, b = instance.employee_id, instance.leave_type_id, instance.start_date, instance.end_date
+
+        def _clear():
+            from LeavePolicy.engine import sync_calendar
+            sync_calendar(instance, approved=False)
+            AttendanceCalendar.objects.filter(employee_id=emp_id, date__range=(a, b), is_manual=False, status='Leave',
+                                              leave_type_id=lt_id).delete()
+        _tx.on_commit(_clear)
+    except Exception:   # noqa: BLE001
+        import logging
+        logging.getLogger(__name__).exception('calendar not resynced after deleting leave %s', instance.pk)

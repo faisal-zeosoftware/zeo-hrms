@@ -417,7 +417,7 @@ def figures(date_from, date_to, kind='pl', by=None, where=None, branch=None):
     elif kind == 'bs':
         qs_list.append(S.lines(None, date_to, branch=branch).exclude(account__type__in=('income', 'expense')))
     else:
-        y = S.fiscal_year_of(date_to)
+        y = S.fiscal_year_seen(date_to)   # v1.107.10 (QA 12) a report saves nothing
         qs_list.append(S.lines(None, date_to, branch=branch).exclude(account__type__in=('income', 'expense')))
         qs_list.append(S.lines(y.start if y else None, date_to, branch=branch).filter(account__type__in=('income', 'expense')))
     out = defaultdict(lambda: D0)

@@ -148,6 +148,31 @@ def create(request, job, payload):
 
 
 # ------------------------------------------------------------------ Sales
+def _branch(o, request):
+    """v1.107.2 (N16): an order made by document capture gets a branch – the user's only branch, else the warehouse's, else the
+    main branch. Orders without a branch were shown to users limited to another branch."""
+    if getattr(o, 'branch_id', None):
+        return
+    try:
+        from AccessControl.access import allowed_branches
+        b = allowed_branches(request)
+        if b is not None and len(list(b)) == 1:
+            o.branch_id = list(b)[0]
+            return
+    except Exception:   # noqa: BLE001
+        pass
+    wh = getattr(o, 'warehouse', None)
+    if wh is not None and getattr(wh, 'branch_id', None):
+        o.branch_id = wh.branch_id
+        return
+    try:
+        from ZeoApps.numbering import main_branch
+        mb = main_branch()
+        o.branch_id = getattr(mb, 'pk', mb)
+    except Exception:   # noqa: BLE001
+        pass
+
+
 def _sales(request, app, job, payload, partner, target):
     from ZeoMasters.models import Product
     from ZeoSales import services as S
@@ -160,6 +185,7 @@ def _sales(request, app, job, payload, partner, target):
               notes=str(payload.get('notes') or '')[:2000])
     cur = str(payload.get('currency') or '').upper()[:3]
     order_defaults(o, request)
+    _branch(o, request)   # v1.107.2 (N16)
     if cur and cur != (S.settings().currency or 'AED').upper():
         o.currency = cur
     o = order_saver(o, request, True, None)
@@ -268,6 +294,7 @@ def _purchase(request, app, job, payload, partner, target):
     o = Order(supplier=partner, date=today, expected_date=ddate(payload.get('delivery_date')), supplier_ref=str(payload.get('reference') or '')[:60],
               notes=str(payload.get('notes') or '')[:2000], buyer=request.user)
     order_defaults(o, request)
+    _branch(o, request)   # v1.107.2 (N16)
     cur = str(payload.get('currency') or '').upper()[:3]
     if cur and cur != (S.settings().currency or 'AED').upper():
         o.currency = cur

@@ -71,7 +71,7 @@ class UserEmployeeView(APIView):
             if u is None:
                 return Response({'detail': tr('User not found in this company.')}, status=404)
             e = _emp_qs(c).filter(users=u).select_related('emp_branch_id').first()
-            free = [ejson(x) for x in _emp_qs(c).filter(users__isnull=True).select_related('emp_branch_id').order_by('emp_first_name')[:500]]
+            free = [ejson(x) for x in _emp_qs(c).filter(users__isnull=True).select_related('emp_branch_id').order_by('emp_first_name', 'pk')[:500]]
             return Response({'user': ujson(u), 'employee': ejson(e) if e else None, 'free_employees': free,
                              'can_link': _can(c, 'change_emp_master', 'change_customuser'), 'can_create': _can(c, 'add_emp_master')})
         if eid:
@@ -81,7 +81,7 @@ class UserEmployeeView(APIView):
             from EmpManagement.models import emp_master
             taken = set(emp_master.objects.filter(users__isnull=False).values_list('users_id', flat=True))
             u = _users().filter(pk=e.users_id).first() if e.users_id else None
-            free = [ujson(x) for x in _users().filter(is_active=True).exclude(pk__in=taken).order_by('username')[:500]]
+            free = [ujson(x) for x in _users().filter(is_active=True).exclude(pk__in=taken).order_by('username', 'pk')[:500]]
             return Response({'employee': ejson(e), 'user': ujson(u) if u else None, 'free_users': free,
                              'can_link': _can(c, 'change_emp_master', 'change_customuser'), 'can_create': _can(c, 'add_customuser')})
         return Response({'detail': tr('Give a user or an employee.')}, status=400)

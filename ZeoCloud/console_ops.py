@@ -57,8 +57,10 @@ def health():
     # disk where the database, the media and the code live
     for label, path in (('Disk (code and media)', str(getattr(settings, 'MEDIA_ROOT', '') or settings.BASE_DIR)),):
         try:
+            while path and not os.path.exists(path) and os.path.dirname(path.rstrip('/\\')) != path:   # v1.107.2 media folder not made yet: its disk
+                path = os.path.dirname(path.rstrip('/\\'))
             u = shutil.disk_usage(path)
-            free_gb, pct = u.free / 1e9, u.used * 100 / u.total
+            free_gb, pct = u.free / 1e9, (u.total - u.free) * 100 / u.total   # v1.107.2 what is not free (reserved blocks count as used)
             st = 'bad' if free_gb < 2 or pct > 95 else 'warn' if free_gb < 10 or pct > 85 else 'ok'
             out.append(_check(label, st, tr('{0} GB free of {1} GB ({2}% used)', f'{free_gb:.1f}', f'{u.total / 1e9:.0f}', f'{pct:.0f}'),
                               {'free_gb': round(free_gb, 1), 'used_pct': round(pct)}))
@@ -501,10 +503,13 @@ class ConsoleCountriesView(ConsoleBase):
 # ------------------------------------------------------------------ 9 removed databases still on disk
 def retired_dbs():
     out = []
-    with connection.cursor() as cur:
-        cur.execute('select datname, pg_database_size(datname) from pg_database')
+    rows = list(DatabaseServer.objects.filter(state='retired').select_related('account').order_by('retired_on'))
+    if not rows:
+        return out
+    with connection.cursor() as cur:   # v1.107.2 size only the removed databases (sizing every database of the server took seconds)
+        cur.execute('select datname, pg_database_size(datname) from pg_database where datname = any(%s)', [[d.name for d in rows]])
         on_disk = {n: s for n, s in cur.fetchall()}
-    for d in DatabaseServer.objects.filter(state='retired').select_related('account').order_by('retired_on'):
+    for d in rows:
         if d.name in on_disk:
             due = (d.retired_on + timedelta(days=30)) if d.retired_on else None
             out.append({'key': d.key, 'name': d.name, 'label': d.label, 'customer': d.account.name if d.account_id else '',

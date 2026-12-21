@@ -8,6 +8,10 @@ import re
 
 # (English template with {0} {1} … , Arabic). Longer, more specific templates first where two could match.
 _T = [
+    # v1.107.2 (QA 14) custom fields of app screens
+    ('{0} has no custom field "{1}" (Design this form on its screen adds one).', '{0} ليس فيه حقل مخصص "{1}" (أضفه من "تصميم هذا النموذج" في شاشته).'),
+    ('{0} has no custom field "{1}".', '{0} ليس فيه حقل مخصص "{1}".'),
+    ('set_custom: {0}', 'set_custom: {0}'),
     ('the script was stopped: it ran longer than {0} seconds.', 'أُوقف البرنامج النصي: عمل أكثر من {0} ثانية.'),
     ('the script was stopped: it ran more than {0} steps (an endless loop?).', 'أُوقف البرنامج النصي: نفّذ أكثر من {0} خطوة (حلقة لا تنتهي؟).'),
     ('the script was stopped: a list, text or table of {0} items is more than the limit of {1} (memory).', 'أُوقف البرنامج النصي: قائمة أو نص أو جدول من {0} عنصر يتجاوز الحد البالغ {1} (الذاكرة).'),

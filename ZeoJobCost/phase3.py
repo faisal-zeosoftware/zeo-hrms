@@ -117,11 +117,28 @@ def variation_budget(job):
 S.BUDGET_EXTRA.append(variation_budget)
 
 
+def variation_number(side='customer'):
+    """v1.107.2 (QA 5/16 numbering): customer variations (VO) and subcontract variations (SVO) each have their own counter.
+    Before, both took the next number of one counter – VO-00002, SVO-00003, VO-00004: each series had gaps. The SVO counter
+    starts after the highest SVO number already given, so no number is repeated."""
+    if side == 'customer':
+        return app.next_number('variation', 'VO')
+    import re
+    Seq = app.sequence_model
+    if not Seq.objects.filter(kind='variation_sub').exists():
+        top = 0
+        for n in Variation.objects.filter(number__startswith='SVO-').values_list('number', flat=True):
+            m = re.search(r'(\d+)$', n or '')
+            top = max(top, int(m.group(1))) if m else top
+        Seq.objects.get_or_create(kind='variation_sub', defaults={'last': top})
+    return app.next_number('variation_sub', 'SVO')
+
+
 def var_saver(o, request, creating, old):
     if o.side == 'subcontract' and o.subcontract_id and o.subcontract.job_id != o.job_id:
         raise AppError('Choose a subcontract of this job.', 'subcontract')
     if creating and not o.number:
-        o.number = app.next_number('variation', 'VO' if o.side == 'customer' else 'SVO')
+        o.number = variation_number(o.side)
     o.save()
     return o
 
@@ -401,6 +418,11 @@ def bill_cert(c, user=None):
     P2.ensure_accounts('sub_retention_account', 'sub_advance_account')
     s = JobCostSettings.get()
     acct = S.category_account(sc.category) or '5300'
+    try:   # v1.107.15 the subcontract cost account is made in the chart the first time (as the equipment, labour and accrual postings do):
+        from ZeoLedger.closing import ensure_account   # a trading chart has no 5130 / 5300, and the bill line went to another account
+        ensure_account(acct, getattr(sc.category, 'name', '') or 'Subcontract costs', 'cost_of_sales')
+    except ImportError:
+        pass
     tax, os_ = S.tax_code('purchase', 'SR', job, sc.supplier)[0], S.tax_code('purchase', 'OS')[0]   # v1.100.0 purchase codes on the bill
     dm = _dims(job)
     lines = [{'description': f'{sc.number} {sc.title} – work to {c.period_to:%d/%m/%Y} ({c.number})', 'qty': 1, 'price': str(c.this_cert), 'tax_code': tax,

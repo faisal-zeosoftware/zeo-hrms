@@ -206,7 +206,7 @@ def drill_company(comp, user, metric, f=None):
             qs = E.objects.filter(is_active=True)
             if metric == 'joiners':
                 qs = E.objects.filter(emp_joined_date__gte=m0, emp_joined_date__lte=m1)
-            qs = f.employees(qs).select_related('emp_branch_id', 'emp_dept_id', 'emp_desgntn_id').order_by('emp_code')[:3000]
+            qs = f.employees(qs).select_related('emp_branch_id', 'emp_dept_id', 'emp_desgntn_id').order_by('emp_code', 'pk')[:3000]
             rows = [{'emp_code': e.emp_code, 'name': ' '.join(x for x in [e.emp_first_name, e.emp_last_name] if x), 'branch': getattr(e.emp_branch_id, 'branch_name', ''),
                      'department': getattr(e.emp_dept_id, 'dept_name', ''), 'designation': getattr(e.emp_desgntn_id, 'desgntn_job_title', ''),
                      'joined': e.emp_joined_date, 'route': f'{K}employee-details/{e.pk}/details'} for e in qs]

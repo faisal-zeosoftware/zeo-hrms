@@ -129,6 +129,13 @@ class SchemaMiddleware(MiddlewareMixin):
                 schema_name = None
             if not schema_name:
                 from django.http import HttpResponse
+                try:   # v1.107.2 (QA 7/16) noted, so the company can see which device is calling
+                    from AttendancePlus.services import note_unknown_device, client_ip
+                    body = request.body if request.method == 'POST' else b''
+                    note_unknown_device(request.GET.get('SN') or request.GET.get('sn') or '', client_ip(request),
+                                        body.count(b'\n') + (1 if body and not body.endswith(b'\n') else 0) if 'ATTLOG' in (request.GET.get('table') or '').upper() else 0)
+                except Exception:   # noqa: BLE001
+                    pass
                 return HttpResponse('Device not registered', content_type='text/plain', status=401)
         if not schema_name and app_name == 'language':
             # v1.15.0: language list / login-page pack before a company is chosen – public schema

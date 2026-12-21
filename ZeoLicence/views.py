@@ -48,6 +48,13 @@ def _platform_admin(user):
 
 
 # ------------------------------------------------------------------ client
+try:
+    from ZeoCloud.views import ConsoleLogged as _ConsoleLogged   # v1.107.2
+except Exception:   # noqa: BLE001
+    class _ConsoleLogged:
+        pass
+
+
 class StatusView(APIView):
     permission_classes = [IsAuthenticated]
 
@@ -56,10 +63,16 @@ class StatusView(APIView):
             return Response({'detail': tr('Only a server administrator can see the licence.')}, status=403)
         st = L.current(fresh=True)
         files = [{'id': f.id, 'client': f.client, 'licence_id': f.licence_id, 'valid_until': f.valid_until.isoformat() if f.valid_until else None,
-                  'uploaded_at': f.uploaded_at.isoformat(), 'by': getattr(f.uploaded_by, 'email', '') or ''} for f in LicenceFile.objects.select_related('uploaded_by')[:10]]
+                  'uploaded_at': f.uploaded_at.isoformat(), 'by': getattr(f.uploaded_by, 'email', '') or ('online' if f.how == 'online' else '')}
+                 for f in LicenceFile.objects.select_related('uploaded_by')[:10]]
         lim = (st.get('licence') or {}).get('limits') or {}
+        from . import online
+        from .models import Installation
+        inst = Installation.current()   # v1.107.2 (QA 17) online activation and the newest version
         return Response(dict(st, usage=L.usage(), limits=lim, files=files, adept_email=getattr(settings, 'ZEO_LICENCE_CONTACT', '') or 'support@adeptbs.ae',
-                             grace_days=L._days('ZEO_LICENCE_GRACE_DAYS', 15)))
+                             grace_days=L._days('ZEO_LICENCE_GRACE_DAYS', 15), online=bool(online.server_url()),
+                             online_checked_at=inst.online_checked_at.isoformat() if inst.online_checked_at else None, online_error=inst.online_error,
+                             version=online.this_version(), new_version=online.newer_version(), new_version_notes=inst.latest_notes))
 
 
 class BannerView(APIView):
@@ -89,7 +102,7 @@ class UploadView(APIView):
         except LicenceError as e:
             return Response({'detail': tr(str(e))}, status=400)
         LicenceFile.objects.create(text=text, licence_id=str(p.get('licence_id') or ''), client=str(p.get('client') or '')[:200],
-                                   valid_until=L._parse_date(p.get('valid_until')), uploaded_by=request.user)
+                                   valid_until=L._parse_date(p.get('valid_until')), uploaded_by=request.user, machine=L.machine_code())
         L.forget()
         st = L.current(fresh=True)
         return Response(dict(st, detail=tr('Licence for {0} saved – valid until {1}.', p.get('client'), p.get('valid_until'))))
@@ -143,20 +156,20 @@ def _req_json(r):
             'state': r.state, 'note': r.note, 'created_at': r.created_at.isoformat(), 'licences': r.licences.count()}
 
 
-class ConsoleRequestsView(APIView):
+class ConsoleRequestsView(_ConsoleLogged, APIView):   # v1.107.2 changes written to the console log
     permission_classes = [IsAuthenticated]
 
     def get(self, request, pk=None):
         if not _platform_admin(request.user):
-            return Response({'detail': 'Adept only.'}, status=403)
+            return Response({'detail': tr('The control console is for Adept staff only.')}, status=403)
         return Response({'requests': [_req_json(r) for r in EnterpriseRequest.objects.select_related('account')[:200]]})
 
     def patch(self, request, pk=None):
         if not _platform_admin(request.user):
-            return Response({'detail': 'Adept only.'}, status=403)
+            return Response({'detail': tr('The control console is for Adept staff only.')}, status=403)
         r = EnterpriseRequest.objects.filter(pk=pk).first()
         if r is None:
-            return Response({'detail': 'Not found.'}, status=404)
+            return Response({'detail': tr('Not found.')}, status=404)
         if request.data.get('state') in dict(EnterpriseRequest.STATES):
             r.state = request.data['state']
         if 'note' in request.data:
@@ -167,7 +180,7 @@ class ConsoleRequestsView(APIView):
 
 # ------------------------------------------------------------------ issuing (Adept)
 def _lic_json(x):
-    return {'id': x.id, 'licence_id': x.licence_id, 'client': x.client, 'installation_id': x.installation_id,
+    return {'id': x.id, 'licence_id': x.licence_id, 'client': x.client, 'installation_id': x.installation_id + (f'/{x.machine}' if x.machine else ''),
             'valid_from': x.valid_from.isoformat(), 'valid_until': x.valid_until.isoformat(), 'limits': x.limits, 'apps': x.apps,
             'features': x.features, 'note': x.note, 'request_id': x.request_id, 'issued_by': getattr(x.issued_by, 'email', '') or '',
             'issued_at': x.issued_at.isoformat()}
@@ -181,16 +194,16 @@ def signing_state():
         return {'can_sign': False, 'key_id': '', 'problem': str(e)}
 
 
-class ConsoleLicencesView(APIView):
+class ConsoleLicencesView(_ConsoleLogged, APIView):   # v1.107.2 changes written to the console log
     permission_classes = [IsAuthenticated]
 
     def get(self, request, pk=None, what=None):
         if not _platform_admin(request.user):
-            return Response({'detail': 'Adept only.'}, status=403)
+            return Response({'detail': tr('The control console is for Adept staff only.')}, status=403)
         if pk and what == 'download':
             x = IssuedLicence.objects.filter(pk=pk).first()
             if x is None:
-                return Response({'detail': 'Not found.'}, status=404)
+                return Response({'detail': tr('Not found.')}, status=404)
             resp = HttpResponse(x.text, content_type='application/octet-stream')
             safe = ''.join(ch for ch in x.client if ch.isalnum() or ch in ' -_')[:40].strip().replace(' ', '_') or 'client'
             resp['Content-Disposition'] = f'attachment; filename="{safe}_{x.valid_until}.zeolic"'
@@ -200,9 +213,12 @@ class ConsoleLicencesView(APIView):
 
     def post(self, request, pk=None, what=None):
         if not _platform_admin(request.user):
-            return Response({'detail': 'Adept only.'}, status=403)
+            return Response({'detail': tr('The control console is for Adept staff only.')}, status=403)
         d = request.data
         client, inst = str(d.get('client') or '').strip(), str(d.get('installation_id') or '').strip().upper()
+        # v1.107.2 (QA 17, L-02) the client copies the server code ZEO-…/<machine code>: the licence is tied to that server
+        inst, machine = L.split_server_code(inst)
+        machine = machine or str(d.get('machine') or '').strip().upper()
         try:
             vf = dt.date.fromisoformat(str(d.get('valid_from') or _zt_today().isoformat())[:10])
             vu = dt.date.fromisoformat(str(d.get('valid_until') or '')[:10])
@@ -223,14 +239,88 @@ class ConsoleLicencesView(APIView):
         payload = {'product': 'zeo', 'edition': 'enterprise', 'licence_id': lid, 'client': client, 'installation_id': inst,
                    'valid_from': vf.isoformat(), 'valid_until': vu.isoformat(), 'limits': limits, 'apps': apps, 'apps_known': list(APPS), 'features': feats,
                    'issued_at': timezone.now().isoformat(timespec='seconds'), 'issued_by': 'Adept Business Solutions'}
+        if machine:
+            if len(machine) != 10 or any(ch not in '0123456789ABCDEF' for ch in machine):
+                return Response({'detail': tr('The server code is ZEO-… / 10 letters and digits, as shown in the client\'s Settings → Licence.')}, status=400)
+            payload['machine'] = machine
         try:
             text = sign(payload)
         except LicenceError as e:
             return Response({'detail': str(e)}, status=400)
         req = EnterpriseRequest.objects.filter(pk=d.get('request_id')).first() if str(d.get('request_id') or '').isdigit() else None
-        x = IssuedLicence.objects.create(licence_id=lid, client=client, installation_id=inst, valid_from=vf, valid_until=vu, limits=limits,
+        x = IssuedLicence.objects.create(licence_id=lid, client=client, installation_id=inst, machine=machine, valid_from=vf, valid_until=vu, limits=limits,
                                          apps=apps, features=feats, text=text, request=req, note=str(d.get('note') or '')[:2000], issued_by=request.user)
         if req and req.state in ('new', 'contacted'):
             req.state = 'licensed'
             req.save(update_fields=['state'])
         return Response(_lic_json(x), status=201)
+
+
+# ------------------------------------------------------------------ v1.107.2 (QA 17) online activation, new version, Adept support
+class ActivateOnlineView(APIView):
+    """the client's server: Settings → Licence → Activate online (also renews, and notes the newest ZEO version)"""
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request):
+        if not _is_admin(request.user):
+            return Response({'detail': tr('Only a server administrator can activate the licence.')}, status=403)
+        from . import online
+        out = online.check(request.user)
+        return Response(dict(L.current(fresh=True), **out), status=200 if out['ok'] else 502)
+
+
+class RemoteActivateView(APIView):
+    """Adept's licence server: the newest licence issued for a server code (ZEO-…/machine code) and the newest version"""
+    permission_classes = [AllowAny]
+    authentication_classes = []
+
+    def post(self, request):
+        from . import online
+        if not online.is_issuer():
+            return Response({'detail': 'Not a licence server.'}, status=404)
+        ip = (request.META.get('REMOTE_ADDR') or '').strip()
+        key = f'zeo:licact:{ip}'
+        n = cache.get(key) or 0
+        if n >= 30:
+            return Response({'detail': 'Too many requests from this address – try again in an hour.'}, status=429)
+        cache.set(key, n + 1, 3600)
+        return Response(online.serve(request.data if isinstance(request.data, dict) else {}))
+
+
+class SupportAccessView(APIView):
+    """the client's server administrator: grant, list and end Adept's remote support access"""
+    permission_classes = [IsAuthenticated]
+
+    def _guard(self, request):
+        from . import support_access as SA
+        if SA.is_support(request.user):
+            return Response({'detail': tr('The Adept support sign-in cannot grant or end its own access.')}, status=403)
+        if not request.user.is_superuser:
+            return Response({'detail': tr('Only a server administrator can grant Adept support access.')}, status=403)
+        return None
+
+    def get(self, request):
+        from .models import SupportAccess
+        from . import support_access as SA
+        bad = self._guard(request)
+        if bad:
+            return bad
+        SA.expire_due()
+        return Response({'username': SA.USERNAME, 'open': bool(SA.current()), 'max_hours': SA.MAX_HOURS,
+                         'history': [SA.as_json(a) for a in SupportAccess.objects.all()[:20]]})
+
+    def post(self, request):
+        from . import support_access as SA
+        bad = self._guard(request)
+        if bad:
+            return bad
+        if str(request.data.get('action') or '') == 'end':
+            n = SA.end(request.user)
+            return Response({'ended': n, 'detail': tr('Adept support access ended.') if n else tr('There was no open access.')})
+        try:
+            acc, pw = SA.grant(request.user, request.data.get('hours'), request.data.get('reason'))
+        except SA.SupportAccessError as e:
+            return Response({'detail': tr(str(e))}, status=400)
+        return Response(dict(SA.as_json(acc), username=SA.USERNAME, password=pw,
+                             detail=tr('Give Adept the sign-in {0} and this password. It works until {1}; you can end it at any time.',
+                                       SA.USERNAME, acc.until.isoformat(timespec='minutes'))), status=201)

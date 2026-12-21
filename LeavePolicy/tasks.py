@@ -20,11 +20,8 @@ def daily_jobs(today=None, dry=False):
     from .models import LeavePolicy
     today = today or _zt_today()
     out = {'year_end': 0, 'accrual': 0, 'comp_off_lapsed': 0}
-    if today.day == 1:
-        ids = list(LeavePolicy.objects.filter(active=True, leave_year_start=today.month).values_list('pk', flat=True))
-        if ids:
-            out['year_end'] = len(engine.run_year_end(today - timedelta(days=1), preview=dry, policy_ids=ids)['lines'])
-        out['accrual'] = engine.run_accrual(today - timedelta(days=1), preview=dry)['count']
+    # v1.107.2 (G7): the months that were missed are credited FIRST. On the 1st the month just ended was credited before the
+    # catch-up looked; the catch-up then started after that month and the missed months before it were never credited.
     try:   # v1.65.0 (item 93): months whose accrual did not run (server down on the 1st) are credited now – never twice
         from .leave_rules import catch_up
         cu = catch_up(today, dry=dry)
@@ -32,6 +29,15 @@ def daily_jobs(today=None, dry=False):
             out['catch_up'] = cu
     except Exception:
         log.exception('leave accrual catch-up failed')
+    if today.day == 1:
+        ids = list(LeavePolicy.objects.filter(active=True, leave_year_start=today.month).values_list('pk', flat=True))
+        if ids:
+            out['year_end'] = len(engine.run_year_end(today - timedelta(days=1), preview=dry, policy_ids=ids)['lines'])
+        out['accrual'] = engine.run_accrual(today - timedelta(days=1), preview=dry)['count']
+    try:   # v1.107.14 (QA): the yearly grants (sick leave …) of the running leave year, as soon as an employee is eligible
+        out['yearly'] = engine.grant_yearly_now(today, preview=dry)['count']
+    except Exception:
+        log.exception('yearly leave grants failed')
     out['comp_off_lapsed'] = len(compoff.expire(today, preview=dry))
     if not dry:   # v1.67.12 (effective, item 62): employees with a probation end but no confirmation date get it
         try:
@@ -69,3 +75,32 @@ def leave_escalations():
                     log.info('leave escalations %s: %s', t, done)
         except Exception:
             log.exception('leave escalation failed for %s', t)
+
+
+@shared_task
+def backfill_new_employee(schema, emp_id):
+    """v1.107.2: a new employee's leave for the months the company has already credited (engine.backfill_employee)."""
+    from . import engine
+    with schema_context(schema):
+        try:
+            res = engine.backfill_employee(emp_id)
+            log.info('leave backfill %s employee %s: %s', schema, emp_id, res)
+            return res['count']
+        except Exception:
+            log.exception('leave backfill failed for %s employee %s', schema, emp_id)
+            return 0
+
+
+@shared_task
+def catch_up_company(schema):
+    """v1.107.10 (QA): "Calculate from the joining date" chosen in the setup guide – the balances were made only by the night job, so
+    "check the result in Leave balances before Go live" showed 0 for everybody until the next day. The catch-up runs now."""
+    from .leave_rules import catch_up
+    with schema_context(schema):
+        try:
+            res = catch_up()
+            log.info('leave catch-up %s (joining date chosen): %s', schema, res)
+            return res.get('count', 0)
+        except Exception:
+            log.exception('leave catch-up failed for %s', schema)
+            return 0

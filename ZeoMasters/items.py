@@ -360,3 +360,27 @@ def merge(keep, drop):
         save_item(keep)
         refresh_used_in(drop)
     return keep
+
+
+def vat_treatment(product):
+    """v1.107.10 (QA 4/16): the VAT treatment an item's own tax gives a sales or purchase line – SR, ZR, EX or OS. The e-invoice tax
+    category wins; empty means "from the sales tax" (the field's help), which Sales did not read: an item with Sales tax "Exempt" or
+    "Out of scope" was invoiced at 5 % (only a typed category Z / E counted), and Purchase put the standard 5 % on every item."""
+    from decimal import Decimal
+    cat = (getattr(product, 'tax_category', '') or '').upper()
+    if cat in ('S', 'Z', 'E', 'O'):
+        return {'S': 'SR', 'Z': 'ZR', 'E': 'EX', 'O': 'OS'}[cat]
+    t = getattr(product, 'tax', None) if getattr(product, 'tax_id', None) else None
+    if t is None:
+        return 'SR'
+    try:
+        if Decimal(t.rate or 0) > 0:
+            return 'SR'
+    except Exception:   # noqa: BLE001
+        return 'SR'
+    words = f'{t.code} {t.name}'.upper()
+    if 'EXEMPT' in words or t.code.upper() in ('EX', 'E'):
+        return 'EX'
+    if 'SCOPE' in words or t.code.upper() in ('OOS', 'OS', 'O', 'NS') or t.kind == 'none':
+        return 'OS'
+    return 'ZR'

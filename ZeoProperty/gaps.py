@@ -892,7 +892,14 @@ class PayCallbackView(Base):
             amount = Decimal(str(body.get('amount'))) if body.get('amount') not in (None, '') else None
         except Exception:   # noqa: BLE001
             return Response({'detail': 'Amount not valid.'}, status=400)
+        # v1.107.2 (QA 7/16) the amount is a number above 0 (-50 posted a negative receipt, 0 posted the whole bill, NaN answered a
+        # Python message)
+        if amount is not None and (not amount.is_finite() or amount <= 0 or amount > Decimal('999999999999')):
+            return Response({'detail': 'Amount not valid – a number above 0.'}, status=400)
         with transaction.atomic():
+            # v1.107.2 (QA 7/16) the bill is locked: a provider that sends the same confirmation several times at once (they retry
+            # quickly) made one receipt per call – 5 posted receipts of 1,050 for one payment of 1,050
+            b = Bill.objects.select_for_update().get(pk=b.pk)
             r, new = online_payment(b, amount, ref)
         return Response({'ok': True, 'receipt': r.number, 'new': new})
 
@@ -1019,6 +1026,10 @@ def import_calendar(u, text=None):
             text = res.text
         except Exception as e:   # noqa: BLE001
             raise AppError(f'The channel calendar could not be read ({type(e).__name__}).')
+    # v1.107.2 (QA 7/16) an answer that is not a calendar (the channel's error or sign-in page, an empty answer) was read as "no stays"
+    # and every channel night of the unit was removed – the nights showed free and could be booked twice. Now nothing changes.
+    if 'BEGIN:VCALENDAR' not in (text or '').upper():
+        raise AppError('The channel did not answer with a calendar (iCal) – the channel nights are kept as they were. Check the address or try again later.')
     evs = parse_ical(text)
     seen = set()
     for e in evs:

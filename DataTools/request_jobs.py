@@ -192,6 +192,40 @@ def replay(rows, params, ctx):
     meta['HTTP_X_ZEO_JOB'] = '1'
     url = params['path'] + (('?' + params['query']) if params.get('query') else '')
     c = Client(enforce_csrf_checks=False, raise_request_exception=False)
+    # v1.107.2 (G10): the screen's own upload (attendance punches …) does not report each row, so after 3 minutes the window said
+    # "The import stopped … Continue from row 1" while it was still saving. A heartbeat keeps the job alive while the request runs.
+    import threading
+    from .import_jobs import _put as _put_job, STALE as _STALE
+    _alive = threading.Event()
+
+    def _beat():
+        claim = getattr(_ROW_CLAIM, 'claim', None) or f'zeo:impjob:{job.get("schema")}:{job.get("token")}:claim'
+        while not _alive.wait(30):
+            if _alive.is_set():
+                break
+            job['beat'] = time.time()
+            try:
+                _put_job(job)
+                from django.core.cache import cache as _c
+                _c.set(claim, 1, _STALE)
+            except Exception:   # noqa: BLE001
+                pass
+    threading.Thread(target=_beat, name=f'zeo-beat-{str(job.get("token"))[:8]}', daemon=True).start()
+    try:
+        return _replay(c, url, meta, params, job)
+    finally:
+        _alive.set()
+
+
+class _ClaimHolder:
+    claim = None
+
+
+_ROW_CLAIM = _ClaimHolder()
+
+
+def _replay(c, url, meta, params, job):
+    from django.core.files.uploadedfile import SimpleUploadedFile
     try:
         if params.get('method') == 'GET':   # v1.79.2 a report that takes long
             resp = c.get(url, **meta)
@@ -238,6 +272,8 @@ def replay(rows, params, ctx):
         msg = f'{what}: {(d.get("detail") or d.get("error") or "the file was not accepted")}'
     elif job.get('kind') == 'request' and params.get('method') == 'GET':
         msg = f'{what}: ready.'
+    elif job.get('kind') == 'request' and job.get('action'):   # v1.107.2 a long record action
+        msg = str((d.get('result') or {}).get('message') or f'{what}: done.')
     elif job.get('dry_run'):
         msg = f'{what}: test done – {job["total"]:,} lines' + (f', {bad:,} with problems.' if bad else (', all correct.' if bad == 0 else '.'))
     else:
@@ -272,7 +308,19 @@ def result_of(token, schema=None):
 REPORT_WAIT = float(os.environ.get('ZEO_REPORT_WAIT_SECONDS', '8') or 8)
 
 
-def get_in_background(request, title, wait=None, report=False, detail='', page=''):
+def post_in_background(request, title, wait=None, detail=''):
+    """v1.107.2 (QA 10/16) a long record action (appkit Act(long=True): post a shift's receipts to stock, run dunning, post the other
+    apps' journals, close a stock period …) is done in the background like a long report: the request waits up to `wait` seconds
+    (default ZEO_REPORT_WAIT_SECONDS) and answers as before when it is done, else with a job (202) the screen follows with its progress
+    panel (z-job.interceptor.ts follows every POST). Before: up to 275 s in the request – near its 300 s limit – holding a server thread."""
+    try:
+        body = dict(request.data.items()) if hasattr(request.data, 'items') else (request.data or {})
+    except Exception:   # noqa: BLE001
+        body = {}
+    return get_in_background(request, title, wait=wait, detail=detail or 'This takes a while – it is done in the background.', body=body)
+
+
+def get_in_background(request, title, wait=None, report=False, detail='', page='', body=None):
     """v1.79.3 – a long GET (a report, the export of a long list) worked out in a background thread of this server; the request waits for it
     up to `wait` seconds and answers as before when ready, else with a job (202) the screen follows (z-job.interceptor.ts) – an export
     ends with its file. None: run it in this request (asked from the job itself, or the background is off)."""
@@ -286,14 +334,25 @@ def get_in_background(request, title, wait=None, report=False, detail='', page='
     schema = request.query_params.get('schema') or getattr(connection, 'schema_name', '') or 'public'
     token = uuid.uuid4().hex
     meta = {k: request.META[k] for k in _HEADERS if request.META.get(k)}
-    params = {'method': 'GET', 'path': request.path, 'query': request.META.get('QUERY_STRING', ''), 'meta': meta, 'fields': [], 'files': [], 'json': None, 'folder': ''}
+    params = {'method': 'GET' if body is None else 'POST', 'path': request.path, 'query': request.META.get('QUERY_STRING', ''), 'meta': meta,
+              'fields': [], 'files': [], 'json': None if body is None else json.loads(json.dumps(body, default=str)), 'folder': ''}
     job = {'token': token, 'schema': schema, 'user_id': user.pk, 'endpoint': request.path, 'task': 'DataTools.request_jobs:replay', 'params': params,
            'dry_run': False, 'total': 0, 'done': 0, 'ok': 0, 'failed': 0, 'next': 0, 'batch': None, 'status': 'queued', 'message': '',
            'label': str(title)[:80], 'page': page, 'started': time.time(), 'beat': time.time(), 'ended': None, 'kind': 'request', 'report': bool(report),
-           'export': not report}
+           'export': not report and body is None, 'action': body is not None}
     open(_rows_path(schema, token), 'w').close()
     _put(job)
-    dispatch(schema, token, thread=True)
+    # v1.107.2 (QA 10/16 – cloud) in turn with the other companies, at most ZEO_JOB_THREADS a process and ZEO_JOBS_PER_COMPANY of one
+    # company (zeo/fair.py) – each long report started a thread of its own, so one company's twenty reports slowed every company
+    from zeo import fair
+    from .import_jobs import execute
+
+    def _touch(token=token, schema=schema):
+        j = get(token, schema)
+        if j and j.get('status') == 'queued':
+            j['beat'] = time.time()
+            _put(j)
+    fair.run_thread(schema, execute, (schema, token), name=f'zeo-report-{token[:8]}', touch=_touch)
     end = time.time() + wait
     while time.time() < end:
         time.sleep(max(0.005, min(0.15, end - time.time())))
@@ -321,4 +380,4 @@ def report_in_background(request, title):
     return get_in_background(request, title, report=True)
 
 
-__all__ = ['get_in_background', 'report_in_background', 'BackgroundUploadMiddleware', 'StopRequest', 'is_upload', 'maybe_background', 'THRESHOLD', 'TTL']
+__all__ = ['get_in_background', 'post_in_background', 'report_in_background', 'BackgroundUploadMiddleware', 'StopRequest', 'is_upload', 'maybe_background', 'THRESHOLD', 'TTL']

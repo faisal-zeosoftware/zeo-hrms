@@ -77,7 +77,8 @@ def purchase_reports(a, page):
                     rows.append({'bill': b.doc_number, 'supplier': str(b.order.supplier), 'order': b.order.number, 'item': m.get('item'), 'received': m.get('received'),
                                  'billed': m.get('bill_qty'), 'order_price': m.get('order_price'), 'bill_price': m.get('bill_price')})
         return ([('bill', 'Bill', 'text'), ('supplier', 'Supplier', 'text'), ('order', 'Order', 'text'), ('item', 'Item', 'text'), ('received', 'Received', 'number'),
-                 ('billed', 'Billed', 'number'), ('order_price', 'Order price', 'number'), ('bill_price', 'Bill price', 'number')], rows, {'no_totals': ('order_price', 'bill_price')})
+                 ('billed', 'Billed', 'number'), ('order_price', 'Order price', 'number'), ('bill_price', 'Bill price', 'number')], rows,
+                {'no_totals': ('order_price', 'bill_price'), 'empty_ok': 'Every bill matched what was received, at the order price.'})   # v1.107.14
 
     def performance(run):
         from .services import supplier_performance

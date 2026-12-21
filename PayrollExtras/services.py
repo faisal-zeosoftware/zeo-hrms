@@ -624,7 +624,9 @@ def ctc(e):
     for p in (pre['slips'][e.pk] if pre is not None and e.pk in pre['slips'] else
               PS.objects.filter(employee_id=e.pk).exclude(status__iexact='rejected').select_related('payroll_run')):
         pr = p.payroll_run
-        if pr and date(pr.year, pr.month, 1) >= since:
+        # v1.107.14 (QA 4/16 by hand) paid gross: approved or paid runs of the last 12 months up to this month – a January run calculated in
+        # December (not approved) was counted as paid, 8 payslips and 456,000 where the employee had been paid 7 and 399,000
+        if pr and since <= date(pr.year, pr.month, 1) <= date(today.year, today.month, 1) and (pr.status or '').lower() in ('approved', 'paid'):
             act_g += q2(getattr(p, 'gross_salary', 0) or 0)
             act_n += q2(p.net_salary or 0)
             n += 1

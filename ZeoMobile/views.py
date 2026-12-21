@@ -29,7 +29,46 @@ from .models import MobileDevice
 
 log = logging.getLogger(__name__)
 API_LEVEL = 1
-MIN_APP = '1.25.0'
+MIN_APP = '1.25.0'   # the oldest app any server of this version accepts (ZEO_MOBILE_MIN_APP can raise it)
+PLAY_URL = 'https://play.google.com/store/apps/details?id=ae.adept.zeo'
+
+
+def _vt(v):
+    try:
+        return tuple(int(x) for x in str(v).strip().split('.')[:3])
+    except ValueError:
+        return ()
+
+
+def min_app():
+    """v1.107.2 the oldest app version this server accepts – older apps must update (forced). Raised with ZEO_MOBILE_MIN_APP
+    when a change on the server needs the new app; never lower than MIN_APP."""
+    v = (getattr(settings, 'ZEO_MOBILE_MIN_APP', '') or os.environ.get('ZEO_MOBILE_MIN_APP', '') or '').strip()
+    return v if _vt(v) and _vt(v) > _vt(MIN_APP) else MIN_APP
+
+
+def latest_app():
+    """v1.107.2 the app version users are asked (not forced) to update to: ZEO_MOBILE_LATEST_APP, or this server's version.
+    The app keeps working with this server and the two versions before it; an older app is asked to update."""
+    v = (getattr(settings, 'ZEO_MOBILE_LATEST_APP', '') or os.environ.get('ZEO_MOBILE_LATEST_APP', '') or '').strip()
+    return v if _vt(v) else server_version()
+
+
+def store_links():
+    g = lambda k, d='': (getattr(settings, k, '') or os.environ.get(k, '') or d).strip()   # noqa: E731
+    return {'android': g('ZEO_MOBILE_PLAY_URL', PLAY_URL), 'ios': g('ZEO_MOBILE_APPSTORE_URL')}
+
+
+def app_of(request):
+    """(version, platform) from the X-ZEO-App header the app sends with every call ('1.107.2 android')."""
+    h = (request.META.get('HTTP_X_ZEO_APP', '') or '').split()
+    return (h[0] if h else ''), (h[1] if len(h) > 1 else '')
+
+
+def too_old(request):
+    """v1.107.2 an installed app (android / ios) older than min_app(). The browser version (/m on the web) is always current."""
+    v, plat = app_of(request)
+    return plat in ('android', 'ios') and bool(_vt(v)) and _vt(v) < _vt(min_app())
 
 
 def tr(text, *args):
@@ -64,7 +103,9 @@ def _tokens(user, device=None):
         r['dev'] = device.pk
     try:   # v1.52.0 the sign-in session (sign out everywhere)
         from ZeoCloud.security import bind
-        bind(r, user, None, 'phone')
+        s = bind(r, user, None, 'phone')
+        if device is not None and device.add_sid(s.sid):   # v1.107.2 remote sign-out ends it
+            device.save(update_fields=['sids'])
     except Exception:
         pass
     return {'access': str(r.access_token), 'refresh': str(r), 'user_id': user.pk, 'username': user.username,
@@ -96,7 +137,8 @@ class InfoView(APIView):
 
     def get(self, request):
         from . import push
-        return Response({'product': 'ZEO', 'server_version': server_version(), 'api': API_LEVEL, 'min_app': MIN_APP,
+        return Response({'product': 'ZEO', 'server_version': server_version(), 'api': API_LEVEL, 'min_app': min_app(),
+                         'latest_app': latest_app(), 'store': store_links(),
                          'cloud': _cloud(), 'push': push.configured(), 'name': getattr(settings, 'ZEO_SERVER_NAME', '') or '',
                          'features': ['checkin', 'leave', 'payslips', 'approvals', 'requests', 'biometric', 'push'],
                          'time': timezone.now().isoformat()})
@@ -137,6 +179,10 @@ class DevicesView(APIView):
             if not dev.biometric:
                 dev.key_hash = ''
         dev.active, dev.revoked_at, dev.last_seen = True, None, timezone.now()
+        try:   # v1.107.2 the sign-in session this phone uses – ended when the phone is signed out remotely
+            dev.add_sid((getattr(request, 'auth', None) or {}).get('sid') or '')
+        except Exception:   # noqa: BLE001
+            pass
         dev.save()
         out = device_json(dev, dev.pk)
         if key:
@@ -151,8 +197,13 @@ class DeviceView(APIView):
         dev = MobileDevice.objects.filter(pk=pk, user=request.user).first()
         if dev is None:
             return Response({'detail': tr('Not found.')}, status=404)
-        dev.active, dev.key_hash, dev.push_token, dev.biometric, dev.revoked_at = False, '', '', False, timezone.now()
-        dev.save()
+        dev.lock('signed out')
+        try:   # v1.107.2 its sign-ins end too: a lost phone that is still signed in cannot go on using ZEO
+            from ZeoCloud.models import LoginSession
+            from ZeoCloud.security import revoke
+            revoke(LoginSession.objects.filter(user=request.user, sid__in=list(dev.sids or [])), 'the phone was signed out remotely')
+        except Exception:   # noqa: BLE001
+            log.exception('phone sign-out')
         return Response({'detail': tr('This phone was signed out.')})
 
 
@@ -270,13 +321,48 @@ class ApprovalsView(APIView):
         rows = []
         for a in S.pending_approvals(request.user, request):
             m = a.get('module')
-            can = m in REQ
+            can = m in REQ or m in PHONE_EXTRA   # v1.107.2
             rows.append({'module': m, 'label': tr(a.get('module_label') or m), 'approval_id': a.get('approval_id'), 'request_id': a.get('request_id'),
                          'level': a.get('level'), 'document_number': a.get('document_number'), 'summary': a.get('summary'),
                          'date': a.get('date'), 'employee': a.get('employee'), 'employee_code': a.get('employee_code'),
-                         'in_app': can, 'needs_reason': can and m in ('leave', 'loan', 'advance', 'airticket'),
+                         'in_app': can, 'needs_reason': can and m in ('leave', 'loan', 'advance', 'airticket', 'correction', 'encashment'),
                          'link': (LINKS.get(m) or {}).get('approval', '') if not can else ''})
         return Response(rows)
+
+
+def _note(request):
+    return str(request.data.get('note') or request.data.get('reason') or '')[:1000]
+
+
+def _decide_correction(request, pk, act):
+    from AttendancePlus.views import CorrectionViewSet
+    from AttendancePlus import models as APM
+    cr = APM.CorrectionRequest.objects.filter(pk=pk).first()
+    if cr is None:
+        return Response({'detail': tr('Not found.')}, status=404)
+    if cr.status not in ('manager', 'hr'):
+        return Response({'detail': tr('This request was already decided.')}, status=409)
+    v = CorrectionViewSet(request=request, format_kwarg=None, kwargs={'pk': pk}, action=f"{cr.status}_{act}")
+    return v._decide(request, pk, cr.status, act == 'approve')
+
+
+def _decide_encashment(request, pk, act):
+    from LeavePolicy.views import EncashmentView
+    note = _note(request)
+    if act == 'reject' and len(note.strip()) < 3:
+        return Response({'detail': tr('Write why the request is rejected.')}, status=400)
+    return EncashmentView().decide(request, {'id': pk, 'action': act, 'remarks': note})
+
+
+def _decide_compoff(request, pk, act):
+    from calendars.views import CompensatoryLeaveRequestviewset as CV
+    v = CV(request=request, format_kwarg=None, kwargs={'pk': pk}, action=act)
+    if not v._hr(request):
+        return Response({'detail': tr('This request is not waiting for you.')}, status=403)
+    return v._decide(request, act + 'd' if act == 'approve' else 'rejected')
+
+
+PHONE_EXTRA = {'correction': _decide_correction, 'encashment': _decide_encashment, 'compoff': _decide_compoff}
 
 
 class ApprovalActionView(APIView):
@@ -285,6 +371,8 @@ class ApprovalActionView(APIView):
     def post(self, request, module, pk, act):
         if act not in ('approve', 'reject'):
             return Response({'detail': tr('Unknown action.')}, status=400)
+        if module in PHONE_EXTRA:   # v1.107.2 (QA 14): corrections, encashments and compensatory days are decided on the phone too
+            return PHONE_EXTRA[module](request, pk, act)
         AM, reg = _approval_model(module)
         if AM is None:
             return Response({'detail': tr('Open this request in ZEO to decide.')}, status=400)
@@ -335,3 +423,32 @@ class RequestsView(APIView):
                         'status': r.get('status_label') or r.get('status'), 'status_key': r.get('status_key'),
                         'why': r.get('why') or ''})   # v1.106.13 (QA 14 ESS): the reason of a rejection
         return Response(out)
+
+
+class CrashView(APIView):
+    """v1.107.2 the app reports an error it could not handle: written to the error register (Settings › System health, the daily
+    error report) with its bug reference, the app version and the phone platform. No personal data: the message, where, the screen."""
+    permission_classes = [AllowAny]
+    authentication_classes = []
+
+    def post(self, request):
+        from zeo import monitor as MON
+        from ZeoCloud.security import client_ip
+        ip = client_ip(request) or '?'
+        k = f'zeo:mcrash:{ip}'
+        n = cache.get(k, 0)
+        if n >= 30:   # at most 30 reports an hour from one address
+            return Response({'detail': 'later'}, status=429)
+        cache.set(k, n + 1, 3600)
+        d = request.data if isinstance(request.data, dict) else {}
+        ver, plat = app_of(request)
+        ver = str(d.get('app_version') or ver or '')[:20]
+        plat = str(d.get('platform') or plat or '')[:10]
+        msg = str(d.get('message') or '')[:500].strip()
+        if not msg:
+            return Response({'detail': 'message missing'}, status=400)
+        where = f'app {plat} {ver}: ' + str(d.get('where') or '')[:120]
+        ref = MON.ref_for(f'app {plat}', str(d.get('kind') or 'Error')[:60], msg)
+        MON.record_error(ref, where, 'app ' + str(d.get('kind') or 'Error')[:60], msg + (' | ' + str(d.get('stack'))[:1500] if d.get('stack') else ''),
+                         schema=str(d.get('schema') or '')[:63] or None, path=str(d.get('screen') or '')[:200] or None)
+        return Response({'ref': ref}, status=201)

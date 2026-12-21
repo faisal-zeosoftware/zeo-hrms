@@ -156,8 +156,22 @@ def _month(run):
     return tr(_cal.month_name[run.month])
 
 
-def _next_month(run):
-    m = run.month % 12 + 1
+def _next_month(run, emp_id=None):
+    """The month the difference goes to: the first month after the run whose salary is not processed yet for the employee
+    (1.107.5, F-30 – a June leave entered in December named July although July was processed too)."""
+    y, m = run.year, run.month
+    closed = set()
+    if emp_id:
+        try:
+            P = M('PayrollManagement', 'Payslip')
+            closed = set(P.objects.filter(employee_id=emp_id, payroll_run__status__in=CLOSED)
+                         .values_list('payroll_run__year', 'payroll_run__month'))
+        except Exception:
+            closed = set()
+    for _i in range(24):
+        y, m = (y + 1, 1) if m == 12 else (y, m + 1)
+        if (y, m) not in closed:
+            break
     return tr(_cal.month_name[m])
 
 
@@ -260,7 +274,7 @@ def info_of(req, pl):
         if _month(r) not in months:
             months.append(_month(r))
     last = max(runs, key=lambda r: (r.year, r.month))
-    nxt = _next_month(last)
+    nxt = _next_month(last, getattr(req, 'employee_id', None))
     days = [d for p in pl['periods'] for d in p['days']]
     when = _ranges(days)
     mtxt = ', '.join(months)

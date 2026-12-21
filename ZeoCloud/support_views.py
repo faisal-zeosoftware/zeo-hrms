@@ -52,6 +52,12 @@ class SupportStatusView(APIView):
         ent['may_raise'] = bool(ent['allowed'] and SP.may_raise(request.user))
         ent['is_admin'] = SP.is_admin(request.user)
         ent['reason'] = tr(ent['reason']) if ent['reason'] else ''
+        try:   # v1.107.2 (QA 11/16) a ZEO Cloud customer company: its administrators decide when Adept support may open it
+            from django.db import connection
+            from .services import cloud_on, link_of_schema
+            ent['cloud'] = bool(cloud_on() and link_of_schema(connection.schema_name))
+        except Exception:   # noqa: BLE001
+            ent['cloud'] = False
         return Response(ent)
 
 
@@ -161,6 +167,87 @@ def settings_part(c):
             'support_email': c.support_email, 'support_phone': c.support_phone}
 
 
+class SupportAccessView(APIView):
+    """v1.107.2 (QA 11/16) Help & support › Support access (company administrators): GET the grants and Adept's visits;
+    POST {hours 1–72, reason, read_only} lets Adept support open the company; DELETE ends it now."""
+    permission_classes = [IsAuthenticated]
+
+    def _comp(self):
+        from django.db import connection
+        from UserManagement.models import company
+        return company.objects.get(schema_name=connection.schema_name)
+
+    def _out(self, comp):
+        from . import supportaccess as SA
+        from .models import SupportAccess
+        rows = list(SupportAccess.objects.filter(company=comp).select_related('company', 'granted_by', 'ended_by')[:20])
+        cur = SA.active(comp.schema_name)
+        visits = []
+        for a in rows:
+            visits += SA.as_json(a)['visits']
+        visits.sort(key=lambda v: v['at'], reverse=True)
+        return {'active': SA.as_json(cur, visits=False) if cur else None, 'grants': [SA.as_json(a, visits=False) for a in rows],
+                'visits': visits[:200], 'max_hours': SA.MAX_HOURS, 'is_admin': SP.is_admin(self.request.user)}
+
+    @company_view
+    def get(self, request):
+        if not SP.is_admin(request.user):
+            return Response({'detail': tr('Only company administrators can see support access.')}, status=403)
+        return Response(self._out(self._comp()))
+
+    @company_view
+    def post(self, request):
+        from . import supportaccess as SA
+        if not SP.is_admin(request.user):
+            return Response({'detail': tr('Only company administrators can allow support access.')}, status=403)
+        d = request.data
+        comp = self._comp()
+        try:
+            SA.grant(comp, request.user, d.get('hours'), d.get('reason') or '', read_only=str(d.get('read_only', True)).lower() not in ('0', 'false', 'no'))
+        except ValueError as e:
+            return Response({'detail': tr(str(e)), 'field': 'hours'}, status=400)
+        return Response(self._out(comp), status=201)
+
+    @company_view
+    def delete(self, request):
+        from . import supportaccess as SA
+        if not SP.is_admin(request.user):
+            return Response({'detail': tr('Only company administrators can end support access.')}, status=403)
+        comp = self._comp()
+        SA.end(comp, request.user)
+        return Response(self._out(comp))
+
+
+class ConsoleSupportOpenView(ConsoleBase):
+    """v1.107.2 (QA 11/16) POST – Adept staff open a customer's company under its active support access: ZEO opens as the
+    administrator who allowed it (view only unless the customer allowed changes), until the access ends (at most 4 hours per
+    sign-in). Written to the company's audit log; every page and change is in the customer's Support access list."""
+    def post(self, request, pk):
+        from datetime import timedelta
+        from . import supportaccess as SA
+        from .models import SupportAccess
+        from .security_views import _audit
+        a = SupportAccess.objects.select_related('company', 'granted_by').filter(pk=pk).first()
+        if a is None or a.ended_at or a.until <= timezone.now():
+            return Response({'detail': tr('This support access has ended. Ask the customer to allow it again.')}, status=409)
+        u = a.granted_by
+        if u is None or not u.is_active or not u.tenants.filter(pk=a.company_id).exists():
+            return Response({'detail': tr('The administrator who allowed the access is no longer a user of the company. Ask the customer to allow it again.')}, status=409)
+        if getattr(request, 'auth', None) is not None and request.auth.get('imp'):
+            return Response({'detail': tr('You are already viewing as another user – stop first.')}, status=400)
+        left = a.until - timezone.now()
+        life = min(left, timedelta(hours=4))
+        from .security import tokens
+        t = tokens(u, request, 'support', otp=True, impersonator=request.user, read_only=a.read_only, schema=a.company.schema_name, lifetime=life)
+        _audit(a.company.schema_name, u, f'Adept support ({request.user.get_full_name() or request.user.email}) opened the company'
+               + (' (view only)' if a.read_only else ' (can change data)'), request.user, request)
+        SA._event(a.company, f'Adept support opened the company – {request.user.email}', request.user)
+        return Response({'access': t['access'], 'refresh': t['refresh'], 'user_id': u.pk, 'username': u.username, 'email': u.email,
+                         'name': u.get_full_name() or u.username, 'is_ess': bool(u.is_ess), 'read_only': a.read_only,
+                         'expires_in': int(life.total_seconds()), 'schema': a.company.schema_name, 'company_id': a.company_id,
+                         'company': a.company.name, 'support': True})
+
+
 class ConsoleSupportView(ConsoleBase):
     """GET the support settings, the companies that can receive tickets and every customer's support state; PATCH the settings;
     POST {kind, id, support} sets a customer's override."""
@@ -169,8 +256,12 @@ class ConsoleSupportView(ConsoleBase):
         from UserManagement.models import company
         c = SP.conf()
         cos = [{'schema': x.schema_name, 'name': x.name} for x in company.objects.exclude(schema_name='public')
-               .exclude(schema_name__startswith='zeo_template').order_by('name')[:500]]
-        return Response({'settings': settings_part(c), 'companies': cos, 'rows': SP.console_rows()})
+               .exclude(schema_name__startswith='zeo_template').order_by('name', 'pk')[:500]]
+        from . import supportaccess as SA   # v1.107.2 the companies whose customers allow Adept in now
+        from .models import SupportAccess
+        grants = [SA.as_json(a, visits=False) for a in SupportAccess.objects.filter(ended_at__isnull=True, until__gt=timezone.now())
+                  .select_related('company', 'granted_by')[:200]]
+        return Response({'settings': settings_part(c), 'companies': cos, 'rows': SP.console_rows(), 'access': grants})
 
     def patch(self, request):
         from UserManagement.models import company

@@ -153,6 +153,15 @@ class ApprovalFlowSerializer(serializers.ModelSerializer):
     def get_pending(self, o):
         return o.requests.filter(status='pending').count()
 
+    def validate_steps(self, steps):
+        """v1.107.2 (test finding 6c): a level set to "– always –" kept the old minimum (greyed out but saved)"""
+        out = []
+        for st in steps or []:
+            if isinstance(st, dict) and not st.get('amount_field'):
+                st = dict(st, min_amount=None)
+            out.append(st)
+        return out
+
 
 class StepSerializer(serializers.ModelSerializer):
     approver_name = serializers.SerializerMethodField()

@@ -252,7 +252,7 @@ def photos(qs_emp_ids, d_from, d_to, only=''):
         qs = qs.filter(note__startswith='[flagged]')
     elif only == 'void':
         qs = qs.filter(is_void=True)
-    qs = qs.select_related('kiosk').order_by('-ts')[:400]
+    qs = qs.select_related('kiosk').order_by('-ts', '-pk')[:400]
     rows = list(qs)
     emps = {e.pk: e for e in E.objects.filter(pk__in={p.employee_id for p in rows})}
     out = []

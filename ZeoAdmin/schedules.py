@@ -36,7 +36,13 @@ def period_dates(period, today=None):
 
 def next_run(s, after=None):
     """The next time the schedule is due (company time)."""
-    now = timezone.localtime(after or timezone.now())
+    # v1.107.3 (QA 8/16 follow-up): the hour is the company's hour – it was read as UTC, so "07:00" went out at 11:00 in the UAE
+    try:
+        from zeo.tz import company_zone_name, zone
+        tz = zone(company_zone_name())
+    except Exception:   # noqa: BLE001
+        tz = None
+    now = timezone.localtime(after or timezone.now(), tz) if tz else timezone.localtime(after or timezone.now())
     hour = min(max(int(s.hour or 0), 0), 23)
     base = now.replace(hour=hour, minute=0, second=0, microsecond=0)
     for i in range(0, 70):
@@ -163,10 +169,37 @@ def mail_connection():
     return get_connection(), getattr(settings, 'DEFAULT_FROM_EMAIL', None) or getattr(settings, 'EMAIL_HOST_USER', None)
 
 
+RETRIES = 3   # v1.107.3: a send that failed (mail server down …) is tried again every hour, 3 times, before the next period
+
+
+def _tries(status):
+    m = re.match(r'^failed \(try (\d+) of', status or '')
+    return int(m.group(1)) if m else (1 if (status or '').startswith('failed') else 0)
+
+
 def send(s, now=None):
     """Run and e-mail one schedule. Returns the status text."""
     from django.core.mail import EmailMessage
     now = now or timezone.now()
+    # v1.107.3 (QA 8/16 follow-up) the report runs with its owner's rights: an owner who was switched off or left the company
+    # stops the schedule (it went on running with their rights); company e-mail switched off – "sent" was shown, nothing went out
+    from django.db import connection
+    owner = s.owner
+    if not owner.is_active or not owner.tenants.filter(schema_name=connection.schema_name).exists():
+        s.active, s.last_run = False, now
+        s.last_status = f'stopped – the owner {owner.get_full_name() or owner.username} is no longer active. Choose a new owner and switch it on.'[:255]
+        s.save(update_fields=['active', 'last_run', 'last_status'])
+        return s.last_status
+    try:
+        import zeo.mailguard as _mg
+        if _mg.is_mail_off() or _mg.is_neutralized():
+            s.last_run, s.next_run = now, next_run(s, now)
+            s.last_status = 'not sent – e-mails are switched off for this company (Settings › E-mail configuration)'
+            s.save(update_fields=['last_run', 'last_status', 'next_run'])
+            return s.last_status
+    except Exception:   # noqa: BLE001
+        pass
+    failed = False
     try:
         data = run_report(s)
         content, mime, ext = to_file(data, s.fmt)
@@ -182,8 +215,11 @@ def send(s, now=None):
         status = f"sent to {len(s.recipients)} – {data['count']} rows"
     except Exception as exc:
         log.warning('scheduled report %s failed: %s', s.pk, exc)
-        status = f'failed: {exc}'[:255]
-    s.last_run, s.last_status, s.next_run = now, status[:255], next_run(s, now)
+        failed = True
+        n = _tries(s.last_status) + 1 if (s.last_status or '').startswith('failed') else 1
+        status = (f'failed (try {n} of {RETRIES}): {exc}' if n < RETRIES else f'failed: {exc}')[:255]
+    nxt = now + timedelta(hours=1) if failed and status.startswith('failed (try') else next_run(s, now)
+    s.last_run, s.last_status, s.next_run = now, status[:255], nxt
     s.save(update_fields=['last_run', 'last_status', 'next_run'])
     return status
 

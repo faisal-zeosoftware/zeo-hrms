@@ -98,3 +98,26 @@ urlpatterns = [
 from django.urls import re_path as _re_path
 from zeo import media_auth as _media_auth
 urlpatterns += [_re_path(r'^media/(?P<path>.+)$', _media_auth.serve)]
+
+
+# v1.107.2 (QA 17, D-01) own apps from ZEO_OWN_APPS in .env (DEVELOPER-MODULES.md) – kept across updates of this file
+def _own_app_urls():
+    import importlib
+    import logging
+    from django.conf import settings as _s
+    from django.urls import include as _inc, path as _p
+    out = []
+    for name in getattr(_s, 'ZEO_OWN_APPS', []) or []:
+        try:
+            importlib.import_module(f'{name}.urls')
+        except ModuleNotFoundError:
+            continue
+        except Exception:   # noqa: BLE001 – a broken own app must not stop ZEO
+            logging.getLogger(__name__).exception('own app %s: urls not loaded', name)
+            continue
+        prefix = str(getattr(importlib.import_module(name), 'URL_PREFIX', '') or name.lower()).strip('/')
+        out.append(_p(f'{prefix}/', _inc(f'{name}.urls')))
+    return out
+
+
+urlpatterns += _own_app_urls()

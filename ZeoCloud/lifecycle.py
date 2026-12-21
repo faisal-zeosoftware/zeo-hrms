@@ -875,3 +875,40 @@ def name_clash(name, user=None, account=None, exclude_id=None):
         if norm(c.name) == want:
             return c
     return None
+
+
+# ================================================================ v1.107.2 (QA 11/16) an unpaid / cancelled account at the end of its days
+def delete_account_data(acc, today=None):
+    """The companies of an account whose read-only and suspended days (or a cancellation's kept days) are over are deleted as the
+    owner would delete them: a backup first, every company kept 30 days more for a restore by Adept. Returns the schemas."""
+    from .models import AccountCompany
+    from .services import event
+    done = []
+    for l in AccountCompany.objects.filter(account=acc).select_related('company'):
+        comp = l.company
+        if state_of(comp.schema_name) == 'deleted' or l.moving:
+            continue
+        try:
+            folder = make_backup(f'company-{comp.schema_name}', schema=comp.schema_name, db_key=l.db_alias or '')
+            links = unlink_users(comp)
+            life = _mark_deleted(comp, None, links, backup=folder)
+            _hist(life, 'deleted', None, 'subscription ended – not paid / cancelled')
+            life.save()
+            done.append(comp.schema_name)
+        except Exception:   # noqa: BLE001 – the next company still goes; this one is tried again tomorrow
+            log.exception('delete data of account %s: %s', acc.pk, comp.schema_name)
+    if done:
+        event(acc, 'deleted', f'Data deleted at the end of the subscription ({len(done)} companies, each kept {KEEP_DAYS} days for a restore): '
+              + ', '.join(done))
+    return done
+
+
+def restore_account_data(acc, by=None):
+    """Reactivation within the 30 days: the companies deleted at the end of the subscription come back. Returns the names."""
+    out = []
+    for sch in (acc.console_flags or {}).get('deleted_companies') or []:
+        try:
+            out.append(restore_company(sch, by=by or 'server administrator').company.name)
+        except LifeError:
+            pass
+    return out

@@ -1,6 +1,7 @@
 # v1.67.9 (screens) item 19: dates shown dd/mm/yyyy (date-times dd/mm/yyyy HH:MM)
 """v1.52.0 – ZEO administration API (/zeo-admin/api/…)."""
 import json
+import re   # v1.107.2
 from datetime import date, timedelta   # v1.62.11 (item 95) timedelta
 
 from django.contrib.auth import get_user_model
@@ -162,7 +163,7 @@ class ApiKeysView(Base):
     def get(self, request):
         self.need_admin()
         return Response({'rows': [key_json(k) for k in M.ApiKey.objects.select_related('user', 'created_by')],
-                         'users': [{'id': u.pk, 'name': uname(u), 'email': u.email} for u in company_users().order_by('email')[:1000]],
+                         'users': [{'id': u.pk, 'name': uname(u), 'email': u.email} for u in company_users().order_by('email', 'pk')[:1000]],
                          'schema': getattr(connection, 'schema_name', ''),
                          'scopes': [{'scope': s, 'meaning': m} for s, m in __import__('ZeoAdmin.api_v1', fromlist=['scopes_on']).scopes_on()]})   # v1.67.19 (apps)
 
@@ -266,16 +267,22 @@ class WebhooksView(Base):
             if want - known:
                 return bad('Choose branches of this company.')
             h.branches = sorted(known)
+        resumed = False
         if 'active' in d:
+            was = h.active
             h.active = str(d['active']).lower() in ('1', 'true')
             if h.active:
                 h.failures = 0
+                resumed = h.pk is not None and not was
         new_secret = None
         if not h.secret or d.get('new_secret'):
             new_secret = secrets.token_urlsafe(32)
             h.secret = put_secret(new_secret)
         h.save()
         forget()
+        if resumed:   # v1.107.2 switched on again: what was not sent goes out now
+            from .webhooks import resume
+            resume(h)
         out = hook_json(h)
         if new_secret:
             out['secret'] = new_secret
@@ -325,8 +332,29 @@ class ImportMappingView(Base):
         except ValueError:
             headers = []
         m = find_mapping(request.query_params.get('endpoint') or '', headers)
+        if m is None and headers:
+            # v1.107.2 (G11): no mapping remembered for this layout – suggest one from the usual column names of other systems
+            try:
+                from DataTools.automap import suggest
+                fields = self._fields(request, request.query_params.get('endpoint') or '')
+                sug = suggest(headers, fields) if fields else {}
+            except Exception:   # noqa: BLE001
+                sug = {}
+            if sug:
+                return Response({'mapping': sug, 'name': '', 'used': 0, 'updated_at': None, 'suggested': True})
         return Response({'mapping': m.mapping if m else None, 'name': m.name if m else '', 'used': m.used if m else 0,
                          'updated_at': m.updated_at if m else None})
+
+    @staticmethod
+    def _fields(request, endpoint):
+        from DataTools.views import FieldsView
+        from rest_framework.test import APIRequestFactory, force_authenticate
+        sub = APIRequestFactory().get('/tools/api/fields/', {'endpoint': endpoint, 'schema': request.query_params.get('schema', '')})
+        force_authenticate(sub, user=request.user)
+        sub.tenant = getattr(request, 'tenant', None)
+        resp = FieldsView.as_view()(sub)
+        data = getattr(resp, 'data', None) or {}
+        return data.get('fields') if isinstance(data, dict) else None
 
 
 class ImportsView(Base):
@@ -422,7 +450,7 @@ class OutOfOfficeView(Base):
         d, rules = my_standins(request.user.pk)
         sn = {u.pk: uname(u) for u in U.objects.filter(pk__in=[x for x in [d] + [r['delegate_id'] for r in rules] if x])}
         out = {'mine': [ooo_json(o, names) for o in mine], 'for_me': [ooo_json(o, names) for o in for_me],
-               'users': _people(company_users().exclude(pk=request.user.pk).filter(is_active=True).order_by('username', 'email')[:1000]),
+               'users': _people(company_users().exclude(pk=request.user.pk).filter(is_active=True).order_by('username', 'email', 'pk')[:1000]),
                'kinds': [label for key, label, *_ in kinds_on()],   # v1.67.19 (apps): only the approvals of the company's apps
                # v1.62.11 (item 95)
                'kind_list': [{'key': key, 'label': label} for key, label, *_ in kinds_on()], 'leave_types': _leave_types(),
@@ -505,6 +533,46 @@ class CompanyEmailView(Base):
         return Response({'on': not is_mail_off(), 'can_edit': True})
 
 
+class CompanyEmailTestView(Base):
+    """v1.107.2 (QA 11/16) Settings › E-mail configuration › Send a test e-mail: through the company's active mail server, now,
+    with the server's own answer when it refuses (wrong password, port, TLS …). Goes even while the company's e-mails are off."""
+    def post(self, request):
+        from django.core.mail import EmailMessage, get_connection
+        from EmpManagement.models import EmailConfiguration
+        from zeo.mailguard import essential, explain
+        if not (self.admin or bool(self.c and self.c.codes & {'change_emailconfiguration', 'add_emailconfiguration'})):
+            return bad(tr('You do not have permission to do this.'), 403)
+        to = str(request.data.get('to') or getattr(request.user, 'email', '') or '').strip()
+        if not re.match(r'^[^@\s]+@[^@\s]+\.[^@\s]+$', to):
+            return bad(tr('Enter the e-mail address to send the test to.'))
+        cfg = EmailConfiguration.objects.filter(is_active=True).first()
+        if cfg is None or not cfg.email_host or not cfg.email_host_user:
+            return bad(tr('There is no active e-mail configuration – add one and tick Is active.'))
+        if not cfg.email_host_password:
+            return bad(tr('The password of the e-mail configuration must be typed again (the server\'s key changed).'))
+        subj = tr('ZEO Books – test e-mail')
+        body = tr('This test e-mail was sent by ZEO Books through {0}:{1} as {2}. If you received it, the company\'s e-mails work.',
+                  cfg.email_host, cfg.email_port, cfg.email_host_user)
+        msg = None
+        try:
+            conn = get_connection(host=cfg.email_host, port=cfg.email_port, username=cfg.email_host_user, password=cfg.email_host_password,
+                                  use_tls=bool(cfg.email_use_tls) and int(cfg.email_port or 0) != 465, use_ssl=int(cfg.email_port or 0) == 465,
+                                  timeout=20, fail_silently=False)
+            msg = EmailMessage(subj, body, cfg.email_host_user, [to], connection=conn)
+            with essential():
+                msg.send()
+        except Exception as e:   # noqa: BLE001 – the mail server's answer is the useful part
+            # v1.107.10 (QA 11 as a user) the mail layer already lists the refused e-mail – listing it here too showed it twice
+            why = explain(e)[:300]
+            return bad(tr('The mail server refused the test e-mail: {0}', why))
+        try:   # v1.107.10 the go-live check counts this test too (it kept warning "Send a test e-mail")
+            from ZeoAdmin.setup_guide import mark_test_mail_ok
+            mark_test_mail_ok()
+        except Exception:   # noqa: BLE001
+            pass
+        return Response({'ok': True, 'detail': tr('Test e-mail sent to {0}. Check the inbox (and the spam folder).', to)})
+
+
 class OooSettingsView(Base):
     """v1.62.11 (item 95) Settings › Out of office rules (CompanyOption 'ooo_auto')."""
     def get(self, request):
@@ -548,7 +616,7 @@ class OooLeaveChoiceView(Base):
                 return Response({'auto': s['on'], 'approver': False, 'users': [], 'chosen': None, 'default_id': None, 'types': s['types'], 'type_ids': s['type_ids']})
         out = {'auto': s['on'], 'types': s['types'], 'type_ids': s['type_ids'], 'approver': is_approver(who), 'chosen': None,
                'default_id': my_standins(who.pk)[0], 'rights': s.get('rights', 'refuse'),
-               'users': _people(company_users().exclude(pk=who.pk).filter(is_active=True).order_by('username', 'email')[:1000])}
+               'users': _people(company_users().exclude(pk=who.pk).filter(is_active=True).order_by('username', 'email', 'pk')[:1000])}
         out['results'] = out['users']   # v1.67.22 (C13): also a plain list for the pickers of HR's leave form
         lr = request.query_params.get('leave_request')
         if lr:
@@ -677,7 +745,7 @@ class RetentionView(Base):
             t = request.query_params['q'].strip()
             E = apps.get_model('EmpManagement', 'emp_master')
             qs = E.objects.filter(Q(emp_code__icontains=t) | Q(emp_first_name__icontains=t) | Q(emp_last_name__icontains=t)) if t else E.objects.none()
-            return Response({'employees': [{'id': e.pk, 'code': e.emp_code, 'name': _emp_name(e), 'active': e.is_active} for e in qs.order_by('emp_code')[:20]]})
+            return Response({'employees': [{'id': e.pk, 'code': e.emp_code, 'name': _emp_name(e), 'active': e.is_active} for e in qs.order_by('emp_code', 'pk')[:20]]})
         p = P.policy()
         rows = [{'id': e.pk, 'code': e.emp_code, 'name': _emp_name(e), 'left_on': d} for e, d in P.due(p)[:500]]
         return Response({'policy': {'anonymise_after_years': p.anonymise_after_years, 'automatic': p.automatic, 'delete_documents': p.delete_documents,
@@ -713,7 +781,7 @@ class LegalHoldsView(Base):
     def _rows(self):
         from django.apps import apps
         E = apps.get_model('EmpManagement', 'emp_master')
-        hs = list(M.LegalHold.objects.select_related('placed_by', 'released_by').order_by('released_at', '-placed_at')[:300])
+        hs = list(M.LegalHold.objects.select_related('placed_by', 'released_by').order_by('released_at', '-placed_at', '-pk')[:300])
         names = {e.pk: _emp_name(e) for e in E.objects.filter(pk__in=[h.employee_id for h in hs])}
         return [{'id': h.id, 'scope': h.scope, 'case_model': h.case_model, 'case_id': h.case_id, 'case_label': h.case_label,
                  'employee_id': h.employee_id, 'code': h.emp_code, 'name': names.get(h.employee_id, ''), 'reason': h.reason,
@@ -884,7 +952,21 @@ class TestCompanyView(Base):
 
 
 # ------------------------------------------------------------------ v1.56.0 setup guide (77)
-class SetupGuideView(Base):
+class GuideBase(Base):
+    """v1.107.3 (F-03): the HR setup guide is also open to members of the "Company administrators" permission group (the group
+    holds every right and every branch – ZeoApps.adminbranches); before, such a user got "No Access" on the guide."""
+    @property
+    def admin(self):
+        if super().admin:
+            return True
+        try:
+            from ZeoApps.adminbranches import every_branch
+            return bool(every_branch(self.request.user))
+        except Exception:   # noqa: BLE001
+            return False
+
+
+class SetupGuideView(GuideBase):
     """GET the steps with their progress; POST {action: opened} when the guide opened by itself the first time."""
     def get(self, request):
         from . import setup_guide as SG
@@ -904,7 +986,7 @@ class SetupGuideView(Base):
         return Response({'ok': True})
 
 
-class SetupGuideStepView(Base):
+class SetupGuideStepView(GuideBase):
     def get(self, request, key):
         from . import setup_guide as SG
         self.need_admin()
@@ -924,7 +1006,7 @@ class SetupGuideStepView(Base):
         return Response({'message': msg, 'step': st, 'overview': SG.overview()})
 
 
-class SetupGuideHomeView(Base):
+class SetupGuideHomeView(GuideBase):
     """The Home checklist after go-live (company administrators)."""
     def get(self, request):
         from . import setup_guide as SG
@@ -966,7 +1048,7 @@ class SetupGateView(Base):
         return Response(out)
 
 
-class SetupGuideMatrixView(Base):
+class SetupGuideMatrixView(GuideBase):
     def get(self, request):
         from . import category_matrix as CM
         self.need_admin()
@@ -982,7 +1064,7 @@ class SetupGuideMatrixView(Base):
         return Response({'changed': n, 'rows': CM.rows(), 'options': CM.options(), 'exceptions': CM.exceptions()})
 
 
-class SetupGuideTemplateView(Base):
+class SetupGuideTemplateView(GuideBase):
     def get(self, request, kind):
         from django.http import HttpResponse
         from . import guide_templates as GT

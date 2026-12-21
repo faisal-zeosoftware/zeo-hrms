@@ -32,7 +32,9 @@ PRI = 'choice:low=Low|normal=Normal|high=High|urgent=Urgent'
 
 app.settings_fields = tuple(app.settings_fields) + ('handover_work_orders', 'wo_approval_limit', 'labour_rate', 'ticket_prefix', 'mail_enabled',
                                                    'mail_host', 'mail_port', 'mail_user', 'mail_ssl', 'inv_warehouse')
-app.links = tuple(app.links) + (('ZeoInventory', 'Inventory', 'Spare parts whose item keeps stock are issued to work orders from the Inventory '
+app.links = tuple(app.links) + (('ZeoLedger', 'Accounting', 'Asset cards go to the books: the purchase, depreciation runs, transfers between branches, '   # v1.107.2 (G5)
+                                    'revaluations and disposals post in Accounting (its feature "Fixed assets in the books", switched on with both apps).'),
+                                   ('ZeoInventory', 'Inventory', 'Spare parts whose item keeps stock are issued to work orders from the Inventory '
                                                              'store chosen in Settings (and returned to it); their cost and stock come from Inventory.'),)
 try:   # v1.101.2 the spare parts store in Inventory
     from ZeoInventory.models import Warehouse as _Wh
@@ -260,6 +262,8 @@ def plan_check(o, request, old):
 
 def a_plan_now(o, request, f):
     n = MT.run_plans(user=request.user)
+    if n is None:   # v1.107.2 another user (or the daily job) is running the plans right now – it makes the work orders
+        return {'message': 'The plans are being run by someone else right now – the due work orders are being made. Refresh in a moment.'}
     return {'message': f'{n} work order(s) created from the plans that are due.'}
 
 
@@ -585,10 +589,10 @@ def dashboard(request):
                      {'label': 'Open tickets', 'value': tickets.count(), 'link': 'r/ticket?open=1', 'hint': f'{late_t.count()} past SLA'},
                      {'label': 'Parts below minimum', 'value': parts.count(), 'tone': 'bad' if parts.exists() else '', 'link': ids_link('part', parts)}]
     out['lists'] = [{'title': 'Tickets past SLA', 'kind': 'ticket', 'rows': [{'id': x.pk, 'title': f'{x.number} {x.subject}', 'sub': str(x.card or ''), 'badge': x.get_priority_display()}
-                                                                          for x in late_t.order_by('resolve_due')[:8]]},
+                                                                          for x in late_t.order_by('resolve_due', 'pk')[:8]]},
                     {'title': 'Maintenance due in 14 days', 'kind': 'work_order',
                      'rows': [{'id': x.pk, 'title': f'{x.number} {x.title}', 'sub': emp_name(x.technician) if x.technician_id else 'not assigned', 'badge': d(x.scheduled_on)}
-                              for x in open_wo.filter(scheduled_on__lte=t + timedelta(days=14)).select_related('technician').order_by('scheduled_on')[:8]]},
+                              for x in open_wo.filter(scheduled_on__lte=t + timedelta(days=14)).select_related('technician').order_by('scheduled_on', 'pk')[:8]]},
                     {'title': 'Parts below minimum', 'kind': 'part', 'rows': [{'id': x.pk, 'title': f'{x.code} {x.name}', 'sub': f'minimum {qn(x.min_qty)}', 'badge': f'{qn(x.on_hand)} {x.unit}'}
                                                                              for x in parts[:8]]}] + out['lists']
     return out

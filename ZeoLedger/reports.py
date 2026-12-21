@@ -35,9 +35,34 @@ def ledger_reports(a, page):
             return None
         return b[0] if len(b) == 1 else list(b)
 
+    def _gl_cells(run, keys):
+        """v1.107.15 {account id → the cells that open the general ledger of that account for the report's period}"""
+        from DashboardManagement.reports import drill
+        full = {a.pk: str(a) for a in GLAccount.objects.all()}
+
+        def cells(i):
+            if not i or i not in full:
+                return {}
+            d = drill('gl-general-ledger', {'account': full[i]}, **{'from': run.date_from, 'to': run.date_to})
+            return {'_cell': {k: d for k in keys}}
+        return cells
+
     def tb_list(run):
+        # v1.107.14 (QA 12) a figure of the trial balance opens the general ledger of that account for the same period (the postings that
+        # make it up); the code or the name still opens the account. Before, every click opened the account page with its last postings of
+        # all periods – a November debit of 52,184.00 could not be traced.
+        from DashboardManagement.reports import drill
+        full = {a.pk: str(a) for a in GLAccount.objects.all()}
+        per = {'from': run.date_from, 'to': run.date_to}
+
+        def cells(i):
+            if not i or i not in full:
+                return {}
+            d = drill('gl-general-ledger', {'account': full[i]}, **per)
+            return {'_cell': {k: d for k in ('opening', 'debit', 'credit', 'closing')}}
         rows = [{'code': r['code'], 'account': r['name'], 'type': r['type'], 'opening': f(r['opening']), 'debit': f(r['debit']), 'credit': f(r['credit']),
-                 'closing': f(r['closing']), '_url': f'{page}r/account/{r["id"]}' if r['id'] else ''} for r in S.trial_balance(run.date_from, run.date_to, branch=br(run))]
+                 'closing': f(r['closing']), '_url': f'{page}r/account/{r["id"]}' if r['id'] else '', **cells(r['id'])}
+                for r in S.trial_balance(run.date_from, run.date_to, branch=br(run))]
         return ([('code', 'Code', 'text'), ('account', 'Account', 'text'), ('type', 'Type', 'text'), ('opening', 'Opening', 'number'), ('debit', 'Debit', 'number'),
                  ('credit', 'Credit', 'number'), ('closing', 'Closing', 'number')], rows,
                 {'notes': ['Debit balances positive, credit balances negative. The closing column totals zero when the books balance.'], 'filters': ['type']})
@@ -81,7 +106,7 @@ def ledger_reports(a, page):
             # v1.79.4 the opening as the trial balance has it: balance-sheet accounts from the beginning, income and expense accounts from the
             # start of the financial year (before: all earlier years too – the running balance of an income account ended above the trial balance)
             before = date.fromordinal(run.date_from.toordinal() - 1)
-            y = S.fiscal_year_of(run.date_from) if hasattr(S, 'fiscal_year_of') else None
+            y = S.fiscal_year_seen(run.date_from)   # v1.107.10 nothing saved
             oq = S.lines(None, before, branch=br(run)).exclude(account__type__in=('income', 'expense'))
             pq = S.lines(y.start, before, branch=br(run)).filter(account__type__in=('income', 'expense')) if y else S.lines(None, before, branch=br(run)).filter(account__type__in=('income', 'expense'))
             for q_ in (oq, pq):
@@ -108,7 +133,9 @@ def ledger_reports(a, page):
     def pl_list(run):
         p = S.profit_and_loss(run.date_from, run.date_to, branch=br(run))
         labels = dict(__import__('ZeoLedger.models', fromlist=['GROUPS']).GROUPS)
-        rows = [{'section': labels.get(r['group'], r['group']), 'code': r['code'], 'account': r['name'], 'amount': f(r['amount']), '_url': f'{page}r/account/{r["id"]}'} for r in p['rows']]
+        gl = _gl_cells(run, ('amount',))   # v1.107.15 (QA 12) the amount opens the ledger of the account for the period, as the trial balance
+        rows = [{'section': labels.get(r['group'], r['group']), 'code': r['code'], 'account': r['name'], 'amount': f(r['amount']), '_url': f'{page}r/account/{r["id"]}',
+                 **gl(r.get('id'))} for r in p['rows']]
         for k, lbl in (('revenue', 'Revenue'), ('gross', 'Gross profit'), ('operating', 'Operating profit'), ('before_tax', 'Profit before tax'), ('net', 'Net profit')):
             rows.append({'section': 'Total', 'code': '', 'account': lbl, 'amount': f(p[k])})
         notes = ['Income positive, expenses positive in their own sections; the totals at the end.']
@@ -136,7 +163,9 @@ def ledger_reports(a, page):
     def bs_list(run):
         b = S.balance_sheet(run.date_to, branch=br(run))
         labels = dict(__import__('ZeoLedger.models', fromlist=['GROUPS']).GROUPS)
-        rows = [{'side': r['type'].title(), 'section': labels.get(r['group'], r['group']), 'code': r['code'], 'account': r['name'], 'amount': f(r['amount'])} for r in b['rows']]
+        gl = _gl_cells(run, ('amount',))   # v1.107.15 (QA 12) an amount opens the account's ledger (its last balance is the amount); the name the account
+        rows = [{'side': r['type'].title(), 'section': labels.get(r['group'], r['group']), 'code': r['code'], 'account': r['name'], 'amount': f(r['amount']),
+                 **({'_url': f'{page}r/account/{r["id"]}'} if r.get('id') else {}), **gl(r.get('id'))} for r in b['rows']]
         rows += [{'side': 'Total', 'section': '', 'code': '', 'account': k.title(), 'amount': f(b[k])} for k in ('assets', 'liabilities', 'equity')]
         return ([('side', 'Side', 'text'), ('section', 'Section', 'text'), ('code', 'Code', 'text'), ('account', 'Account', 'text'), ('amount', 'Amount', 'number')], rows,
                 {'no_totals': ('amount',), 'notes': [f'Assets − liabilities − equity = {b["difference"]:,.2f} (0 when the books balance).']})
@@ -403,6 +432,8 @@ def ledger_reports(a, page):
                 {'no_totals': ('amount', 'vat', 'adjustment'), 'notes': [_tr('Payable tax for the period: {0} (box 14). The return and payment are due 28 days after the period end.', f'{due:,.2f}')]
                  + (['Branches chosen: the boxes of their postings only – the return itself is filed for the whole company.'] if br(run) is not None else [])})
 
+    INPUT_BOXES = ('9', '10', '11')
+
     def vat_audit(run):
         """v1.79.3 read as values (hundreds of thousands of VAT lines)"""
         from ZeoMasters.models import Partner
@@ -413,16 +444,33 @@ def ledger_reports(a, page):
         rows = []
         qs = S.lines(run.date_from, run.date_to, branch=br(run)).exclude(vat_box='').order_by('date', 'id').values_list(
             'date', 'entry__number', 'partner_id', 'entry__partner_id', 'vat_box', 'emirate', 'tax_id', 'tax_base', 'debit', 'credit', 'entry_id')
+        # v1.107.14 (manual test on 1.107.13): one row per entry, box, tax, partner and emirate with the taxable amount AND its VAT – the
+        # amount and the VAT were two rows, and recoverable (input) VAT showed as a minus next to a plus amount. VAT now has the sign of
+        # its amount in every box (a credit or debit note is negative), as in the VAT return.
+        agg = {}
         for dt, num, pid, epid, box, em, tid, base, dr, cr, eid in qs.iterator(chunk_size=20000):
             p = pid or epid
-            rows.append({'date': dt, 'entry': num, 'partner': pn.get(p, ''), 'trn': trn.get(p, '') or '', 'box': box, 'emirate': em, 'tax': tx.get(tid, ''),
-                         'taxable': f(base) if base is not None else None, 'vat': f(cr - dr) if base is None else None, '_url': f'{page}r/entry/{eid}'})
+            k = (eid, box, tid, p, em)
+            r = agg.get(k)
+            if r is None:
+                r = agg[k] = {'date': dt, 'entry': num, 'partner': pn.get(p, ''), 'trn': trn.get(p, '') or '', 'box': box, 'emirate': em, 'tax': tx.get(tid, ''),
+                              'taxable': Decimal(0), 'vat': Decimal(0), '_url': f'{page}r/entry/{eid}'}
+            if base is not None:
+                r['taxable'] += base
+            else:
+                r['vat'] += (dr - cr) if str(box) in INPUT_BOXES else (cr - dr)
+        for r in agg.values():
+            r['taxable'] = f(r['taxable']); r['vat'] = f(r['vat'])
+            rows.append(r)
         return ([('date', 'Date', 'date'), ('entry', 'Entry', 'text'), ('partner', 'Partner', 'text'), ('trn', 'TRN', 'text'), ('box', 'Box', 'text'), ('emirate', 'Emirate', 'text'),
-                 ('tax', 'Tax', 'text'), ('taxable', 'Taxable amount', 'number'), ('vat', 'VAT', 'number')], rows, {'filters': ['box', 'tax', 'emirate']})
+                 ('tax', 'Tax', 'text'), ('taxable', 'Taxable amount', 'number'), ('vat', 'VAT', 'number')], rows,
+                {'filters': ['box', 'tax', 'emirate'],
+                 'notes': ['Boxes 1 – 8 are sales (VAT due), boxes 9 – 11 purchases (VAT recoverable). Filter by box for the totals of a box: '
+                           'without a filter the totals add sales and purchases together.']})
 
     def ct(run):
         from .models import FiscalYear
-        y = FiscalYear.objects.filter(start__lte=run.date_to, end__gte=run.date_to).first() or S.fiscal_year_of(run.date_to)
+        y = S.fiscal_year_seen(run.date_to)   # v1.107.10 nothing saved
         c = S.corporate_tax(y)
         rows = [{'line': 'Revenue', 'amount': f(c['revenue'])}, {'line': 'Accounting profit before tax', 'amount': f(c['profit'])}]
         rows += [{'line': x['label'], 'amount': f(x['amount'])} for x in c['adjustments']]
@@ -486,10 +534,11 @@ def ledger_reports(a, page):
             except S.LedgerError:
                 continue
             gl = S.balance(acc, run.date_to)
-            docs = sum((x.balance * (x.rate or 1) * S.doc_sign(x) for x in Document.objects.filter(kind__in=kinds, status__in=('posted', 'part_paid'), date__lte=run.date_to)), Decimal(0))
-            from .models import Payment
-            onacc = sum((p.unallocated * (p.rate or 1) for p in Payment.objects.filter(kind='receipt' if role == 'receivable' else 'payment', unallocated__gt=0,
-                                                                                       status__in=('posted', 'pdc', 'cleared'), date__lte=run.date_to)), Decimal(0))
+            # v1.107.10 (QA 12) a past day: the documents and receipts / payments as they stood that day (the ageing's rule) – before, today's
+            # open amounts were set against the account at the day and a day before the last receipt always showed a difference
+            _hd, _rows = S.ageing(run.date_to, role == 'receivable')
+            docs = sum((r['total'] - r['on account'] for r in _rows), Decimal(0))
+            onacc = -sum((r['on account'] for r in _rows), Decimal(0))
             sub = docs - onacc if role == 'receivable' else -(docs - onacc)
             rows.append({'check': f'{acc} = open {"invoices" if role == "receivable" else "bills"}', 'result': 'OK' if abs(gl - S.r2(sub)) < Decimal('0.05') else 'Different',
                          'detail': f'GL {gl:,.2f} – documents {S.r2(sub):,.2f} (other postings to the control account show as a difference)'})
@@ -1186,7 +1235,7 @@ def ledger_reports(a, page):
         b = br(run)
         on = run.date_to
         qs = S.lines(None, on, branch=b)
-        y = S.fiscal_year_of(on)
+        y = S.fiscal_year_seen(on)   # v1.107.10 nothing saved
         pre = {r['account']: r for r in qs.filter(entry__audit_period=False).values('account').annotate(d=_Sum('debit'), c=_Sum('credit'))}
         adj = {r['account']: r for r in qs.filter(entry__audit_period=True).values('account').annotate(d=_Sum('debit'), c=_Sum('credit'))}
         rows = []

@@ -81,7 +81,18 @@ def mult_of(lr, ot_type):
     return dec(getattr(lr, MULT.get(ot_type, 'ot_mult')))
 
 
-R(Reg('labourrate', LabourRate, 'Labour rate', 'Labour rates', 'Labour', cols=('employee', 'trade', 'normal_rate', 'ot_mult', 'night_mult', 'weekend_mult', 'holiday_mult', 'is_active'),
+def _emp_branch_scope(qs, request):
+    """v1.107.10 (QA 6/16 on 1.107.9): the employee's branch decides (these costs and rates have no branch of their own – a user of one
+    branch saw those of every branch); rows without an employee (a trade's rate) stay shared"""
+    from django.db.models import Q as _Q
+    from zeo.appkit.engine import branch_ids as _bids
+    b = _bids(request)
+    if b is None:
+        return qs
+    return qs.filter(_Q(employee__emp_branch_id__in=b) | _Q(employee__isnull=True) | _Q(employee__emp_branch_id__isnull=True))
+
+
+R(Reg('labourrate', LabourRate, 'Labour rate', 'Labour rates', 'Labour', scope_fn=_emp_branch_scope, cols=('employee', 'trade', 'normal_rate', 'ot_mult', 'night_mult', 'weekend_mult', 'holiday_mult', 'is_active'),
       form=('employee', 'trade', 'normal_rate', 'ot_mult', 'night_mult', 'weekend_mult', 'holiday_mult', 'is_active'), manage=ACC, view=('jc_manager', 'jc_accounts'),
       create=ACC, search=('trade', 'employee__emp_first_name', 'employee__emp_code'), filters=('is_active',), title='trade', deletable=True, files=False,
       help='The hourly cost of an employee or a trade on site; empty normal rate = the fully loaded rate of the month. Overtime × follows the UAE '

@@ -157,7 +157,9 @@ def unit_cost(product, warehouse=None):
     b = default_bom(product)
     if b is not None and b.unit_cost:
         return Decimal(b.unit_cost)
-    return Decimal(product.cost_price or 0)
+    # v1.107.4 a new item has no cost price yet, only its standard cost or the last purchase price of the item master: the bill was
+    # rolled up with materials at 0.00 (crate 40 l: 3.26 instead of 14.42) and the output went into stock at that cost
+    return Decimal(product.cost_price or getattr(product, 'standard_cost', None) or getattr(product, 'purchase_price', None) or 0)
 
 
 def op_cost(op, minutes, machine=None):
@@ -171,7 +173,7 @@ def op_cost(op, minutes, machine=None):
     return r2(hours * (Decimal(wc.labour_rate) * crew + mrate)), r2(hours * Decimal(wc.overhead_rate))
 
 
-def rollup(bom, depth=0):
+def rollup(bom, depth=0, save=True):
     """cost of one good unit: components (with scrap; a made or phantom component rolls up its own bill first) and the operations of one
     batch, over the expected good output (batch × yield); v1.83.4.1: waste disposal adds, by-products are credited (fixed value or NRV) and
     the joint cost is split between the main product and the co-products (sales value, weight, fixed % or standard cost)"""
@@ -182,7 +184,13 @@ def rollup(bom, depth=0):
     sp = split(bom, mat + lab + ovh, good)
     share = sp['main_share']
     unit = r4(sp['main_cost'] / good)
-    if depth == 0:
+    if save:   # v1.107.2 (QA 12/16) not from a report: the Co-products report rewrote the cost of every bill (and its outputs) when opened
+        try:
+            from DashboardManagement.fixed_order import active as _report_open
+            save = not _report_open()
+        except ImportError:
+            pass
+    if depth == 0 and save:
         Bom.objects.filter(pk=bom.pk).update(unit_cost=unit)
         for x in sp['rows']:
             if x.get('id'):
@@ -236,10 +244,16 @@ def split(bom, total, good=None):
         elif o.kind == 'waste':
             rows.append({'id': o.pk, 'kind': 'Waste', 'item': o.name or str(o.product or ''), 'qty': Decimal(o.qty), 'basis': Decimal(o.value), 'share': None,
                          'cost': r2(Decimal(o.qty) * Decimal(o.value)), 'unit_cost': D0})
+    warning = ''
+    if credit > Decimal(total) + waste:   # v1.107.2 (QA 4/16) by-products worth more than the batch made the main product's cost negative
+        warning = (f'The by-products ({r2(credit):,.2f}) are worth more than the batch costs ({r2(Decimal(total) + waste):,.2f}) – the credit is '
+                   f'limited to the cost, the main product costs 0; check the by-product values.')
+        credit = Decimal(total) + waste
     joint = Decimal(total) + waste - credit
     cos = [o for o in outs if o.kind == 'co']
     if not cos:
-        return {'joint': r2(joint), 'main_share': Decimal(1) if total else Decimal(1), 'main_cost': joint, 'rows': rows, 'waste': r2(waste), 'credit': r2(credit)}
+        return {'joint': r2(joint), 'main_share': Decimal(1) if total else Decimal(1), 'main_cost': joint, 'rows': rows, 'waste': r2(waste), 'credit': r2(credit),
+                'warning': warning}
     m = bom.cost_split
 
     def basis(product, qty, price=None, weight=D0, share=D0):
@@ -259,7 +273,8 @@ def split(bom, total, good=None):
         c = r2(joint * b / tot)
         rows.append({'id': o.pk, 'kind': 'Co-product', 'item': str(o.product), 'qty': Decimal(o.qty), 'basis': r2(b), 'share': r2(b / tot * 100), 'cost': c,
                      'unit_cost': r4(c / Decimal(o.qty)) if o.qty else D0})
-    return {'joint': r2(joint), 'main_share': main_share, 'main_cost': joint * main_share, 'main_basis': r2(mb), 'rows': rows, 'waste': r2(waste), 'credit': r2(credit)}
+    return {'joint': r2(joint), 'main_share': main_share, 'main_cost': joint * main_share, 'main_basis': r2(mb), 'rows': rows, 'waste': r2(waste), 'credit': r2(credit),
+            'warning': warning}
 
 
 def _has_stock_cost(product):

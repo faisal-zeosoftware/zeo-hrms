@@ -147,6 +147,20 @@ def copy_setup(new, source=None, user=None):
         done['salary_structures'] = _join(M('PayrollManagement', 'SalaryStructure'), 'branch', source, new)
         done['pay_structures'] = _join(M('PayrollManagement', 'PayStructure'), 'branch', source, new)
         done['document_types'] = _join(M('EmpManagement', 'document_type'), 'branch', source, new)
+        # 1.107.6 (F-31, Gridline MEP test): the approval set-ups of payslips, loans, advances, air tickets, documents, assets,
+        # resignations, late in / early out and general requests did not reach a new branch – its payslips were approved with
+        # no approver ("Auto Approval (no approval set-up for the branch)") while the source branch had two levels.
+        # The new branch joins the source branch's set-up when it has none of its own.
+        done['other_approvals'] = 0
+        for app, model in (('PayrollManagement', 'PayslipApprovalWorkflow'), ('PayrollManagement', 'LoanApprovalWorkflow'),
+                           ('PayrollManagement', 'AdvanceApprovalWorkflow'), ('PayrollManagement', 'AirticketApprovalWorkflow'),
+                           ('EmpManagement', 'DocumentApprovalWorkflow'),
+                           ('EmpManagement', 'ResignationApprovalWorkflow'), ('OrganisationManager', 'AssetApprovalWorkflow'),
+                           ('calendars', 'LatinEarlyApprovalWorkflow')):
+            W = M(app, model)
+            if W is None or W.objects.filter(branch=new).exists():
+                continue
+            done['other_approvals'] += _join(W, 'branch', source, new)
         try:   # v1.106.16 (QA 15 ESS): general, document and asset request types – the new branch had none
             from SelfService.request_defaults import join_branch
             done['request_types'] = join_branch(new, source)

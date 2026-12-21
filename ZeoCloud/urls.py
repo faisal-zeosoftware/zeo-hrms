@@ -18,6 +18,8 @@ urlpatterns = [
     path('api/accounts/<int:pk>/companies/', V.AccountCompanyCreateView.as_view()),
     path('api/accounts/<int:pk>/request/', V.RequestView.as_view()),
     path('api/accounts/<int:pk>/security/', V.SecurityView.as_view()),
+    path('api/accounts/<int:pk>/export/', V.AccountExportView.as_view()),        # v1.107.2 (QA 11/16) export all data
+    path('api/exports/<str:token>/', V.AccountExportFileView.as_view()),
     path('api/accounts/<int:pk>/databases/', V.AccountDatabasesView.as_view()),                  # v1.26.0
     path('api/accounts/<int:pk>/databases/<str:key>/', V.AccountDatabaseView.as_view()),
     path('api/accounts/<int:pk>/moves/', V.AccountMovesView.as_view()),
@@ -79,6 +81,8 @@ urlpatterns = [
     path('api/support/tickets/', SV.SupportTicketsView.as_view()),
     path('api/support/tickets/<int:pk>/', SV.SupportTicketView.as_view()),
     path('api/support/people/', SV.SupportPeopleView.as_view()),
+    path('api/support/access/', SV.SupportAccessView.as_view()),
+    path('api/console/support/access/<int:pk>/open/', SV.ConsoleSupportOpenView.as_view()),   # v1.107.2 (QA 11/16) Adept opens a company only with consent
     path('api/support/remote/', SV.SupportRemoteView.as_view()),
     path('api/console/support/', SV.ConsoleSupportView.as_view()),
 ]

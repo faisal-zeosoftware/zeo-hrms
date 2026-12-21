@@ -498,7 +498,12 @@ class LeaveTypeSerializer(serializers.ModelSerializer):
         return rep
 
 
-class LeaveRequestSerializer(serializers.ModelSerializer):
+from zeo.module_helpers import ServerSetFields as _ServerSetFields   # v1.107.17
+
+
+class LeaveRequestSerializer(_ServerSetFields, serializers.ModelSerializer):
+    # v1.107.17 (QA block 6): status is set by the approval steps, never by the client; the approved days by the approver
+    server_set_on_create = ('status', 'approved_days')
     # v1.62.4 (item 81): the hours of a short leave (leave type counted in hours) – kept in applied_days / number_of_days
     leave_duration = serializers.FloatField(write_only=True, required=False, allow_null=True)
     # v1.65.0 (item 82): the date of birth of the child (maternity / parental leave) – kept in LeavePolicy.LeaveRequestInfo
@@ -655,6 +660,11 @@ class LeaveRequestSerializer(serializers.ModelSerializer):
                 )
             data['applied_days'] = duration
             data['dis_half_day'] = False
+
+        if leave_type.unit != 'hours':
+            # v1.107.17 (QA block 4): the days of a leave counted in days come from its dates (the model counts them) – a request sent
+            # with applied_days −3 for 2 days was saved −3 and counted as −3 days waiting (more balance offered than there is)
+            data.pop('applied_days', None)
 
         if leave_type.unit == 'days' and is_half_day:
             if data.get('start_date') != data.get('end_date'):

@@ -264,6 +264,16 @@ def _opt(key, lock=False):
     CO = M('ZeoApps', 'CompanyOption')
     qs = CO.objects.select_for_update() if lock else CO.objects
     o = qs.filter(key=key).first()
+    if o is None and lock:
+        # v1.107.15 (QA 5/16): a missing row cannot be locked – two users saving it for the first time both made it and the second
+        # was told 'Key "run_pay:13" is already used – choose another.' The row is made first (once), then locked.
+        from django.db import transaction, IntegrityError
+        try:
+            with transaction.atomic():
+                CO.objects.create(key=key, value={})
+        except (IntegrityError, Exception):   # noqa: BLE001  made by the other user meanwhile
+            pass
+        o = CO.objects.select_for_update().filter(key=key).first()
     return o or CO(key=key, value={})
 
 
@@ -450,8 +460,10 @@ def sif_data(run, branch_ids=None, now=None, employee_ids=None):
     if routing == '0' * 9:
         warnings.append(tr("The employer's bank routing code (9 digits) is missing – Settings → Company (edit)."))
     if skipped:
+        # v1.107.10 (QA): "import them with the employee upload" – that import makes new employees, it cannot update these
         warnings.append(tr('{0} employee(s) are not in the file – see the list below. Add the missing details in the employee file '
-                           '(Bank / WPS, MoHRE person ID) or import them with the employee upload.', len(skipped)))
+                           '(Bank / WPS, MoHRE person ID) – for many employees: Employees › Import › Bank details, and Employees › Import '
+                           'identity details for the MoHRE person ID.', len(skipped)))
     # the payslip behind each EDR (EVP split, CBD columns, ADIB pay change)
     E = M('EmpManagement', 'emp_master')
     by_pid = {e.person_id: e for e in E.objects.filter(person_id__in=[r['Person ID'] for r in edr])}
@@ -615,6 +627,17 @@ def ksa_data(run, branch_ids, prof, now=None):
     EI = M('EmployeeProfile', 'EmployeeIdentity')
     BX = M('EmployeeProfile', 'BankExtra')
     ids = {i.employee_id: i for i in EI.objects.filter(employee_id__in=slips.values('employee_id'))}
+    # v1.107.2 (QA 13) the Iqama / national ID kept as an employee document (Employees › Documents: "Iqama / National ID", "Iqama", "National ID")
+    # when Employee › Identity has none – every employee of a Saudi company whose Iqama was in its documents was left out of the Mudad file
+    docs = {}
+    try:
+        DOC = M('EmpManagement', 'Emp_Documents')
+        for eid, num, tn in DOC.objects.filter(emp_id__in=slips.values('employee_id'), is_active=True).values_list(
+                'emp_id', 'emp_doc_number', 'document_type__type_name').order_by('-emp_doc_issued_date'):
+            if re.search(r'(?i)iqama|national\s*id|muqeem|resident\s*id', tn or ''):
+                docs.setdefault(eid, num)
+    except Exception:   # noqa: BLE001
+        docs = {}
     rows, skipped, total = [], [], Decimal('0')
     for ps in slips:
         e = ps.employee
@@ -627,6 +650,8 @@ def ksa_data(run, branch_ids, prof, now=None):
         if not (iban.startswith('SA') and len(iban) == 24):
             skipped.append({'emp_code': e.emp_code, 'reason': 'Missing or invalid Saudi IBAN (SA + 22 characters)'}); continue
         mol = re.sub(r'\D', '', getattr(ids.get(e.pk), 'emirates_id', '') or '')
+        if len(mol) != 10:
+            mol = re.sub(r'\D', '', docs.get(e.pk) or '')
         if len(mol) != 10 or mol[0] not in '12':
             skipped.append({'emp_code': e.emp_code, 'reason': 'Missing or invalid national ID / iqama number (10 digits, starting 1 or 2)'}); continue
         bas = hal = ded = Decimal('0')
@@ -802,6 +827,25 @@ def file_context(run, prof, now, count, total, extra=None):
 SIF_CODES = ('cbuae_sif', 'sif_ref_none', 'sif_evp', 'adib_mohre')
 
 
+# v1.107.2 (QA 13) the WPS file of a company outside the UAE: a Saudi company's file is the Mudad wage file (it was the UAE CBUAE SIF, in AED,
+# every employee left out for a missing MoHRE person ID); Qatar, Oman, Bahrain, Kuwait and India have no built-in WPS layout yet – their
+# "WPS" file is the ZEO bulk transfer CSV until the bank's template is set up under File layouts (never a UAE SIF)
+WPS_AGENT_OF = {'AE': 'cbuae', 'SA': 'mudad'}
+
+
+def country_code():
+    try:
+        from ZeoApps.countrydefaults import current_country
+        return current_country()
+    except Exception:   # noqa: BLE001
+        return 'AE'
+
+
+def default_agent():
+    """the WPS agent of a run without a set-up: the country's, None when the country has no built-in WPS layout"""
+    return WPS_AGENT_OF.get(country_code())
+
+
 def layout_for(prof, agent):
     """the layout of a set-up: its own choice (a built-in or the company's), else the bank's verified one, else the CBUAE SIF"""
     from . import layouts as LY
@@ -815,7 +859,7 @@ def make(run, prof=None, layout=None, branch_ids=None, justifications=None, now=
     import copy
     from . import layouts as LY
     prof = prof or {}
-    agent = AGENT.get(prof.get('agent') or 'cbuae') or AGENT['cbuae']
+    agent = AGENT.get(prof.get('agent') or default_agent() or 'cbuae') or AGENT['cbuae']   # v1.107.2 the country's agent
     if isinstance(layout, dict):   # a layout being designed (File layouts › Preview with this run)
         code, lay = layout.get('code') or 'draft', layout
     else:

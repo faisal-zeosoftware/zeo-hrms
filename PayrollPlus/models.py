@@ -33,6 +33,17 @@ class PayrollPlusSettings(models.Model):
     pay_semimonthly = models.BooleanField(default=False, help_text='Offer semi-monthly pay calendars')
     # v1.56.0: mid-year go-live – months up to this date were paid outside ZEO; payroll runs for them leave everybody out
     paid_up_to = models.DateField(null=True, blank=True, help_text='Salary paid outside ZEO up to this date (go-live)')
+    # v1.107.2 (F16): the overtime hourly rate as the company wants it – formula variable ot_hourly_rate (PayrollPlus/ot_rate.py)
+    OT_RATE_METHOD = [('', 'From the payroll rule (planned hours of the month, as before)'),   # v1.107.9: not chosen yet
+                      ('days30', 'Pay ÷ 30 ÷ daily hours (MOHRE)'), ('year365', 'Pay × 12 ÷ 365 ÷ daily hours'),
+                      ('month_days', 'Pay ÷ calendar days of the month ÷ daily hours'),
+                      ('working_days', 'Pay ÷ working days of the month ÷ daily hours'),
+                      ('shift', 'Pay ÷ planned shift hours of the month'), ('fixed', 'Pay ÷ fixed hours a month')]
+    ot_rate_method = models.CharField(max_length=14, choices=OT_RATE_METHOD, default='', blank=True)
+    OT_RATE_BASE = [('basic', 'Basic salary'), ('gross', 'Basic + fixed allowances')]
+    ot_rate_base = models.CharField(max_length=8, choices=OT_RATE_BASE, default='basic')
+    ot_daily_hours = models.DecimalField(max_digits=4, decimal_places=2, default=8)
+    ot_month_hours = models.DecimalField(max_digits=6, decimal_places=2, default=240)
     updated_at = models.DateTimeField(auto_now=True)
 
     @classmethod
@@ -769,6 +780,14 @@ class PayRuleOption(models.Model):
     salary_period = models.CharField(max_length=10, default='window', choices=[('month', 'Whole month'), ('window', 'Cut-off window')])
     pay_next_month = models.BooleanField(default=False)
     pay_calendar_id = models.PositiveIntegerField(null=True, blank=True, help_text='v1.80.2 (#217): the pay calendar of a rule paid weekly / every two weeks / twice a month')
+    # v1.107.2 (F-07/F-20): what the overtime hourly rate is worked out from – the basic salary only, or the basic plus the
+    # components the client chooses (e.g. housing, transport) – and over how many hours (the planned shift hours of the month,
+    # which give a different rate each month, or a fixed days × hours such as 30 × 8 = 240)
+    ot_basis = models.CharField(max_length=12, default='basic', choices=[('basic', 'Basic salary only'), ('selected', 'Basic + chosen components')])
+    ot_components = models.CharField(max_length=500, blank=True, default='', help_text='codes of the extra components, comma separated')
+    ot_hours_basis = models.CharField(max_length=10, default='planned', choices=[('planned', 'Planned hours of the month'), ('fixed', 'Fixed days × hours')])
+    ot_fixed_days = models.DecimalField(max_digits=5, decimal_places=2, default=30)
+    ot_hours_per_day = models.DecimalField(max_digits=5, decimal_places=2, default=8)
     updated_at = models.DateTimeField(auto_now=True)
 
     class Meta:

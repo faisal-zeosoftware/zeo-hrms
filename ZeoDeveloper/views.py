@@ -648,7 +648,11 @@ class PrintRecordView(Base):
             return bad(_tr('Print layout not found.'), 404)
         r = _record(p.module_key, rec, request)
         body = render(p, r)
-        page = (f'<!doctype html><html><head><meta charset="utf-8"><title>{r.number}</title><style>@page{{size:{p.paper}}}body{{font-family:Arial,sans-serif;font-size:12px}}'
+        # v1.107.19 (QA P1 r5): the record number and the paper size are escaped – a number such as </title><script>… went into the page as is
+        from django.utils.html import escape as _esc
+        import re as _re
+        _paper = _re.sub(r'[^A-Za-z0-9 ]', '', str(p.paper or 'A4'))[:20] or 'A4'
+        page = (f'<!doctype html><html><head><meta charset="utf-8"><title>{_esc(r.number)}</title><style>@page{{size:{_paper}}}body{{font-family:Arial,sans-serif;font-size:12px}}'
                 f'table{{border-collapse:collapse}}td,th{{border:1px solid #999;padding:4px}}</style></head><body>{body}</body></html>')
         resp = HttpResponse(page, content_type='text/html; charset=utf-8')
         resp['Content-Security-Policy'] = "default-src 'none'; style-src 'unsafe-inline'; img-src data:"

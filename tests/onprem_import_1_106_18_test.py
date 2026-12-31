@@ -6,6 +6,8 @@ Needs throw-away copies only (the test refuses otherwise):
   ZT_OLD_DB     an on-premise server of an older version (1.106.12 or newer) with the company ZT_SCHEMA
   ZT_OLD_REF_DB a copy of ZT_OLD_DB migrated to this version (the reference for the reports of the older import)
   ZT_ONPREM_ADMIN / ZT_CLOUD_ADMIN  a system administrator of each
+  ZT_OLD_ADMIN_EMAIL  the e-mail of ZT_OLD_DB's system administrator (default admin@qatest.ae)
+  ZT_EMP_PREFIX  the employee code prefix of company ZT_SCHEMA's users (FRC: FRC-001, FRC-003 must exist)
 
   ZEO_DB_NAME=$ZT_CLOUD_DB ZEO_CLOUD=1 ZEO_IMPORT_TEST_OK=$ZT_CLOUD_DB python3 tests/onprem_import_1_106_18_test.py
 """
@@ -249,12 +251,12 @@ comp = Company.objects.get(schema_name=S)
 out = {}
 alice = CustomUser.objects.create_user(username='alice.onprem', email='alice@acme.test', password='x' * 12); alice.tenants.add(comp)
 dev = CustomUser.objects.create_user(username='%s', email='devadmin@onprem.test', password='y' * 12); dev.tenants.add(comp)
-u3 = CustomUser.objects.get(username='FRC-003'); u3.set_password('Onprem#2026x'); u3.save()
+u3 = CustomUser.objects.get(username=os.environ.get('ZT_EMP_PREFIX', 'FRC') + '-003'); u3.set_password('Onprem#2026x'); u3.save()
 from tenant_users.tenants.models import UserTenantPermissions
 hrm = Group.objects.get(name='HR Manager')
 for x in (alice, dev):
     UserTenantPermissions.objects.get_or_create(profile=x, defaults={'is_superuser': False, 'is_staff': False})[0].groups.add(hrm)
-CompanyAdmin.objects.update_or_create(user=CustomUser.objects.get(username='FRC-001'), company=comp, defaults={'admin': True})
+CompanyAdmin.objects.update_or_create(user=CustomUser.objects.get(username=os.environ.get('ZT_EMP_PREFIX', 'FRC') + '-001'), company=comp, defaults={'admin': True})
 nat = nationality.objects.create(N_name='Atlantean')
 SharedRowOwner.objects.create(model='Core.nationality', object_id=nat.pk, schema_name=S)
 g = Group.objects.create(name='QA On-prem Role'); g.permissions.add(*Permission.objects.order_by('id')[:3])
@@ -313,6 +315,7 @@ OTHERS0 = {s: fp_here('', s, {'foreign_keys': [], 'user_columns': [], 'file_colu
 cadmin_admin_of = {c.schema_name for c in Company.objects.all() if CompanyAdmin.objects.filter(user=cadmin, company=c, admin=True).exists()}
 
 # ---------------------------------------------------------------- 1. the export changes nothing on the on-premise server
+reports_on(ONP, A, 'qaadmin')   # v1.107.24 (P4) the on-premise server in use: a first read may bring stored details up to date (a second writes nothing)
 pre = on(ONP, 'from django.db import connection\n' + FP + f'print("@@" + json.dumps({{"fp": fp({A!r}, []), "users": __import__("UserManagement.models", fromlist=["CustomUser"]).CustomUser.objects.count()}}))')
 fA = os.path.join(tmp, 'a.zeoc')
 ok, info = export(ONP, A, fA)
@@ -416,7 +419,7 @@ diff = table_diff(srcO, dstO)
 ck('IM-23', f'Every table and row the same as the on-premise company brought up to date ({len(dstO["fp"])} tables; references compared by what they name)', not diff, diff[:10])
 idiff = ident_diff(srcO, dstO)
 ck('IM-24', f'Every reference to a login, role, content type or master row names the same thing ({len(srcO["id"])} columns)', not idiff, idiff[:10])
-qa_cloud = CustomUser.objects.filter(email__iexact='admin@qatest.ae').first()
+qa_cloud = CustomUser.objects.filter(email__iexact=E.get('ZT_OLD_ADMIN_EMAIL', 'admin@qatest.ae')).first()   # the older server's system administrator
 repO_dst = reports_here(sO, cadmin.username)   # a system administrator on both sides: every record
 rd = report_diff(OLDREF, A, 'qaadmin', repO_src, sO, cadmin.username, repO_dst)
 ck('IM-25', f'All {len(repO_src)} reports give the same answer as on the on-premise server ({sum(1 for v in repO_src.values() if v[0] == 200)} with rows)', not rd, rd[:15])
@@ -472,7 +475,7 @@ ck('IM-42', f'Nobody becomes a system administrator of ZEO Cloud ({len(newu)} ne
 compB = Company.objects.get(schema_name=sB)
 ad = {a.user.username for a in CompanyAdmin.objects.filter(company=compB, admin=True)}
 ck('IM-43', 'Administrators of this company only: the on-premise system administrators, the explicit administrator and the account owner',
-   {qa_cloud.username, um['FRC-001'].username, owner_b.username} <= ad and not CompanyAdmin.objects.filter(user=qa_cloud, admin=True).exclude(company__schema_name__in=[sB, sO]).exists(), ad)
+   {qa_cloud.username, um[E.get('ZT_EMP_PREFIX', 'FRC') + '-001'].username, owner_b.username} <= ad and not CompanyAdmin.objects.filter(user=qa_cloud, admin=True).exclude(company__schema_name__in=[sB, sO]).exists(), ad)
 dvp = authenticate(username=dv.username, password='y' * 12)
 ck('IM-44', 'An on-premise password still works for a login made by the import (exported with the password)', dvp is not None)
 from rest_framework_simplejwt.tokens import AccessToken  # noqa: E402
@@ -541,8 +544,8 @@ s2 = fp_on(ONP, B, mB)
 ck('IM-51', 'The second company identical to its on-premise original', not table_diff(s2, d2) and not ident_diff(s2, d2), (table_diff(s2, d2)[:5], ident_diff(s2, d2)[:5]))
 OTHERS1 = {s: fp_here('', s, {'foreign_keys': [], 'user_columns': [], 'file_columns': []})['fp'] for s in others}
 ck('IM-52', f'The companies already on ZEO Cloud are untouched ({", ".join(others)})', OTHERS1 == OTHERS0)
-ck('IM-53', 'The account owner of A did not get administrator rights in the other accounts\' companies',
-   {c.schema_name for c in Company.objects.all() if CompanyAdmin.objects.filter(user=cadmin, company=c, admin=True).exists()} - cadmin_admin_of <= {sO})
+_adm = {c.schema_name for c in Company.objects.all() if CompanyAdmin.objects.filter(user=cadmin, company=c, admin=True).exists()} - cadmin_admin_of
+ck('IM-53', 'The account owner of A did not get administrator rights in the other accounts\' companies', _adm <= {sO}, sorted(_adm))
 
 # ---------------------------------------------------------------- 7. the console (upload, check, import in the background) and no passwords
 on(ONP, f"from UserManagement.models import CustomUser, company as C\nu = CustomUser.objects.create_user(username='nopw.user', email='nopw.user@acme.test', password='z' * 12); u.tenants.add(C.objects.get(schema_name={A!r}))\nprint('@@1')")
@@ -572,7 +575,8 @@ nw = [CustomUser.objects.get(username=n) for n in (st.get('result') or {}).get('
 ck('IM-63', 'The chosen schema and name are used; exported without passwords: the new login sets a new password (cannot sign in yet)',
    cn is not None and cn.name == 'Falcon Ridge (console)' and [u.username for u in nw] == ['nopw.user'] and not any(u.has_usable_password() for u in nw)
    and not any(u.get('password') for u in manifest(fN)['shared']['UserManagement_customuser']), [u.username for u in nw])
-ck('IM-64', 'The uploaded file is removed after the import', not os.listdir(os.path.join(tempfile.gettempdir(), 'zeo-imports')))
+_left = [f for f in os.listdir(os.path.join(tempfile.gettempdir(), 'zeo-imports')) if f.endswith('.zeoc')]   # v1.107.24 the folder is shared with the list imports
+ck('IM-64', 'The uploaded file is removed after the import', not _left, _left[:5])
 
 # ---------------------------------------------------------------- 8. an imported company is an ordinary company
 mv = owndb.start_move(compB, '', settle=0, run_now=True)

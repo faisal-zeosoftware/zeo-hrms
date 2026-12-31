@@ -1366,9 +1366,20 @@ R(Reg('link', ItemLink, 'Related item', 'Related items', 'Setup', cols=('product
       filters=('kind', 'both_ways'), title='product', subtitle='related', check=link_check, files=False, deletable=True,
       help='Optional products, accessories, alternatives (offered when the item is short on a delivery), spare parts, up-sell and frequently bought '
            'together – one way or both ways. Sales and Purchase offer them.'))
+def packing_check(o, request, old):
+    """v1.107.21 (P2 round 2): a packing material tracked by serial number cannot be added to a document by itself (no serial number), so
+    a rule with one stopped every delivery / issue of its kind ("Packing tape is tracked by serial number – enter it")"""
+    if o.material_id:
+        if not o.material.track_stock:
+            raise AppError(f'{o.material} is not a stock item – a packing material is taken out of stock.', 'material')
+        from .services import tracking_of
+        if tracking_of(o.material) == 'serial':
+            raise AppError(f'{o.material} is tracked by serial number – a packing material is added without one. Choose an item without serial numbers.', 'material')
+
+
 R(Reg('packing', PackingRule, 'Packing rule', 'Packing rules', 'Setup', cols=('operation', 'kind', 'material', 'per', 'qty', 'is_active'),
       form=('operation', 'kind', 'material', 'per', 'qty', 'is_active'), manage=MGR, view=ALL, search=('material__name',), filters=('kind', 'per', 'is_active'),
-      title='material', files=False, deletable=True,
+      title='material', files=False, deletable=True, check=packing_check,
       help='Packing materials (boxes, pallets, tape, labels) a delivery or an issue uses up: added as lines when it is posted – per document, per line or per unit.'))
 R(Reg('countplan', CountPlan, 'Stock count plan', 'Stock count plans', 'Stock',
       cols=('number', 'name', 'warehouse', 'zone', 'category', 'abc_class', 'date', 'blind', 'status'),

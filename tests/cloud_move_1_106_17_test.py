@@ -1,4 +1,4 @@
-"""v1.106.17 – a company moved from the shared cloud to an own database and back, complete (61 checks).
+"""v1.106.17 – a company moved from the shared cloud to an own database and back, complete (63 checks).
 
     Run ONLY on a throw-away copy of a test database – it links two companies to cloud accounts, makes own databases,
     moves companies, adds a customer and a user and removes old copies:
@@ -124,10 +124,37 @@ with schema_context(A_SCH):
     g = Group.objects.order_by('id').first()
     AgentPermission.objects.get_or_create(group=g)
 ck('MV-06', f'Set-up: a record of the company linked to a role ({g.name}) – a shared row the own database must also have', True)
-FA0, SA0 = fingerprint('', A_SCH); FB0, SB0 = fingerprint('', B_SCH)
+# v1.107.24 (P4) a user who has left the company but still has a record in it – made here (the test database may have no such user)
+LEFT_USER = CustomUser.objects.filter(username='qa_left_user').first() or CustomUser.objects.create_user(username='qa_left_user', email='qa_left_user@example.test', password='Qa!x' + 'z' * 10)
+with schema_context(A_SCH):
+    from django.apps import apps as _apps
+    _done = None
+    for _m in _apps.get_models():
+        if _m._meta.app_label in ('UserManagement', 'auth', 'admin', 'contenttypes', 'sessions', 'ZeoCloud', 'django_tenants'):
+            continue
+        for _f in _m._meta.fields:
+            if getattr(_f, 'related_model', None) is CustomUser and _f.null:
+                try:
+                    _row = _m.objects.exclude(**{_f.name: None}).order_by('pk').first()
+                except Exception:   # noqa: BLE001
+                    _row = None
+                if _row is not None:
+                    _m.objects.filter(pk=_row.pk).update(**{_f.name: LEFT_USER})
+                    _done = f'{_m._meta.label}.{_f.name} #{_row.pk}'
+                    break
+        if _done:
+            break
+ck('MV-07', f'Set-up: a record of the company points to a user who is not in the company ({_done})', bool(_done) and not LEFT_USER.tenants.filter(pk=compA.pk).exists())
 APP_A0, APP_B0 = app_snapshot(A_SCH), app_snapshot(B_SCH)
 ALL = [r['key'] for r in call('get', 'dashboard/api/reports/')[1]['reports']]; t0 = time.time()
 ALL_A0 = app_snapshot(A_SCH, keys=ALL); print(T(), f'{len(ALL)} reports read in {time.time()-t0:.0f} s')
+# v1.107.24 (P4) the fingerprint after the reports were read once: a first read may bring stored details up to date (e.g. the probation
+# end date to a confirmation date typed on the Job form); a second read writes nothing (checked by MV-08), so the move alone is compared
+FA0, SA0 = fingerprint('', A_SCH); FB0, SB0 = fingerprint('', B_SCH)
+app_snapshot(A_SCH, keys=ALL)
+FA0b, SA0b = fingerprint('', A_SCH)
+ck('MV-08', 'Reading every report a second time changes no table and no numbering sequence', FA0 == FA0b and SA0 == SA0b,
+   [t for t in FA0 if FA0[t] != FA0b.get(t)][:10] + [x for x in SA0 if SA0[x] != SA0b.get(x)][:10])
 print(T(), f'A: {len(FA0)} tables, {sum(v[0] for v in FA0.values()):,} rows, {len(SA0)} sequences; B: {len(FB0)} tables')
 ck('MV-01', f'Reports open before the move ({sum(1 for v in APP_A0.values() if v[0]==200)} of {len(REPORTS)} answer for A)',
    sum(1 for v in APP_A0.values() if v[0] == 200) >= len(REPORTS) - 3, {k: v[0] for k, v in APP_A0.items() if v[0] != 200})
@@ -216,7 +243,7 @@ st, _ = call('get', 'dashboard/api/reports/employees/')
 ck('MV-36', 'The other company still opens from the main database at the same time', st == 200, st)
 SCH = A_SCH
 with owndb.conn(KEY).cursor() as cur:
-    cur.execute('select count(*) from public."UserManagement_customuser" where username=%s', ['admin']); exu = cur.fetchone()[0]
+    cur.execute('select count(*) from public."UserManagement_customuser" where username=%s', ['qa_left_user']); exu = cur.fetchone()[0]
     cur.execute('select count(*) from public.auth_group where id=%s', [g.pk]); exg = cur.fetchone()[0]
 ck('MV-37', 'A user who has left the company but still has records (activities) and the role used by a record are in the own database', exu == 1 and exg == 1, (exu, exg))
 with schema_context(A_SCH):

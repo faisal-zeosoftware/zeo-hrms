@@ -14,6 +14,7 @@ POST  approvals/<id>/steps/<step>/decide {decision, comment} · delegate {user, 
 GET   notifications/?unread=1       my automation notifications; POST notifications/read {ids|all}
 GET   audit/                        configuration changes
 """
+from zeo.paging import qlimit   # v1.107.19
 import datetime
 import logging
 
@@ -435,7 +436,7 @@ class RunViewSet(viewsets.ReadOnlyModelViewSet):
             qs = qs.filter(day__lte=g['to'])
         if g.get('q'):
             qs = qs.filter(Q(record_label__icontains=g['q']) | Q(error__icontains=g['q']) | Q(workflow__name__icontains=g['q']))
-        return qs[:int(g.get('limit') or 300)]
+        return qs[:qlimit(g.get('limit'), 300, 2000)]   # v1.107.19: limit=-5 answered 500
 
     @action(detail=True, methods=['post'])
     def retry(self, request, pk=None):
@@ -623,6 +624,13 @@ class ApprovalViewSet(viewsets.ReadOnlyModelViewSet):
         req = ApprovalRequest.objects.filter(pk=pk).first()
         if req is None:
             return bad('Request not found.', 404)
+        # v1.107.21 (P2 round 1): any member of the company could submit someone else's rejected request again (and became its
+        # submitter) – only the person who submitted it, or someone who may send that record for approval (see _may_submit)
+        if req.submitted_by_id != request.user.pk:
+            model = R.get_model(req.model)
+            obj = model._default_manager.filter(pk=req.object_id).first() if model else None
+            if obj is None or not _may_submit(request, obj):
+                return bad('Only the person who submitted it, or someone who may change the record, can submit it again.', 403)
         try:
             new = AP.resubmit(req, request.user, request.data.get('note') or '')
         except AP.Refused as e:

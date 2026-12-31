@@ -81,6 +81,16 @@ def _qlist(data, key):
     return v if isinstance(v, list) else [v]
 
 
+def _hv(v):
+    """v1.107.23 (P3 error log) a value of a report column as a filter choice: lists and dicts as text, records by name – a list value answered
+    "unhashable type: 'list'" and a record "Object of type emp_master is not JSON serializable" (500) when no column was chosen"""
+    if isinstance(v, (list, dict)):
+        return json.dumps(v, default=str, sort_keys=True)
+    if v is None or isinstance(v, (str, int, float, bool)):
+        return v
+    return str(v)
+
+
 def _report_error(e):
     """v1.107.2 (QA 7/16) a report that failed: logged for support, the caller gets plain words (not the Python error)"""
     import logging
@@ -2113,7 +2123,7 @@ class AssetReportViewset(BranchReportMixin, viewsets.ModelViewSet):  # v1.22.0 b
     
     def __init__(self, *args, **kwargs):
         super(AssetReportViewset, self).__init__(*args, **kwargs)
-        self.ensure_standard_report_exists()
+        pass   # v1.107.23 (P3 speed): the standard report is rebuilt when the list is opened (BranchReportMixin.initial), not for every request
 
     def get_available_fields(self):
         excluded_fields = {'id'}
@@ -2310,7 +2320,7 @@ class AssetReportViewset(BranchReportMixin, viewsets.ModelViewSet):  # v1.22.0 b
         for record in report_content:
             for field in selected_fields:
                 if field in record:
-                    unique_values[field].add(record[field])
+                    unique_values[field].add(_hv(record[field]))
 
         # Fetch additional data from Emp_CustomField if necessary
         for field in selected_fields:
@@ -2392,7 +2402,7 @@ class AssetTransactionReportViewset(BranchReportMixin, viewsets.ModelViewSet):  
 
     def list(self, request, *args, **kwargs):
         # v1.7.0: the standard report was never created for this screen, so it always showed no rows
-        self.general_standard_report_exists()
+        pass   # v1.107.23 (P3 speed): the standard report is rebuilt when the list is opened (BranchReportMixin.initial), not for every request
         return super().list(request, *args, **kwargs)
 
     def get_available_fields(self):
@@ -2466,7 +2476,7 @@ class AssetTransactionReportViewset(BranchReportMixin, viewsets.ModelViewSet):  
         try:
             file_name = self._std_name('assetTransaction_std_report')  # v1.22.0 branch rights
             fields_to_include = self.get_available_fields().keys()
-            generalreport = self._scoped(AssetAllocation.objects.all(), 'employee__emp_branch_id')  # v1.22.0 branch rights
+            generalreport = self._fast(self._scoped(AssetAllocation.objects.all(), 'employee__emp_branch_id'))  # v1.22.0 branch rights
 
             report_data = self.generate_report_data(fields_to_include, generalreport)
             file_path = report_file(file_name, 'AssetTransactionReport')
@@ -2624,7 +2634,7 @@ class AssetTransactionReportViewset(BranchReportMixin, viewsets.ModelViewSet):  
         for record in data:
             for field in selected_fields:
                 if field in record:
-                    unique_values[field].add(record[field])
+                    unique_values[field].add(_hv(record[field]))
 
         for field in unique_values:
             unique_values[field] = list(unique_values[field])

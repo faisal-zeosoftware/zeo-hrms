@@ -2426,6 +2426,8 @@ def _packing_lines(doc):
         return
     doc.lines.filter(note__startswith='Packing material').delete()
     for r in rules.select_related('material', 'material__uom'):
+        if not r.material.track_stock or tracking_of(r.material) == 'serial':
+            continue   # v1.107.21 a rule made before the check (a serial-numbered or non-stock material) no longer stops the document
         q = Decimal(r.qty) * (1 if r.per == 'doc' else len(lines) if r.per == 'line' else sum((Decimal(x.base_qty or x.qty or 0) for x in lines), Z))
         if q > 0:
             StockDocLine.objects.create(doc=doc, product=r.material, uom=r.material.uom, qty=q, note=f'Packing material ({r.get_per_display().lower()})')

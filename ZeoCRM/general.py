@@ -300,8 +300,15 @@ def contract_daily(out):
         left = (c.end - t).days
         if left < 0:
             if c.auto_renew and not c.next_versions.exclude(status__in=('cancelled',)).exists():
-                renew_contract(c, None, activate=True)
+                n = renew_contract(c, None, activate=True)
                 out['contracts_auto_renewed'] += 1
+                # v1.107.23 (P3, scheduled jobs run twice): a renewal whose term has also ended is renewed in the same run, up to today –
+                # before, each later run (even the same day) made one more term
+                guard = 0
+                while n is not None and n.end and n.end < t and n.auto_renew and guard < 60:
+                    guard += 1
+                    n = renew_contract(n, None, activate=True)
+                    out['contracts_auto_renewed'] += 1
             else:
                 c.status = 'expired'
                 c.save(update_fields=['status'])
@@ -334,7 +341,13 @@ def sla_hours(priority):
 def complaint_daily(out):
     app = CTX['app']
     leads = (app.users_with_role('crm_team_lead', fallback=False) or app.users_with_role('crm_manager')) + app.users_with_role('crm_service')
+    # v1.107.23 (P3, scheduled jobs run twice): one level a day, and nothing more once at level 3 – a second run the same day escalated
+    # again, and every day a complaint at level 3 got one more "Escalated – level 3" line and one more task for each lead
+    today0 = now().replace(hour=0, minute=0, second=0, microsecond=0)
+    done_today = set(app.event_model.objects.filter(model='complaint', at__gte=today0, text__startswith='Escalated – level').values_list('object_id', flat=True))
     for c in Complaint.objects.filter(status__in=('new', 'assigned', 'investigating'), due_at__lt=now()).select_related('owner'):
+        if c.pk in done_today or (c.escalated >= 3 and c.sla_breached):
+            continue
         c.sla_breached = True
         c.escalated = min(3, c.escalated + 1)
         c.save(update_fields=['sla_breached', 'escalated'])

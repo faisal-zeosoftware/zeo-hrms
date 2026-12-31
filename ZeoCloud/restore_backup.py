@@ -102,7 +102,7 @@ def _files(folder, m, tmp, schema, check):
     names = [f['name'] for f in m.get('files', [])]
     arch = next((n for n in ('files.tar.gz', 'files.tar.gz.enc', 'media.tar.gz', 'media.tar.gz.enc') if n in names), None)
     if not arch:
-        return 0, 'the backup has no uploaded files (made with --no-media)'
+        return 0, 'the backup has no uploaded files (a one-company backup takes them only with --company-files; a whole backup not with --no-media)'   # v1.107.23 (P3) it always said "made with --no-media"
     root = os.path.realpath(str(settings.MEDIA_ROOT))
     want = _company_paths(schema)
     path = _plain(folder, arch, tmp)

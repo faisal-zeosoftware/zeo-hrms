@@ -142,9 +142,21 @@ try:
                 ap = S.account('payable')
                 ap_code = ap.group_code or ap.code
             sale = [(r['code'], r['vals'], r['elim'], r['cons']) for r in rows if r['code'] in ((ar.group_code or ar.code), ap_code)]
-            rec('consolidation', 'group sale: receivable / payable between the two companies eliminated', sale and all(x[3] == 0 for x in sale), sale)
+            # v1.107.24 (P4): on companies that also trade outside the group the accounts keep their other balances – what must hold is that
+            # the group sale's receivable and payable are eliminated, each by the invoice total (net + VAT)
+            try:
+                gross = Decimal(str(inv.total))
+            except Exception:   # noqa: BLE001
+                gross = None
+            el = {x[0]: x[2] for x in sale}
+            ar_c = ar.group_code or ar.code
+            rec('consolidation', 'group sale: receivable / payable between the two companies eliminated',
+                bool(sale) and el.get(ar_c, 0) < 0 and el.get(ap_code, 0) > 0 and el.get(ar_c, 0) + el.get(ap_code, 0) == 0
+                and (gross is None or -el.get(ar_c, 0) == gross), [(k, str(v)) for k, v in el.items()] + [('invoice total', str(gross))])
             rv = [(r['code'], r['type'], r['vals'], r['elim'], r['cons']) for r in rows if r['type'] in ('income', 'expense')]
-            rec('consolidation', 'group sale: revenue and cost inside the group eliminated (nothing left)', all(x[4] == 0 for x in rv), rv)
+            inc_el = sum((x[3] for x in rv if x[1] == 'income'), Decimal(0)); exp_el = sum((x[3] for x in rv if x[1] == 'expense'), Decimal(0))
+            rec('consolidation', 'group sale: revenue and cost inside the group eliminated (income and expense eliminations equal and opposite)',
+                inc_el > 0 and inc_el + exp_el == 0, f'income {inc_el} expense {exp_el} – ' + str([(x[0], str(x[3])) for x in rv if x[3]]))
             per = {c: sum((r['vals'].get(c, Decimal(0)) for r in rows), Decimal(0)) for c in (A, B)}
             rec('consolidation', 'each company\'s translated trial balance adds up to 0', all(abs(v) < Decimal('0.05') for v in per.values()), per)
         raise Rollback()

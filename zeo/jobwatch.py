@@ -132,16 +132,22 @@ def every_seconds(schedule):
         return 86400
 
 
+_REGISTERED = {}
+
+
 def status(now=None):
     """[{job, task, every, last_run, last_ok, secs, state: ok | failed | late | never | missing, error}] – missing = the task is not
     registered (a typo or a removed app)."""
     now = now or time.time()
-    try:
-        from zeo.celery import app
-        app.loader.import_default_modules()   # the web server has not imported the apps' tasks modules
-        registered = set(app.tasks.keys())
-    except Exception:   # noqa: BLE001
-        registered = None
+    registered = _REGISTERED.get('set')
+    if registered is None:   # v1.107.23 (P3 speed) once per server process – the health page asked twice, 2.2 s each time
+        try:
+            from zeo.celery import app
+            app.loader.import_default_modules()   # the web server has not imported the apps' tasks modules
+            registered = set(app.tasks.keys())
+            _REGISTERED['set'] = registered
+        except Exception:   # noqa: BLE001
+            registered = None
     d = runs()
     out = []
     for task, (name, sch) in sorted(scheduled().items(), key=lambda x: x[1][0]):

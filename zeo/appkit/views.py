@@ -1,4 +1,5 @@
 """Kit API views. Each view is made per app with View.as_view(app=the_app)."""
+from zeo.paging import qlimit   # v1.107.19
 import re
 from io import BytesIO
 
@@ -481,7 +482,7 @@ def _reg_meta_plain(r, request):
                          'fields': [{'name': n, 'label': l, 'type': t, 'required': bool(q)} for n, l, t, q in a.fields
                                     if t != 'qtylines' and n not in getattr(a, 'tables', {})]}   # v1.106.6 a line table needs the record
                         for a in r.actions if a.offered(request)],
-            'deletable': r.can_delete(request),
+            'deletable': r.can_delete(request) or bool(getattr(r, 'deletable', False) and r.child_of and r.create != 'none' and r.can_create(request)),   # v1.107.21 lines of a parent the user may change (checked per record)
             'can_duplicate': r.can_create(request) and r.create != 'none' and not r.child_of and dup_possible(r),
             'print_doc': _print_doc(r, request)}   # v1.67.7 (admin): the Print row action (company design)
 
@@ -721,7 +722,7 @@ class RegisterDetailView(Base):
             # delete refused it, so the change could not be undone. Only Ask ZEO's in-process undo call carries this mark, and only a
             # record nothing uses yet; every other delete keeps the rule.
             need(getattr(request, 'askzeo_undo', False), msg_)
-        need(r.can_delete(request) or getattr(request, 'askzeo_undo', False), 'You cannot delete these records.')   # v1.107.10 undo of own change
+        need(r.can_delete(request, obj) or getattr(request, 'askzeo_undo', False), 'You cannot delete these records.')   # v1.107.10 undo of own change
         # v1.67.9 (screens) item 17: the same "in use" answer as every other screen (409, where it is used, Make inactive)
         from DataTools.usage import active_field, usage, used_message
         # v1.105.3 (accounting test): a draft invoice, entry, payment or statement with its own lines was refused as "in use – it is used in
@@ -889,7 +890,7 @@ class OptionsView(Base):
     def get(self, request, name):
         q = request.query_params
         ids = [int(x) for x in (q.get('ids') or '').split(',') if x.strip().isdigit()]
-        limit = int(q.get('limit') or 500)
+        limit = qlimit(q.get('limit'), 500, 2000)   # v1.107.19
         if name.startswith('link:'):
             return Response(link_options(name[5:], q.get('q') or '', ids or None, limit, request))
         if name == 'branches':   # v1.22.0: the user's branches
@@ -1387,7 +1388,7 @@ class RegisterBulkView(Base):
                     else:
                         if not getattr(r, 'deletable', False):   # v1.106.16 the same reason as one by one
                             raise AppError(_not_deleted(r, obj)[1], status=409)
-                        if not r.can_delete(request):
+                        if not r.can_delete(request, obj):
                             raise AppError('You cannot delete these records.')
                         from DataTools.usage import usage, used_message   # v1.67.9 (screens) item 17
                         n_, k_ = usage(obj)

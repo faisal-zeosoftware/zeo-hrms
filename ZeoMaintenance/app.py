@@ -782,6 +782,15 @@ def daily():
                 out['preventive_jobs'] += 1
             p.next_due = step(p.next_due, p.every, p.unit)
             p.save(update_fields=['next_due'])
+        # v1.107.23 (P3, scheduled jobs run twice): a plan far behind made 12 work orders a run and 12 more at every run after – the
+        # occurrences still missed after 12 are skipped (one line in the plan's history) and the plan continues from its next date ahead
+        skipped = 0
+        while p.next_due - timedelta(days=p.lead_days) <= t and skipped < 10000:
+            p.next_due = step(p.next_due, p.every, p.unit)
+            skipped += 1
+        if skipped:
+            p.save(update_fields=['next_due'])
+            app.event('plan', p.pk, f'{skipped} past occurrence(s) skipped – the plan continues on {d(p.next_due)}', None)
     late = WorkOrder.objects.filter(status__in=OPEN, resolve_due__lt=now())
     out['late'] = late.count()
     if out['late']:

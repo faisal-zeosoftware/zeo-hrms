@@ -17,6 +17,7 @@ because the side tables keep ids instead of foreign keys):
     return or a transfer to a colleague, and see the history of their assets from the day they received them.
 Nobody approves a request they raised themselves (except the company admin).
 """
+from zeo.paging import qlimit   # v1.107.19
 from datetime import date, timedelta
 from decimal import Decimal, InvalidOperation
 
@@ -2015,7 +2016,7 @@ class EventsView(Base, APIView):
         if vis is not None:
             qs = qs.filter(asset_id__in=vis)
         names = dict(S.Asset().objects.values_list('id', 'name'))
-        rows = history_rows(qs[:int(request.query_params.get('limit') or 30)])
+        rows = history_rows(qs[:qlimit(request.query_params.get('limit'), 30, 500)])   # v1.107.19: limit=-5 answered 500
         for r, e in zip(rows, qs[:len(rows)]):
             r['asset_id'], r['asset'] = e.asset_id, names.get(e.asset_id, '')
         return Response(rows)

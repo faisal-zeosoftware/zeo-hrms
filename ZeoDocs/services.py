@@ -24,7 +24,8 @@ log = logging.getLogger(__name__)
 M = apps.get_model
 ALL = set(Mo.RIGHTS)
 MAX_FILE = 100 * 1024 * 1024
-BLOCKED_EXT = {'.exe', '.bat', '.cmd', '.com', '.msi', '.ps1', '.sh', '.js', '.vbs', '.scr', '.jar', '.dll', '.html', '.htm', '.svg'}
+BLOCKED_EXT = {'.exe', '.bat', '.cmd', '.com', '.msi', '.ps1', '.sh', '.js', '.vbs', '.scr', '.jar', '.dll', '.html', '.htm', '.svg',
+               '.mht', '.mhtml', '.xht', '.xhtml', '.shtml', '.svgz', '.hta', '.xsl', '.xslt'}   # v1.107.19 (QA P1 r5): .mhtml was accepted
 
 
 def en(text, *a):

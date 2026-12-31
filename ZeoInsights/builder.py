@@ -7,6 +7,7 @@ Rights: the record type must be one the user may view (company administrator, or
 the rows are limited like the lists (branches, own records – AccessControl.scope_queryset). Password and code fields are
 never offered.
 """
+from zeo.paging import qlimit   # v1.107.19
 from zeo.tz import today as _zt_today   # v1.73.16 the user's / company's day, not the server's UTC day
 import logging
 import re
@@ -427,7 +428,7 @@ def run(d, request, date_from=None, date_to=None, limit=None):
     if err:
         raise ValueError(err)
     qs = queryset(d, fmap, request, date_from, date_to)
-    n = min(int(limit or d.get('limit') or MAX_ROWS), MAX_ROWS)
+    n = qlimit(limit or d.get('limit'), MAX_ROWS, MAX_ROWS)   # v1.107.19: a negative limit failed
     cols_def = d['columns']
     rows = []
     objs = list(qs[:n])

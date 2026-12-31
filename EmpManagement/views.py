@@ -95,6 +95,16 @@ def _qlist(data, key):
     return v if isinstance(v, list) else [v]
 
 
+def _hv(v):
+    """v1.107.23 (P3 error log) a value of a report column as a filter choice: lists and dicts as text, records by name – a list value answered
+    "unhashable type: 'list'" and a record "Object of type emp_master is not JSON serializable" (500) when no column was chosen"""
+    if isinstance(v, (list, dict)):
+        return json.dumps(v, default=str, sort_keys=True)
+    if v is None or isinstance(v, (str, int, float, bool)):
+        return v
+    return str(v)
+
+
 def _report_error(e):
     """v1.107.2 (QA 7/16) a report that failed: logged for support, the caller gets plain words (not the Python error)"""
     import logging
@@ -1185,7 +1195,7 @@ class ReportViewset(BranchReportMixin, viewsets.ModelViewSet):  # v1.22.0 branch
 
     def __init__(self, *args, **kwargs):
         super(ReportViewset, self).__init__(*args, **kwargs)
-        self.ensure_standard_report_exists()
+        pass   # v1.107.23 (P3 speed): the standard report is rebuilt when the list is opened (BranchReportMixin.initial), not for every request
 
     def get_available_fields(self):
         excluded_fields = {'id', 'is_ess','created_at', 'created_by', 'updated_at', 'updated_by', 'emp_profile_pic'}
@@ -1294,7 +1304,7 @@ class ReportViewset(BranchReportMixin, viewsets.ModelViewSet):  # v1.22.0 branch
         try:
             file_name = self._std_name('std_report')  # v1.22.0 branch rights
             fields_to_include = self.get_available_fields().keys()
-            employees = self._scoped(emp_master.objects.all(), 'emp_branch_id')  # v1.22.0 branch rights
+            employees = self._fast(self._scoped(emp_master.objects.all(), 'emp_branch_id'))  # v1.22.0 branch rights
 
             report_data = self.generate_report_data(fields_to_include, employees)
             file_path = report_file(file_name, 'Report')
@@ -1398,7 +1408,7 @@ class ReportViewset(BranchReportMixin, viewsets.ModelViewSet):  # v1.22.0 branch
                 selected_fields = []  # No data in the report
 
         # Fetch employees data from emp_master
-        employees = limit_by_branch(request, self.filter_queryset(self.get_queryset()), branch_path='emp_branch_id')  # v1.22.0 branch rights; v1.56.1 + the row rules (a self-service login exported every employee of its branch)
+        employees = self._fast(self._scoped(emp_master.objects.all(), 'emp_branch_id'))   # v1.107.23 (P3 error log): this screen's queryset is its reports, not employees – "Cannot query std_report" (500)
 
         # Get unique values for selected_fields
         unique_values = self.get_unique_values_for_fields(employees, selected_fields, report_content)
@@ -1424,7 +1434,7 @@ class ReportViewset(BranchReportMixin, viewsets.ModelViewSet):  # v1.22.0 branch
         for record in report_content:
             for field in selected_fields:
                 if field in record:
-                    unique_values[field].add(record[field])
+                    unique_values[field].add(_hv(record[field]))
 
         # Fetch additional data from Emp_CustomField if necessary
         for field in selected_fields:
@@ -1432,8 +1442,10 @@ class ReportViewset(BranchReportMixin, viewsets.ModelViewSet):  # v1.22.0 branch
                 continue
             for employee in employees:
                 if not hasattr(employee, field):
-                    custom_field_value = Emp_CustomField.objects.filter(emp_master=employee, field_name=field).first()
-                    if custom_field_value:
+                    # v1.107.23 (P3 error log): the values are in Emp_CustomFieldValue (Emp_CustomField has no employee) – a column
+                    # that is not an employee field answered 500 ("Cannot resolve keyword 'emp_master'")
+                    custom_field_value = Emp_CustomFieldValue.objects.filter(emp_master=employee, emp_custom_field=field).first()
+                    if custom_field_value and custom_field_value.field_value not in (None, ''):
                         unique_values[field].add(custom_field_value.field_value)
 
         # Convert sets to lists
@@ -2363,7 +2375,7 @@ class Doc_ReportViewset(BranchReportMixin, viewsets.ModelViewSet):  # v1.22.0 br
     permission_classes = [DocReportPermission]
     def __init__(self, *args, **kwargs):
         super(Doc_ReportViewset, self).__init__(*args, **kwargs)
-        self.ensure_standard_report_exists()
+        pass   # v1.107.23 (P3 speed): the standard report is rebuilt when the list is opened (BranchReportMixin.initial), not for every request
 
     def get_available_fields(self):
         # Define your available fields logic specific to documents
@@ -2400,7 +2412,7 @@ class Doc_ReportViewset(BranchReportMixin, viewsets.ModelViewSet):  # v1.22.0 br
         try:
             file_name = self._std_name('doc_std_report')  # v1.22.0 branch rights
             fields_to_include = self.get_available_fields().keys()
-            documents = self._scoped(Emp_Documents.objects.all(), 'emp_id__emp_branch_id')  # v1.22.0 branch rights
+            documents = self._fast(self._scoped(Emp_Documents.objects.all(), 'emp_id__emp_branch_id'))  # v1.22.0 branch rights
 
             report_data = self.doc_report_data(fields_to_include, documents)
             file_path = report_file(file_name, 'Doc_Report')
@@ -2465,6 +2477,8 @@ class Doc_ReportViewset(BranchReportMixin, viewsets.ModelViewSet):  # v1.22.0 br
             except Exception as e:
                 return JsonResponse({'status': 'error', 'message': 'Failed to write file – ' + _report_error(e)}, status=500)
 
+            if Doc_Report.objects.filter(file_name=file_name).exists():   # v1.107.23 (P3 error log): a second report of the same name answered 500
+                return JsonResponse({'status': 'error', 'message': f'A document report named "{file_name}" already exists – choose another name.'}, status=400)
             try:
                 Doc_Report.objects.create(file_name=file_name, report_data=report_rel(file_name, 'Doc_Report'))
             except Exception as e:
@@ -2618,7 +2632,7 @@ class Doc_ReportViewset(BranchReportMixin, viewsets.ModelViewSet):  # v1.22.0 br
         for record in data:
             for field in selected_fields:
                 if field in record:
-                    unique_values[field].add(record[field])
+                    unique_values[field].add(_hv(record[field]))
 
         # Convert sets to lists
         for field in unique_values:
@@ -3429,7 +3443,7 @@ class GeneralReportViewset(BranchReportMixin, viewsets.ModelViewSet):  # v1.22.0
     
     def __init__(self, *args, **kwargs):
         super(GeneralReportViewset, self).__init__(*args, **kwargs)
-        self.general_standard_report_exists()
+        pass   # v1.107.23 (P3 speed): the standard report is rebuilt when the list is opened (BranchReportMixin.initial), not for every request
 
     def get_available_fields(self):
         excluded_fields = {'id', 'created_by'}
@@ -3506,7 +3520,7 @@ class GeneralReportViewset(BranchReportMixin, viewsets.ModelViewSet):  # v1.22.0
         try:
             file_name = self._std_name('generalrequest_std_report')  # v1.22.0 branch rights
             fields_to_include = self.get_available_fields().keys()
-            generalreport = self._scoped(GeneralRequest.objects.all(), 'employee__emp_branch_id')  # v1.22.0 branch rights
+            generalreport = self._fast(self._scoped(GeneralRequest.objects.all(), 'employee__emp_branch_id'))  # v1.22.0 branch rights
 
             report_data = self.generate_report_data(fields_to_include, generalreport)
             file_path = report_file(file_name, 'GeneralRequestReport')
@@ -3666,7 +3680,7 @@ class GeneralReportViewset(BranchReportMixin, viewsets.ModelViewSet):  # v1.22.0
         for record in data:
             for field in selected_fields:
                 if field in record:
-                    unique_values[field].add(record[field])
+                    unique_values[field].add(_hv(record[field]))
 
         for field in unique_values:
             unique_values[field] = list(unique_values[field])

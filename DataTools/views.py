@@ -365,6 +365,7 @@ def _within_row(model, raw, data):
 def _lab(key, f):
     """v1.107.10 (QA): the column's name as the template shows it – the import said "Emp dept id: “Sales Dept” not found" for the
     column Department"""
+    from .duplicates import pretty   # v1.107.23 (P3 static check) it was not imported: a column without a label of its own failed the import's message
     lbl = str(getattr(f, 'label', '') or '')
     return FIELD_LABELS.get(key) or (pretty(key) if (not lbl or lbl.lower().replace(' ', '_') == key.lower()) else lbl)
 

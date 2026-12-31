@@ -54,7 +54,10 @@ def standard_hours(employee, start, end):
         if sh and sh.get('off'):
             d += timedelta(days=1)
             continue
-        if d in hol or (not sh and _wdp.day(employee, d).off):   # v1.62.6 (item 22): the one weekend rule (category counted), per day
+        # v1.107.19 (QA P1 r5): the rule's default hours are no planned shift – on a weekend day they are off, as attendance
+        # (engine.is_off_day) counts them; before, every Saturday/Sunday of an employee without a shift plan counted 8 planned hours
+        # (31 × 8 = 248 h in January), which lowered the overtime hourly rate (basic ÷ planned hours) below the law's minimum
+        if d in hol or ((not sh or sh.get('source') == 'rule') and _wdp.day(employee, d).off):   # v1.62.6 (item 22): the one weekend rule (category counted), per day
             d += timedelta(days=1)
             continue
         if sh and sh.get('start') and sh.get('end'):
@@ -124,7 +127,7 @@ def variables(employee, start, end, overtime_ids=None):
         rate = rates.get(o.date)
         if o.date in rdx and t == rdx[o.date].get('type') and o.source != 'MANUAL' and rdx[o.date].get('rate'):
             rate = Decimal(str(rdx[o.date]['rate']))
-        if not rate or rate == 1:
+        if not rate or rate == 1 or t == 'NIGHT':   # v1.107.19: a "Night OT" entry always at the night rate (not the day's normal rate)
             rate = E._ot_rate(employee, rule, t)
         if o.date in splits and o.source != 'MANUAL' and t == 'NORMAL':   # v1.62.11 (item 255): night part at the night rate only
             w[t] = w.get(t, D0) + E.weighted_ot(o.hours, rate, splits[o.date])

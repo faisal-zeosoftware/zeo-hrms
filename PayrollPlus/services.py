@@ -1019,11 +1019,11 @@ def compute(st, user=None):
         pass
     elif leave_days > 0:
         add('leave', tr('Unused annual leave {0} days', q2(leave_days)), 'earning', daily_basic * leave_days, tr('basic {0:,.2f} ÷ 30 × days', basic), 'leave',
-            calc + [tr('{0:,.2f} ÷ 30 = {1:,.2f} a day', basic, q2(daily_basic)), tr('{0:,.2f} × {1} days = {2:,.2f}', q2(daily_basic), q2(leave_days), q2(daily_basic * leave_days))])   # v1.62.0 EOS
+            calc + [tr('{0:,.2f} ÷ 30 = {1} a day (not rounded)', basic, f'{daily_basic:.4f}'), tr('{0} × {1} days = {2:,.2f}', f'{daily_basic:.4f}', q2(leave_days), q2(daily_basic * leave_days))])   # v1.62.0 EOS; v1.107.24 (P4) the day rate shown as used – "128.33 × 28.61 = 3,671.62" did not multiply out
     elif leave_days < 0:   # v1.62.4 (item 75): leave taken in advance (negative balance) is recovered – it was shown as 0
         add('leave_negative', tr('Annual leave taken in advance {0} days', q2(-leave_days)), 'deduction', daily_basic * -leave_days,
             tr('basic {0:,.2f} ÷ 30 × days', basic), 'leave',
-            calc + [tr('{0:,.2f} ÷ 30 = {1:,.2f} a day', basic, q2(daily_basic)), tr('{0:,.2f} × {1} days = {2:,.2f}', q2(daily_basic), q2(-leave_days), q2(daily_basic * -leave_days))])
+            calc + [tr('{0:,.2f} ÷ 30 = {1} a day (not rounded)', basic, f'{daily_basic:.4f}'), tr('{0} × {1} days = {2:,.2f}', f'{daily_basic:.4f}', q2(-leave_days), q2(daily_basic * -leave_days))])
     LE = M('PayrollManagement', 'LeaveEncashment')
     for e in LE.objects.filter(employee=emp, status='approved', payroll_run__isnull=True):
         add(f'encash_{e.pk}', tr('Leave encashment approved, not paid yet ({0} days)', e.encashment_days), 'earning', e.encashment_amount, tr('approved encashment'))

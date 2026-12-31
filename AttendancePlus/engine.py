@@ -855,7 +855,24 @@ def compute(employee, day, rule=None, at=None):
 
 
 def _ot_rate(employee, rule, ot_type, night=False):
-    val = {'NORMAL': rule.ot_rate_normal, 'WEEKEND': rule.ot_rate_weekend, 'HOLIDAY': rule.ot_rate_holiday}.get(ot_type)
+    # v1.107.19 (QA P1 r5): an overtime entry of the type "Night OT" (22:00–04:00, Art. 19) is paid at the night rate – before it
+    # fell through to the normal rate (1.25 instead of at least 1.50)
+    if ot_type == 'NIGHT':
+        if rule.ot_rate_night:
+            return Decimal(str(rule.ot_rate_night))
+        try:
+            from PayrollManagement.utils import get_ot_rate
+            v = get_ot_rate(employee, 'NIGHT')
+            if v:
+                return Decimal(str(v))
+        except Exception:
+            pass
+        try:
+            from .v149 import default_rate
+            return default_rate('NORMAL', True)
+        except Exception:
+            return Decimal('1.50')
+    val ={'NORMAL': rule.ot_rate_normal, 'WEEKEND': rule.ot_rate_weekend, 'HOLIDAY': rule.ot_rate_holiday}.get(ot_type)
     if night and ot_type == 'NORMAL' and rule.ot_rate_night:
         val = rule.ot_rate_night
     if val:

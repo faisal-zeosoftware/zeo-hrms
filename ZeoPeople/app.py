@@ -32,6 +32,14 @@ BEN = ('ppl_manager', 'ppl_benefits')
 VIEW = ('ppl_viewer',)
 
 
+def sign_link(o):
+    """v1.107.20 (QA P1 round 2 on 1.107.19): the outside signer's link – the site address, the company and the token. The e-mail
+    carried "/sign/<token>" (no address, no company) and no page answered it, so an outside person could not sign."""
+    from django.db import connection
+    from ZeoAdmin.invites import app_url
+    return f'{app_url()}/sign/{connection.schema_name}/{o.token}' if o.token else ''
+
+
 def me(request):
     return app.my_emp(request)
 
@@ -344,7 +352,7 @@ def send_sign(o, request, remind=False):
                      'sign_request', o.pk, o.number, link, summary=f'Sign: {o.title}')
     if o.signer_email:
         app.send_mail([o.signer_email], _msg('Please sign: {0}', o.title),   # v1.106.16 (QA 11) in English and Arabic
-                      (o.message + f'\n\n/sign/{o.token}') if o.message else _msg('Please open the link below to read and sign {0}.\n\n{1}', o.title, f'/sign/{o.token}'))
+                      (o.message + f'\n\n{sign_link(o)}') if o.message else _msg('Please open the link below to read and sign {0}.\n\n{1}', o.title, sign_link(o)))
     app.event('sign_request', o.pk, 'Reminder sent' if remind else 'Sent to the signer', request.user)
 
 
@@ -369,7 +377,7 @@ def a_sign_cancel(o, request, f):
 
 
 def sign_extra(o, r):
-    return {'sign_page': PAGE + f'sign/{o.pk}', 'public_link': f'/sign/{o.token}' if o.signer_email else '', 'can_sign': o.status == 'sent' and own_or_manager(o, r) and bool(o.employee_id),
+    return {'sign_page': PAGE + f'sign/{o.pk}', 'public_link': sign_link(o) if o.signer_email else '', 'can_sign': o.status == 'sent' and own_or_manager(o, r) and bool(o.employee_id),
             'audit': o.audit, 'has_document': bool(o.document), 'signed_file': bool(o.signed_document)}
 
 
@@ -980,7 +988,7 @@ def h_sign_document(title, employee_id=None, kind='letter', file=None, text='', 
     r = _R()
     r.user = user
     send_sign(s, r)
-    return {'id': s.pk, 'number': s.number, 'page': PAGE + f'sign/{s.pk}', 'public_link': f'/sign/{s.token}'}
+    return {'id': s.pk, 'number': s.number, 'page': PAGE + f'sign/{s.pk}', 'public_link': sign_link(s)}
 
 
 def h_sign_status(sign_request_id):

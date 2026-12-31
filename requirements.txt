@@ -16,7 +16,7 @@ click-repl==0.4.1
 cron-descriptor==1.4.5
 cryptography==50.0.2
 diff-match-patch==20241021
-Django==5.2.17
+Django==5.2.20            # v1.107.23 security fixes (15 advisories)
 django-celery-beat==2.9.0
 django-cors-headers==4.9.0
 django-import-export==4.4.1
@@ -44,7 +44,7 @@ pillow==13.0.0           # v1.106.13 security fixes (42 advisories)
 prompt_toolkit==3.0.53
 psycopg2-binary==2.9.13
 pycparser==3.0
-pypdf==6.21.4            # v1.106.13 security fixes; v1.16.0: text of uploaded PDF documents ("Fill from document")
+pypdf==7.2.0             # v1.107.23 security fix; v1.106.13 security fixes; v1.16.0: text of uploaded PDF documents ("Fill from document")
 signxml==5.2.0          # v1.54.0: signatures of SAML sign-in answers (single sign-on)
 ldap3==2.9.1            # v1.54.0: Active Directory / LDAP sign-in and nightly sync
 PyJWT==2.15.1
@@ -58,7 +58,7 @@ reportlab==5.0.1
 requests==2.34.2
 simpleeval==1.0.8
 six==1.17.0
-sqlparse==0.6.0
+sqlparse==0.6.1          # v1.107.23 security fix
 tablib==3.10.0
 typing_extensions==4.16.0
 tzdata==2026.5

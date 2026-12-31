@@ -1997,6 +1997,19 @@ def _main_tax(o):
     return t or 'SR'
 
 
+def retention_account():
+    """v1.107.21 (P2 round 1): the retentions account, made in the chart the first time. Only the Contracting chart has 1240 – in any
+    other company the line found no account and fell back to Sales revenue: the 10 % held came off the revenue (27,000 instead of 30,000)
+    and no retention receivable was shown until it was released."""
+    code = (settings().retention_account or '').strip() or '1240'
+    try:
+        from ZeoLedger.closing import ensure_account
+        ensure_account(code, 'Retention receivable', 'receivable', 'محتجزات مدينة')
+    except Exception:   # noqa: BLE001 – ZEO Accounting not installed: the invoice is made elsewhere
+        pass
+    return code
+
+
 def retention_line(o, net):
     """the retention held from an invoice: a negative line on the retention account, out of the scope of VAT (the VAT stays on the full value)"""
     pct = Decimal(o.retention_pct or 0)
@@ -2004,7 +2017,7 @@ def retention_line(o, net):
         return None, D0
     amt = r2(Decimal(net) * pct / 100)
     return {'description': f'Retention {num(pct)} % held – order {o.number}', 'qty': -1, 'price': amt, 'tax_code': 'OS',
-            'account_code': settings().retention_account or '1240'}, amt
+            'account_code': retention_account()}, amt
 
 
 def _invoice_doc(o, kind, lines, on, user, net=None):
@@ -2037,7 +2050,7 @@ def release_retention(o, amount=None, on=None, user=None):
     who, ad = doc_party(o)   # v1.90.x the invoice goes to whoever is billed; ZEO Accounting or a ZEO tax invoice (#192)
     res = make_doc(kind='invoice', partner_id=who, addresses=ad, date=on, currency=o.currency, reference=o.reference or o.number, emirate=o.emirate,
                branch_id=o.branch_id, source='sales', source_ref=o.number, user=user,
-               lines=[{'description': f'Retention released – order {o.number}', 'qty': 1, 'price': amt, 'tax_code': 'OS', 'account_code': settings().retention_account or '1240'}])
+               lines=[{'description': f'Retention released – order {o.number}', 'qty': 1, 'price': amt, 'tax_code': 'OS', 'account_code': retention_account()}])
     inv = Invoice.objects.create(order=o, kind='retention', date=on, doc_id=res['id'], doc_number=res['number'], total=Decimal(str(res['total'])),
                                  made_in=res.get('made_in', 'ledger'))
     o.retention_released += amt

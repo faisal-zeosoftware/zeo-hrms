@@ -355,6 +355,10 @@ def run():
             p.unit, p.every, p.lead_days, p.next_due = 'days', 1, 0, date.today() - timedelta(days=200)
             p.save(update_fields=['unit', 'every', 'lead_days', 'next_due'])
             before = WorkOrder.objects.filter(plan=p).count()
+            # v1.107.19: a work order the plan already made for today (lead days, the daily job) is not made again – the check failed on
+            # the days the demo plan had one ("made 0 of 1"), although nothing was wrong
+            _today_title = f'{p.name} – due {date.today():%d/%m/%Y}'
+            _had = WorkOrder.objects.filter(plan=p, title=_today_title).count()
             logging.disable(logging.CRITICAL)
             try:
                 MT.run_plans(on=date.today())
@@ -363,7 +367,7 @@ def run():
                 made2 = WorkOrder.objects.filter(plan=p).count() - before - made1
             finally:
                 logging.disable(logging.NOTSET)
-            n = len(MT.plan_cards(p))
+            n = len(MT.plan_cards(p)) - _had
             check('QA15-13', 'a daily plan 200 days behind makes one work order per asset, and none on a second run', made1 == n and made2 == 0, (made1, made2, n))
         else:
             blocked('QA15-13', 'maintenance plan catch-up', 'no date-based maintenance plan with an asset')

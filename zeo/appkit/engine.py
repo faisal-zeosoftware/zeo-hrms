@@ -1401,9 +1401,27 @@ class Reg:
         return self.create == 'all' or self.manages(request) or (self.create not in ('manage', 'all', 'none') and self.app.any(request, *self.create)) \
             or (self.create != 'none' and self.model_right(request, 'add'))
 
-    def can_delete(self, request):
-        """v1.105.1 the register allows deleting and the user manages it or has its delete right"""
-        return bool(getattr(self, 'deletable', False)) and (self.manages(request) or self.model_right(request, 'delete'))
+    def can_delete(self, request, obj=None):
+        """v1.105.1 the register allows deleting and the user manages it or has its delete right
+        v1.107.21 (P2 round 1): or – for a line of a parent record – the user may change that parent (see parent_lets)"""
+        return bool(getattr(self, 'deletable', False)) and (self.manages(request) or self.model_right(request, 'delete')
+                                                            or (obj is not None and self.parent_lets(obj, request)))
+
+    def parent_lets(self, obj, request):
+        """v1.107.21 (P2 round 1): a buyer who raised a purchase order (and may change it while it is a draft) could add lines to it but
+        not change or remove them ("You cannot change this record") – after a manager sent it back he could not correct it. A line
+        follows its parent: whoever may change the parent, and may add lines to it, may change and remove its lines."""
+        fk = getattr(self, 'child_of', None)
+        if not fk or self.create == 'none':
+            return False
+        try:
+            parent = getattr(obj, fk, None)
+        except Exception:   # noqa: BLE001
+            return False
+        if parent is None:
+            return False
+        pr = next((x for x in self.app.regs.values() if x.model is type(parent) and not getattr(x, 'child_of', None)), None)
+        return bool(pr is not None and pr is not self and pr.can_edit(parent, request))
 
     def can_open(self, request):
         if getattr(self.app, 'features', None):   # v1.75.0 a screen of a feature switched off is not shown
@@ -1446,7 +1464,8 @@ class Reg:
             return False
         if waiting_approval(obj):   # v1.107.2 (QA 8/16): not while it waits for an approval
             return False
-        return self.manages(request) or self.model_right(request, 'change') or (self.is_own(obj, request) and (self.create == 'all' or self.own_edit))
+        return self.manages(request) or self.model_right(request, 'change') or (self.is_own(obj, request) and (self.create == 'all' or self.own_edit)) \
+            or self.parent_lets(obj, request)   # v1.107.21 a line follows its parent
 
     def show_restricted(self, request, obj=None):
         return self.manages(request) if self.can_restricted is None else self.can_restricted(request, obj)

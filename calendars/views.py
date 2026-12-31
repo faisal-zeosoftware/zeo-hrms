@@ -107,6 +107,16 @@ def _qlist(data, key):
     return v if isinstance(v, list) else [v]
 
 
+def _hv(v):
+    """v1.107.23 (P3 error log) a value of a report column as a filter choice: lists and dicts as text, records by name – a list value answered
+    "unhashable type: 'list'" and a record "Object of type emp_master is not JSON serializable" (500) when no column was chosen"""
+    if isinstance(v, (list, dict)):
+        return json.dumps(v, default=str, sort_keys=True)
+    if v is None or isinstance(v, (str, int, float, bool)):
+        return v
+    return str(v)
+
+
 def _report_error(e):
     """v1.107.2 (QA 7/16) a report that failed: logged for support, the caller gets plain words (not the Python error)"""
     import logging
@@ -1942,7 +1952,7 @@ class Leave_ReportViewset(BranchReportMixin, viewsets.ModelViewSet):  # v1.22.0 
 
     def __init__(self, *args, **kwargs):
         super(Leave_ReportViewset, self).__init__(*args, **kwargs)
-        self.leave_standard_report_exists()
+        pass   # v1.107.23 (P3 speed): the standard report is rebuilt when the list is opened (BranchReportMixin.initial), not for every request
     def get_available_fields(self):
         excluded_fields = {'id', 'created_by','created_at'}
         included_emp_master_fields = { 'emp_first_name', 'emp_dept_id', 'emp_desgntn_id', 'emp_ctgry_id','emp_branch_id'}
@@ -2021,7 +2031,7 @@ class Leave_ReportViewset(BranchReportMixin, viewsets.ModelViewSet):  # v1.22.0 
         try:
             file_name = self._std_name('leave_std_report')  # v1.22.0 branch rights
             fields_to_include = self.get_available_fields().keys()
-            leavereport = self._scoped(employee_leave_request.objects.all(), 'employee__emp_branch_id')  # v1.22.0 branch rights
+            leavereport = self._fast(self._scoped(employee_leave_request.objects.all(), 'employee__emp_branch_id'))  # v1.22.0 branch rights
 
             report_data = self.generate_report_data(fields_to_include, leavereport)
             file_path = report_file(file_name, 'LeaveReport')
@@ -2213,7 +2223,7 @@ class Leave_ReportViewset(BranchReportMixin, viewsets.ModelViewSet):  # v1.22.0 
         for record in data:
             for field in selected_fields:
                 if field in record:
-                    unique_values[field].add(record[field])
+                    unique_values[field].add(_hv(record[field]))
 
         # Convert sets to lists
         for field in unique_values:
@@ -2587,7 +2597,7 @@ class Lv_Approval_ReportViewset(BranchReportMixin, viewsets.ModelViewSet):  # v1
     
     def __init__(self, *args, **kwargs):
         super(Lv_Approval_ReportViewset, self).__init__(*args, **kwargs)
-        self.lv_apprvl_std_report_exists()
+        pass   # v1.107.23 (P3 speed): rebuilt when the list is opened (BranchReportMixin.initial)
     def get_available_fields(self):
         excluded_fields = {'id', 'created_by','created_at','updated_at'}
         included_emp_master_fields = { 'emp_first_name', 'emp_dept_id', 'emp_desgntn_id', 'emp_ctgry_id','emp_branch_id'}
@@ -2659,7 +2669,7 @@ class Lv_Approval_ReportViewset(BranchReportMixin, viewsets.ModelViewSet):  # v1
         try:
             file_name = self._std_name('lv_approv_std_report')  # v1.22.0 branch rights
             fields_to_include = self.get_available_fields().keys()
-            leavereport = self._scoped(LeaveApproval.objects.all(), 'leave_request__employee__emp_branch_id')  # v1.22.0 branch rights
+            leavereport = self._fast(self._scoped(LeaveApproval.objects.all(), 'leave_request__employee__emp_branch_id'))  # v1.22.0 branch rights
 
             report_data = self.generate_report_data(fields_to_include, leavereport)
             file_path = report_file(file_name, 'LeaveApprovalReport')
@@ -2844,7 +2854,7 @@ class Lv_Approval_ReportViewset(BranchReportMixin, viewsets.ModelViewSet):  # v1
         for record in data:
             for field in selected_fields:
                 if field in record:
-                    unique_values[field].add(record[field])
+                    unique_values[field].add(_hv(record[field]))
 
         # Convert sets to lists
         for field in unique_values:
@@ -2887,7 +2897,7 @@ class AttendanceReportViewset(BranchReportMixin, viewsets.ModelViewSet):  # v1.2
     
     def __init__(self, *args, **kwargs):
         super(AttendanceReportViewset, self).__init__(*args, **kwargs)
-        self.attendance_standard_report_exists()
+        pass   # v1.107.23 (P3 speed): the standard report is rebuilt when the list is opened (BranchReportMixin.initial), not for every request
     def get_available_fields(self):
         excluded_fields = {'id', 'created_by'}
         included_emp_master_fields = { 'emp_first_name', 'emp_dept_id', 'emp_desgntn_id', 'emp_ctgry_id'}
@@ -2957,7 +2967,7 @@ class AttendanceReportViewset(BranchReportMixin, viewsets.ModelViewSet):  # v1.2
         try:
             file_name = self._std_name('attendance_std_report')  # v1.22.0 branch rights
             fields_to_include = self.get_available_fields().keys()
-            attendancereport = self._scoped(Attendance.objects.all(), 'employee__emp_branch_id')  # v1.22.0 branch rights
+            attendancereport = self._fast(self._scoped(Attendance.objects.all(), 'employee__emp_branch_id'))  # v1.22.0 branch rights
 
             report_data = self.generate_report_data(fields_to_include, attendancereport)
             file_path = report_file(file_name, 'AttendanceReport')
@@ -3117,7 +3127,7 @@ class AttendanceReportViewset(BranchReportMixin, viewsets.ModelViewSet):  # v1.2
         for record in data:
             for field in selected_fields:
                 if field in record:
-                    unique_values[field].add(record[field])
+                    unique_values[field].add(_hv(record[field]))
 
         # Convert sets to lists
         for field in unique_values:
@@ -3160,7 +3170,7 @@ class LvBalanceReportViewset(BranchReportMixin, viewsets.ModelViewSet):  # v1.22
 
     def __init__(self, *args, **kwargs):
         super(LvBalanceReportViewset, self).__init__(*args, **kwargs)
-        self.lvbalance_standard_report_exists()
+        pass   # v1.107.23 (P3 speed): the standard report is rebuilt when the list is opened (BranchReportMixin.initial), not for every request
     def get_available_fields(self):
         excluded_fields = {'id', 'created_by','created_at','updated_at'}
         included_emp_master_fields = { 'emp_first_name', 'emp_dept_id', 'emp_desgntn_id', 'emp_ctgry_id','emp_branch_id'}
@@ -3229,7 +3239,7 @@ class LvBalanceReportViewset(BranchReportMixin, viewsets.ModelViewSet):  # v1.22
         try:
             file_name = self._std_name('lvbalance_std_report')  # v1.22.0 branch rights
             fields_to_include = self.get_available_fields().keys()
-            lvbalancereport = self._scoped(emp_leave_balance.objects.all(), 'employee__emp_branch_id')  # v1.22.0 branch rights
+            lvbalancereport = self._fast(self._scoped(emp_leave_balance.objects.all(), 'employee__emp_branch_id'))  # v1.22.0 branch rights
 
             report_data = self.generate_report_data(fields_to_include, lvbalancereport)
             file_path = report_file(file_name, 'lvBalanceReport')
@@ -3334,14 +3344,14 @@ class LvBalanceReportViewset(BranchReportMixin, viewsets.ModelViewSet):  # v1.22
         for record in report_content:
             for field in selected_fields:
                 if field in record:
-                    unique_values[field].add(record[field])
+                    unique_values[field].add(_hv(record[field]))
 
         for balance in balances:
             for field in selected_fields:
                 if hasattr(balance, field):
                     value = getattr(balance, field, None)
                     if value is not None:
-                        unique_values[field].add(value)
+                        unique_values[field].add(_hv(value))
 
         return {field: list(values) for field, values in unique_values.items()}
 
@@ -3360,7 +3370,8 @@ class LvBalanceReportViewset(BranchReportMixin, viewsets.ModelViewSet):  # v1.22
             return HttpResponse(f'Report not found or invalid JSON: {str(e)}', status=404)
 
         selected_fields = [key for key in request.data.keys() if key != 'report_id']
-        filter_criteria = {field: request.data.getlist(field) for field in selected_fields if request.data.getlist(field)}
+        # v1.107.23 (P3 error log): a JSON request answered 500 ("'dict' object has no attribute 'getlist'") – form data or JSON
+        filter_criteria = {field: _qlist(request.data, field) for field in selected_fields if _qlist(request.data, field)}
 
         filtered_data = [
             row for row in report_data
@@ -4933,7 +4944,7 @@ class LVEscalationRuleViewSet(viewsets.ModelViewSet):
         )
 
 class AttendanceCalendarViewSet(viewsets.ModelViewSet):
-    queryset = AttendanceCalendar.objects.all()
+    queryset = AttendanceCalendar.objects.select_related('employee', 'leave_type')   # v1.107.23 (P3 speed) one query, not one per day (2,900 queries, 3.8 s)
     serializer_class = AttendanceCalendarSerializer
     filterset_fields = ['employee', 'date', 'status']
 

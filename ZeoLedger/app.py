@@ -504,6 +504,17 @@ def alloc_check(o, request, old):
     except S.LedgerError as e:
         raise AppError(e.message, 'amount')
     if o.amount <= 0 or d_amt > o.doc.balance + Decimal('0.005'):
+        pcur, dcur = S.pay_currency(o.payment), (o.doc.currency or S.base_currency()).upper()
+        if pcur != dcur and o.amount > 0:
+            # v1.107.21 (QA P2): a payment in AED against an invoice in INR read "At most 63.00 INR is open" after 63 was entered – the
+            # amount is in the payment's currency, so the open balance is given in it too
+            try:
+                open_p = S.r2(o.doc.balance * S.fx(dcur, o.payment.date) / (Decimal(o.payment.rate) if o.payment.rate else S.fx(pcur, o.payment.date)))
+            except Exception:   # noqa: BLE001 – no rate: the document's currency only
+                open_p = None
+            raise AppError(tr('The payment is in {0} and {1} in {2}: {3} {0} is {4} {2}, more than the {5} {2} open ({6} {0}).',
+                              pcur, o.doc.number, dcur, f'{o.amount:,.2f}', f'{d_amt:,.2f}', f'{o.doc.balance:,.2f}',
+                              f'{open_p:,.2f}' if open_p is not None else '?'), 'amount')
         raise AppError(f'At most {o.doc.balance:,.2f} {(o.doc.currency or S.base_currency()).upper()} is open on {o.doc.number}.', 'amount')
 
 
@@ -2162,11 +2173,16 @@ def h_make_doc(*, kind, partner_id, date=None, lines=(), currency='', reference=
         # v1.81.1 fix: Sales sends the VAT treatment (SR, ZR, EX) and Accounting's codes are SR-S / SR-P – the invoice of a sales
         # order was made without VAT. A code that is not a tax code is taken as the treatment of a tax of this use.
         # v1.106.9 a UAE-style code (SR-P, ZR-P, EX-P) in a company of another country: the company's code of that treatment
-        t = (Tax.objects.filter(code=x['tax_code']).first() or Tax.objects.filter(use=use, treatment=x['tax_code'], is_active=True).order_by('id').first()
+        # v1.107.21 (P2 round 1): a code of the other use is not taken when this use has the treatment – a bill with a retention held
+        # (sent as "OS") found the sales code OS and was refused ("OS, a sales tax – choose a purchase tax")
+        t = (Tax.objects.filter(code=x['tax_code'], use=use).first() or Tax.objects.filter(use=use, treatment=x['tax_code'], is_active=True).order_by('id').first()
+             or Tax.objects.filter(code=x['tax_code']).first()
              or (Tax.objects.filter(use=use, treatment=str(x['tax_code']).upper().split('-')[0], is_active=True).order_by('id').first()
                  if str(x['tax_code']).upper().split('-')[0] in ('SR', 'ZR', 'EX', 'OS') else None)) \
             if x.get('tax_code') else \
             Tax.objects.filter(use=use, treatment='SR', is_active=True).order_by('id').first() if S.settings().vat_registered else None
+        if t is not None and t.use != use and t.treatment == 'OS':
+            t = None   # v1.107.21 out of the scope of VAT, and this side has no such code: the line carries no VAT code (in no box of the return)
         # v1.106.5 a VAT-registered company asked for standard-rated VAT with no such code: refuse (before, the line went out without VAT)
         std = not x.get('tax_code') or str(x['tax_code']).upper() in ('SR', 'S') or str(x['tax_code']).upper().startswith('SR')
         # v1.106.9 only where VAT exists: Qatar and Kuwait levy none, so a company there (VAT-registered by default) invoices without VAT

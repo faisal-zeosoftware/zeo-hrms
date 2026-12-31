@@ -512,6 +512,9 @@ def save_signature(job, stage, data, name):
     must((data or '').startswith('data:image/'), 'Sign in the box first.', 'signature')
     must(len(data) < 400000, 'The signature is too large.', 'signature')
     must((name or '').strip(), 'Enter the name of the person signing.', 'name')
+    # v1.107.19 (QA P1 r5): the public link signed again over a signature already given (check-in / hand-over) – the first one stays
+    must(not (stage == 'in' and job.signature_in) and not (stage == 'out' and job.signature_out),
+         'This is already signed – ask the garage if something needs to change.', 'signature')
     if stage == 'in':
         job.signature_in, job.signed_in_by = data, name[:80]
         job.save(update_fields=['signature_in', 'signed_in_by'])

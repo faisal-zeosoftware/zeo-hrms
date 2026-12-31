@@ -263,6 +263,9 @@ HINTS = {
     'ZeoAssets.depreciation': {'period_from': lambda c, i: c.start.replace(day=1).isoformat(),
                                'period_to': lambda c, i: (c.start.replace(day=28)).isoformat()},
     'ZeoProperty.lease': {'schedule': None, 'rent_steps': None, 'allocations': None, 'charges': None, 'parties': None, 'occupants': None},
+    # v1.107.21 (P2 round 2) the UAE rules by emirate as the screen's defaults (no increase limit, 90 days' notice, 12 months' eviction notice) –
+    # the demo had "no increase in the first 2026 years" and notices of 2 … 30 days in every emirate
+    'ZeoProperty.emirate_rule': {'rent_cap': 'none', 'cap_percent': None, 'years_before_increase': 0, 'terms_notice_days': 90, 'eviction_notice_months': 12},
     'ZeoProperty.budget': {'basis': None, 'year': lambda c, i: c.end.year},   # v1.106.13 (QA 13) this year (was up to 2030: its estimates billed now)
     # v1.106.13 (QA 13) a random next billing date months ahead: "Bill the next period now" made invoices dated next year
     'ZeoProperty.recurring': {'next_due': lambda c, i: c.day().isoformat(), 'until': None},
@@ -328,6 +331,8 @@ def _num_for(name, label, t, rnd, i):
         return {'nos': rnd.randint(1, 12), 'kgm': rnd.choice([2.5, 7.85, 12, 28])}.get(name, round(rnd.uniform(0.5, 6), 2))
     if re.search(r'days|terms|lead_time|month|period|hours|minutes|interval|frequency|level|priority|sequence|seq|order|position|weight|age', s):
         return rnd.randint(1, 30)
+    if re.search(r'years', s):   # v1.107.21 a number of years ("no increase in the first … years") – it was 2026
+        return rnd.randint(1, 3)
     if re.search(r'year', s):
         return datetime.date.today().year
     if re.search(r'amount|price|cost|value|total|budget|limit|fee|rent|salary|rate|charge|balance|deposit|premium|principal|credit', s):
@@ -823,6 +828,13 @@ def _flow(app, r, c, pk, k):
                         v = own.isoformat()
                 except Exception:   # noqa: BLE001
                     pass
+                # v1.107.23 (P3 demo check): an interest accrual is reversed the next day – accrued "today" its reversal was dated
+                # tomorrow (an entry after today in the demo); accrue at the last month end, or yesterday early in a month
+                if a.name == 'accrue':
+                    t0 = datetime.date.today()
+                    cap = t0.replace(day=1) - datetime.timedelta(days=1)
+                    if str(v)[:10] > cap.isoformat():
+                        v = cap.isoformat()
             if v is not None:
                 body[n] = v
         body.update(ACT_BODY.get(f'{r.app.label}.{r.kind}', {}).get(a.name, {}))

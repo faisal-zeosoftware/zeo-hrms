@@ -696,7 +696,7 @@ def renewal_check5(o, new_rent, notice_on, request=None):
     if r.years:
         since = first_lease(o).start
         if since and (o.end - since).days + 1 < r.years * 365:
-            raise AppError(f'In {r.name} the rent is not increased in the first {r.years} year(s) of the tenancy (since {d(since)}).', 'annual_rent')
+            raise AppError(f'In {r.name} the rent is not increased in the first {r.years} year(s) of the tenancy (since {d(since)}) – Property › Setup › UAE rules by emirate.', 'annual_rent')
     if r.rent_cap == 'index':
         idx = o.index_rent
         if not idx:
@@ -783,10 +783,24 @@ _fee_act = act_of('sale', 'dld')
 _fee_act.run = a_sale_fee5
 _fee_act.label = 'Bill the transfer fee'
 
+def emirate_rule_check(o, request, old):
+    """v1.107.21 (P2 round 2): the numbers of an emirate rule within sense – a demo company kept "no increase in the first 2026 years",
+    and every renewal with a higher rent was refused ("not increased in the first 2026 year(s)")"""
+    for f, hi, what in (('years_before_increase', 10, 'years without an increase'), ('terms_notice_days', 365, 'days of notice of new terms'),
+                        ('eviction_notice_months', 24, 'months of eviction notice')):
+        v = getattr(o, f)
+        if v is not None and v > hi:
+            raise AppError(f'At most {hi} {what} (entered {v}).', f)
+    for f in ('cap_percent', 'transfer_fee_percent'):
+        v = getattr(o, f)
+        if v is not None and not (0 <= v <= 100):
+            raise AppError('Enter a % between 0 and 100.', f)
+
+
 R(Reg('emirate_rule', EmirateRule, 'UAE rule', 'UAE rules by emirate', 'Setup', cols=('emirate', 'rent_cap', 'cap_percent', 'years_before_increase', 'terms_notice_days',
                                                                                      'eviction_notice_months', 'transfer_fee_percent', 'is_active'),
       form=('emirate', 'rent_cap', 'cap_percent', 'years_before_increase', 'terms_notice_days', 'eviction_notice_months', 'transfer_fee_percent', 'transfer_fee_name', 'law',
-            'note', 'is_active'), manage=MGR, view=ALL_STAFF, search=('emirate', 'law'), filters=('is_active',), title='emirate', deletable=True, files=False,
+            'note', 'is_active'), manage=MGR, view=ALL_STAFF, search=('emirate', 'law'), filters=('is_active',), title='emirate', deletable=True, files=False, check=emirate_rule_check,
       help='The rules of each emirate for the buildings there: the rent increase rule, the notice of new terms, the eviction notice and the transfer fee on a sale. '
            'An emirate without a rule uses Settings › Property (the Dubai rental index only for Dubai). Check the rules with your legal adviser.'))
 R(Reg('rent_index', RentIndex, 'Rental index rent', 'Rental index', 'Setup', cols=('emirate', 'community', 'unit_type', 'bedrooms', 'average_rent', 'valid_from', 'valid_to', 'is_active'),

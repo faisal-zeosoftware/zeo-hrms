@@ -23,7 +23,8 @@ MB = 1024 * 1024
 
 BLOCKED = {'exe', 'dll', 'bat', 'cmd', 'com', 'scr', 'msi', 'msp', 'js', 'mjs', 'jse', 'vbs', 'vbe', 'wsf', 'wsh', 'ps1', 'psm1', 'sh', 'bash',
            'php', 'phtml', 'py', 'pyc', 'pl', 'rb', 'cgi', 'jar', 'class', 'hta', 'html', 'htm', 'xhtml', 'shtml', 'svgz', 'lnk', 'reg',
-           'cpl', 'msc', 'gadget', 'apk', 'app', 'deb', 'rpm', 'dmg', 'iso', 'swf', 'asp', 'aspx', 'jsp'}
+           'cpl', 'msc', 'gadget', 'apk', 'app', 'deb', 'rpm', 'dmg', 'iso', 'swf', 'asp', 'aspx', 'jsp',
+           'mht', 'mhtml', 'xht', 'xsl', 'xslt'}   # v1.107.19 (QA P1 r5): web archives / pages that run script – .mhtml was accepted
 FAMILY = {
     'pdf': 'pdf',
     'png': 'png', 'jpg': 'jpeg', 'jpeg': 'jpeg', 'jfif': 'jpeg', 'gif': 'gif', 'webp': 'webp', 'bmp': 'bmp', 'tif': 'tiff', 'tiff': 'tiff',

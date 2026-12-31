@@ -14,6 +14,7 @@ actions (Act). The frontend builds list, form, detail and action dialogs from GE
     GET    r/<kind>/<id>/pdf/                 printable record
     GET    options/<name>/?q=                 choices for a linked field
 """
+from zeo.paging import qlimit   # v1.107.19
 import json
 from datetime import date, datetime
 from decimal import Decimal
@@ -918,7 +919,7 @@ class OptionsView(Base):
     def get(self, request, name):
         if name in L.OPTION_LINK:   # v1.17.0 records of other ZEO apps (empty when the link is off)
             ids = [int(x) for x in (request.query_params.get('ids') or '').split(',') if x.strip().isdigit()]
-            return Response(L.options(name, request.query_params.get('q') or '', ids or None, int(request.query_params.get('limit') or 500)))
+            return Response(L.options(name, request.query_params.get('q') or '', ids or None, qlimit(request.query_params.get('limit'), 500, 2000)))   # v1.107.19
         if name not in OPTIONS:
             raise Http404
         qs_fn, lbl, search = OPTIONS[name]
@@ -932,7 +933,7 @@ class OptionsView(Base):
         ids = request.query_params.get('ids')
         if ids:
             qs = qs.filter(pk__in=[int(x) for x in ids.split(',') if x.strip().isdigit()])
-        return Response([{'id': x.pk, 'label': lbl(x)} for x in qs[:int(request.query_params.get('limit') or 500)]])
+        return Response([{'id': x.pk, 'label': lbl(x)} for x in qs[:qlimit(request.query_params.get('limit'), 500, 2000)]])
 
 
 class RegisterPdfView(Base):

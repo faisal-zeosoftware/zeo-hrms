@@ -124,14 +124,30 @@ def stamp_pdf(s):
     return sig_pdf
 
 
-def do_sign(s, request, signature, otp, user=None):
-    settings_ = app.settings()
+def waiting_check(s):
+    """v1.107.19 (QA P1 r5): only a request waiting for its signature may be signed, declined or get a code – the e-mailed link turned a
+    SIGNED document into "declined" (and an expired one too), and sent new codes for it."""
     if s.status != 'sent':
         raise AppError('This document is not waiting for a signature.')
     if s.expires_at and s.expires_at < now():
         s.status = 'expired'
         s.save(update_fields=['status'])
         raise AppError('The request has expired – ask HR to send it again.')
+
+
+def public_open(s):
+    """v1.107.20 (QA P1 round 2 on 1.107.19): what the e-mailed link may show – the document while it waits for the signature (and
+    not past its date), and the signed copy once signed. A cancelled, declined or expired request kept showing its text and gave
+    out the PDF to anyone with the old link."""
+    if s.status == 'sent' and s.expires_at and s.expires_at < now():
+        s.status = 'expired'
+        s.save(update_fields=['status'])
+    return s.status in ('sent', 'signed')
+
+
+def do_sign(s, request, signature, otp, user=None):
+    settings_ = app.settings()
+    waiting_check(s)
     if settings_.esign_otp:
         if not s.otp or not s.otp_sent_at or s.otp_sent_at < now() - timedelta(minutes=30):
             raise AppError('Ask for a new one-time code first.', 'otp')
@@ -167,6 +183,7 @@ def do_sign(s, request, signature, otp, user=None):
 
 
 def send_otp(s):
+    waiting_check(s)   # v1.107.19
     s.otp = ''.join(secrets.choice('0123456789') for _ in range(6))
     s.otp_sent_at = now()
     s.audit = (s.audit or []) + [{'at': now().isoformat(), 'what': 'code sent'}]
@@ -200,6 +217,7 @@ class SignView(Base):
             to, sent = send_otp(s)
             return Response({'sent': sent, 'to': (to[:3] + '…' + to[to.find('@'):]) if to and '@' in to else '', 'demo_code': s.otp if not sent else ''})
         if f.s('decline'):
+            waiting_check(s)   # v1.107.19
             s.status, s.decline_reason = 'declined', f.s('decline')[:200]
             s.audit = (s.audit or []) + [{'at': now().isoformat(), 'what': 'declined', 'by': user_name(request.user), 'note': s.decline_reason}]
             s.save()
@@ -242,7 +260,12 @@ class PublicSignView(APIView):
         return s
 
     def get(self, request, token):
-        return Response(sign_payload(self._get(token), public=True))
+        s = self._get(token)
+        out = sign_payload(s, public=True)
+        if not public_open(s):   # v1.107.20: a cancelled, declined or expired link shows its status only
+            out.update(text='', message='', has_document=False, document_url='', signed_url='', audit=[])
+            out['status'], out['status_label'] = s.status, s.get_status_display()
+        return Response(out)
 
     def post(self, request, token):
         s = self._get(token)
@@ -252,6 +275,7 @@ class PublicSignView(APIView):
                 to, sent = send_otp(s)
                 return Response({'sent': sent, 'to': (to[:3] + '…' + to[to.find('@'):]) if to and '@' in to else ''})
             if f.s('decline'):
+                waiting_check(s)   # v1.107.19 (QA P1 r5): a signed or expired request was declined through the link
                 s.status, s.decline_reason = 'declined', f.s('decline')[:200]
                 s.audit = (s.audit or []) + [{'at': now().isoformat(), 'what': 'declined', 'by': s.signer_name, 'note': s.decline_reason, 'ip': _ip(request)}]
                 s.save()
@@ -272,6 +296,8 @@ class PublicSignDocumentView(APIView):
     def get(self, request, token):
         s = SignRequest.objects.filter(token=token).exclude(token='').first()
         if s is None or not s.signer_email:
+            raise Http404
+        if not public_open(s):   # v1.107.20: the document of a cancelled, declined or expired request is not given out
             raise Http404
         f = s.signed_document if request.query_params.get('signed') and s.signed_document else s.document
         if not f:

@@ -372,7 +372,7 @@ class OperationType(models.Model):
 
 class StockDoc(models.Model):
     branch = models.ForeignKey(BRANCH, null=True, blank=True, on_delete=models.SET_NULL, related_name='+', help_text=BRANCH_HELP)
-    number = models.CharField(max_length=24, blank=True, db_index=True)
+    number = models.CharField(max_length=40, blank=True, db_index=True)   # v1.107.22 was 24: an operation code of 13+ characters + "-2026-00001" did not fit
     kind = models.CharField(max_length=12, choices=DOC_KINDS, blank=True, help_text='Filled from the operation type')
     date = models.DateField('posting date')
     document_date = models.DateField(null=True, blank=True)

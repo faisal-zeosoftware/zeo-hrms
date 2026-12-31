@@ -27,6 +27,19 @@ def page_of(request, qs, default_size=100, max_size=500):
     return rows, h
 
 
+def qlimit(v, default, hi=5000):
+    """v1.107.19 (QA P1 r5): a ?limit= of the query, as a whole number from 1 to hi – the default when missing, 0 or less, or not a
+    number (0 meant "no limit" – the default – where a limit was `int(x or default)`, e.g. a report with limit 0).
+    limit=-5 answered 500 ("Negative indexing is not supported") on /asset-plus/api/events/ and /flow/api/runs/."""
+    try:
+        n = int(str(v).strip()) if v not in (None, '') else int(default)
+    except (TypeError, ValueError):
+        n = int(default)
+    if n <= 0:
+        n = int(default)
+    return max(1, min(int(hi), n))
+
+
 def respond(data, headers, status=200):
     from rest_framework.response import Response
     r = Response(data, status=status)

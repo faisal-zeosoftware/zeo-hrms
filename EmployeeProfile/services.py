@@ -551,6 +551,7 @@ def refresh_probation(emp, info, today=None):
     employees whose last day has passed get their final status."""
     today = today or _zt_today()
     changed = []
+    _was = {f: getattr(info, f) for f in ('probation_end_date', 'probation_days', 'probation_source', 'probation_status', 'confirmed_on', 'status')}
     if info.probation_status == 'on_probation' and info.probation_source in ('employment_type', 'branch', '') \
             and not ProbationExtension.objects.filter(employee_id=emp.pk).exists():
         days, source, end = probation_plan(emp)
@@ -587,8 +588,12 @@ def refresh_probation(emp, info, today=None):
     if info.status == 'on_notice' and info.date_of_leaving and info.date_of_leaving < today:
         info.status = _final_status(info)
         changed.append('status')
+    # v1.107.24 (P4 – reading must not write): with a confirmation date typed on the Job form, the plan's end date was set above and
+    # the typed date put back just after – the employment details were saved on every read (every open of Employee history saved 16
+    # rows of 8 employees) though nothing changed. Only what really differs from the stored values is saved.
+    changed = [f for f in dict.fromkeys(changed) if getattr(info, f) != _was.get(f)]
     if changed:
-        info.save(update_fields=list(dict.fromkeys(changed)) + ['updated_at'])
+        info.save(update_fields=changed + ['updated_at'])
     fill_confirmation(emp, info)   # v1.67.12 (effective, item 62)
     return info
 

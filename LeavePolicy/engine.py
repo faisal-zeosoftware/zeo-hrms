@@ -1582,7 +1582,9 @@ def encashment_request(emp, lt_id, days, remarks=''):
     return LE.objects.create(employee=emp, leave_type_id=lt_id, leave_balance=Decimal(str(bal)), encashment_days=Decimal(str(round(days, 2))),
                              basic_salary=Decimal(str(basic)), total_salary=Decimal(str(basic)), fixed_days=Decimal('30'),
                              formula_used='basic_salary / 30 * encashment_days',
-                             encashment_amount=Decimal(str(round(basic / 30 * days, 2))), status='pending', remarks=remarks)
+                             # v1.107.20: basic × days ÷ 30 rounded half up, as the payslip – float rounding took 300.125 to 300.12
+                             encashment_amount=(Decimal(str(basic)) * Decimal(str(round(days, 2))) / Decimal('30')).quantize(Decimal('0.01'), rounding='ROUND_HALF_UP'),
+                             status='pending', remarks=remarks)
 
 
 def check_encashment(enc):

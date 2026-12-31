@@ -100,6 +100,15 @@ ERP_AR = {
     'الإنذارات': 'warnings', 'إنذارات': 'warnings', 'إنذار': 'warning', 'اصدر': 'issue', 'أصدر': 'issue',
 }
 AR.update({norm_ar(k): v for k, v in ERP_AR.items()})
+# v1.107.19 (QA P1 r5): the documents themselves – "كيف أصدر فاتورة؟" (how do I issue an invoice?) kept only "issue" and was answered
+# with the work-permit guide; the plural "فواتير" had a meaning, the singular did not
+DOC_AR = {
+    'فاتورة': 'invoice', 'فاتورة ضريبية': 'tax invoice', 'فاتورة مورد': 'supplier bill', 'فاتورة المورد': 'supplier bill', 'فاتورة شراء': 'supplier bill',
+    'عرض سعر': 'quotation', 'عرض أسعار': 'quotation', 'عروض الأسعار': 'quotations', 'عروض أسعار': 'quotations',
+    'أمر بيع': 'sales order', 'أمر شراء': 'purchase order', 'إشعار دائن': 'credit note', 'مذكرة دائنة': 'credit note', 'إشعار مدين': 'debit note',
+    'مذكرة مدينة': 'debit note', 'سند قبض': 'receipt', 'إيصال': 'receipt', 'سند صرف': 'payment', 'قيد يومية': 'journal entry', 'مرتجع': 'return',
+}
+AR.update({norm_ar(k): v for k, v in DOC_AR.items() if norm_ar(k) not in AR})
 AR_KEYS = sorted(AR, key=len, reverse=True)
 
 # English synonyms → the word the rules use

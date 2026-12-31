@@ -469,6 +469,49 @@ def set_flag(user, key, value):
 
 
 RELEASES = [
+    {'version': '1.107.24', 'date': '2026-12-28', 'title': 'Reading that changes nothing, and checked final settlements', 'items': [   # v1.107.24 = 1.107.23 + Priority 4 round 1 (README-UPDATE 274)
+        ('history', 'Reading no longer saves employee details', 'Opening Employee history saved the employment details of employees with a confirmation date typed on the Job form on every visit, even when nothing changed. Only real changes are saved now.'),
+        ('calculate', 'Unused leave working on the final settlement', 'The working of the unused leave line showed the day rate rounded (128.33 × 28.61 = 3,671.62 did not multiply out). It now shows the rate used (128.3333).'),
+        ('fact_check', 'More automatic tests', 'New tests check loans, fixed deposits and final settlements against figures worked out by hand, and that opening every list and report twice changes nothing.'),
+    ]},
+    {'version': '1.107.23', 'date': '2026-12-27', 'title': 'Faster report screens, scheduled jobs that run once, and security updates', 'items': [   # v1.107.23 = 1.107.22 + Priority 3 round 1 (README-UPDATE 273)
+        ('speed', 'Report screens open faster', 'The attendance, leave, leave balance, leave approval, employee and general report screens rebuilt their report on every visit and read each employee one by one. They now open in about 2 seconds (the attendance report took 6), and the attendance calendar reads its days in one go.'),
+        ('filter_alt', 'Report filters without errors', 'Some filters of the attendance, leave balance, leave approval, employee and document report screens failed with a server error (a list or a record in a column, a second report of the same name). They now work, and a duplicate name gets a message.'),
+        ('build', 'Preventive maintenance runs once', 'When the daily maintenance job ran a second time on the same day, it made more work orders for plans that were far behind. Past occurrences beyond the catch-up are now skipped and noted on the plan.'),
+        ('support_agent', 'Complaints escalate once a day', 'A complaint past its deadline was escalated again each time the daily job ran. It now moves up one level at most once a day and stops at the top level.'),
+        ('autorenew', 'Contract renewals catch up', 'A contract set to renew that had lapsed for several terms was renewed one term per day. All the missed terms are now renewed in one run.'),
+        ('security', 'Security updates', 'The server components (the web framework, the PDF library and the SQL formatter) and the screen libraries were updated to versions with the known security faults fixed. An unused spreadsheet library was removed.'),
+        ('monitor_heart', 'System health opens faster', 'The system health page looked up the scheduled job list twice on every visit. It now does it once per server start, so the page opens in about 2 seconds.'),
+        ('science', 'Demo interest accruals', 'A demo company accrued loan or deposit interest on the day it was made, so its reversal was dated the next day. The demo now accrues at the last month end.'),
+    ]},
+    {'version': '1.107.22', 'date': '2026-12-27', 'title': 'Stock documents with long operation codes, packing rules, emirate rules and share link limits', 'items': [   # v1.107.22 = 1.107.21 + Priority 2 round 2 (README-UPDATE 272)
+        ('inventory_2', 'Long operation codes', 'A stock document of an operation whose code has 13 characters or more (such as the pick and put-away operations Manufacturing makes) could not be saved: "A text is longer than its field allows". Document numbers can now be up to 40 characters.'),
+        ('package_2', 'Packing rules that stopped documents', 'A packing rule with a material that is not a stock item, or that is tracked by serial number, made every delivery or issue of its operation fail. Such a rule is now refused, and an old one no longer stops the document.'),
+        ('gavel', 'UAE rules by emirate', 'An emirate rule kept "no increase in the first 2026 years", so a renewal with a higher rent was always refused. The numbers of the rule are now checked (at most 10 years, 365 days, 24 months, % between 0 and 100) and the message says where to change them.'),
+        ('link', 'Share links keep their limits', 'In 1.107.21 a document share link lost its recipient and its download limit. Both are kept again.'),
+    ]},
+    {'version': '1.107.21', 'date': '2026-12-27', 'title': 'Business flows checked end to end: retentions in the books, lines of a sent-back order, approvals', 'items': [   # v1.107.21 = 1.107.20 + Priority 2 round 1 (README-UPDATE 271)
+        ('account_balance', 'Retentions go to the retention accounts', 'In a company whose chart had no retention account, the retention held from a sales invoice came off the sales revenue, and on a supplier bill it went to the expense. The retention receivable and retention payable accounts are now made the first time and used.'),
+        ('receipt_long', 'Supplier bills with a retention', 'A purchase order with a retention could not be billed ("OS, a sales tax – choose a purchase tax"). The retention line of the bill now carries no VAT code, as it is outside the scope of VAT.'),
+        ('edit_note', 'Lines of your own draft order', 'A buyer or salesperson could add lines to an order he raised but not change or remove them, so a purchase order sent back by the manager could not be corrected. Whoever may change the order may now change and remove its lines.'),
+        ('verified_user', 'Resubmitting an approval', "Any user of the company could submit someone else's rejected approval request again. Only the person who submitted it, or someone who may change the record, can do it now."),
+        ('currency_exchange', 'Payments in another currency', 'Allocating a payment in one currency to an invoice in another said "At most 63.00 INR is open". The message now shows both currencies and the open amount in the payment currency.'),
+        ('link', 'Share links of 0 days', 'A document share link asked for 0 days was made for 7 days. It is now refused: a link is valid for 1 to 90 days.'),
+    ]},
+    {'version': '1.107.20', 'date': '2026-12-26', 'title': 'Signature links for outside signers, closed links, and encashment rounding', 'items': [   # v1.107.20 = 1.107.19 + Priority 1 round 2 (README-UPDATE 270)
+        ('draw', 'Outside signers can sign', 'The e-mail to an outside signer (a candidate, a supplier) carried a link with no address and no page behind it, so the document could not be signed. The link now opens a signing page that needs no sign-in.'),
+        ('link_off', 'Closed signature links show nothing', 'A cancelled, declined or expired signature link still showed the document and let it be downloaded. It now shows only that the link is closed.'),
+        ('payments', 'Leave encashment rounded like the payslip', 'An encashment amount ending in half a fils was sometimes rounded down. It is now rounded half up, as on the payslip.', ('hrms',)),
+    ]},
+    {'version': '1.107.19', 'date': '2026-12-26', 'title': 'Priority 1 points tested for the first time: overtime hours and night rate, signatures, uploads, lists and Ask ZEO', 'items': [   # v1.107.19 = 1.107.18 + Priority 1 retest of the untested points (README-UPDATE 269)
+        ('timer', 'Overtime: weekends are not planned hours', "For an employee without a shift plan, the planned hours of the month counted every Saturday and Sunday (up to 248 hours in a month instead of about 160). The overtime hourly rate – basic ÷ planned hours – came out lower than the law allows. Weekend days of the attendance rule's hours are now off, as attendance counts them.", ('hrms',)),
+        ('dark_mode', 'Night overtime at the night rate', 'An overtime line of the type "Night OT" was paid at the normal rate (1.25). It is now paid at the night rate of the attendance rule, the overtime policy or the law (at least 1.50).', ('hrms',)),
+        ('draw', 'A signed document stays signed', 'The e-mailed signature link could decline a document already signed or expired, and send new codes for it. Only a document waiting for its signature can be signed or declined.'),
+        ('car_repair', 'Garage: one check-in and one hand-over signature', "Signing again through the customer's link replaced the signature already given. The first signature now stays."),
+        ('upload_file', 'Web archives are not uploaded', 'Files .mht and .mhtml (web pages saved with their scripts) were accepted as attachments and documents. They are refused like web pages.'),
+        ('list', 'Lists with an odd "limit"', "A list asked for with a limit below 1 or not a number (limit=-5) answered with a server error. The limit is now kept between 1 and the list's maximum."),
+        ('support_agent', 'Ask ZEO: invoices in Arabic', '"كيف أصدر فاتورة؟" (how do I issue an invoice?) was answered with the work-permit guide, and a guide was offered for one shared action word only. Invoices, quotations, orders, notes and receipts are understood in Arabic, and a guide must match more than "issue".'),
+    ]},
     {'version': '1.107.18', 'date': '2026-12-21', 'title': 'Priority 1 retest, round 2: no amount below 0 kept on a journal or stock line', 'items': [   # v1.107.18 = 1.107.17 + Priority 1 retest round 2 (README-UPDATE 268)
         ('account_balance', 'Journal lines: amounts are positive', 'A journal line kept a debit or a credit below 0 until the entry was posted. It is now refused when the line is saved: "Amounts are positive – use the other column."'),
         ('inventory_2', 'Stock lines: no unit cost below 0', 'A goods receipt line kept a unit cost below 0 and was refused only at posting, with "enter the unit cost". The unit cost and the cost amount of a stock line are now 0 or more when the line is saved.'),

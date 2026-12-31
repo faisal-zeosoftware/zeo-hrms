@@ -1096,6 +1096,42 @@ class BranchReportMixin:
     def _scoped(self, qs, path):
         return qs if self._branches() is None else limit_by_branch(self.request, qs, branch_path=path)
 
+    STD_HOOKS = ('ensure_standard_report_exists', 'general_standard_report_exists', 'leave_standard_report_exists',
+                 'attendance_standard_report_exists', 'lvbalance_standard_report_exists', 'lv_apprvl_std_report_exists')
+
+    def initial(self, request, *args, **kwargs):
+        """v1.107.23 (P3, speed of every screen): the standard report was rebuilt whenever the view was made – for every request, a save
+        or a single record too, and before the user was known (always the company-wide file). The attendance report took 5.6 s and 7,700
+        queries to open on a demo company. Now it is rebuilt when the list is opened, for this user's branches, at most once a minute
+        (the "standard report" button rebuilds it at once, as before)."""
+        super().initial(request, *args, **kwargs)
+        if request.method == 'GET' and getattr(self, 'action', None) == 'list':
+            fn = next((getattr(self, n) for n in self.STD_HOOKS if hasattr(self, n)), None)
+            if fn is not None:
+                from django.core.cache import cache
+                from django.db import connection
+                key = f'zeo:stdrep:{connection.schema_name}:{type(self).__name__}:{self._std_name("x")}'
+                try:
+                    fresh = cache.add(key, 1, 60)
+                except Exception:   # noqa: BLE001 – no cache: rebuild as before
+                    fresh = True
+                if fresh:
+                    fn()
+
+    def _fast(self, qs):
+        """v1.107.23 the rows of a standard report with their employee and its department, designation, category and branch (one query)"""
+        try:
+            names = {f.name for f in qs.model._meta.get_fields()}
+            emp = next((n for n in ('employee', 'emp_id') if n in names), None)
+            rel = [emp] + [f'{emp}__{x}' for x in ('emp_dept_id', 'emp_desgntn_id', 'emp_ctgry_id', 'emp_branch_id')] if emp else []
+            if 'leave_request' in names:
+                rel += ['leave_request', 'leave_request__employee', 'leave_request__employee__emp_dept_id', 'leave_request__leave_type']
+            if qs.model.__name__ == 'emp_master':
+                rel += ['emp_dept_id', 'emp_desgntn_id', 'emp_ctgry_id', 'emp_branch_id']
+            return qs.select_related(*rel) if rel else qs
+        except Exception:   # noqa: BLE001
+            return qs
+
     def filter_queryset(self, queryset):
         """v1.67.17 (checklist 42 / 44): the saved report files of the list. A user without company-wide rights saw every row – the
         company-wide standard report (std_report, written for administrators) and the per-user files of other users – and could

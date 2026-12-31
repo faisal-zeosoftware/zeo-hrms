@@ -612,7 +612,8 @@ class DocLinks(APIView):
         who = S.Who(request)
         d, _ = _doc(pk, who)
         b = _body(request)
-        lk = S.make_link(who, d, days=b.get('days') or 7, recipient=b.get('recipient') or '', max_downloads=b.get('max_downloads'),
+        # v1.107.21 (P2): 0 days gave a 7-day link – the days given are passed on (0 is refused)
+        lk = S.make_link(who, d, days=b.get('days') if b.get('days') not in (None, '') else 7, recipient=b.get('recipient') or '', max_downloads=b.get('max_downloads'),
                          password=b.get('password') or '',
                          allow_download=str(b.get('allow_download', 'true')).lower() in ('1', 'true'))
         return Response({'id': lk.id, 'token': lk.token, 'expires_at': lk.expires_at}, status=201)

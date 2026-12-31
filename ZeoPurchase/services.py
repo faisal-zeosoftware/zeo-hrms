@@ -908,7 +908,7 @@ def bill(o, supplier_ref, lines=None, on=None, user=None, force=False):
     if o.retention_pct:   # v1.83.3.6 a retention held from the bill (outside VAT) on the retentions payable account
         held = r2(goods * Decimal(o.retention_pct) / 100)
         dl.append({'description': f'Retention {n(o.retention_pct)} % held – order {o.number}', 'qty': -1, 'price': held, 'tax_code': 'OS',
-                   'account_code': settings().retention_account or '2120'})
+                   'account_code': retention_account()})
     _proj_dims(dl, o)   # v1.93.0 (#165)
     m = made_in()
     if m == 'ledger':
@@ -1595,6 +1595,18 @@ def put_away(rc, location):
     return rc
 
 
+def retention_account():
+    """v1.107.21 (P2 round 1): the retentions payable account, made in the chart the first time (only the Contracting chart has 2120 –
+    elsewhere the retention held from a bill fell back to the expense account and no liability was shown)"""
+    code = (settings().retention_account or '').strip() or '2120'
+    try:
+        from ZeoLedger.closing import ensure_account
+        ensure_account(code, 'Retention payable', 'current_liability', 'محتجزات دائنة')
+    except Exception:   # noqa: BLE001 – ZEO Accounting not installed
+        pass
+    return code
+
+
 # ------------------------------------------------------------------ v1.83.3.6 duplicate supplier invoices, holds and disputes, retentions released
 def duplicate_bill(supplier_id, ref):
     ref = (ref or '').strip()
@@ -1644,7 +1656,7 @@ def release_retention(o, amount=None, on=None, user=None, supplier_ref=''):
     ref = supplier_ref or f'RET-{o.number}-{Bill.objects.filter(order=o, supplier_ref__startswith=f"RET-{o.number}").count() + 1}'
     res = call('ZeoLedger', 'make_doc', kind='bill', partner_id=o.supplier_id, date=on, currency=o.currency, reference=o.number, supplier_ref=ref, branch_id=o.branch_id,
                source='purchase', source_ref=o.number, user=user,
-               lines=[{'description': f'Retention released – order {o.number}', 'qty': 1, 'price': amt, 'tax_code': 'OS', 'account_code': settings().retention_account or '2120'}])
+               lines=[{'description': f'Retention released – order {o.number}', 'qty': 1, 'price': amt, 'tax_code': 'OS', 'account_code': retention_account()}])
     net_, vat_, total_ = ledger_amounts(res)   # v1.101.2
     b = Bill.objects.create(order=o, kind='bill', date=on, supplier_ref=ref, doc_id=res['id'], doc_number=res['number'], total=total_, net=net_, vat=vat_)
     o.retention_released += amt

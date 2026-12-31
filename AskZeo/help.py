@@ -164,6 +164,7 @@ def guide_ok(c, g, active):
 GENERIC = set('month monthly run new add make set up this last next week year today report list show open get give due check ready total how many much '
               'what which who where when do does can create first process steps step guide'.split())
 HR_APPS = ('hrms', 'payroll', 'hr', '')
+ACTIONS = set('issue raise record post send print enter submit apply request prepare generate register book approve cancel reverse close'.split())
 
 
 def find_guides(c, question, n=2, app=None):
@@ -181,6 +182,10 @@ def find_guides(c, question, n=2, app=None):
         if s_ <= 0.5:
             continue
         title_t, words_t = set(tokens(g['title']['en'])), set(tokens(g['words']))
+        # v1.107.19 (QA P1 r5): a shared action word alone ("issue") does not tie a question to a guide – "How do I issue an invoice?"
+        # / "كيف أصدر فاتورة؟" was offered the "Issue a work permit" guide
+        if (own & title_t) and not ((own & title_t) - ACTIONS) and len((own - ACTIONS) & words_t) < 2:
+            continue
         if not (own & title_t) and len(own & words_t) < 2:
             continue   # v1.106.9 (Ask ZEO check): one shared word of a guide's long word list is not enough ("Add a new customer" got the support-ticket guide)
         ga = g.get('app') or ''

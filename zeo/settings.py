@@ -193,7 +193,8 @@ SESSION_COOKIE_SECURE = True
 MEDIA_URL = '/media/'
 ZEO_MEDIA_LOGIN = env('ZEO_MEDIA_LOGIN', 'true').lower() not in ('0', 'false', 'no', 'off')   # v1.56.1: files need a login
 ZEO_MEDIA_ACCEL = env('ZEO_MEDIA_ACCEL', 'false' if DEBUG else 'true').lower() not in ('0', 'false', 'no', 'off')   # nginx sends the file
-MEDIA_ROOT = os.path.join(BASE_DIR, 'media/')
+# MEDIA_ROOT = os.path.join(BASE_DIR, 'media/')
+MEDIA_ROOT = '/var/www/zeo-media/'
 LOGGING = {
     'version': 1,
     'disable_existing_loggers': False,
@@ -299,7 +300,7 @@ MIDDLEWARE = [
 ]
 
 # v1.23.0 ZEO Cloud – accounts, plans and licences (off for an own installation: no limits, nothing changes)
-ZEO_CLOUD = env_bool('ZEO_CLOUD', False)
+ZEO_CLOUD = env_bool('ZEO_CLOUD', True)
 ZEO_ALLOW_PRIVATE_URLS = env('ZEO_ALLOW_PRIVATE_URLS', '')   # v1.106.12 (QA 15): company-typed addresses to the private network – empty: allowed on a company's own server, refused on ZEO Cloud (zeo/outbound.py)
 ZEO_CLOUD_ADMIN_EMAIL = env('ZEO_CLOUD_ADMIN_EMAIL', '')   # upgrade and Enterprise requests are e-mailed here
 ZEO_CLOUD_SUPPORT_PHONE = env('ZEO_CLOUD_SUPPORT_PHONE', '')   # v1.67.2 (signup) shown on the sign-up when a company cannot be created
